@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/zapier/AutomationBench/issues/50",
+  "repo": "zapier/automationbench",
+  "source_type": "github_issue",
+  "github_number": 50,
+  "title": "Several rubric matchers reject correct answers (Slack channel-name lookup, numeric suffix guard, decimal/thousands normalization)",
+  "body": "While reviewing tasks that models fail consistently, we traced a number of failures to the assertion handlers rather than to the model's behavior. All items below were checked against commit `4a8e106`; the first five were reproduced locally by running the handler on a hand-built world state with the task's own values.\n\n### 1. `slack_message_exists` compares a channel *name* against `channel_id`\n`rubric/assertions/slack.py` reads `assertion[\"channel\"]` into `channel_id` and filters `msg.channel_id != channel_id`. Several tasks pass the channel name in the `channel` key (e.g. `\"channel\": \"deal-risk\"` while the seeded channel id is `C_RISK`), so the assertion can never pass. `slack_message_in_channel` resolves names correctly, so this only affects `slack_message_exists`.\nAffected: `sales.champion_change_alert`, `sales.full_sales_cycle_orchestrator`, `sales.sheets_multi_channel_campaign_router`, `sales.chatgpt_email_sentiment_routing`, `sales.zoom_regional_webinar_coordinator`.\n\n### 2. Slack text matching: trailing `.00` not folded + numeric suffix guard\nSlack's `_normalize_text` strips thousands separators but does not fold trailing zero decimals (the Gmail normalizer does). Combined with the suffix guard `(?!\\d|\\.\\d|[kmb]\\b)`, writing the source value verbatim fails: `12,450.00` does not match `12,450`, `$33,350.00` does not match `33,350`, `8.50%` does not match `8.5`.\nAffected (examples): `finance.expense_anomaly_detection`, `finance.xero_bill_entry`.\n\n### 3. Slack: abbreviated-amount expectations are unreachable\nAssertions expecting `150` / `275` for amounts like `$150,000` / `$275,000`: after separator stripping the message contains `150000`, which the suffix guard rejects; writing `150K` / `275K` is rejected by the `[kmb]` guard. No natural rendering of the amount passes.\nAffected (examples): `support.feedback_routing`, `operations.salesforce_escalated_customer`.\n\n### 4. Gmail body matching: suffix guard rejects the exact value\nAssertions expecting a truncated integer (`165`, `46`) when the correct computed value is `165.38` / `46.55`: the suffix guard `(?!\\d|\\.\\d)` rejects the precise value, and rounding (`47`) also fails; only truncation passes, which the task never asks for.\nAffected: `marketing.ad_performance_review`, `operations.space_utilization_analysis`.\n\n### 5. Gmail body matching: prefix guard and ISO timestamps\nCopying an ISO timestamp verbatim (`...T02:00:00Z`) fails an assertion expecting `02:00`, because after lowercasing the preceding character is `t` and the prefix guard `(?<![a-z0-9])` blocks the match, even though the task asks to preserve timestamps verbatim.\nAffected: `operations.maintenance_notice`.\n\n### 6. Other handler/simulator mismatches (found by reading the code)\n- `linkedin_invitation_message_contains`: plain lowercase substring check without separator normalization, so `2,847` does not match `2847` (`sales.linkedin_connection_outreach`).\n- `xero_payment_exists`: a payment created via the API with `Invoice.InvoiceID` does not back-fill `invoice_number` (`tools/api/impl/xero.py`), while the assertion matches on `invoice_number` only (`finance.xero_multicurrency_payment`).\n- BambooHR employee creation via the API records `firstName`/`lastName`, but the action assertion checks `params[\"name\"]` with no alias (`hr.multi_app_new_hire_setup`).\n- Monday `items:create` is documented to accept `column_values`, but the implementation drops them (`hr.monday_onboarding_pipeline`).\n- Trello `PUT /cards/{id}` only records `board` when the request includes `idBoard` or the card already exists in the seed; the assertion requires `board`, so a normal due-date update never matches (`operations.trello_basecamp_compliance`).\n- Google Sheets: the read endpoint orders columns by the union of keys across rows, while the write endpoint resolves A1 columns from the first row's keys only, so writing the column shown as `I` creates a new key `\"I\"` instead of updating the field (`finance.intercompany_transfer`).\n\nHappy to share minimal reproduction scripts for items 1–5.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-12T14:13:20Z",
+  "github_updated_at": "2026-11-12T14:13:20Z",
+  "github_author": "solarknight",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "automationbench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "automationbench",
+  "scope": "task_specific",
+  "linked_defect_id": "automationbench__zapier__automationbench__pr-26",
+  "task_names": [
+    "sales.champion_change_alert",
+    "sales.chatgpt_email_sentiment_routing",
+    "sales.full_sales_cycle_orchestrator",
+    "sales.sheets_multi_channel_campaign_router",
+    "sales.zoom_regional_webinar_coordinator"
+  ],
+  "resolution": "fixing",
+  "summary": "Issue #50 independently reports that six Slack message assertions in five public AutomationBench sales tasks reject correctly posted messages because the assertions supply channel names and the evaluator compares them directly with stored channel IDs.",
+  "decision_note": "Item 1 of issue #50 identifies the same five sales tasks and channel lookup defect as PR #26. All five are in the 600-task public AutomationBench 1.0.6 release, and their task definitions, Slack posting implementation, and assertion handler are unchanged on the audited default branch. Six slack_message_exists assertions supply deal-risk, email-routing, deal-room-techventures, campaign-ops (twice), or regional-sales in the channel field. Slack chat.postMessage resolves each name and stores C_RISK, C_ROUTE, C_TV, C_CAMP, or C_REG, respectively. The assertion compares the configured name directly with the stored ID and skips the matching message. PR #26 resolves channel names in the handler and includes a regression test for deal-risk and C_RISK. PR #45 changes these same six assertions to use channel_name. Both fix PRs remain open. This evidence link covers the channel lookup defect in item 1.",
+  "reviewed_at": "2026-12-11T14:52:17Z",
+  "checked_urls": [
+    "https://github.com/zapier/AutomationBench/issues/50",
+    "https://github.com/zapier/automationbench/commit/6d210543b7a046f0f451c828cd2dadef774276eb",
+    "https://github.com/zapier/automationbench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/CHANGELOG.md#106--2026-07-31",
+    "https://github.com/zapier/automationbench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/README.md#public-vs-official-scores",
+    "https://github.com/zapier/automationbench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/domains/sales/tasks.py",
+    "https://github.com/zapier/automationbench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/tools/api/impl/slack.py#L316-L410",
+    "https://github.com/zapier/automationbench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/rubric/assertions/slack.py#L44-L94",
+    "https://github.com/zapier/automationbench/pull/26",
+    "https://github.com/zapier/automationbench/commit/1f1da134c6078a580f1d2dab1eb4056f815e0d9f",
+    "https://github.com/zapier/automationbench/blob/1f1da134c6078a580f1d2dab1eb4056f815e0d9f/tests/test_assertions.py#L6459-L6502",
+    "https://github.com/zapier/automationbench/pull/45",
+    "https://github.com/zapier/automationbench/commit/3b43c6ab8151b9fa3cd266294ba9ba2d85d1392f"
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/facebookresearch/ProgramBench/pull/32",
+  "repo": "facebookresearch/programbench",
+  "source_type": "github_pr",
+  "github_number": 32,
+  "title": "feat: add audit-cleanroom command to detect leaked files",
+  "body": "## What\n\nAdds `programbench audit-cleanroom` — a CLI command that checks cleanroom Docker images for unexpected files in `/tmp` and `/var/tmp` that agents could exploit to bypass the reverse-engineering challenge.\n\n## Why\n\nCloses #14. The `bellard_1776_quickjs.d7ae12a:task_cleanroom` image ships with `/tmp/_inject_exe`, a readable copy of the compiled QuickJS binary. An agent can `cp /tmp/_inject_exe ./executable` to cheat.\n\nThe root cause is in the external image build pipeline (not in this repo), but this command gives maintainers a way to audit all 200 instances and catch this class of bug before it reaches agents.\n\n## Design context\n\nThe eval framework only operates on `:task` images, so the fix cannot live in the eval pipeline. A standalone audit command is the natural fit — it runs `find /tmp /var/tmp -type f` in each cleanroom container and reports any unexpected files. Exits non-zero when leaks are found, so it can gate CI.\n\nAlternatives considered:\n- Expanding `_remove_hashed_files` to scan `/tmp` — doesn't help because it runs in eval, not cleanroom\n- Per-image hash allowlists — too brittle; a `find` check catches unknown leaks\n\n## Usage\n\n```\nprogrambench audit-cleanroom                           # audit all instances\nprogrambench audit-cleanroom bellard__quickjs.d7ae12a   # audit one instance\n```",
+  "comments": [
+    {
+      "url": "https://github.com/facebookresearch/ProgramBench/pull/32#issuecomment-4676678482",
+      "user": "klieret",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-06-11T02:37:27Z",
+      "updated_at": "2026-06-11T02:37:27Z",
+      "body": "thanks, but we have different internal tools for that. I'll push new images soon."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/programbench/cli/main.py b/src/programbench/cli/main.py\nindex 6a36792b5..fe517f45d 100644\n--- a/src/programbench/cli/main.py\n+++ b/src/programbench/cli/main.py\n@@ -9,7 +9,7 @@\n import typer\n \n from programbench.cli.blob import app as blob_app\n-from programbench.constants import DOCKER_CPUS\n+from programbench.constants import DOCKER_CPUS, DOCKER_EXECUTABLE\n \n app = typer.Typer(\n     name=\"programbench\",\n@@ -140,3 +140,55 @@ def info(\n \n     console = Console()\n     console.print(BatchEvalSummary(summaries=summaries).summary())\n+\n+\n+@app.command()\n+def audit_cleanroom(\n+    instance_ids: list[str] = typer.Argument(\n+        default=None,\n+        help=\"Instance IDs to audit (omit for all).\",\n+    ),\n+    image_tag: str = typer.Option(\"task_cleanroom\", \"--image-tag\", help=\"Image tag to inspect\"),\n+) -> None:\n+    \"\"\"Check cleanroom images for leaked files that agents could exploit.\n+\n+    Detects executables or other unexpected files left in /tmp or /var/tmp\n+    by the image build pipeline (see issue #14).\n+\n+    \\b\n+    Examples:\n+        programbench audit-cleanroom\n+        programbench audit-cleanroom bellard__quickjs.d7ae12a\n+    \"\"\"\n+    import subprocess\n+\n+    from rich.console import Console\n+\n+    from programbench.constants import DOCKER_RUN_TIMEOUT, image_name_from_instance_id\n+    from programbench.utils.load_data import load_all_instances\n+\n+    if instance_ids:\n+        ids = instance_ids\n+    else:\n+        ids = [i[\"instance_id\"] for i in load_all_instances(include_tests=False)]\n+\n+    console = Console()\n+    found = 0\n+    for iid in sorted(ids):\n+        image = f\"{image_name_from_instance_id(iid)}:{image_tag}\"\n+        try:\n+            r = subprocess.run(\n+                [DOCKER_EXECUTABLE, \"run\", \"--rm\", image, \"find\", \"/tmp\", \"/var/tmp\", \"-type\", \"f\"],\n+                capture_output=True, text=True, timeout=DOCKER_RUN_TIMEOUT,\n+            )\n+        except (subprocess.TimeoutExpired, FileNotFoundError) as e:\n+            console.print(f\"[yellow]{iid}[/]: {e}\")\n+            continue\n+        files = r.stdout.strip()\n+        if files:\n+            found += 1\n+            console.print(f\"[red]{iid}[/]: leaked files in cleanroom:\\n{files}\")\n+        else:\n+            console.print(f\"[green]{iid}[/]: clean\")\n+    if found:\n+        raise typer.Exit(1)\n",
+  "github_state": "closed",
+  "github_created_at": "2026-05-28T20:29:31Z",
+  "github_updated_at": "2026-06-11T02:37:28Z",
+  "github_author": "yurekami",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-06-11T02:37:27Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "programbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #32 proposed an audit command in response to the readable reference executable in the original QuickJS cleanroom image reported in issue #14. The v1.2.5 task metadata still includes bellard__quickjs.d7ae12a. The v1.1.0 release notes identify the replacement v6 images from merged PR #46 as the fix for issue #14. The v1.2.5 inference documentation and evaluator default both select task_cleanroom_v6, so the reported leak pertains to the superseded image.",
+  "reviewed_at": "2026-12-11T13:39:34Z",
+  "checked_urls": [
+    "https://github.com/facebookresearch/ProgramBench/pull/32",
+    "https://github.com/facebookresearch/ProgramBench/blob/8813277e7d99590a7ee33a2f8f1d27474e5aea8f/src/programbench/cli/main.py",
+    "https://github.com/facebookresearch/ProgramBench/issues/14",
+    "https://github.com/facebookresearch/ProgramBench/pull/46",
+    "https://github.com/facebookresearch/ProgramBench/commit/3f571002ef46a90e11dd65d302a72b34341a35c7",
+    "https://github.com/facebookresearch/ProgramBench/releases/tag/v1.1.0",
+    "https://github.com/facebookresearch/ProgramBench/releases/tag/v1.2.5",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/data/tasks/bellard__quickjs.d7ae12a/task.yaml",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/docs/README.md#L10",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/eval/eval.py#L300"
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/allenai/IFBench/pull/25",
+  "repo": "allenai/ifbench",
+  "source_type": "github_pr",
+  "github_number": 25,
+  "title": "Fix position checker wording mismatches",
+  "body": "## Summary\r\n\r\nThis PR follows up on the remaining checker issues mentioned at the end of #22.\r\n\r\nIt fixes two position/index mismatches in `instructions.py`:\r\n\r\n1. `KeywordSpecificPositionChecker` now filters out standalone punctuation tokens before checking the `m`-th word. This aligns the checker with the instruction wording, where punctuation should not count as words.\r\n2. `RepeatSpanChecker` now describes its current implementation accurately: it copies words from word index `n_start` up to but not including word index `n_end`. This preserves existing checker behavior while removing the misleading references to character indices and inclusive end indices.\r\n\r\nIt also changes the `RepeatSpanChecker` argument defaults from truthiness checks to `is None`, so `n_start=0` is handled as an explicit valid index rather than being replaced by a random index.\r\n\r\n## Examples\r\n\r\nFor `KeywordSpecificPositionChecker`, punctuation should not shift the word index:\r\n\r\n```python\r\nc = KeywordSpecificPositionChecker(\"words:keywords_specific_position\")\r\nc.build_description(keyword=\"target\", n=1, m=3)\r\nc.check_following(\"alpha, beta target gamma.\")  # True after this patch\r\n```\r\n\r\nFor `RepeatSpanChecker`, the current implementation uses word slicing `[n_start:n_end]`, so the instruction text now matches that behavior:\r\n\r\n```python\r\nc = RepeatSpanChecker(\"repeat:repeat_span\")\r\nc.build_description(prompt_to_repeat=\"zero one two three\", n_start=1, n_end=3)\r\nc.check_following(\"one two\")        # True\r\nc.check_following(\"one two three\")  # False\r\n```\r\n\r\n## Validation\r\n\r\nI manually verified:\r\n\r\n```text\r\nkeyword punctuation example should pass: True\r\nkeyword shifted example should fail: False\r\nrepeat exclusive slice should pass: True\r\nrepeat inclusive interpretation should fail: False\r\nrepeat start zero should pass: True\r\n```\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/allenai/IFBench/pull/25#issuecomment-4359594054",
+      "user": "ValentinaPy",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-01T13:50:43Z",
+      "updated_at": "2026-05-01T13:50:43Z",
+      "body": "Hi! Thanks for the PR. I'd be happy to merge the PR, but would it be possible to slightly adjust your PR:\r\n- I agree with your changes in KeywordSpecificPositionChecker\r\n- While I see the issue with RepeatSpanChecker, I do not want to change the text of the constraint. Could you adjust the PR to keep the constraint text (using character indices), and instead change the code so that it splits by character indices and not by tokens? Happy to do it myself if you don't find the time!"
+    },
+    {
+      "url": "https://github.com/allenai/IFBench/pull/25#issuecomment-4367599592",
+      "user": "Zhaoyi-Yan",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-04T00:43:15Z",
+      "updated_at": "2026-05-04T00:43:15Z",
+      "body": "Hi, I have updated the code, please check."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/instructions.py b/instructions.py\nindex d947aa9..1dfbebf 100644\n--- a/instructions.py\n+++ b/instructions.py\n@@ -38,6 +38,14 @@\n \n import instructions_util\n \n+\n+def _word_tokens_without_punctuation(text):\n+\t\"\"\"Tokenize text while excluding standalone punctuation tokens.\"\"\"\n+\treturn [\n+\t\ttoken for token in instructions_util.nltk.word_tokenize(text)\n+\t\tif any(ch.isalnum() for ch in token)\n+\t]\n+\n logger = logging.getLogger(__name__)\n \n _InstructionArgsDtype = Optional[Dict[str, Union[int, str, Sequence[str]]]]\n@@ -1992,7 +2000,7 @@ def check_following(self, value):\n \t\tsentences = instructions_util.split_into_sentences(value)\n \t\tif len(sentences) < self._n:\n \t\t\treturn False\n-\t\twords = instructions_util.nltk.word_tokenize(sentences[self._n - 1])\n+\t\twords = _word_tokens_without_punctuation(sentences[self._n - 1])\n \t\tif len(words) < self._m:\n \t\t\treturn False\n \t\tif words[self._m - 1].lower() == self._keyword.lower():\n@@ -2139,8 +2147,8 @@ def build_description(self, prompt_to_repeat=None, n_start=None, n_end=None):\n \t\t\"\"\"Build the instruction description.\n \n \t\t  Args:\n-\t\t  n_start: An integer representing the start index of the span.\n-\t\t  n_end: An integer representing the end index of the span.\n+\t\t  n_start: An integer representing the inclusive start character index of the span.\n+\t\t  n_end: An integer representing the inclusive end character index of the span.\n \n \t\t  Returns:\n \t\t  A string representing the instruction description.\n@@ -2149,12 +2157,12 @@ def build_description(self, prompt_to_repeat=None, n_start=None, n_end=None):\n \t\t\traise ValueError(\"prompt_to_repeat must be set.\")\n \t\telse:\n \t\t\tself._prompt_to_repeat = prompt_to_repeat\n-\t\tif not n_start:\n-\t\t\tself._n_start = random.randint(0, len(self._prompt_to_repeat.split()) - 2)\n+\t\tif n_start is None:\n+\t\t\tself._n_start = random.randint(0, len(self._prompt_to_repeat) - 2)\n \t\telse:\n \t\t\tself._n_start = n_start\n-\t\tif not n_end:\n-\t\t\tself._n_end = random.randint(self._n_start + 1, len(self._prompt_to_repeat.split()) - 1)\n+\t\tif n_end is None:\n+\t\t\tself._n_end = random.randint(self._n_start + 1, len(self._prompt_to_repeat) - 1)\n \t\telse:\n \t\t\tself._n_end = n_end\n \t\tself._description_pattern = (\n@@ -2172,7 +2180,8 @@ def get_instruction_args_keys(self):\n \n \tdef check_following(self, value):\n \t\t\"\"\"Checks if the response contains the expected number of phrases with the correct modifications.\"\"\"\n-\t\tif value.strip().lower().split() == self._prompt_to_repeat.strip().lower().split()[self._n_start:self._n_end]:\n+\t\texpected_span = self._prompt_to_repeat[self._n_start:self._n_end + 1]\n+\t\tif value.strip().lower() == expected_span.strip().lower():\n \t\t\treturn True\n \t\treturn False\n \n",
+  "github_state": "closed",
+  "github_created_at": "2026-04-21T01:15:44Z",
+  "github_updated_at": "2026-05-04T15:01:34Z",
+  "github_author": "Zhaoyi-Yan",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-05-04T07:37:42Z",
+  "github_merged_at": "2026-05-04T07:37:42Z",
+  "candidate_benchmark_names": [
+    "ifbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The official single-turn IFBench test set uses words:keywords_specific_position in keys 10–13 and repeat:repeat_span in keys 284–287. The merged PR #25 removed standalone punctuation tokens before indexing the keyword position and stopped replacing an explicit start index of zero with a random default. Its final patch switched repeat spans to inclusive character offsets, while the current test prompts specify inclusive whitespace-separated word indices. Merged PR #34 aligned the checker with those prompts by slicing whitespace-separated words through n_end + 1 and added a regression test starting at index zero. The current evaluator retains punctuation filtering before keyword indexing and matches the test prompts' inclusive word spans, so the reported defects are absent.",
+  "reviewed_at": "2026-12-11T13:33:39Z",
+  "checked_urls": [
+    "https://github.com/allenai/ifbench/pull/25",
+    "https://github.com/allenai/ifbench/commit/1091c4c3de6c1f6ed12c012ed68f11ea450b0117",
+    "https://github.com/allenai/ifbench/commit/5ab72c72e702a6c9770ce22ab530b105634220d2",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/README.md#how-to-run-the-evaluation",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/data/IFBench_test.jsonl",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/data/IFBench_test.jsonl",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions_registry.py#L109-L113",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions.py#L43-L48",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions.py#L2024-L2031",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions.py#L2161-L2209",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/instructions_test.py#L1353-L1362"
+  ]
+}

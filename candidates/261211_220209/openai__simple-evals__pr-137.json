@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/137",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 137,
+  "title": "Fix GPQA answer scoring for lower-case answer letters",
+  "body": "## Problem\n\n`ANSWER_PATTERN_MULTICHOICE` is declared case-insensitively in `common.py:26`:\n\n```python\nANSWER_PATTERN_MULTICHOICE = r\"(?i)Answer[ \\t]*:[ \\t]*\\$?([A-D])\\$?\"\n```\n\nso `GPQAEval` does extract the letter from a lower-case final line such as `Answer: b`. But the extracted letter is compared with the upper-case answer key (`\"ABCD\"[correct_index]`) using a case-sensitive `==` in `gpqa_eval.py:60-61`:\n\n```python\nextracted_answer = match.group(1) if match else None\nscore = 1.0 if extracted_answer == correct_answer else 0.0\n```\n\nAs a result, a sample that the (case-insensitive) regex accepts is silently scored 0.\n\nMinimal reproduction against current `main` (`652c89d`), running the real `GPQAEval.__call__` with a stub sampler (no API key, no CSV download):\n\n```\n'Answer: B'          -> score=1.0\n'Answer: b'          -> score=0.0\n'answer: b'          -> score=0.0\n'**Answer: b**'      -> score=0.0\n```\n\n## Fix\n\nNormalise the captured letter before the comparison:\n\n```python\nextracted_answer = match.group(1).upper() if match else None\n```\n\nWith the patch the same four inputs all score `1.0`. No other behaviour changes: `None` (no match) is still handled, and the upper-case path is unchanged.\n\n## Impact on reported scores\n\nBefore this change, every GPQA sample whose final line used a lower-case option letter was counted as incorrect. Those samples now flip from `0.0` to `1.0`, so GPQA accuracy rises for any model/run that produced lower-case letters. The exact delta depends on the model output distribution; it cannot be quantified here without re-running a model, and I am not claiming a number for any row of the README table. GPQA is one of the default suites in `simple_evals.py`, so this is the main GPQA scoring path, not a debug-only branch.\n\nScope: only the GPQA scoring path is touched. MMLU and the other evals are unchanged.\n\n## Tests\n\nAdded `gpqa_eval_test.py`. It patches `pandas.read_csv` so `GPQAEval.__init__` does not download the GPQA CSV, then feeds a stub sampler `Answer: X`, `Answer: x` and `answer: x` and asserts a score of `1.0` for each. The expected letter is derived from the example's shuffled `permutation`, so the test does not depend on the shuffle.\n\nRun from the directory that contains the repo (the existing `*_test.py` files use relative imports too):\n\n```\npython -m pytest --import-mode=importlib simple-evals/gpqa_eval_test.py -q\n```\n\nBefore the fix: `1 failed` (`assert 0.0 == 1.0`). After the fix: `1 passed`.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/gpqa_eval.py b/gpqa_eval.py\nindex ff623f8e..66aa9957 100644\n--- a/gpqa_eval.py\n+++ b/gpqa_eval.py\n@@ -57,7 +57,9 @@ def fn(row: dict):\n             response_text = sampler_response.response_text\n             actual_queried_prompt_messages = sampler_response.actual_queried_message_list\n             match = re.search(ANSWER_PATTERN_MULTICHOICE, response_text)\n-            extracted_answer = match.group(1) if match else None\n+            # ANSWER_PATTERN_MULTICHOICE is case-insensitive, so normalise the\n+            # captured letter before comparing with the upper-case answer key.\n+            extracted_answer = match.group(1).upper() if match else None\n             score = 1.0 if extracted_answer == correct_answer else 0.0\n             html = common.jinja_env.from_string(HTML_JINJA).render(\n                 prompt_messages=actual_queried_prompt_messages,\ndiff --git a/gpqa_eval_test.py b/gpqa_eval_test.py\nnew file mode 100644\nindex 00000000..8398737c\n--- /dev/null\n+++ b/gpqa_eval_test.py\n@@ -0,0 +1,54 @@\n+import types\n+from unittest import mock\n+\n+import pandas\n+\n+from .gpqa_eval import GPQAEval\n+\n+ROW = {\n+    \"Question\": \"Which is bigger?\",\n+    \"Correct Answer\": \"beta\",\n+    \"Incorrect Answer 1\": \"alpha\",\n+    \"Incorrect Answer 2\": \"gamma\",\n+    \"Incorrect Answer 3\": \"delta\",\n+}\n+\n+\n+class StubSampler:\n+    \"\"\"Minimal SamplerBase that always returns the given text.\"\"\"\n+\n+    def __init__(self, response_text: str):\n+        self.response_text = response_text\n+\n+    def _pack_message(self, content, role):\n+        return {\"content\": content, \"role\": role}\n+\n+    def __call__(self, message_list):\n+        return types.SimpleNamespace(\n+            response_text=self.response_text,\n+            actual_queried_message_list=message_list,\n+        )\n+\n+\n+def test_answer_letter_is_case_insensitive():\n+    # __init__ downloads the GPQA CSV, so feed it a local one-row frame instead.\n+    with mock.patch(\"pandas.read_csv\", return_value=pandas.DataFrame([ROW])):\n+        eval_ = GPQAEval(n_repeats=1)\n+\n+    row = eval_.examples[0]\n+    choices = [\n+        row[\"Correct Answer\"],\n+        row[\"Incorrect Answer 1\"],\n+        row[\"Incorrect Answer 2\"],\n+        row[\"Incorrect Answer 3\"],\n+    ]\n+    choices = [choices[i] for i in row[\"permutation\"]]\n+    correct_letter = \"ABCD\"[choices.index(row[\"Correct Answer\"])]\n+\n+    for response_text in [\n+        f\"Answer: {correct_letter}\",\n+        f\"Answer: {correct_letter.lower()}\",\n+        f\"answer: {correct_letter.lower()}\",\n+    ]:\n+        result = eval_(StubSampler(response_text))\n+        assert result.score == 1.0, response_text\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-08T06:23:49Z",
+  "github_updated_at": "2026-11-08T06:23:49Z",
+  "github_author": "aidless",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "The simple-evals GPQA entry point uses GPQAEval with its default Diamond variant. The case-insensitive answer pattern captures lowercase letters, and GPQAEval compares the capture directly with an uppercase answer key. PR #137 uppercases the capture in GPQAEval and adds a regression test for that evaluator. The patch applies to the simple-evals GPQA Diamond scorer, which is outside this source's curation scope of BrowseComp, HealthBench, MMMLU, and SimpleQA. MMMLU uses its own answer patterns and normalizes the captured letter before scoring.",
+  "reviewed_at": "2026-12-11T14:47:51Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/137",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py#L364-L368",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/gpqa_eval.py#L17-L61",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/common.py#L26",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/mmlu_eval.py#L98-L119",
+    "https://github.com/openai/simple-evals/commit/5dc63ddb5bb4422b16902e9dfe7e263c75433e66",
+    "https://github.com/openai/simple-evals/blob/5dc63ddb5bb4422b16902e9dfe7e263c75433e66/gpqa_eval_test.py#L34-L54"
+  ]
+}

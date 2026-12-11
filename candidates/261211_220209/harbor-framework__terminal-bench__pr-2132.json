@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/pull/2132",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_pr",
+  "github_number": 2132,
+  "title": "Allow anonymous volumes in the Compose host bind check",
+  "body": "The Compose host-bind checker rejects destination-only mounts such as `/data`, although they create anonymous volumes and have no host source.\n\nRequire a source/target separator before classifying a short-form mount as a host bind. This fixes both the PyYAML parser and the dependency-free parser while preserving rejection of actual host binds.\n\nValidation: `python3 scripts/checks/test-compose-host-binds.py` passes on this branch, exercising both parser paths. Coverage includes anonymous and named volumes, comments, variable sources, long-form anonymous volumes, and real binds. `git diff --check origin/main` passes.\n\nThis changes check automation only; task-authoring questions in the template do not apply. Implementation and this description were prepared with AI assistance.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/pull/2132#issuecomment-7114181330",
+      "user": "stbenjam",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-11-23T21:13:53Z",
+      "updated_at": "2026-11-23T21:13:53Z",
+      "body": "Closing as obsolete: `scripts/checks/check-compose-host-binds.sh` has been replaced by `scripts/checks/check-compose-volumes.sh`, which intentionally disallows all Compose `volumes:` mounts for sandbox compatibility."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/checks/check-compose-host-binds.sh b/scripts/checks/check-compose-host-binds.sh\nindex 725c25ab50..9406ea17a9 100755\n--- a/scripts/checks/check-compose-host-binds.sh\n+++ b/scripts/checks/check-compose-host-binds.sh\n@@ -24,8 +24,8 @@\n # `volumes:` named-volume declaration block is ignored. A mount is flagged when:\n #   - short syntax `- <src>:<dst>[:opts]` and <src> starts with `.`/`/`/`~`.\n #   - long syntax entry with `type: bind`.\n-# Allowed: bare-name named volumes, long syntax `type: volume`, and `${VAR}`-\n-# style sources.\n+# Allowed: destination-only anonymous volumes, bare-name named volumes, long\n+# syntax `type: volume`, and `${VAR}`-style sources.\n \n if [ $# -eq 0 ]; then\n     TASK_DIRS=$(find tasks -mindepth 1 -maxdepth 1 -type d | sort)\n@@ -79,6 +79,8 @@ def flag_short(entry):\n     e = strip_quotes(e)\n     if not e:\n         return\n+    if \":\" not in e:\n+        return  # Destination-only syntax creates an anonymous volume, not a bind.\n     if e[0] == \"$\":\n         return  # ${VAR}-style source -> allowed\n     src = strip_quotes(e.split(\":\", 1)[0])\ndiff --git a/scripts/checks/test-compose-host-binds.py b/scripts/checks/test-compose-host-binds.py\nnew file mode 100644\nindex 0000000000..4af980aa5a\n--- /dev/null\n+++ b/scripts/checks/test-compose-host-binds.py\n@@ -0,0 +1,59 @@\n+\"\"\"Exercise anonymous volumes and real bind mounts through the public check.\"\"\"\n+\n+import os\n+import subprocess\n+import sys\n+import tempfile\n+import unittest\n+from pathlib import Path\n+\n+\n+CHECK = Path(__file__).with_name(\"check-compose-host-binds.sh\").resolve()\n+\n+\n+class ComposeHostBindTests(unittest.TestCase):\n+    def test_mounts_with_and_without_pyyaml(self):\n+        cases = (\n+            ('\"/data\"', 0),\n+            (\"/data # anonymous volume\", 0),\n+            ('\"shared:/data\"', 0),\n+            ('\"${DATA_DIR}:/data\"', 0),\n+            ('type: volume\\n        target: /data', 0),\n+            ('\"./data:/data\"', 1),\n+            ('\"../data:/data:ro\"', 1),\n+            ('\"/host/data:/data\"', 1),\n+            ('\"~/data:/data\"', 1),\n+            ('type: bind\\n        source: ./data\\n        target: /data', 1),\n+        )\n+        with tempfile.TemporaryDirectory() as tmp:\n+            root = Path(tmp)\n+            environment = root / \"task\" / \"environment\"\n+            environment.mkdir(parents=True)\n+            bin_dir = root / \"bin\"\n+            bin_dir.mkdir()\n+            wrapper = bin_dir / \"python3\"\n+            # -S disables site packages to exercise the dependency-free parser.\n+            for without_yaml in (False, True):\n+                wrapper.write_text(\n+                    f'#!/bin/bash\\nexec \"{sys.executable}\" '\n+                    + ('-S ' if without_yaml else '') + '\"$@\"\\n'\n+                )\n+                wrapper.chmod(0o755)\n+                env = dict(os.environ, PATH=f\"{bin_dir}{os.pathsep}{os.environ['PATH']}\")\n+                for mount, expected in cases:\n+                    with self.subTest(without_yaml=without_yaml, mount=mount):\n+                        (environment / \"docker-compose.yaml\").write_text(\n+                            \"services:\\n  main:\\n    image: busybox\\n\"\n+                            f\"    volumes:\\n      - {mount}\\n\"\n+                        )\n+                        result = subprocess.run(\n+                            [\"bash\", str(CHECK), str(environment.parent)],\n+                            env=env, capture_output=True, text=True,\n+                        )\n+                        self.assertEqual(result.returncode, expected, result.stdout)\n+                        if expected:\n+                            self.assertIn(\"host bind mount\", result.stdout)\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "closed",
+  "github_created_at": "2026-09-29T00:47:37Z",
+  "github_updated_at": "2026-11-23T21:14:11Z",
+  "github_author": "VishnuR23",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-11-23T21:14:11Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The former Terminal-Bench host-bind checker treated a destination-only mount such as /data as a host source because it split the entry without first requiring a colon. PR #2132 proposed a separator check and was closed as obsolete. Merged PR #1520 removed the host-bind checker. The Terminal-Bench 4.1.0 CI workflow runs the replacement checker, which intentionally rejects all service and top-level volumes blocks in task environment Compose files for sandbox compatibility. The current Harbor lint rule enforces the same policy. The historical host-bind misclassification is absent from the current benchmark line.",
+  "reviewed_at": "2026-12-11T14:21:24Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/pull/2132",
+    "https://github.com/harbor-framework/terminal-bench/pull/2132#issuecomment-7114181330",
+    "https://github.com/harbor-framework/terminal-bench/blob/4def1f367467b34b18e0dbdc086400ba71c3e037/scripts/checks/check-compose-host-binds.sh#L72-L92",
+    "https://github.com/harbor-framework/terminal-bench/commit/69b260f7a83e617cd0c9c0a5cfe2c2e8d8184879",
+    "https://github.com/harbor-framework/terminal-bench/commit/da523194b9e7dd51229b3c6a8fc0e941b3753896",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/.github/workflows/static-checks.yml#L168",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/scripts/checks/check-compose-volumes.sh",
+    "https://github.com/harbor-framework/terminal-bench/blob/d67599388f60e132642ea8b428f31a2f7e3268cc/scripts/lint/rules/compose_volumes.py"
+  ]
+}

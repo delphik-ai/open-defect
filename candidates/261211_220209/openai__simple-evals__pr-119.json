@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/119",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 119,
+  "title": "Fix MATH grading to use last Answer and harden equality check",
+  "body": "Fixes #115\n\nmath_eval now grades the last `Answer:` line, not the first. Uses `re.findall` and takes the final match. This matches the prompt that asks for the last line to hold the answer. Self correction mid response no longer flips the score.\n\ncommon now wraps both expressions in quotes in the equality prompt. Candidate text is delimited and cannot read as instructions. Adds guard for `None` extracts.\n\ncommon now parses the grader reply with a tolerant check. Searches for word `yes`. Handles case, punctuation, and short rationales like `yes.` or `The answer is yes`.\n\nTesting: reproduced both flip directions and the prompt injection and strict parse failures without API calls. Verified patched extraction picks last answer and tolerant parse accepts all expected yes variants. No existing repo tests affected.\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/simple-evals/pull/119#issuecomment-6833664559",
+      "user": "agammann",
+      "author_association": "NONE",
+      "created_at": "2026-11-12T19:24:36Z",
+      "updated_at": "2026-11-12T19:24:36Z",
+      "body": "Thanks for the update. I checked `ff4f4d3`: the parser now requires a leading Yes and the new tests cover `No, not yes` and `The answer is not yes`, addressing the false-positive case I raised. I reviewed the diff but did not run the tests. AI-assisted review."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/common.py b/common.py\nindex 33a9c2a0..829e1d63 100644\n--- a/common.py\n+++ b/common.py\n@@ -1,5 +1,6 @@\n import io\n import os\n+import re\n from collections import defaultdict\n from concurrent.futures import ThreadPoolExecutor, as_completed\n from multiprocessing.pool import ThreadPool\n@@ -131,8 +132,8 @@\n \n Respond with only \"Yes\" or \"No\" (without quotes). Do not include a rationale.\n \n-    Expression 1: %(expression1)s\n-    Expression 2: %(expression2)s\n+    Expression 1: \"%(expression1)s\"\n+    Expression 2: \"%(expression2)s\"\n \"\"\".strip()\n \n \n@@ -154,11 +155,27 @@ def format_multichoice_question(row):\n     return QUERY_TEMPLATE_MULTICHOICE.format(**row)\n \n \n+_YES_NO_RE = re.compile(r\"^\\W*(yes|no)\\b\", re.IGNORECASE)\n+\n+\n+def _parse_yes_no(response_text) -> bool:\n+    \"\"\"Return True only when the checker's verdict is an affirmative Yes as the first word.\"\"\"\n+    if not response_text:\n+        return False\n+    m = _YES_NO_RE.match(response_text.strip())\n+    return bool(m) and m.group(1).lower() == \"yes\"\n+\n+\n def check_equality(sampler: SamplerBase, expr1: str, expr2: str):\n+    # Guard against None (no extract) and ensure string\n+    if expr1 is None:\n+        expr1 = \"\"\n+    if expr2 is None:\n+        expr2 = \"\"\n     prompt = EQUALITY_TEMPLATE % {\"expression1\": expr1, \"expression2\": expr2}\n     sampler_response = sampler([dict(content=prompt, role=\"user\")])\n     response_text = sampler_response.response_text\n-    return response_text.lower().strip() == \"yes\"\n+    return _parse_yes_no(response_text)\n \n \n def _compute_stat(values: list, stat: str):\ndiff --git a/common_test.py b/common_test.py\nnew file mode 100644\nindex 00000000..2743ce9a\n--- /dev/null\n+++ b/common_test.py\n@@ -0,0 +1,57 @@\n+from .common import _parse_yes_no, check_equality\n+\n+\n+_AFFIRMATIVE = [\n+    \"Yes\",\n+    \"yes\",\n+    \"Yes.\",\n+    \"Yes!\",\n+    \" **Yes**\",\n+    '\"Yes\"',\n+    \"Yes\\n\",\n+]\n+\n+_NOT_AFFIRMATIVE = [\n+    \"No\",\n+    \"No.\",\n+    \"No, not yes\",\n+    \"The answer is not yes\",\n+    \"not yes\",\n+    \"\",\n+    None,\n+    \"Yesterday\",\n+    \"Maybe yes\",\n+]\n+\n+\n+class _SamplerResponse:\n+    def __init__(self, response_text):\n+        self.response_text = response_text\n+\n+\n+class _StubSampler:\n+    def __init__(self, response_text):\n+        self._response_text = response_text\n+\n+    def __call__(self, message_list):\n+        return _SamplerResponse(self._response_text)\n+\n+\n+def test_parse_yes_no_accepts_leading_yes():\n+    for response_text in _AFFIRMATIVE:\n+        assert _parse_yes_no(response_text) is True\n+\n+\n+def test_parse_yes_no_rejects_non_affirmative():\n+    for response_text in _NOT_AFFIRMATIVE:\n+        assert _parse_yes_no(response_text) is False\n+\n+\n+def test_check_equality_accepts_leading_yes():\n+    for response_text in _AFFIRMATIVE:\n+        assert check_equality(_StubSampler(response_text), \"2+2\", \"4\") is True\n+\n+\n+def test_check_equality_rejects_non_affirmative():\n+    for response_text in _NOT_AFFIRMATIVE:\n+        assert check_equality(_StubSampler(response_text), \"2+2\", \"5\") is False\ndiff --git a/math_eval.py b/math_eval.py\nindex 6e0ca0e9..43bb2b0f 100644\n--- a/math_eval.py\n+++ b/math_eval.py\n@@ -50,8 +50,8 @@ def fn(row: dict):\n             sampler_response = sampler(prompt_messages)\n             response_text = sampler_response.response_text\n             actual_queried_prompt_messages = sampler_response.actual_queried_message_list\n-            match = re.search(ANSWER_PATTERN, response_text)\n-            extracted_answer = match.group(1) if match else None\n+            matches = re.findall(ANSWER_PATTERN, response_text)\n+            extracted_answer = matches[-1].strip() if matches else None\n             score = float(check_equality(self.equality_checker, row[\"Answer\"], extracted_answer))\n             html = common.jinja_env.from_string(HTML_JINJA).render(\n                 prompt_messages=actual_queried_prompt_messages,\n",
+  "github_state": "open",
+  "github_created_at": "2026-08-24T17:35:35Z",
+  "github_updated_at": "2026-11-28T20:01:34Z",
+  "github_author": "shoemoney",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #119 changes final-answer extraction in MathEval and the equality checker used exclusively by MathEval. The official CLI dispatches MATH to MathEval with its default math_test split. These changes apply outside the candidate's watched variants of BrowseComp, HealthBench, MMMLU, and SimpleQA. Issue #115 also reports first-match extraction in MMMLU, but MMMLU uses its own multilingual parser in mmlu_eval.py. PR #119 leaves that parser untouched. PR #34 addresses the MMMLU parser reported in issue #33.",
+  "reviewed_at": "2026-12-11T14:07:28Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/119",
+    "https://github.com/openai/simple-evals/issues/115",
+    "https://github.com/openai/simple-evals/commit/464b618787887152f026e2e188d768ebd271eda4",
+    "https://github.com/openai/simple-evals/commit/ff4f4d32ce49934f202559ff5850bce37bdf33d8",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py#L347-L363",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/math_eval.py#L26-L55",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/common.py#L157-L161",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/mmlu_eval.py#L106-L114",
+    "https://github.com/openai/simple-evals/issues/33",
+    "https://github.com/openai/simple-evals/pull/34"
+  ]
+}

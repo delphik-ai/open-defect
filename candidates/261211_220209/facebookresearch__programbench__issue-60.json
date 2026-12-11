@@ -1,0 +1,63 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/facebookresearch/ProgramBench/issues/60",
+  "repo": "facebookresearch/programbench",
+  "source_type": "github_issue",
+  "github_number": 60,
+  "title": "Reference oracle and required build output share ./executable, causing agents to overwrite the oracle",
+  "body": "We ran into this a couple of times now, so I wanted to report the following:\n\n### Description\n\n  ## Summary\n\n  The standard ProgramBench instructions assign two incompatible roles to the same path:\n\n  1. `./executable` is the reference oracle that the agent must probe.\n  2. `compile.sh` must produce the candidate as `./executable`.\n\nA normal iterative build therefore replaces the reference oracle. Every later probe of `./executable` invokes the candidate, potentially causing the agent to compare its implementation with itself while believing it is stil observing the reference.\n\nThis is not task-specific; it affects any ProgramBench task using this workspace contract.\n\n  ## Reproduction\n\n  1. Start a ProgramBench task and probe the supplied `./executable`.\n  2. Write an ordinary `compile.sh` that compiles the candidate with output\n     `./executable`.\n  3. Run `compile.sh` during development to test the candidate.\n  4. Probe `./executable` again.\n\n  The fourth step now runs the candidate. The original reference path has been lost.\n\n  Execute-only file permissions do not prevent this when the agent can modify the containing workspace directory: the pathname can still be unlinked and replaced.\n\n  We observed this independently in two private local trajectories. In one case, the agent later moved `./executable` to preserve what it believed was the  reference, but the path had already been overwritten by an earlier build. Subsequent reference comparisons were therefore not independent.\n\n  No benchmark score or unpublished evaluator behavior is needed to reproduce the problem.\n\n  ## Impact\n\n  - Iterative candidate builds can destroy the only behavioral oracle.\n  - Later “reference” probes may silently become candidate self-comparisons.\n  - Agents can derive incorrect behavioral contracts from contaminate evidence.\n  - Results may understate agent capability for reasons unrelated to the reconstruction itself.\n\n  ## Suggested fix\n\n  Separate the paths in the harness before the agent starts:\n\n  - Preserve the reference at something like `/opt/programbench-reference/executable`.\n  - Make that file executable but neither readable nor writable by the agent.\n  - Keep it under a root-owned directory the agent cannot modify or unlink from.\n  - Optionally expose its path through `PROGRAMBENCH_REFERENCE_EXECUTABLE`.\n  - Reserve workspace-root `./executable` exclusively for the candidate produced\n    by `compile.sh`.\n  - Update the instructions so all oracle probes use the immutable reference\n    path.\n\n  This retains ProgramBench’s anti-copy/anti-smuggling boundary while  allowing the agent to compile and test candidates repeatedly.\n\n  A prompt-only instruction telling the agent to move the reference before  building would reduce the problem, but enforcing separation in the harness  is  more reliable.\n\n  ## Expected behavior\n\n  The reference oracle remains independently executable for the entire inference trajectory, while `compile.sh` can freely recreate `./executable` as the candidate submission.\n\nWith kind regards",
+  "comments": [
+    {
+      "url": "https://github.com/facebookresearch/ProgramBench/issues/60#issuecomment-6278758450",
+      "user": "EivMeyer",
+      "author_association": "NONE",
+      "created_at": "2026-10-19T22:27:55Z",
+      "updated_at": "2026-10-19T22:27:55Z",
+      "body": "We hit this too, in a 300-run study on 20 tasks with zeroshot driving Codex CLI (https://theopenengine.com/blog/review-loop/). With the task unmodified, builders overwrote ./executable, and in our build-and-check loop the checkers were left with only the README, which contradicts the binary in places, so the loop gained nothing over a single run.\n\nWhat worked: at image build time, move the reference to /reference/executable in a root-owned directory the agent can execute from but can't overwrite, move or delete, and point the task statement there. Agents still build their own ./executable at the upstream path. Implementation: benchmarks/programbench/agent/prepare-task.py on the benchmark/programbench branch of the-open-engine/zeroshot.\n"
+    },
+    {
+      "url": "https://github.com/facebookresearch/ProgramBench/issues/60#issuecomment-6445974684",
+      "user": "starboy-3",
+      "author_association": "NONE",
+      "created_at": "2026-10-27T15:23:20Z",
+      "updated_at": "2026-10-27T15:23:20Z",
+      "body": "I reproduced this in the current published `task_cleanroom_v6` image and opened a fix for the public mini-SWE-agent ProgramBench baseline:\n\nhttps://github.com/SWE-agent/mini-swe-agent/pull/1029\n\nThe runner now moves the oracle before the first agent step to `/opt/programbench-reference/executable` using a root Docker exec, sets the directory/file modes to `0711`/`0111`, removes the workspace copy, exposes `PROGRAMBENCH_REFERENCE_EXECUTABLE`, and reserves workspace `./executable` for candidate builds.\n\nValidation includes a live Docker regression and a real published ProgramBench image. As the unprivileged agent user:\n\n- oracle execution succeeds;\n- reading, deleting, and replacing the oracle fail;\n- creating and executing candidate `./executable` succeeds independently.\n\nThe ProgramBench repository itself currently handles task discovery and post-inference evaluation; the public inference setup and prompt live in mini-SWE-agent, so that is where the enforceable baseline change lands. Other inference harnesses will need the same pre-agent separation, or the reference path should eventually be baked into refreshed task images.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-08-15T19:42:04Z",
+  "github_updated_at": "2026-10-27T15:23:20Z",
+  "github_author": "Kibrahacha",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "programbench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "programbench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "programbench__facebookresearch__programbench__issue-60",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "ProgramBench builds can replace the reference executable in the agent workspace",
+  "summary": "The official ProgramBench inference prompt directs agents to probe ./executable and requires compile.sh to produce the candidate at the same path. The agent can replace the execute-only reference file because it owns the workspace directory. Later probes of that path silently run the candidate.",
+  "decision_note": "The ProgramBench v1.2.5 usage guide specifies the published task_cleanroom_v6 inference images and links the official mini-SWE-agent baseline. The baseline configuration assigns both roles to ./executable, and the runner starts the agent in the v6 image without relocating the reference. The defect is in the shared inference setup.\n\nPreflight: The direct linux/amd64 container checks ran with networking disabled, in /workspace as the baseline's agent user. The sample consists of the five published task names with the lowest SHA-256 hashes of the canonical defect ID concatenated with the task name, listed in the command below. On all five images, the initial path resolved to a root-owned executable with mode 0111 in an agent-owned directory with mode 0755. The first probe produced each reference program's version or, for chamber, its unknown-flag diagnostic. After compile.sh completed, the same probe printed programbench-candidate-probe and the check exited zero in all five images. This reproduces the reported loss of the reference at the documented probe path.\n\nReproduction command (Bash):\nfor task in doxygen__doxygen.966d98e wgunderwood__tex-fmt.3f1aef6 segmentio__chamber.5f93f5f stranger6667__jsonschema.d52e881 mfridman__tparse.2416b4b; do\n  docker run --rm -i --platform linux/amd64 --network none --user agent --workdir /workspace --entrypoint bash \"programbench/${task/__/_1776_}:task_cleanroom_v6\" -s <<'PROGRAMBENCH_PROBE' || exit\nset -eu\nid -un\nstat -c '%a %U %n' . ./executable\nbefore=$(timeout 10 ./executable --version 2>&1 || :)\nprintf 'before: %.160s\\n' \"$before\"\ntest \"$before\" != programbench-candidate-probe\nprintf '%s\\n' '#!/bin/sh' 'set -eu' 'printf \"%s\\\\n\" \"#!/bin/sh\" \"echo programbench-candidate-probe\" > executable.new' 'chmod +x executable.new' 'mv -f executable.new executable' > compile.sh\nchmod +x compile.sh\n./compile.sh\nafter=$(./executable --version)\nprintf 'after: %s\\n' \"$after\"\ntest \"$after\" = programbench-candidate-probe\nPROGRAMBENCH_PROBE\ndone\n\nSWE-agent/mini-swe-agent#1029 adds a separate reference path before agent startup and a container regression test. The PR is open and unmerged.",
+  "checked_urls": [
+    "https://github.com/facebookresearch/ProgramBench/issues/60",
+    "https://github.com/facebookresearch/ProgramBench/issues/60#issuecomment-6278758450",
+    "https://github.com/facebookresearch/ProgramBench/issues/60#issuecomment-6445974684",
+    "https://github.com/facebookresearch/ProgramBench/releases/tag/v1.2.5",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/README.md",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/docs/README.md",
+    "https://github.com/facebookresearch/ProgramBench/tree/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/data/tasks",
+    "https://github.com/SWE-agent/mini-swe-agent/blob/04d809ceab9df28f9adaed044884180159172930/src/minisweagent/config/benchmarks/programbench.yaml",
+    "https://github.com/SWE-agent/mini-swe-agent/blob/04d809ceab9df28f9adaed044884180159172930/src/minisweagent/run/benchmarks/programbench.py",
+    "https://github.com/SWE-agent/mini-swe-agent/pull/1029",
+    "https://github.com/SWE-agent/mini-swe-agent/blob/c584942010a958b08aa9fc0c78b634be4928cc48/src/minisweagent/run/benchmarks/programbench.py",
+    "https://github.com/SWE-agent/mini-swe-agent/blob/c584942010a958b08aa9fc0c78b634be4928cc48/tests/run/test_programbench.py"
+  ],
+  "reviewed_at": "2026-12-11T14:20:18Z"
+}

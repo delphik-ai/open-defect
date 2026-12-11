@@ -1,0 +1,113 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/opendatalab/OmniDocBench/issues/272",
+  "repo": "opendatalab/omnidocbench",
+  "source_type": "github_issue",
+  "github_number": 272,
+  "title": "请求评测并收录 OvisOCR3",
+  "body": "您好，OmniDocBench 团队：\n\n感谢贵团队持续维护 OmniDocBench！此前我们通过 [#251](https://github.com/opendatalab/OmniDocBench/issues/251) 提交了 OvisOCR2 的评测请求，这次希望申请对新开源的 **OvisOCR3** 进行评测，并在结果确认后收录至榜单。\n\nOvisOCR3 是我们 ATH-MaaS Ovis 团队发布的 0.8B OCR 与文档理解模型，采用 Apache-2.0 协议开放。模型卡报告的 **OmniDocBench v1.6 Overall 为 96.74**，希望邀请贵团队进行独立复测。\n\n- 模型权重及使用说明：[ATH-MaaS/OvisOCR3](https://huggingface.co/ATH-MaaS/OvisOCR3)\n- 技术报告：[OvisOCR3](https://arxiv.org/abs/2610.33066)\n- 在线体验：[OvisOCR3 Demo](https://huggingface.co/spaces/ATH-MaaS/OvisOCR3)\n\n下面提供单卡 vLLM 批量推理脚本，使用模型仓库内的 `prompts/document_markdown.txt`，将页面图像直接解析为 Markdown，方便接入 OmniDocBench 的端到端评测流程。\n\n## 环境安装\n\n需要 vLLM 支持的 GPU 环境：\n\n```bash\npip install \"vllm==0.22.1\" pillow huggingface_hub\n```\n\n## 使用方式\n\n数据目录应包含 `OmniDocBench.json` 与 `images/`，对应 OmniDocBench v1.6 的 1,651 页数据。\n\n```bash\nCUDA_VISIBLE_DEVICES=0 python ovisocr3_img2md.py \\\n  --data-root /path/to/OmniDocBench-v1.6 \\\n  --output-dir ./ovisocr3_odb16 \\\n  --revision 17f255e2c8ae6d18d5d5edb0a474bd4ed39aef90\n```\n\n上述命令从 Hugging Face 下载指定 revision 的模型，权重和提示词取自同一份快照。也可通过 `--model /path/to/OvisOCR3` 使用完整本地模型目录，此时需移除 `--revision` 参数。默认处理全部页面，`--limit N` 仅用于小规模试跑，不作为完整评测结果。请使用新的输出目录，脚本不会自动续跑或覆盖已有结果。\n\n输出包括：\n\n- `predictions/*.md`：逐页 Markdown，文件名与输入图像 stem 对应；评测时将预测目录指向该子目录。\n- `raw_outputs.jsonl`：未经后处理的原始文本、结束原因与输出 token 数。\n- `run_config.json`：实际模型路径、提示词、推理参数及依赖版本。\n- `summary.json`：推理正常结束后记录页数、截断数、空输出数；不代表评分完成。\n\n后处理遵循当前模型卡的 Markdown 流程：去除首尾空白、过滤图片引用块，再执行长文本重复尾部清理。不会删除空输出或达到 token 上限的页面，它们会保留并计数；截断结果仍需检查。\n\n## 推理代码\n\n```python\n#!/usr/bin/env python3\n\"\"\"Batch OvisOCR3 Markdown inference for OmniDocBench v1.6.\"\"\"\nimport argparse\nimport json\nfrom pathlib import Path\n\n\ndef postprocess(raw):\n    # Match the model card's Markdown cleanup, including on non-length stops.\n    text = \"\\n\\n\".join(\n        block for block in raw.strip().split(\"\\n\\n\")\n        if not block.strip().startswith('<img src=\"images/bbox_')\n    )\n    size = len(text)\n    if size < 8000:\n        return text\n    for period in range(1, min(200, size - 1) + 1):\n        cursor = size - 1\n        while cursor >= period and text[cursor] == text[cursor - period]:\n            cursor -= 1\n        matched = size - 1 - cursor\n        if not matched:\n            continue\n        run_length = matched + period\n        if run_length >= 100 and run_length // period >= 5:\n            remainder = run_length % period\n            return text[:size - run_length + period] + text[size - remainder:]\n    return text\n\n\ndef main():\n    parser = argparse.ArgumentParser(description=__doc__)\n    parser.add_argument(\"--data-root\", type=Path, required=True)\n    parser.add_argument(\"--output-dir\", type=Path, required=True)\n    parser.add_argument(\"--model\", default=\"ATH-MaaS/OvisOCR3\",\n                        help=\"Hugging Face model ID or complete local model directory\")\n    parser.add_argument(\"--revision\", help=\"Model commit ID (remote model only)\")\n    parser.add_argument(\"--limit\", type=int, help=\"Partial run only; not a full evaluation\")\n    args = parser.parse_args()\n    if args.limit is not None and args.limit < 1:\n        parser.error(\"--limit must be positive\")\n    if Path(args.model).is_dir() and args.revision:\n        parser.error(\"--revision cannot be used with a local model directory\")\n\n    annotation = args.data_root / \"OmniDocBench.json\"\n    pages = json.loads(annotation.read_text(encoding=\"utf-8\"))\n    if not isinstance(pages, list) or len(pages) != 1651:\n        raise ValueError(\"Expected the 1651-page OmniDocBench v1.6 annotation list\")\n    paths = [\n        args.data_root / \"images\" / Path(page[\"page_info\"][\"image_path\"]).name\n        for page in pages\n    ]\n    if len({path.stem for path in paths}) != len(paths):\n        raise ValueError(\"Duplicate output stems in the annotation list\")\n    missing = [str(path) for path in paths if not path.is_file()]\n    if missing:\n        raise FileNotFoundError(f\"Missing {len(missing)} images; first: {missing[0]}\")\n    paths = paths[:args.limit]\n    if args.output_dir.exists() and any(args.output_dir.iterdir()):\n        raise FileExistsError(\"Use a new or empty output directory; no implicit resume\")\n\n    from importlib.metadata import version\n    from PIL import Image\n    from huggingface_hub import snapshot_download\n    from vllm import LLM, SamplingParams\n\n    # Resolve once so weights, tokenizer and prompt come from the same snapshot.\n    model_dir = Path(args.model)\n    if not model_dir.is_dir():\n        model_dir = Path(snapshot_download(args.model, revision=args.revision))\n    model_dir = model_dir.resolve()\n    task_prompt = (model_dir / \"prompts\" / \"document_markdown.txt\").read_text(\n        encoding=\"utf-8\"\n    )\n    predictions = args.output_dir / \"predictions\"\n    predictions.mkdir(parents=True, exist_ok=True)\n    config = {\n        \"model\": args.model, \"requested_revision\": args.revision,\n        \"resolved_model_path\": str(model_dir),\n        \"annotation\": str(annotation.resolve()), \"dataset_pages\": len(pages),\n        \"selected_pages\": len(paths), \"submission_mode\": \"single_generate_call\",\n        \"task_prompt\": task_prompt, \"temperature\": 0.0, \"max_tokens\": 16384,\n        \"min_pixels\": 448 * 448, \"max_pixels\": 2880 * 2880,\n        \"enable_thinking\": False, \"filter_image_blocks\": True,\n        \"clean_repeated_tail\": True,\n        \"versions\": {name: version(name) for name in\n                     (\"vllm\", \"torch\", \"transformers\", \"pillow\", \"huggingface-hub\")},\n    }\n    (args.output_dir / \"run_config.json\").write_text(\n        json.dumps(config, ensure_ascii=False, indent=2), encoding=\"utf-8\"\n    )\n    engine = LLM(\n        model=str(model_dir), tensor_parallel_size=1,\n        gpu_memory_utilization=0.8, gdn_prefill_backend=\"triton\",\n        limit_mm_per_prompt={\"image\": 2},\n    )\n    chat_prompt = engine.get_tokenizer().apply_chat_template(\n        [{\"role\": \"user\", \"content\": [\n            {\"type\": \"image\"}, {\"type\": \"text\", \"text\": task_prompt},\n        ]}],\n        tokenize=False, add_generation_prompt=True, enable_thinking=False,\n    )\n    sampling = SamplingParams(temperature=0.0, max_tokens=16384)\n    completed = truncated = empty = 0\n    images = []\n    try:\n        for path in paths:\n            with Image.open(path) as source:\n                images.append(source.convert(\"RGB\"))\n        requests = [{\n            \"prompt\": chat_prompt,\n            \"multi_modal_data\": {\"image\": [img]},\n            \"mm_processor_kwargs\": {\"images_kwargs\": {\n                \"min_pixels\": 448 * 448, \"max_pixels\": 2880 * 2880,\n            }},\n        } for img in images]\n        # Let vLLM schedule the entire request set without outer batch barriers.\n        print(f\"Submitting {len(requests)} pages to vLLM\", flush=True)\n        results = engine.generate(requests, sampling)\n        if len(results) != len(paths):\n            raise RuntimeError(\"vLLM returned an unexpected number of outputs\")\n        with (args.output_dir / \"raw_outputs.jsonl\").open(\"x\", encoding=\"utf-8\") as raw_file:\n            for path, result in zip(paths, results):\n                output = result.outputs[0]\n                markdown = postprocess(output.text)\n                raw_file.write(json.dumps({\n                    \"image\": path.name, \"raw_markdown\": output.text,\n                    \"finish_reason\": output.finish_reason,\n                    \"output_tokens\": len(output.token_ids),\n                }, ensure_ascii=False) + \"\\n\")\n                raw_file.flush()\n                (predictions / f\"{path.stem}.md\").write_text(markdown, encoding=\"utf-8\")\n                completed += 1\n                truncated += output.finish_reason == \"length\"\n                empty += not markdown.strip()\n    finally:\n        for img in images:\n            img.close()\n    print(f\"done {completed}/{len(paths)}, length={truncated}, empty={empty}\", flush=True)\n    summary = {\n        \"inference_finished\": True, \"pages\": completed,\n        \"full_dataset\": completed == len(pages),\n        \"length_stops\": truncated, \"empty_predictions\": empty,\n        \"evaluation_run\": False,\n    }\n    (args.output_dir / \"summary.json\").write_text(\n        json.dumps(summary, indent=2), encoding=\"utf-8\"\n    )\n\n\nif __name__ == \"__main__\":\n    main()\n```\n\n如贵团队在评测或接入过程中遇到问题，欢迎在此 issue 中反馈，我们会配合核对模型版本、推理设置与输出结果。再次感谢！\n",
+  "comments": [
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/272#issuecomment-6766120231",
+      "user": "dt-yy",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-11-10T11:27:33Z",
+      "updated_at": "2026-11-10T11:27:59Z",
+      "body": "您好 感谢对Omnidocbench的关注，复测分数和推理markdown文件如下，请您确认下，无误我们将更新到leadboard~\n\n<img width=\"1104\" height=\"146\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/fa3b32fa-f9a5-4888-a131-292d2cf79290\" />\n\nmarkdown文件：\n\n[ovisocr3.zip](https://github.com/user-attachments/files/34626424/ovisocr3.zip)"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/272#issuecomment-6767242567",
+      "user": "JumpingRain",
+      "author_association": "NONE",
+      "created_at": "2026-11-10T12:24:33Z",
+      "updated_at": "2026-11-10T12:24:33Z",
+      "body": "@dt-yy 感谢您帮忙复测并分享结果！\n\n我们检查了附件，发现其中有 40 个 Markdown 文件为空，另外有 7 个非空的 `.md.crswap` 文件，其对应的 `.md` 文件也是空的。因此我们想先排查一下，是否有部分预测内容在保存、复制或打包过程中未完整保留。如果实际用于评分的文件中也存在这些空白，可能会影响最终分数；不过目前还不能确认附件与实际评分输入是否完全一致。\n\n为方便核对，我们附上了本地原始推理产生、用于报告中 OmniDocBench v1.6 的 Markdown 文件：`ovisocr3_omnidocbench_v1_6_markdown.zip`。[ovisocr3_omnidocbench_v1_6_markdown.zip](https://github.com/user-attachments/files/34628809/ovisocr3_omnidocbench_v1_6_markdown.zip)\n\n烦请您方便时使用这份附件再核对一下，评分预测目录指向解压后的 `ovisocr3_omnidocbench_v1_6/` 即可。若仍有差异，我们也很愿意继续配合核查。再次感谢您投入时间评测和维护榜单！"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/272#issuecomment-6788751652",
+      "user": "dt-yy",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-11-11T06:24:16Z",
+      "updated_at": "2026-11-11T07:04:09Z",
+      "body": "@JumpingRain \n您好，您提供的压缩包我无法解压，之前我提供的文件在传输过程出现了损坏，重新down了一份评分的markdow文件，您再check一下\n[ovisocr3.zip](https://github.com/user-attachments/files/34673489/ovisocr3.zip)\n"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/272#issuecomment-6789849573",
+      "user": "JumpingRain",
+      "author_association": "NONE",
+      "created_at": "2026-11-11T07:28:22Z",
+      "updated_at": "2026-11-11T07:28:22Z",
+      "body": "@dt-yy 感谢您重新提供文件，也抱歉之前的附件给您带来了不便！\n\n此前 ZIP 存在中文文件名编码兼容问题，现改用 `ovisocr3_md_v2.tar.gz`，并已验证可完整解压。\n\n[ovisocr3_md_v2.tar.gz](https://github.com/user-attachments/files/34675395/ovisocr3_md_v2.tar.gz)\n\n附件包含我们报告中 **96.74 分对应的原始推理 Markdown**，共 1,651 个文件，保留了原始的 1 个空输出；Markdown 文件名及内容均未修改。评分预测目录指向解压后的 `ovisocr3_md/` 即可。\n\n您新提供的附件我们也已核对：包含完整的 1,651 个 Markdown，原先的 39 个额外空白文件均已恢复，其余页面内容未变，目前仅剩 1 个空输出。\n\n我们进一步使用您新提供的 Markdown 核对了评分，发现公式和表格的汇总方式可能是分差的一个来源。对比如下：\n\n| 结果来源与汇总方式 | Overall ↑ | Text Edit ↓ | Formula CDM ↑ | Table TEDS ↑ | TEDS-S ↑ | Reading Order Edit ↓ |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n| 您此前截图中的结果 | 95.96 | 0.0258 | 96.98 | 93.47 | 96.18 | 0.1133 |\n| 新版 Markdown：我们复测，公式/表格按全局元素平均 | 95.91 | 0.0271 | 96.98 | 93.47 | 96.18 | 0.1145 |\n| 新版 Markdown：同次复测，公式/表格按页面平均 | 96.64 | 0.0271 | 97.64 | 94.99 | 97.36 | 0.1145 |\n| 我们报告结果：原始 Markdown，页面平均 | **96.74** | **0.0261** | **97.66** | **95.16** | **97.46** | **0.1137** |\n\n说明：中间两行来自同一次复测，仅切换公式和表格的汇总方式，文本及阅读顺序结果不变。“页面平均”指先页内平均，再跨页等权平均。Overall 按 `((1 - Text Edit) × 100 + CDM + TEDS) / 3` 计算，CDM、TEDS 使用表中的百分制；TEDS-S 和阅读顺序不参与 Overall。表格仅为展示而四舍五入，我们的计算使用未舍入数值。最后一行是报告原始结果，并非对您新版输出的复测结果。\n\n可以看到，按全局元素平均得到的 **CDM / TEDS / TEDS-S = 96.98 / 93.47 / 96.18**，与您此前截图中的三项数值一致，因此想请您帮忙确认是否存在汇总字段的差异；目前我们还不能仅据此确认您那边采用的具体实现。\n\n我们报告中的汇总采用页面平均，对应 `display_formula.page.CDM.ALL` 和 `table.page.TEDS.ALL`；文本采用 `text_block.all.Edit_dist.ALL_page_avg`。想麻烦您也帮忙核对一下最终汇总所取的字段。\n\n此外，文本和阅读顺序仍有部分差异，我们也观察到了匹配超时回退对个别页面的影响，目前还不能断定所有分差的原因。如方便，烦请提供本次的 `*_metric_result.json`、评测代码版本及匹配配置，我们继续配合核查。再次感谢您的耐心与支持！\n"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/272#issuecomment-6812189573",
+      "user": "dt-yy",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-11-12T02:02:24Z",
+      "updated_at": "2026-11-12T06:56:34Z",
+      "body": "@JumpingRain 感谢您细致核对，也感谢重新提供原始 Markdown！\n\n## 1. 汇总字段结果更新\n\n\n按页面平均重新汇总后，我们推理结果的复测如下：\n\n| 指标 | 上一版结果 | 更正后（页面平均） |\n|---|---:|---:|\n| Text Edit ↓ | 0.0258 | 0.025846 |\n| Formula CDM ↑ | 96.98 | 97.6571 |\n| Table TEDS ↑ | 93.47 | 94.9858 |\n| Table TEDS-S ↑ | 96.18 | 97.3552 |\n| Reading Order Edit ↓ | 0.1133 | 0.113291 |\n| **Overall ↑** | 95.96 | **96.6861** |\n\n\n## 2. 第一份附件的空文件\n\n第一份附件里的 40 个空 Markdown 和 `.crswap` 文件，是文件传输或打包时损坏造成的。实际参与评分的预测目录完整，共 1651 个文件，只有 1 页空输出（`…人教新起点英语5A电子课本_page_004`）。这一页模型只输出了图片块，被后处理过滤后为空；它的 GT 只有 figure 和 text_mask，不参与评分。第二份附件与评分输入一致。\n\n## 3. Text Edit 与阅读顺序的差异\n\n您用新版 Markdown 复测得到 Text Edit 0.0271，我们这边是 0.0258。我们这次评分中，只有 1 页触发了 `quick_match` 超时并回退（`newspaper_0b1bb8d03b4287eb95f67b68c2cf9f92_1.jpg`）。回退匹配会显著拉高单页的编辑距离，所以我们猜测您那边可能有更多页面超时回退，这和机器负载、worker 数都有关。不过这只是推测，具体还要对照双方的 `match_debug.text_match_fallback_pages` 才能确认。\n\n## 4. 交叉评分：用我们的评分环境评您的原始 Markdown\n\n我们用同一套评分环境，对 `ovisocr3_md_v2.tar.gz` 中的原始 Markdown（1651 个文件）重新评分，结果如下：\n\n| 指标（页面平均） | 我们的评分环境 | 您报告的结果 | 我们推理的 Markdown（同一评分环境） |\n|---|---:|---:|---:|\n| Text Edit ↓ | 0.026087 | 0.0261 | 0.025846 |\n| Formula CDM ↑ | 97.6693 | 97.66 | 97.6571 |\n| Table TEDS ↑ | 95.1629 | 95.16 | 94.9858 |\n| Table TEDS-S ↑ | 97.4622 | 97.46 | 97.3552 |\n| Reading Order Edit ↓ | 0.113722 | 0.1137 | 0.113291 |\n| **Overall ↑** | **96.7411** | **96.74** | **96.6861** |\n\n这次评分只有 1 页触发了超时回退（`newspaper_0b1bb8d03b4287eb95f67b68c2cf9f92_1.jpg`）。\n\n**结论**：用我们的评分环境评您的原始 Markdown，得到 **96.7411**，与您报告的 96.74 一致，各项小分在舍入范围内完全吻合，说明双方的评分环境是等价的。我们自己推理的结果比您的低约 0.055，主要差在 Table TEDS（−0.18）。这部分差距来自推理端，属于不同推理环境（vLLM 调度、transformers 版本等）之间的正常波动。\n\n我们还逐页对比了双方的推理输出：1651 页中有 1253 页逐字相同，另外 398 页存在差异，这在不同推理环境下属于正常的非确定性。\n\n## 5. 评测代码版本与配置\n\n| 项目 | 设置 |\n|---|---|\n| 评分代码 | `opendatalab/OmniDocBench` commit `0604d9843f1dfa3a292bd5f253ae83a1ba47cd24`，代码无改动；本地环境为 Python 3.10、TeX Live 2026、ImageMagick 7.1.2 |\n| GT | `opendatalab/OmniDocBench` revision `d386947f`，v1.6 完整 GT（`OmniDocBench.json`，sha256 `a45cd84b…fae496`） |\n| 匹配 | `match_method: quick_match`，`quick_match_truncated_timeout_sec: 300`，`match_timeout_sec: 420`，`timeout_fallback_max_chunk_span: 10`，`timeout_fallback_order_penalty: 0.10`；match、CDM、TEDS 的 worker 数：评我方推理结果时为 10，交叉评分时为 5 |\n| 指标 | text_block: Edit_dist；display_formula: Edit_dist + CDM；table: TEDS + Edit_dist；reading_order: Edit_dist；其余与 `configs/end2end.yaml` 一致 |\n| 推理 | 按 issue 中提供的 `ovisocr3_img2md.py` 原样执行，模型 revision 为 `17f255e2`；vLLM 0.22.1、torch 2.11.0、transformers 4.57.6；单卡 H200；所有页面在一次 `generate` 调用中提交 |\n\n两次评分的 `*_metric_result.json` 和评分 YAML 见附件（`predictions_*` 为我方推理结果，`ovisocr3_md_*` 为交叉评分结果）。\n\n麻烦您再确认下  再次感谢您的耐心与配合！\n\n[issue272_attach.zip](https://github.com/user-attachments/files/34723109/issue272_attach.zip)"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/272#issuecomment-6914784611",
+      "user": "JumpingRain",
+      "author_association": "NONE",
+      "created_at": "2026-11-16T11:11:18Z",
+      "updated_at": "2026-11-16T11:11:18Z",
+      "body": "@dt-yy 感谢你们再次帮忙复测，并提供详细的推理环境和结果文件！我们这边也观察到，相同模型和推理配置下，部分页面的生成结果仍可能有所变化，可能与 vLLM 推理过程中的非确定性有关。感谢你们在评测和结果核查上投入的时间，辛苦了！"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/272#issuecomment-6997390027",
+      "user": "dt-yy",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-11-19T02:01:39Z",
+      "updated_at": "2026-11-19T02:01:57Z",
+      "body": "@JumpingRain 好的，我们将以96.6861 overall的分数更新leadboard~"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/272#issuecomment-7100142328",
+      "user": "dt-yy",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-11-23T11:49:48Z",
+      "updated_at": "2026-11-23T11:49:48Z",
+      "body": "@JumpingRain 已经更新啦 这个issue先关闭了 再次感谢您对Omnidocbench的关注！"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-11-10T06:26:54Z",
+  "github_updated_at": "2026-11-23T11:49:54Z",
+  "github_author": "JumpingRain",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-11-23T11:49:54Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "omnidocbench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "omnidocbench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "omnidocbench__opendatalab__omnidocbench__issue-267",
+  "task_names": [],
+  "resolution": "found",
+  "summary": "The OvisOCR3 evaluation logs document another instance of the default quick-match timeout switching the shared OmniDocBench evaluator to chunked Hungarian matching. Both maintainer runs recorded the switch on the same newspaper page at the 300-second limit.",
+  "decision_note": "The current v1.7 README retains the v1.6_full leaderboard. The published 1,651-page annotation file matches the SHA-256 reported by the maintainer and contains newspaper_0b1bb8d03b4287eb95f67b68c2cf9f92_1.jpg. Both metric-result JSON files in the public issue attachment record that page under match_debug.text_match_fallback_pages.quick_match_timeout. The reported evaluator commit and current source have the same timeout configuration and matcher code, which switches to chunked Hungarian matching at the 300-second truncated-match limit. This is the mechanism tracked in issue #267. The two logs establish that fallback occurred, while the submitter's fallback diagnostics and a same-input comparison with normal matching are unavailable in the thread, leaving its contribution to the score difference unmeasured. The initial OvisOCR3 score used element averages for formulas and tables. The maintainer recomputed page averages and published 96.6861 in PR #274. The current evaluation summary uses those page-level fields, and the leaderboard update leaves the shared timeout behavior in place.",
+  "reviewed_at": "2026-12-11T14:49:51Z",
+  "checked_urls": [
+    "https://github.com/opendatalab/OmniDocBench/issues/272",
+    "https://github.com/opendatalab/OmniDocBench/issues/272#issuecomment-6789849573",
+    "https://github.com/opendatalab/OmniDocBench/issues/272#issuecomment-6812189573",
+    "https://github.com/user-attachments/files/34723109/issue272_attach.zip",
+    "https://github.com/opendatalab/OmniDocBench/issues/267#issuecomment-6825889419",
+    "https://huggingface.co/datasets/opendatalab/OmniDocBench/resolve/aa1ee96d106dbe53d0ae59474d75c6e6d9b53fec/OmniDocBench.json",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L81",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L529-L534",
+    "https://github.com/opendatalab/OmniDocBench/blob/0604d9843f1dfa3a292bd5f253ae83a1ba47cd24/configs/end2end.yaml#L27-L33",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/configs/end2end.yaml#L27-L33",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/dataset/end2end_dataset.py#L2126-L2143",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/core/matching/match_quick.py#L1035-L1058",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/runtime/eval_report.py#L91-L131",
+    "https://github.com/opendatalab/OmniDocBench/commit/7a9c5717e295332d42402a6cff971fff5035342f",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L615-L625"
+  ]
+}

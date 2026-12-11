@@ -1,0 +1,68 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/scaleapi/mcp-atlas/pull/16",
+  "repo": "scaleapi/mcp-atlas",
+  "source_type": "github_pr",
+  "github_number": 16,
+  "title": "Fix structured output format and temperature handling for OpenAI evaluator models",
+  "body": "## Summary\n\nWhen using an OpenAI model (e.g. `openai/gpt-5.1`) as the evaluator via `--evaluator-model`, the scoring script fails with:\n\n```\nlitellm.BadRequestError: OpenAIException - Unknown parameter: 'response_format.response_schema'\n```\n\nThis happens because `response_schema` inside `response_format` is a Gemini-specific parameter that the OpenAI API does not recognize.\n\nThis PR fixes the issue by:\n\n- **Provider-aware `response_format`**: Uses OpenAI's native `json_schema` structured output format (with `strict: true`) for OpenAI models, and preserves the existing `json_object` + `response_schema` format for Gemini and other providers.\n- **Proper temperature handling for reasoning models**: Instead of hard-coding `temperature=1` only for `gpt-5`, the `temperature` parameter is now omitted entirely for all OpenAI reasoning model families (`o1`, `o3`, `o4`, `gpt-5*`), since these models reject any explicit temperature value.\n- **Enable `litellm.drop_params = True`**: Acts as a safety net so that any unsupported parameters are silently dropped rather than causing request failures.\n\n## Reproduction\n\n```bash\nuv run mcp_evals_scores.py \\\n  --input-file=\"completion_results/sample_51_results.csv\" \\\n  --evaluator-model=\"openai/gpt-5.1\" \\\n  --model-label=\"gpt51\"\n```\n\nBefore this fix, every scoring request fails immediately. After this fix, OpenAI models work correctly as evaluators.\n\n## Test plan\n\n- [x] Verified `openai/gpt-5.1` as evaluator no longer produces `BadRequestError`\n- [x] Verified Gemini models (`gemini/gemini-2.5-pro`) still work as before (no behavior change)\n- [x] Confirmed `litellm.drop_params = True` is set as a fallback safety net",
+  "comments": [
+    {
+      "url": "https://github.com/scaleapi/mcp-atlas/pull/16#issuecomment-4543118160",
+      "user": "mstsiapura-yandex",
+      "author_association": "NONE",
+      "created_at": "2026-05-26T09:58:33Z",
+      "updated_at": "2026-05-26T09:58:33Z",
+      "body": "@JunYeopLee Hi!\r\nAre you going to merge your PR? This fix could be helpful for me."
+    },
+    {
+      "url": "https://github.com/scaleapi/mcp-atlas/pull/16#issuecomment-4544710929",
+      "user": "JunYeopLee",
+      "author_association": "NONE",
+      "created_at": "2026-05-26T13:54:50Z",
+      "updated_at": "2026-05-26T13:54:50Z",
+      "body": "Hi @geobio . Could you review this PR?"
+    },
+    {
+      "url": "https://github.com/scaleapi/mcp-atlas/pull/16#issuecomment-4562587301",
+      "user": "mstsiapura-yandex",
+      "author_association": "NONE",
+      "created_at": "2026-05-28T09:28:34Z",
+      "updated_at": "2026-05-28T09:28:34Z",
+      "body": "@geobio Hi!\r\nI’d greatly appreciate it if you could review this PR whenever you have time. This fix would be really valuable for mу."
+    },
+    {
+      "url": "https://github.com/scaleapi/mcp-atlas/pull/16#issuecomment-5006776840",
+      "user": "geobio",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-07-17T19:27:16Z",
+      "updated_at": "2026-07-17T19:27:16Z",
+      "body": "Closing as obsolete — the fix is already present after the v2.0.0 restructure (#53).\n\nThis PR edits `services/mcp_eval/mcp_evals_scores.py`, which #53 deleted. Scoring was rewritten into `services/scoring/score_claims.py`, and the issues this PR addressed are already handled there:\n\n- **Structured output**: `score_claims.py` already uses OpenAI's native `json_schema` format (`\"response_format\": {\"type\": \"json_schema\", \"json_schema\": {...}}`), not the Gemini-specific `response_format.response_schema` that triggered `OpenAIException - Unknown parameter: 'response_format.response_schema'`.\n- **`litellm.drop_params`**: no longer applicable — the new code doesn't use the litellm Python SDK; it makes raw HTTP calls to a LiteLLM-compatible proxy (`LLM_BASE_URL`).\n- **Reasoning-model temperature**: now handled at the proxy layer. The client sends `temperature: 0.0` and relies on the LiteLLM proxy (`drop_params`) to strip it for o-series/gpt-5 models, per the documented proxy-based architecture.\n\nThanks @JunYeopLee — the original diagnosis was correct; it's just been superseded by the rewrite."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/services/mcp_eval/mcp_evals_scores.py b/services/mcp_eval/mcp_evals_scores.py\nindex 9f74ecd5..407fb9cc 100644\n--- a/services/mcp_eval/mcp_evals_scores.py\n+++ b/services/mcp_eval/mcp_evals_scores.py\n@@ -45,6 +45,7 @@\n \n # Configure LiteLLM - suppress verbose logging\n litellm.set_verbose = False\n+litellm.drop_params = True\n logging.getLogger(\"LiteLLM\").setLevel(logging.WARNING)\n \n \n@@ -360,26 +361,46 @@ async def generate_structured_content(\n             try:\n                 self.request_count += 1\n \n-                # LiteLLM uses OpenAI-compatible format\n-                # Pass response_schema for structured output (Gemini supports this natively)\n-                response = await litellm.acompletion(\n-                    model=self.config.evaluator_model,\n-                    messages=[{\"role\": \"user\", \"content\": prompt}],\n-                    response_format={\n+                # Build response_format based on provider\n+                model_name = self.config.evaluator_model.lower()\n+                is_openai = model_name.startswith((\"openai/\", \"gpt-\", \"o1\", \"o3\", \"o4\"))\n+                _REASONING_PREFIXES = (\"o1\", \"o3\", \"o4\", \"gpt-5\")\n+                bare_name = model_name.removeprefix(\"openai/\")\n+                is_reasoning = any(bare_name.startswith(p) for p in _REASONING_PREFIXES)\n+\n+                if is_openai:\n+                    fmt = {\n+                        \"type\": \"json_schema\",\n+                        \"json_schema\": {\n+                            \"name\": \"evaluation\",\n+                            \"schema\": {\n+                                **response_schema,\n+                                \"additionalProperties\": False,\n+                            },\n+                            \"strict\": True,\n+                        },\n+                    }\n+                else:\n+                    fmt = {\n                         \"type\": \"json_object\",\n                         \"response_schema\": response_schema,\n-                    },\n-                    temperature=(\n-                        1 if self.config.evaluator_model == \"gpt-5\" else temperature\n-                    ),  # gpt-5 only supports temperature=1\n-                    api_key=litellm.api_key,\n-                    api_base=(\n+                    }\n+\n+                kwargs: Dict = {\n+                    \"model\": self.config.evaluator_model,\n+                    \"messages\": [{\"role\": \"user\", \"content\": prompt}],\n+                    \"response_format\": fmt,\n+                    \"api_key\": litellm.api_key,\n+                    \"api_base\": (\n                         litellm.api_base\n                         if hasattr(litellm, \"api_base\") and litellm.api_base\n                         else None\n                     ),\n-                )\n+                }\n+                if not is_reasoning:\n+                    kwargs[\"temperature\"] = temperature\n \n+                response = await litellm.acompletion(**kwargs)\n                 # Rate limiting delay\n                 await asyncio.sleep(self.config.request_delay)\n \n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-03T07:33:14Z",
+  "github_updated_at": "2026-07-17T19:27:17Z",
+  "github_author": "JunYeopLee",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-07-17T19:27:17Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mcp-atlas"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #16 reports that the MCP-Atlas v1 scorer sent OpenAI an unsupported response_format.response_schema field. The pre-fix scorer confirms that it passed this Gemini-style field to LiteLLM. The merged v2.0.0 rewrite in PR #53 removed that scorer. The current official scoring entry point sends response_format.type=json_schema with the schema under response_format.json_schema.schema, so the field that caused the reported HTTP 400 is absent. The new scorer still sends temperature=0.0 and delegates provider-specific handling to the configured endpoint. The closure comment describes a LiteLLM proxy configured with drop_params for reasoning models.",
+  "reviewed_at": "2026-12-11T13:29:49Z",
+  "checked_urls": [
+    "https://github.com/scaleapi/mcp-atlas/pull/16",
+    "https://github.com/scaleapi/mcp-atlas/pull/16#issuecomment-5006776840",
+    "https://github.com/scaleapi/mcp-atlas/blob/43ca7635df1e4d40e6da14844cdba3932cddd92c/services/mcp_eval/mcp_evals_scores.py#L355-L381",
+    "https://github.com/scaleapi/mcp-atlas/commit/2ac9d0106046e8b211a61d0f35ef9cf08e2cad90",
+    "https://github.com/scaleapi/mcp-atlas/pull/53",
+    "https://github.com/scaleapi/mcp-atlas/commit/c64799a8e4056582c1220e82751c445862a33308",
+    "https://github.com/scaleapi/mcp-atlas/blob/a0b3c97962e5b5e5b5dd7c519cdd699e9804ac16/README.md#L123-L133",
+    "https://github.com/scaleapi/mcp-atlas/blob/a0b3c97962e5b5e5b5dd7c519cdd699e9804ac16/services/scoring/score_claims.py#L360-L391"
+  ]
+}

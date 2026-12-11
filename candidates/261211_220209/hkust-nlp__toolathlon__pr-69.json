@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/hkust-nlp/Toolathlon/pull/69",
+  "repo": "hkust-nlp/toolathlon",
+  "source_type": "github_pr",
+  "github_number": 69,
+  "title": "k8s-redis-helm-upgrade: preload the chart 22.0.0 redis image",
+  "body": "Bitnami removed its `bitnami/*` tags from Docker Hub in the 2025 catalog migration. The task's init script already bridges this for the **initial** chart (19.0.0) by retagging/preloading `bitnamilegacy/redis:7.2.4-debian-12-r9` — but the task asks the agent to upgrade to chart **22.0.0**, whose default image `docker.io/bitnami/redis:8.2.0-debian-12-r0` now 404s.\r\n\r\nObserved in runs: pods sit in `ErrImagePull`/`ImagePullBackOff` for minutes after the upgrade, and the agent can only recover by independently discovering the `bitnamilegacy` namespace override — a Docker Hub trivia test, not part of the task's intent.\r\n\r\nFix: add the upgrade-target tag to `BITNAMILEGACY_IMAGES` so the existing retag / pull-once / preload path covers it (`bitnamilegacy/redis:8.2.0-debian-12-r0` is live on Docker Hub). Same best-effort semantics as the existing entry.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/finalpool/k8s-redis-helm-upgrade/scripts/init_redis_helm.sh b/tasks/finalpool/k8s-redis-helm-upgrade/scripts/init_redis_helm.sh\nindex 75878305..b1fa7389 100644\n--- a/tasks/finalpool/k8s-redis-helm-upgrade/scripts/init_redis_helm.sh\n+++ b/tasks/finalpool/k8s-redis-helm-upgrade/scripts/init_redis_helm.sh\n@@ -465,8 +465,14 @@ start_operation() {\n   # bitnami chart 19.0.0 default redis tag.  Keep in lockstep with\n   # ``initial_version`` above when the chart version is bumped.\n   REDIS_TAG=\"7.2.4-debian-12-r9\"\n+  # bitnami chart 22.0.0 (the task's upgrade target, see evaluation/main.py)\n+  # defaults to this redis tag.  Bitnami purged ``bitnami/*`` tags from Docker\n+  # Hub in its 2025 migration, so upgraded pods hit ErrImagePull unless the\n+  # ``bitnamilegacy`` variant is preloaded the same way as the initial image.\n+  UPGRADE_REDIS_TAG=\"8.2.0-debian-12-r0\"\n   BITNAMILEGACY_IMAGES=(\n     \"redis:${REDIS_TAG}\"\n+    \"redis:${UPGRADE_REDIS_TAG}\"\n   )\n   for _name_tag in \"${BITNAMILEGACY_IMAGES[@]}\"; do\n     src=\"bitnami/${_name_tag}\"\n",
+  "github_state": "open",
+  "github_created_at": "2026-07-28T22:02:45Z",
+  "github_updated_at": "2026-07-28T22:02:45Z",
+  "github_author": "bleonard",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "toolathlon"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "toolathlon",
+  "scope": "task_specific",
+  "linked_defect_id": "toolathlon__hkust-nlp__toolathlon__pr-69",
+  "task_names": [
+    "k8s-redis-helm-upgrade"
+  ],
+  "resolution": "fixing",
+  "defect_title": "Toolathlon's Redis Helm upgrade uses a removed Docker image",
+  "summary": "The k8s-redis-helm-upgrade task requires chart 22.0.0 and running Redis pods. That chart defaults to a removed Docker Hub tag, and task setup preloads only the chart 19.0.0 image. The upgrade needs an image repository override to use the available legacy tag.",
+  "decision_note": "The official Toolathlon finalpool prompt and evaluator at 702e7ff5a0c49c341097642e42218431fca19018 require chart 22.0.0 and running Redis pods. The setup script preloads only Redis 7.2.4 for chart 19.0.0. PR #69 is open and adds the legacy target tag to the preload list. The upgrade still needs to select the legacy repository. The current evaluator's compatibility test permits the extra Helm values used by that workaround.\n\nThe L3 check covered k8s-redis-helm-upgrade with the published task values and used Helm rendering and live Docker Registry manifest requests in a Linux/amd64 container. Harbor preflight was inapplicable to this standalone check. The default chart rendered docker.io/bitnami/redis:8.2.0-debian-12-r0 and its manifest returned HTTP 404. With the legacy repository and chart compatibility overrides, the chart rendered docker.io/bitnamilegacy/redis:8.2.0-debian-12-r0 and its manifest returned HTTP 200. This reproduces the missing image that prevents an uncached default upgrade from starting the Redis pods required by the evaluator. The check did not run a Kubernetes rollout or test the PR's preload code.\n\nReproduction command\ncurl -fsSL https://raw.githubusercontent.com/hkust-nlp/Toolathlon/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/k8s-redis-helm-upgrade/initial_workspace/config/redis-values.yaml | docker run --rm -i --platform linux/amd64 python:3.12-bookworm bash -c 'set -euo pipefail\nwork=$(mktemp -d)\ncd \"$work\"\ncurl -fsSL https://get.helm.sh/helm-v3.18.6-linux-amd64.tar.gz | tar -xz\ncat > redis-values.yaml\nchart=oci://registry-1.docker.io/bitnamicharts/redis\n./linux-amd64/helm template redis \"$chart\" --version 22.0.0 -n shared-services -f redis-values.yaml | grep \"image:\" | sort -u\n./linux-amd64/helm template redis \"$chart\" --version 22.0.0 -n shared-services -f redis-values.yaml --set image.repository=bitnamilegacy/redis --set global.security.allowInsecureImages=true | grep \"image:\" | sort -u\nfor ns in bitnami bitnamilegacy; do\n  token=$(curl -fsSG https://auth.docker.io/token --data-urlencode service=registry.docker.io --data-urlencode \"scope=repository:$ns/redis:pull\" | sed '\\''s/^{\"token\":\"\\([^\"]*\\)\".*/\\1/'\\'')\n  printf \"%s/redis:8.2.0-debian-12-r0 \" \"$ns\"\n  curl -sS -o /dev/null -w \"%{http_code}\\n\" -H \"Authorization: Bearer $token\" -H \"Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json\" \"https://registry-1.docker.io/v2/$ns/redis/manifests/8.2.0-debian-12-r0\"\ndone'",
+  "checked_urls": [
+    "https://github.com/hkust-nlp/toolathlon/pull/69",
+    "https://github.com/hkust-nlp/toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/k8s-redis-helm-upgrade/docs/task.md",
+    "https://github.com/hkust-nlp/toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/k8s-redis-helm-upgrade/initial_workspace/config/redis-values.yaml",
+    "https://github.com/hkust-nlp/toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/k8s-redis-helm-upgrade/scripts/init_redis_helm.sh#L453-L487",
+    "https://github.com/hkust-nlp/toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/k8s-redis-helm-upgrade/evaluation/main.py",
+    "https://github.com/hkust-nlp/toolathlon/commit/0b505d70d83f1e1efdc7ad33e4ebcf0af3884ef5",
+    "https://github.com/hkust-nlp/toolathlon/commit/be21307d82407b17df6f3f9b00510c50d9cd9dad",
+    "https://github.com/bitnami/charts/issues/35164"
+  ],
+  "reviewed_at": "2026-12-11T13:55:15Z"
+}

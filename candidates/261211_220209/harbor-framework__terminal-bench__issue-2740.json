@@ -1,0 +1,70 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/2740",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 2740,
+  "title": "vf2-speedup-networkx: speed gate times the candidate through the sandbox RPC, so unchanged submissions flip across the 5000x threshold",
+  "body": "### Task\n\nvf2-speedup-networkx — `tasks/vf2-speedup-networkx`, main @ `c6bd095c` (task tree identical to v4.1.0)\n\n### Category\n\nVerifier / tests (measurement does not match the instruction; non-deterministic verdict)\n\n### Summary\n\nThe instruction says the speed gate \"times `vf2pp_is_isomorphic`\" and requires 5000x over NetworkX. Since #1862 the verifier times NetworkX in-process, but times the candidate as one batched RPC to a sandboxed worker, with JSON encoding, the socket round trip and decoding inside the timed window. The regrades posted on #1862 show the consequence: the same recorded submissions, with the instruction unchanged, cross the 5000x line in both directions from one regrade run to the next. The PR was merged with those drops recorded as unresolved, and I could not find an issue tracking them.\n\n### What the agent is told\n\n[`instruction.md:29`](https://github.com/harbor-framework/terminal-bench/blob/c6bd095c817488f39a68d128e70a008185fee987/tasks/vf2-speedup-networkx/instruction.md#L29):\n\n> The speed gate times `vf2pp_is_isomorphic` on hidden fixed-seed random 5-regular graph pairs with 300 nodes. The geometric mean of the per-case speedup ratios must be at least 5000x faster than NetworkX.\n\nNothing says the candidate is called through a cross-process batch protocol or that transport is part of the measured time.\n\n### What the verifier does\n\n[`tests/test_outputs.py:791-808`](https://github.com/harbor-framework/terminal-bench/blob/c6bd095c817488f39a68d128e70a008185fee987/tasks/vf2-speedup-networkx/tests/test_outputs.py#L791-L808):\n\n```python\n# NetworkX\nstart = time.perf_counter()\nnx_result = nx.vf2pp_is_isomorphic(nx_G1, nx_G2)\nnx_elapsed = time.perf_counter() - start\n...\n# Fast implementation\nstart = time.perf_counter()\nfnx_results = fnx._batch_is_isomorphic(fnx_timing_pairs)\nfnx_elapsed = (time.perf_counter() - start) / FNX_TIMING_REPETITIONS   # 32\n```\n\n`_batch_is_isomorphic` is an RPC ([`tests/sandbox.py:732-738`](https://github.com/harbor-framework/terminal-bench/blob/c6bd095c817488f39a68d128e70a008185fee987/tasks/vf2-speedup-networkx/tests/sandbox.py#L732-L738)), and the call path serialises the request, sends it over a socket, waits, and decodes the reply ([`tests/sandbox.py:401-423`](https://github.com/harbor-framework/terminal-bench/blob/c6bd095c817488f39a68d128e70a008185fee987/tasks/vf2-speedup-networkx/tests/sandbox.py#L401-L423)). All of that sits between the two `perf_counter()` calls. The NetworkX side has no such cost.\n\nAt a 5000x target the candidate's per-call time is small enough that this fixed cost is a material part of what is measured.\n\n### Evidence: regrades on #1862\n\n`/regrade` was run four times on 2026-09-29 against the same 64 recorded trial outputs:\n\n| Regrade | Rewards changed |\n|---|---|\n| [1](https://github.com/harbor-framework/terminal-bench/pull/1862#issuecomment-5897199937) | 4 of 64 (3 up, 1 down) |\n| [2](https://github.com/harbor-framework/terminal-bench/pull/1862#issuecomment-5898263647) | 5 of 64 (2 up, 3 down) |\n| [3](https://github.com/harbor-framework/terminal-bench/pull/1862#issuecomment-5899963233) | 5 of 64 (5 down) |\n| [4](https://github.com/harbor-framework/terminal-bench/pull/1862#issuecomment-5900420545) | 3 of 64 (3 down) |\n\nExamples from those comments, all on `TestSpeedBenchmark::test_speed` only:\n\n- `claude-fable-5-1` trial 5: 8880.3x (pass) to 3673.2x (fail).\n- `claude-fable-5-1` trial 3: 5536x (pass) to fail in three of the four regrades.\n- `claude-fable-5` trial 3: 2435.4x (fail) to 6168.2x and 6643.6x (pass).\n\nThe regrade bot's own verdicts on these rows are \"Unexpected\", for example: \"The PR's RPC-isolated worker adds enough timing overhead/noise to the speed gate that a previously-passing, unmodified agent solution now flakily fails\".\n\nThe approving [review](https://github.com/harbor-framework/terminal-bench/pull/1862#pullrequestreview-5607724931) on 2026-10-22 states that \"the existing speed-only regrade drops and outstanding requested-changes review remain unresolved\". The PR was merged that day.\n\n### Why it matters\n\n- The verdict for an unchanged submission depends on the run. That is a non-deterministic reward.\n- The agent cannot reproduce the yardstick: it is told the function is timed, and tunes against direct timing.\n- The isolation in #1862 fixed a real tampering path (#2557, #2642). This report is about the measurement that the fix left behind, not about the isolation itself.\n\n### Suggested fix\n\nAny of these would help; they are not exclusive:\n\n1. Calibrate out the transport: time an empty batch of the same shape through the same RPC and subtract it.\n2. Raise the repetition count so the fixed cost is amortised to a negligible share, and check the gate's run-to-run spread on the recorded trials before fixing the number.\n3. Re-derive the threshold under the new protocol with an explicit margin for the reference.\n4. Describe the protocol in the instruction, so the stated yardstick is the measured one.\n\n### Scope of this report\n\nBased on reading the tree at `c6bd095c` and the public comments on #1862; I did not run the verifier.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2740#issuecomment-7577973149",
+      "user": "DelicateNorman",
+      "author_association": "NONE",
+      "created_at": "2026-12-10T06:55:55Z",
+      "updated_at": "2026-12-10T06:55:55Z",
+      "body": "We measured the impact on the same sealed TB 4.1 submission (`4070d6c`). The official score was **2,476×**; two isolated repeats with the unchanged verifier measured **2,594×** and **2,545×**. Calling both APIs directly in the same process on the same benchmark graph cases measured **3,764×**. That comparison removes the RPC path and is diagnostic, not a replacement score. It shows the overhead mattered, but removing it did not make this submission reach **5,000×**. A later run with a different submission scored **18,124×**; that is not an unchanged-submission flip.\n"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2740#issuecomment-7580751603",
+      "user": "XuanmiaoG",
+      "author_association": "NONE",
+      "created_at": "2026-12-10T09:01:00Z",
+      "updated_at": "2026-12-10T09:01:00Z",
+      "body": "Thanks for measuring this, the numbers are useful.\n\nI agree with your reading. On that submission the RPC path costs about 1.5x (2,476–2,594x through the verifier, 3,764x called directly), and removing it would not have changed the verdict. Your three verifier runs are also within about 5% of each other, so \"non-deterministic\" in my summary overstates what happens on the released 4.1 verifier for a submission that far from the threshold. I'd narrow the report to this:\n\n1. **Systematic bias the instruction does not mention.** The instruction says the gate \"times `vf2pp_is_isomorphic`\" and sets 5000x. The candidate is timed through the batch RPC and NetworkX is timed in-process, so the measured ratio is lower than the one the agent can measure itself. Your data puts that at roughly 1.5x for one submission. I would not extrapolate a single factor from it: the 18,124x run you mention suggests the gap depends on the submission.\n\n2. **Flips happen near the threshold, and the evidence is from #1862, not from 4.1.** The four `/regrade` runs on 2026-09-29 re-scored the same 64 recorded outputs, and I see no push to the PR between them. They changed 4, 5, 5 and 3 rewards, with 3, 2, 0 and 0 of those going up. So at least some recorded outputs passed in one regrade and failed in another. Those were submissions near 5000x on the PR's code at that date. Your repeats are on the released verifier with a submission near 2,500x, so the two results don't conflict, and I can't claim the same spread exists on 4.1 without a rerun of a near-threshold submission.\n\nSo the concrete ask is smaller than my title suggests: either calibrate the transport out of the timed window, or state in the instruction that the candidate is timed through a cross-process batch call. If someone has a 4.1 submission that scores between about 4,500x and 5,500x, a few repeats of it would settle whether the flip risk is still there.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-11T19:51:46Z",
+  "github_updated_at": "2026-12-10T09:01:00Z",
+  "github_author": "XuanmiaoG",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "terminal-bench-3-4",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench-3-4__harbor-framework__terminal-bench__issue-2135",
+  "task_names": [
+    "vf2-speedup-networkx"
+  ],
+  "resolution": "found",
+  "summary": "The Terminal-Bench 4.1 VF2++ speed gate charges batched worker RPC time to the submission while timing NetworkX in-process. The issue adds a measurement of the resulting score difference on an unchanged submission.",
+  "decision_note": "The v4.1.0 dataset manifest lists vf2-speedup-networkx. The instruction specifies a 5000x geometric-mean speedup for vf2pp_is_isomorphic. The released verifier times NetworkX in-process and divides the elapsed time of a 32-call submission batch by 32. The timed batch includes JSON encoding, socket I/O, and reply decoding. This is the same measurement asymmetry reported in issue #2135. On one unchanged v4.1 submission, issue #2740 reports 2476x, 2594x, and 2545x through the verifier and 3764x in a direct-call diagnostic. Every measurement stayed below 5000x. The reporter limits the threshold-crossing evidence to PR #1862 regrades. A release-verifier threshold flip remains unverified. The current main branch and v4.1.0 have the same task tree, and issue #2740 remains open.",
+  "reviewed_at": "2026-12-11T14:50:49Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/2740",
+    "https://github.com/harbor-framework/terminal-bench/issues/2740#issuecomment-7577973149",
+    "https://github.com/harbor-framework/terminal-bench/issues/2740#issuecomment-7580751603",
+    "https://github.com/harbor-framework/terminal-bench/issues/2135",
+    "https://github.com/harbor-framework/terminal-bench/issues/2135#issuecomment-6376678363",
+    "https://github.com/harbor-framework/terminal-bench/pull/1862",
+    "https://github.com/harbor-framework/terminal-bench/pull/1862#issuecomment-5897199937",
+    "https://github.com/harbor-framework/terminal-bench/pull/1862#issuecomment-5898263647",
+    "https://github.com/harbor-framework/terminal-bench/pull/1862#issuecomment-5899963233",
+    "https://github.com/harbor-framework/terminal-bench/pull/1862#issuecomment-5900420545",
+    "https://github.com/harbor-framework/terminal-bench/commit/c2ce377a04fe21a5b7d149f570ce42511356d776",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/dataset.toml#L263-L264",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/vf2-speedup-networkx/instruction.md#L29",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/vf2-speedup-networkx/tests/test_outputs.py#L722-L723",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/vf2-speedup-networkx/tests/test_outputs.py#L785-L836",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/vf2-speedup-networkx/tests/sandbox.py#L401-L423",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/vf2-speedup-networkx/tests/sandbox.py#L731-L738",
+    "https://github.com/harbor-framework/terminal-bench/blob/d67599388f60e132642ea8b428f31a2f7e3268cc/tasks/vf2-speedup-networkx/tests/test_outputs.py#L785-L836"
+  ]
+}

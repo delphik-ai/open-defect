@@ -1,0 +1,86 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/1239",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 1239,
+  "title": "mode-mux-3ch: long running oracle",
+  "body": "**Task:** tasks/mode-mux-3ch (added in #1025) cc @WishingCat\n\nTasks should be hard for the agent, not hard for the computer. This is the most compute-heavy task in the suite, and the cost is entirely the solve — the verifier is cheap.\n\n| | |\n|---|---|\n| Oracle | 6 beta stages × ~340 evals × 3 FDTD sims ≈ 1,020 solves; ~4 h single-core at res 30 (task.toml:12) |\n| Agent budget | 18000 s, 2 CPUs, no GPU |\n| Verifier | 3 forward FDTD sims (tests/test_state.py:186-188), a few minutes; sibling wdm-design verifies in ~42 s |\n\nTwo speedups that change neither difficulty nor the res-30 gates:\n\n1. Run the 3 independent per-channel sims (solution/solve.py:159-161) as concurrent processes — up to ~3x with ≥6 CPUs.\n2. Coarse-to-fine schedule: low-beta early stages at res 15-20, final high-beta stages at res 30 (FDTD cost ~res³) — plausibly another ~2x, final design still validated at res 30.\n\nWith a 2→8 CPU bump, the ~4 h solve plausibly drops to ~1-1.5 h. Off the table (would change difficulty or fail the verifier): coarser final resolution, fewer wavelengths/modes, skipping beta stages. GPU Meep is a custom build, not a quick win.\n\nOpen question for the author: is there a smaller version — coarser device, fewer stages — that still demands the same three-channel coupling and binarization-cliff reasoning but converges in minutes?\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1239#issuecomment-4947239725",
+      "user": "walkerhughes",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-07-11T15:45:38Z",
+      "updated_at": "2026-07-11T15:45:38Z",
+      "body": "hey @WishingCat! just following up on this. have you been able to take a look at this issue, and do you think the two suggested diffs in the issue are reasonable here (ie, parallelize the 3 channels & the coarse-to-fine resolution)?\n\nwould love to get your thoughts!"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1239#issuecomment-4948613141",
+      "user": "jayesh-patil7066",
+      "author_association": "NONE",
+      "created_at": "2026-07-11T20:15:44Z",
+      "updated_at": "2026-07-11T20:15:44Z",
+      "body": " I have seen this task environment constraint issue. Since I have experience building robust terminal tasks and custom Docker networks for Terminal-Bench, I can help optimize this container runtime. Could you please assign this to me or share the exact test constraints?"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1239#issuecomment-4949694828",
+      "user": "RyanMarten",
+      "author_association": "MEMBER",
+      "created_at": "2026-07-12T02:51:10Z",
+      "updated_at": "2026-07-12T02:51:10Z",
+      "body": "Update: `mode-mux-3ch` has been removed from main for the next release (#1295) because of the long-running oracle. #1297 stages the task for re-adding — once the oracle runtime issue described here is fixed, that PR can be updated and merged to bring the task back into the suite."
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1239#issuecomment-4965463172",
+      "user": "tuzengji",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-07-14T04:42:17Z",
+      "updated_at": "2026-07-14T04:42:17Z",
+      "body": "Thanks for the detailed profile, @RyanMarten / @walkerhughes — the \"hard for the agent, not hard for the computer\" framing makes sense, and the oracle is exactly where the cost sits.\n\nI've applied the **precomputed-artifact** pattern (the same one used for `wdm-design` in #1296, under the rubric carve-out in #1300), which brings the oracle from ~4–5 h down to seconds with **zero change to the task** — same physics, same three gates, same verifier, same instruction. The verifier (`tests/test_state.py`) is a pure artifact check on `/app/design.npy` (existence, shape/dtype, ≥98 % binarization, DRC, and three forward FDTD sims); it never re-runs `solve.py`, so precompute applies cleanly and can't shortcut any code the verifier is meant to execute.\n\n**What changed (4 files only):**\n- `solution/solve.sh` — now `cp`s the verified precomputed design instead of re-running the optimization; full provenance in the comment header.\n- `solution/precomputed/design.npy` — new; the artifact.\n- `solution/precomputed/README.md` — new; regeneration steps + the x86-64/`QUICK` caveats.\n- `task.toml` — one sentence added to `solution_explanation` declaring the precomputed pattern (so the LLM rubric review doesn't flag it as a hardcoded answer).\n\n`solution/solve.py` is **unchanged**, kept in `solution/` for provenance and regeneration.\n\n**Provenance of the artifact.** `design.npy` is the unmodified `/app/design.npy` produced by an oracle run of this repo's own `solve.py` in CI — GitHub Actions run `26863496707`, commit `986998e9`, whose `solution/solve.py` and `tests/test_state.py` are **byte-for-byte identical** to the current task (I diffed them against the #1297 tip). That run passed the verifier with **reward 1.0**:\n\n| gate | value | threshold |\n|---|---|---|\n| T1 / T2 / T3 | 0.8719 / 0.8667 / 0.8694 | — |\n| FOM = min | **0.8667** | ≥ 0.82 |\n| spread = max−min | **0.0052** | < 0.01 |\n| min-feature (DRC) | **0.34 %** | ≤ 1.2 % |\n| binarization | 100 % | ≥ 98 % |\n\n(design shape 361 × 271, fully binary). So it's the script's genuine output, not a hand-crafted answer.\n\nI've pushed this to **`WishingCat:readd-mode-mux-3ch`**, based directly on the current #1297 tip (`25b93925`) — the compare shows exactly those 4 files changed. Happy to open it as a PR targeting #1297's branch, or you can pull the branch into #1297 directly — whichever is easier on your side.\n\nOn the further speedups in the issue (parallelizing the 3 channels, coarse-to-fine resolution, CPU 2→8): those cut the *live* solve for anyone regenerating, but they don't affect oracle/CI time once it's precomputed, and they'd change `solve.py`'s numerical trajectory (a small regression risk against the tight gates). I'd suggest landing the precompute first (zero-risk, mirrors `wdm-design`) and treating the solver speedups as a separate follow-up if you'd still like the live solve faster. Note `wdm-design` ultimately kept `cpus=2` as well.\n"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1239#issuecomment-5245505470",
+      "user": "RyanMarten",
+      "author_association": "MEMBER",
+      "created_at": "2026-08-10T20:20:29Z",
+      "updated_at": "2026-08-10T20:20:29Z",
+      "body": "@WishingCat \n> hard for the agent, not hard for the computer\n\nWhen I was asking about this, I was also talking about the agent getting evaluated, not just the oracle.\nHow long would it take for an agent to write a solution? To run / test a solution?\nHow many iterations do we expect it to do?\n\nThis is a question fundamental to the task itself - what computational resources and runtimes it reasonably requires for an agent / human trying to complete it."
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1239#issuecomment-5417063911",
+      "user": "RyanMarten",
+      "author_association": "MEMBER",
+      "created_at": "2026-08-25T21:29:49Z",
+      "updated_at": "2026-08-25T21:29:49Z",
+      "body": "task currently not in main, moved discussion to the open pr"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-06-25T00:41:43Z",
+  "github_updated_at": "2026-08-25T21:29:49Z",
+  "github_author": "RyanMarten",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2026-08-25T21:29:32Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "The pre-release mode-mux-3ch oracle invoked the full Meep adjoint optimization, which the task metadata estimates at about four hours on one core. PR #1295 removed the task before Terminal-Bench 3.0 due to the oracle runtime. Re-add PRs #1297 and #1606 closed without merging. The published dataset manifests for Terminal-Bench 3.0, 4.0, and 4.1 omit mode-mux-3ch, placing the report outside the released task set.",
+  "reviewed_at": "2026-12-11T13:44:55Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/1239",
+    "https://github.com/harbor-framework/terminal-bench/issues/1239#issuecomment-4949694828",
+    "https://github.com/harbor-framework/terminal-bench/blob/7a807ad87ea718b067414c99d8c72a39678b0fd7/tasks/mode-mux-3ch/solution/solve.sh#L7",
+    "https://github.com/harbor-framework/terminal-bench/blob/7a807ad87ea718b067414c99d8c72a39678b0fd7/tasks/mode-mux-3ch/task.toml#L13",
+    "https://github.com/harbor-framework/terminal-bench/commit/933b507a66ae71d684471130f44775563d86d373",
+    "https://github.com/harbor-framework/terminal-bench/pull/1297",
+    "https://github.com/harbor-framework/terminal-bench/pull/1606",
+    "https://github.com/harbor-framework/terminal-bench/blob/2b0442c3c583b710ca8da14c8e601b99f2f1f244/tasks/dataset.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/452bf305c6daa62fc59061d22133a7cbc7c1572e/tasks/dataset.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/dataset.toml"
+  ]
+}

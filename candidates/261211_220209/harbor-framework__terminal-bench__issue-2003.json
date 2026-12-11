@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/2003",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 2003,
+  "title": "A syntax issue in a shell script caused an Oracle workflow in a Linux container to fail",
+  "body": "During the Oracle solution workflow, some scripts encountered CRLF-related errors when tasks were executed in Linux containers, preventing the solution or verification process from completing successfully.\n\n### Observed Behavior\n\n- `fp8-rmsnorm-gemm`: Command errors involving `python3\\r`.\n- `vf2-speedup-networkx`: An extensionless compiler wrapper script encountered an interpreter error involving `bash\\r`, followed by compilation and test failures.\n\nThese errors indicate that carriage return characters in the runtime scripts were interpreted as part of interpreter or command names.\n\n### Log Evidence\n\nIn the `fp8-rmsnorm-gemm` container, `/app/build.sh` produced the following errors, and `solve.sh` ultimately exited with code `2`:\n\n```text\n=== solve.sh (exit=2) ===\n/app/build.sh: line 4: set: -\\r: invalid option\nset: usage: set [-abefhkmnptuvxBCHP] [-o option-name] [--] [arg ...]\n/app/build.sh: line 7: $'python3\\r': command not found\n/app/build.sh: line 8: $'python3\\r': command not found\nfind: '/app\\r': No such file or directory\n/app/build.sh: line 18: syntax error: unexpected end of file\n```\n\n### Investigation Requested\n\nThe logs show that CR characters remained in the runtime scripts and were interpreted by Bash as part of arguments, command names, or paths.\nWe would greatly appreciate it if you could standardize the line-ending format in the affected shell scripts.",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2003#issuecomment-5745910642",
+      "user": "RyanMarten",
+      "author_association": "MEMBER",
+      "created_at": "2026-09-19T22:49:32Z",
+      "updated_at": "2026-09-19T22:49:32Z",
+      "body": "Can you please describe in a bit more detail the context in which you ran into this issue?"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2003#issuecomment-5747128843",
+      "user": "keykaren",
+      "author_association": "NONE",
+      "created_at": "2026-09-20T02:44:45Z",
+      "updated_at": "2026-09-20T02:44:45Z",
+      "body": "Thanks for following up. I reproduced the parsing errors directly on Linux using `bash -n`, without executing compilation or tests.\n\n### Affected scripts\n\n- `tasks/fp8-rmsnorm-gemm/environment/data/build.sh`\n- `tasks/html-js-filter/tests/test.sh`\n\n### Reproduction\n\nFor each file, I ran:\n\n```bash\nscript=tasks/fp8-rmsnorm-gemm/environment/data/build.sh\n\n# Inspect line endings.\nsed -n '1,18l' \"$script\"\n\n# Check the original file.\nbash -n \"$script\"\nprintf 'Original exit code: %s\\n' \"$?\"\n\n# Remove only trailing carriage returns and check again.\nsed 's/\\r$//' \"$script\" | bash -n\nprintf 'LF exit code: %s\\n' \"$?\"\n```\n\nThe same checks were repeated with `script=tasks/html-js-filter/tests/test.sh`. No original files were modified.\n\n### Results\n\n| Task | Original file | After removing trailing CR |\n|---|---|---|\n| `fp8-rmsnorm-gemm` | Line 18: `syntax error: unexpected end of file`; exit code `2` | Exit code `0` |\n| `html-js-filter` | Line 15: `syntax error: unexpected end of file`; exit code `2` | Exit code `0` |\n\n### Specific parsing issues\n\n`<CR>` below represents an invisible carriage return.\n\n**`fp8-rmsnorm-gemm`, line 11:**\n\n```text\n[ -n \"${CU}\" ] || { echo \"no .cu in ${DIR}\" >&2; exit 1; }<CR>\n```\n\nThe closing token becomes `}\\r` instead of `}`, preventing Bash from recognizing the end of the command group. Lines 13–16 also contain backslash + CRLF rather than backslash + LF, breaking the intended line continuations.\n\n**`html-js-filter`, lines 10–14:**\n\n```text\nif [ $? -eq 0 ]; then<CR>\n  echo 1 > /logs/verifier/reward.txt<CR>\nelse<CR>\n  echo 0 > /logs/verifier/reward.txt<CR>\nfi<CR>\n```\n\nThe carriage returns interfere with recognition of the shell keywords.\n\nRemoving only trailing CR characters, without changing any shell statements, makes both syntax checks pass in the same Linux environment.\n\nThis confirms CRLF-induced parsing errors in the tested copies. However, I have not yet established whether the CRLF line endings originated upstream or were introduced during checkout or file transfer. Could you confirm whether the corresponding upstream files use LF?"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-09-18T09:52:49Z",
+  "github_updated_at": "2026-11-21T19:05:53Z",
+  "github_author": "keykaren",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-11-21T19:05:53Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "terminal-bench-3-4",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "terminal-bench-3-4__harbor-framework__terminal-bench__issue-2003",
+  "task_names": [],
+  "resolution": "fixed",
+  "defect_title": "Git CRLF checkout conversion breaks task scripts in Linux containers",
+  "summary": "Terminal-Bench 4.1 lacks a shared LF checkout policy for task scripts. With Git configured for CRLF checkouts, Linux containers receive carriage returns that break Bash parsing and the compiler wrapper's interpreter lookup. Merged PR #2244 enforces LF for shell scripts and explicitly covers the extensionless compiler wrapper.",
+  "decision_note": "The v4.1.0 tag contains all three reported tasks and their named scripts as LF blobs, with no applicable Git attribute enforcing LF at checkout. The issue records a compiler-wrapper interpreter error and shows that removing trailing carriage returns makes both reported shell syntax checks pass. PR #2244 reports that a checkout with core.autocrlf=true converts the two shell scripts to CRLF. The v4.1.0 Dockerfiles copy the FP8 build script and VF2 compiler wrapper into Linux images. The final merged commit postdates the v4.1.0 tag and sets text eol=lf for shell scripts, Python files, Dockerfiles, and the explicitly named extensionless VF2 wrapper. The shared checkout policy is the root cause across the examples.",
+  "reviewed_at": "2026-12-11T14:17:23Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/2003",
+    "https://github.com/harbor-framework/terminal-bench/issues/2003#issuecomment-5747128843",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/fp8-rmsnorm-gemm/environment/data/build.sh",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/fp8-rmsnorm-gemm/environment/Dockerfile#L35-L38",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/html-js-filter/tests/test.sh",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/vf2-speedup-networkx/environment/portable-compiler",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/vf2-speedup-networkx/environment/Dockerfile#L20-L30",
+    "https://github.com/harbor-framework/terminal-bench/pull/2244",
+    "https://github.com/harbor-framework/terminal-bench/commit/a256f4350d46515c4f3ed633d7620784e1df0c04",
+    "https://github.com/harbor-framework/terminal-bench/blob/a256f4350d46515c4f3ed633d7620784e1df0c04/.gitattributes"
+  ]
+}

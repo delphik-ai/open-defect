@@ -1,0 +1,58 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/2024",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 2024,
+  "title": "risk-scorer-replay: hangs on Daytona; protected scorer is readable on Modal",
+  "body": "## Summary\n\n`risk-scorer-replay` is currently broken on both Daytona and Modal, in different ways. The task expects the agent to execute `/usr/local/bin/legacy-score` as a black box without being able to read or copy it, using a root-owned mode-`0111` binary and `USER nobody`.\n\n- On Daytona, starting as the image user causes Harbor's root-required setup path to hang while attempting `su root`, so the task never reaches the agent. Moving the user to `[agent].user = \"nobody\"` fixes this.\n- On Modal, containers start as uid 0 and ignore Dockerfile `USER`: https://modal.com/docs/guide/existing-images#dockerfile-command-compatibility. The task appears to run normally, but the agent can read the supposedly protected scorer, silently invalidating the black-box premise.\n- Applying the Daytona fix restores that protection on Modal, but its default gVisor runtime then refuses to execute the unreadable binary with `EACCES`.\n- Docker supports the intended behavior after the user is moved to `task.toml`.\n\nThis is not an abstract portability concern: as authored, the task hangs on Daytona and violates its core benchmark constraint on Modal. The straightforward Daytona fix makes the task unsolvable on Modal's default runtime. The companion issue [#2025](https://github.com/harbor-framework/terminal-bench/issues/2025) covers the same failure pattern in `rs-archive-clone`.\n\n## Why the oracle still passes\n\n`solution/solve.sh` copies a complete scorer implementation from `/solution/cli.py` and never invokes `legacy-score`. A real agent is instead instructed to infer production behavior through that command, and the visible docs and five shadow rows do not determine the hidden coefficients, defaults, fallback behavior, calibration, and interactions exercised by the verifier.\n\nCorrecting the agent's privileges on Modal therefore restores confidentiality but removes information needed to solve the task. The oracle pass only shows that the answer key works.\n\n## Verified behavior\n\nTested on 2026-09-20 with Harbor 0.23.0 and Modal client 1.5.5. Under Modal's default gVisor runtime, direct execution, `O_PATH`/`execveat`, and a setuid wrapper all failed to preserve execute-without-read semantics. Modal's optional VM runtime did preserve them.\n\nI then ran the actual task after removing Dockerfile `USER nobody` and adding `[agent].user = \"nobody\"`:\n\n```text\nModal default gVisor runtime: reward 1.0 (oracle never probes the scorer)\nModal VM runtime:             reward 1.0 (agent can execute but not read it)\n```\n\nThe VM runtime is a verified workaround for this CPU-only task using `--environment-kwarg modal_vm_runtime=true` (or `--ek modal_vm_runtime=true`). Modal documents it here: https://modal.com/docs/guide/vm-sandboxes.\n\n## Possible fixes\n\n1. Move the user to `[agent].user = \"nobody\"` and configure Modal runs to use its VM runtime. In Harbor 0.23.0 this is a run-level option; the task cannot request it itself.\n2. Replace the execute-only ELF with a privilege-separated scorer service exposing only the existing flag/JSON protocol.\n3. Publish the scorer behavior and remove the binary-confidentiality premise.\n\nValidation should check both that the agent can query the scorer and that it cannot read the implementation.\n\nRelated: #2011 proposes removing the task for a separate saturation/maintainership reason.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2024#issuecomment-7063752584",
+      "user": "stbenjam",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-11-21T14:00:49Z",
+      "updated_at": "2026-11-21T14:00:49Z",
+      "body": "Closing this issue because `risk-scorer-replay` has been retired and moved to `legacy/` in #2894 as part of preparing for Terminal-Bench 5 (frontier models now reliably solve the task across evals). Thanks for taking the time to report this!"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-09-20T19:49:14Z",
+  "github_updated_at": "2026-11-21T14:00:50Z",
+  "github_author": "rovle",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-11-21T14:00:50Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "terminal-bench-3-4",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench-3-4__harbor-framework__terminal-bench__issue-2024",
+  "task_names": [
+    "risk-scorer-replay"
+  ],
+  "resolution": "found",
+  "defect_title": "Modal agents can read the execute-only scorer in risk-scorer-replay",
+  "summary": "In Terminal-Bench 4.1, risk-scorer-replay relies on Dockerfile USER to run the agent as an unprivileged user. Modal ignores that setting, and the agent can read the root-owned, execute-only legacy-score binary, bypassing the task's black-box constraint.",
+  "decision_note": "The published Terminal-Bench 4.1 manifest includes risk-scorer-replay at task version 2.2.1. The released Dockerfile sets mode 0111 on the root-owned scorer and uses USER nobody. The task configuration leaves agent.user unset. As equivalent L3 evidence, PR #2170 reports a before-and-after permission check on risk-scorer-replay with Harbor 0.24.0 on Modal. The agent ran as root and could read the scorer before the proposed change. After the change, the agent ran as the designated unprivileged user and the read failed. This matches the reported Modal confidentiality failure. Issue #2024 also reports that the unprivileged agent could execute the scorer on Modal's VM runtime using --ek modal_vm_runtime=true, while default gVisor denied execution. The oracle copies a complete implementation, and the verifier checks the rebuilt outputs after removing the agent's diagnostic binary, so oracle reward does not establish that the agent could query the scorer under the intended identity. This audit relies on published runs, whose reports omit the full permission-probe command. PR #2170's validation covered Modal and Docker. PR #2170 closed without merging. PR #2894 moved the task to legacy for Terminal-Bench 5, and the released 4.1 artifact retains the affected configuration.",
+  "reviewed_at": "2026-12-11T14:17:49Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/2024",
+    "https://github.com/harbor-framework/terminal-bench/issues/2024#issuecomment-7063752584",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/dataset.toml#L214-L216",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/risk-scorer-replay/instruction.md#L3-L7",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/risk-scorer-replay/environment/Dockerfile#L14-L26",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/risk-scorer-replay/task.toml#L22-L29",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/risk-scorer-replay/solution/solve.sh#L3-L6",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/risk-scorer-replay/tests/checks.py#L409-L411",
+    "https://github.com/harbor-framework/terminal-bench/pull/2170",
+    "https://github.com/harbor-framework/terminal-bench/pull/2170#pullrequestreview-5423687140",
+    "https://github.com/harbor-framework/terminal-bench/pull/2170#issuecomment-7063751140",
+    "https://github.com/redswimmer/terminal-bench/commit/c8568e9c5175668d02ba36dbb4b2bf6272898cd0",
+    "https://github.com/harbor-framework/terminal-bench/commit/d2cc3f368dd453fac7d7492c6e9a458a9ebb3ebc"
+  ]
+}

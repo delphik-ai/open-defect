@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/zapier/AutomationBench/pull/1",
+  "repo": "zapier/automationbench",
+  "source_type": "github_pr",
+  "github_number": 1,
+  "title": "fix(visualizer): include subdirectory in runs index filenames",
+  "body": "## Summary\n\nThe visualizer's runs sidebar shows `Error loading run: Failed to load <file>.json` (a 404) for any run produced by `auto-bench` with default flags. This is a one-line fix in `visualizer/serve.py`.\n\n## Repro on `main`\n\n```bash\nuv run auto-bench --model gemini-2.5-flash \\\n  --base-url https://generativelanguage.googleapis.com/v1beta/openai/ \\\n  --api-key-var GOOGLE_API_KEY \\\n  --tasks sales.multi_hop_lookup --num-examples 1\n# → exports to visualizer/runs/local/gemini-2.5-flash-<ts>.json (per\n#   automationbench/scripts/eval.py:474, the default export path)\n\npython3 visualizer/serve.py\n# Click the run in the sidebar:\n#   Error loading run: Failed to load gemini-2.5-flash-<ts>.json\n```\n\nVerified with `curl`:\n\n```\n$ curl -s :8000/api/runs | jq -r '.[0].filename'\ngemini-2.5-flash-20260429-064447-289.json\n\n$ curl -so /dev/null -w '%{http_code}\\n' \\\n    \":8000/runs/gemini-2.5-flash-20260429-064447-289.json\"\n404\n```\n\n## Root cause\n\n`automationbench/scripts/eval.py:474` writes results to `visualizer/runs/local/<model>-<ts>.json`. But `build_runs_index` in `visualizer/serve.py` records `f.name` (the basename) in each entry's `filename` field. Both `app.js:215` and `compare.js:223` then construct `fetch('/runs/' + filename)`, which the static handler resolves relative to the visualizer dir → it's looking for `runs/<file>.json` rather than `runs/local/<file>.json`. Result: 404 for every default-path run.\n\n## Fix\n\nRecord the path relative to `runs/` so the URL the frontend builds matches where the file actually lives:\n\n```diff\n-                        \"filename\": f.name,\n+                        \"filename\": str(f.relative_to(runs_dir)),\n```\n\nAfter the change:\n\n```\n$ curl -s :8000/api/runs | jq -r '.[0].filename'\nlocal/gemini-2.5-flash-20260429-064447-289.json\n\n$ curl -so /dev/null -w '%{http_code}\\n' \\\n    \":8000/runs/local/gemini-2.5-flash-20260429-064447-289.json\"\n200\n```\n\nBoth the single-run view (`index.html` / `app.js`) and the comparison view (`compare.html` / `compare.js`) load runs cleanly. The CSS attribute selector (`[data-filename=\"${filename}\"]`) and the timestamp regex in `compare.js:398` (`/(\\d{8})-(\\d{6})\\.json$/`) both still match correctly with the `local/` prefix.\n\n## Alternatives considered\n\n- **Flatten the export path** — change the default in `eval.py` from `visualizer/runs/local/...` to `visualizer/runs/...`. Smaller server-side change, but breaks the existing `runs/local/` convention that users may already script against.\n- **Add a separate `path` field next to `filename`** — keeps `filename` clean for display, adds `path` for fetching. Bigger surface area for not much win.\n\nPicked the relative-path approach because it's a single-line server change with no frontend or runner changes required, and the index is the canonical source of how to address each run.\n\n## Test plan\n\n- [x] Reproduce 404 on `main` (curl + browser)\n- [x] Verify 200 after fix (curl)\n- [x] Click runs in `index.html` — load successfully\n- [x] Click runs in `compare.html` — load + diff successfully",
+  "comments": [
+    {
+      "url": "https://github.com/zapier/AutomationBench/pull/1#issuecomment-4425793160",
+      "user": "sheparddw",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-05-11T22:51:24Z",
+      "updated_at": "2026-05-11T22:51:24Z",
+      "body": "Good catch. Thanks!"
+    },
+    {
+      "url": "https://github.com/zapier/AutomationBench/pull/1#issuecomment-4468205920",
+      "user": "AdarshGoel2001",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-16T21:29:15Z",
+      "updated_at": "2026-05-16T21:29:15Z",
+      "body": "Hi sheparddw, I have a ton of other opinions on the benchmark. specially regarding how rigid the assertions are. Models could be allowed to put parameters in one URL instead of separately. Gmail body parsing is taught differently to different models, but can very simply be resolved to the same assertions in the code. Would appreciate 10 mins of your time if I could explain more. I read the paper, and the paper is trying to guage real world performance, rather than strict unnecessary instruction following. "
+    }
+  ],
+  "linked_pr_diff": "diff --git a/visualizer/serve.py b/visualizer/serve.py\nindex 102f48f4e..b69f0f356 100755\n--- a/visualizer/serve.py\n+++ b/visualizer/serve.py\n@@ -39,7 +39,7 @@ def build_runs_index(runs_dir: Path) -> list[dict]:\n                 summary = data.get(\"summary\", {})\n                 runs.append(\n                     {\n-                        \"filename\": f.name,\n+                        \"filename\": str(f.relative_to(runs_dir)),\n                         \"model\": meta.get(\"model\", \"unknown\"),\n                         \"timestamp\": meta.get(\"timestamp\", \"\"),\n                         \"domains\": meta.get(\"domains\", []),\n",
+  "github_state": "closed",
+  "github_created_at": "2026-04-29T10:21:20Z",
+  "github_updated_at": "2026-05-16T21:29:15Z",
+  "github_author": "AdarshGoel2001",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-05-11T22:51:12Z",
+  "github_merged_at": "2026-05-11T22:51:12Z",
+  "candidate_benchmark_names": [
+    "automationbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "Before PR #1, AutomationBench's run index dropped the local/ directory from default evaluation exports, so the single-run and comparison views requested a missing JSON file. The merged fix (057d5d4e236e91c9033e80ac67a43abd25e31560) is present on the current default branch. The evaluator still exports to visualizer/runs/local/, and the index now supplies local/<file>.json to both views, which request it at /runs/local/<file>.json.",
+  "reviewed_at": "2026-12-11T13:34:04Z",
+  "checked_urls": [
+    "https://github.com/zapier/AutomationBench/pull/1",
+    "https://github.com/zapier/AutomationBench/commit/057d5d4e236e91c9033e80ac67a43abd25e31560",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/README.md#L136-L159",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/scripts/eval.py#L729-L733",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/visualizer/serve.py#L29-L49",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/visualizer/app.js#L215",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/visualizer/compare.js#L223"
+  ]
+}

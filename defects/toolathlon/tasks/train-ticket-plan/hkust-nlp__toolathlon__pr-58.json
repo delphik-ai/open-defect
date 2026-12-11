@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "toolathlon__hkust-nlp__toolathlon__pr-58",
+  "benchmark_name": "toolathlon",
+  "scope": "task_specific",
+  "task_names": [
+    "train-ticket-plan"
+  ],
+  "resolution": "found",
+  "title": "npm registry stalls can prevent train-ticket-plan from starting its railway MCP server",
+  "summary": "Toolathlon-Verified ships 12306-mcp 0.3.5 in its documented task image, while the railway MCP launcher requests 0.3.9 through npx. A stalled npm registry lookup can exhaust the 60-second MCP initialization timeout and prevent train-ticket-plan from connecting to the server required by its agent and evaluator.",
+  "canonical_source_url": "https://github.com/hkust-nlp/Toolathlon/pull/58",
+  "evidence_urls": [
+    "https://github.com/hkust-nlp/Toolathlon/pull/58",
+    "https://github.com/hkust-nlp/Toolathlon/pull/58#issuecomment-4929388493",
+    "https://github.com/hkust-nlp/Toolathlon/commit/d1d719e57a6eb005827ce6d904139aaf8330c5c9",
+    "https://github.com/hkust-nlp/Toolathlon/commit/f454ccaace0e011045aee8874dc7b2bc5aa80159",
+    "https://github.com/hkust-nlp/Toolathlon/commit/3b647e60713703d653584c23ff185e3b6cd67722",
+    "https://github.com/hkust-nlp/Toolathlon/issues/104",
+    "https://github.com/hkust-nlp/Toolathlon/commit/9eb723310375d62c427d8e4d56e571c5e866dffb",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/README.md#L17-L29",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/README.md#L185-L192",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/configs/mcp_servers/12306.yaml#L7-L17",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/utils/local_servers/rail_12306_launcher.mjs",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/package-lock.json#L5469-L5472",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/train-ticket-plan/task_config.json#L1-L7",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/train-ticket-plan/evaluation/main.py#L485-L503",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/utils/mcp/tool_servers.py#L84-L95",
+    "https://github.com/npm/cli/blob/072253549d774893a3689341dbc660cb845ebcfe/workspaces/libnpmexec/lib/index.js"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-07-09T07:54:08Z",
+  "last_reviewed_at": "2026-12-11T13:52:33Z",
+  "decision_note": "The current Toolathlon-Verified task config and evaluator both require rail_12306 for train-ticket-plan, the only current task that declares this server. PR #58 added --prefer-offline to the original launch command, and commit f454cca reverted that change. The current launcher still calls npx for 12306-mcp@0.3.9, while the package lock and documented image contain 0.3.5. npm 11.6.2 resolves the missing exact version through a registry manifest lookup before inspecting the npx install cache. Commit 9eb7233 increased the timeout from 20 to 60 seconds and fixed the orphan-process teardown reported in #104. The registry lookup remains on the startup path.\n\nThe container preflight loaded the MCP SDK and verified the installed 0.3.5 package. This direct container check required no Harbor preflight. Tested the MCP startup path used by train-ticket-plan. A loopback HTTP fixture accepted and held requests without responding. It recorded GET /12306-mcp, and MCPServerStdio.connect() returned McpError after 60.13 seconds with the message \"Timed out while waiting for response to ClientRequest. Waited 60.0 seconds.\" This reproduces the reported registry-induced startup timeout at the current limit. The check exercised server initialization under a controlled stall. Live registry behavior, concurrent workers, and the full task outcome were outside the experiment.\n\nReproduction command:\ncurl -fsSL https://raw.githubusercontent.com/hkust-nlp/Toolathlon/702e7ff5a0c49c341097642e42218431fca19018/utils/local_servers/rail_12306_launcher.mjs | docker run --rm -i --network none --workdir /workspace lockon0927/toolathlon-task-image:1016beta .venv/bin/python -u -c 'import asyncio, json, sys, time\nfrom agents.mcp import MCPServerStdio\n\nasync def main():\n    launcher = sys.stdin.read()\n    assert \"spawn\" in launcher\n    with open(\"node_modules/12306-mcp/package.json\") as package:\n        print(\"Image package:\", json.load(package)[\"version\"], flush=True)\n    requests = []\n    async def stall(reader, writer):\n        request = (await reader.readline()).decode().strip()\n        requests.append(request)\n        print(\"Registry request:\", request, flush=True)\n        await reader.read()\n        writer.close()\n    registry = await asyncio.start_server(stall, \"127.0.0.1\", 0)\n    registry_url = \"http://127.0.0.1:\" + str(registry.sockets[0].getsockname()[1])\n    server = MCPServerStdio(name=\"rail_12306\", params={\"command\": \"node\", \"args\": [\"--input-type=module\", \"-e\", launcher, \"--\", \"launcher\", \"-y\", \"12306-mcp@0.3.9\"], \"cwd\": \".\", \"env\": {\"npm_config_registry\": registry_url, \"npm_config_fetch_retries\": \"0\", \"NO_PROXY\": \"127.0.0.1\"}}, client_session_timeout_seconds=60)\n    async with registry:\n        start = time.monotonic()\n        try:\n            await asyncio.wait_for(server.connect(), 75)\n        except Exception as exc:\n            duration = time.monotonic() - start\n            print(f\"{type(exc).__name__} after {duration:.2f}s: {exc}\", flush=True)\n            assert any(line.startswith(\"GET /12306-mcp \") for line in requests)\n            assert 58 <= duration < 73 and \"timed out\" in str(exc).lower()\n        else:\n            raise AssertionError(\"MCP connected despite a stalled registry\")\n\nasyncio.run(main())'",
+  "reported_by": {
+    "login": "danielliu99",
+    "association": "NONE",
+    "source_url": "https://github.com/hkust-nlp/Toolathlon/pull/58",
+    "reported_at": "2026-07-09T07:54:08Z"
+  }
+}

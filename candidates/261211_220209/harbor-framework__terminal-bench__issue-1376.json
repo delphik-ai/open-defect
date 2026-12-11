@@ -1,0 +1,36 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/1376",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 1376,
+  "title": "risk-scorer-replay: test_00 always fails — harbor's verifier upload_dir re-adds the build-time-deleted legacy_score_probe.c",
+  "body": "**Symptom:** In an oracle (gold-solution) run of `risk-scorer-replay`, `test_00_verifier_scorer_oracle_matches_legacy_binary` fails deterministically while the other 4 tests pass:\n\n    test_state.py F....                                              [100%]\n    E   assert (420 & 63) == 0     # 420 == 0o644\n    at assert_verifier_private_artifacts_locked() -> test_state.py:355\n    FAILED test_00_verifier_scorer_oracle_matches_legacy_binary\n    4 passed, 1 failed\n\nThe failing assertion is the `probe_source` branch of `assert_verifier_private_artifacts_locked()` (tests/test_state.py:352-356):\n\n    probe_source = TESTS / \"legacy_score_probe.c\"\n    if probe_source.exists():\n        mode = probe_source.stat().st_mode & 0o777\n        assert mode & 0o077 == 0        # <-- fails: probe exists and is 0644\n\n**Root cause (task-design assumption broken by the framework):**\n\nThe task's verifier `Dockerfile` (tests/Dockerfile:14-17) compiles the private diagnostic scorer from `legacy_score_probe.c` and then **deletes the source** in the same layer:\n\n    RUN gcc -O2 -o /opt/verifier-legacy-score /tests/legacy_score_probe.c -lm \\\n        && chown root:root /opt/verifier-legacy-score \\\n        && chmod 0700 /opt/verifier-legacy-score \\\n        && rm -f /tests/legacy_score_probe.c \\\n        && ...\n\nSo `test_00`'s `if probe_source.exists():` guard is designed to be **False at runtime** — the probe is a build-time-only artifact and the assertion should be skipped. (Verified by pulling the built verifier image: the `COPY . /tests/` layer contains `legacy_score_probe.c` at 0644, and a later layer contains the whiteout `tests/.wh.legacy_score_probe.c`, i.e. the image correctly has the file removed.)\n\nHowever, `Verifier.verify()` unconditionally re-uploads the task's `tests/` dir into the container **before running the tests** (harbor `src/harbor/verifier/verifier.py`):\n\n    await self._environment.upload_dir(\n        source_dir=self._task.paths.tests_dir,\n        target_dir=\"/tests\",\n    )\n\nThis copies the bundle's `legacy_score_probe.c` (tracked in git at mode `100644`) back into `/tests`, so at test time `probe_source.exists()` becomes True and its mode is 0644 → `assert (420 & 63) == 0` fails.\n\nThe other 4 tests pass only because they call `run_agent(...) -> lock_verifier_sources()`, which `chmod 0600`s the probe first; `test_00` runs before any such call and hits the raw 0644 file.\n\n**Why it's not fixable on the task/image side:** the image is already correct (probe deleted). Any rebuild produces the same result because the framework's `upload_dir` overwrites `/tests` at runtime regardless. This is a collision between the task's \"delete private artifact at build, assert-absent at runtime\" design and harbor's generic `upload_dir(tests_dir -> /tests)` behavior.\n\n**Suggested fixes (either side):**\n- Task side: have `test_00` / `assert_verifier_private_artifacts_locked()` call `lock_verifier_sources()` (or otherwise normalize probe perms) *before* asserting — i.e. don't assume the build-time deletion survives the runtime tests upload; or\n- Framework side: let `upload_dir` skip / not resurrect files the image intentionally removed (harder — needs a notion of \"private artifacts\").\n\nEnvironment: harbor with separate-verifier mode; observed on gold-solution (oracle) run, so it is model-independent.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-07-16T15:10:49Z",
+  "github_updated_at": "2026-07-21T07:53:15Z",
+  "github_author": "LuconYang",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-07-21T07:53:15Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "Terminal-Bench 4.1 lists risk-scorer-replay and configures a separate verifier. The verifier Dockerfile removes legacy_score_probe.c after compilation. The scorer criterion still checks its permissions conditionally on the file existing. In Harbor 0.23.1.dev202609170426, the version pinned by the benchmark release, the separate-verifier path passes skip_tests_upload=True and the verifier guards upload_dir with that flag. The reported runtime upload therefore cannot restore the deleted probe in this release.",
+  "reviewed_at": "2026-12-11T13:51:27Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/1376",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/dataset.toml#L214-L216",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/risk-scorer-replay/task.toml#L22-L24",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/risk-scorer-replay/tests/Dockerfile#L15-L19",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/risk-scorer-replay/tests/checks.py#L366-L375",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/risk-scorer-replay/tests/checks.py#L950-L959",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/.github/harbor-version",
+    "https://github.com/harbor-framework/harbor/blob/5e36a0eeab4e796f3be3d831b6a96738e7766b56/src/harbor/trial/trial.py#L883-L895",
+    "https://github.com/harbor-framework/harbor/blob/5e36a0eeab4e796f3be3d831b6a96738e7766b56/src/harbor/verifier/verifier.py#L171-L183"
+  ]
+}

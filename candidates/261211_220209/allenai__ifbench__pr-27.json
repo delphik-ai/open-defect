@@ -1,0 +1,54 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/allenai/IFBench/pull/27",
+  "repo": "allenai/ifbench",
+  "source_type": "github_pr",
+  "github_number": 27,
+  "title": "Make IFBench eval tolerate missing or whitespace-shifted responses",
+  "body": "## Summary\n- make prompt-to-response lookup tolerant of leading/trailing prompt whitespace\n- score missing model responses as failed examples instead of raising `KeyError`\n- create the eval output directory automatically\n- add regression coverage for whitespace drift and missing responses\n\n## Why\nThe current sample evaluation can fail before scoring because `data/sample_output.jsonl` has prompts with trailing whitespace and fewer rows than `data/IFBench_test.jsonl`. For eval and RLVR-style reward loops, a missing generation should produce a failed score, not abort the whole run.\n\nContext: Prime Intellect IF-RLVR/Bench Algora bounty: https://algora.io/PrimeIntellect-ai/bounties/dderbjHtPwTiGVY4\n\n## Validation\n- `uv run pytest -q`\n- `rm -rf /tmp/ifbench-eval && uv run python -m run_eval --input_data=data/IFBench_test.jsonl --input_response_data=data/sample_output.jsonl --output_dir=/tmp/ifbench-eval`\n\n/claim https://algora.io/PrimeIntellect-ai/bounties/dderbjHtPwTiGVY4",
+  "comments": [
+    {
+      "url": "https://github.com/allenai/IFBench/pull/27#issuecomment-4504008342",
+      "user": "resolvicomai",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-21T01:35:31Z",
+      "updated_at": "2026-05-21T01:35:31Z",
+      "body": "/claim https://algora.io/PrimeIntellect-ai/bounties/dderbjHtPwTiGVY4\n\nScope note: this PR targets the evaluator-reliability path for the IF-RLVR/Bench bounty. It is independent from trainer/reward-helper integrations such as #28: it makes the existing eval path runnable on bundled sample outputs, normalizes prompt whitespace, and treats missing generations as failed rows instead of aborting the run."
+    },
+    {
+      "url": "https://github.com/allenai/IFBench/pull/27#issuecomment-4519969462",
+      "user": "resolvicomai",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-22T15:18:39Z",
+      "updated_at": "2026-05-22T15:18:39Z",
+      "body": "Friendly bounty-review ping: this PR targets the evaluator-reliability path for the IF-RLVR/Bench bounty. It keeps the scope small by making the existing eval path complete on bundled sample outputs, normalizing prompt whitespace, and scoring missing generations as failed rows instead of aborting. Happy to adjust if the sponsor wants a different slice for the bounty."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/evaluation_lib.py b/evaluation_lib.py\nindex ea99ca9..c16c064 100644\n--- a/evaluation_lib.py\n+++ b/evaluation_lib.py\n@@ -40,6 +40,17 @@ class OutputExample:\n   follow_instruction_list: list[bool]\n \n \n+def empty_output(inp):\n+  \"\"\"Builds a failed output for prompts with no generated response.\"\"\"\n+  return OutputExample(\n+      instruction_id_list=inp.instruction_id_list,\n+      prompt=inp.prompt,\n+      response=\"\",\n+      follow_all_instructions=False,\n+      follow_instruction_list=[False] * len(inp.instruction_id_list),\n+  )\n+\n+\n def read_prompt_list(input_jsonl_filename):\n   \"\"\"Read inputs from jsonl.\"\"\"\n   inputs = []\n@@ -77,7 +88,10 @@ def test_instruction_following_strict(\n     prompt_to_response,\n ):\n   \"\"\"Tests response to see if instrutions are followed.\"\"\"\n-  response = prompt_to_response[inp.prompt]\n+  response = get_response_for_prompt(inp, prompt_to_response)\n+  if response is None:\n+    return empty_output(inp)\n+\n   instruction_list = inp.instruction_id_list\n   is_following_list = []\n \n@@ -109,15 +123,9 @@ def test_instruction_following_loose(\n     prompt_to_response,\n ):\n   \"\"\"Tests response for an upper bound for following instructions.\"\"\"\n-  response = prompt_to_response[inp.prompt]\n+  response = get_response_for_prompt(inp, prompt_to_response)\n   if response is None:\n-      return OutputExample(\n-          instruction_id_list=inp.instruction_id_list,\n-          prompt=inp.prompt,\n-          response=\"\",\n-          follow_all_instructions=False,\n-          follow_instruction_list=[False] * len(inp.instruction_id_list),\n-      )\n+    return empty_output(inp)\n \n   r = response.split(\"\\n\")\n   response_remove_first = \"\\n\".join(r[1:]).strip()\n@@ -173,9 +181,19 @@ def read_prompt_to_response_dict(input_jsonl_filename):\n     for l in f:\n       example = json.loads(l)\n       return_dict[example[\"prompt\"]] = example[\"response\"]\n+      stripped_prompt = example[\"prompt\"].strip()\n+      if stripped_prompt != example[\"prompt\"]:\n+        return_dict[stripped_prompt] = example[\"response\"]\n   return return_dict\n \n \n+def get_response_for_prompt(inp, prompt_to_response):\n+  \"\"\"Returns a prompt response, tolerating harmless leading/trailing spaces.\"\"\"\n+  if inp.prompt in prompt_to_response:\n+    return prompt_to_response[inp.prompt]\n+  return prompt_to_response.get(inp.prompt.strip())\n+\n+\n def print_report(outputs):\n   \"\"\"Prints a report on accuracy scores.\"\"\"\n \ndiff --git a/instructions_test.py b/instructions_test.py\nindex 197161d..97d1214 100644\n--- a/instructions_test.py\n+++ b/instructions_test.py\n@@ -15,8 +15,13 @@\n \n \"\"\"Tests for instructions.py.\"\"\"\n \n+import json\n+import os\n+import tempfile\n+\n from absl.testing import absltest\n from absl.testing import parameterized\n+import evaluation_lib\n import instructions\n \n # pylint:disable=g-complex-comprehension\n@@ -1185,5 +1190,40 @@ def test_stop_word_percentage__returns_false_when_response_empty(self):\n         self.assertFalse(instruction.check_following(\"\"), \"expected False for empty response\")\n         self.assertFalse(instruction.check_following(\"   \"), \"expected False for whitespace-only response\")\n \n+    def test_evaluation_lookup__tolerates_trailing_prompt_space(self):\n+        \"\"\"Test eval lookup when response files have harmless prompt whitespace drift.\"\"\"\n+        inp = evaluation_lib.InputExample(\n+            key=1,\n+            instruction_id_list=[\"sentence:keyword\"],\n+            prompt=\"Say hello.\",\n+            kwargs=[{\"word\": \"hello\", \"N\": 1}],\n+        )\n+        with tempfile.NamedTemporaryFile(\"w\", delete=False) as f:\n+            f.write(json.dumps({\"prompt\": \"Say hello. \", \"response\": \"hello there.\"}))\n+            f.write(\"\\n\")\n+            response_file = f.name\n+\n+        try:\n+            prompt_to_response = evaluation_lib.read_prompt_to_response_dict(response_file)\n+        finally:\n+            os.unlink(response_file)\n+\n+        output = evaluation_lib.test_instruction_following_strict(inp, prompt_to_response)\n+        self.assertTrue(output.follow_all_instructions)\n+\n+    def test_evaluation_lookup__missing_response_fails_without_crashing(self):\n+        \"\"\"Test missing model responses are scored as failed instead of raising.\"\"\"\n+        inp = evaluation_lib.InputExample(\n+            key=1,\n+            instruction_id_list=[\"sentence:keyword\"],\n+            prompt=\"Say hello.\",\n+            kwargs=[{\"word\": \"hello\", \"N\": 1}],\n+        )\n+\n+        output = evaluation_lib.test_instruction_following_strict(inp, {})\n+        self.assertFalse(output.follow_all_instructions)\n+        self.assertEqual(output.follow_instruction_list, [False])\n+        self.assertEqual(output.response, \"\")\n+\n if __name__ == '__main__':\n     absltest.main()\ndiff --git a/run_eval.py b/run_eval.py\nindex 0a7a5bc..965d00a 100644\n--- a/run_eval.py\n+++ b/run_eval.py\n@@ -47,6 +47,7 @@ def main(argv):\n   inputs = evaluation_lib.read_prompt_list(_INPUT_DATA.value)\n   prompt_to_response = evaluation_lib.read_prompt_to_response_dict(\n       _INPUT_RESPONSE_DATA.value)\n+  os.makedirs(_OUTPUT_DIR.value, exist_ok=True)\n \n   # get instruction following results\n   for func, output_file_name in [\n",
+  "github_state": "closed",
+  "github_created_at": "2026-05-20T22:15:22Z",
+  "github_updated_at": "2026-08-19T09:57:31Z",
+  "github_author": "resolvicomai",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-08-19T09:57:31Z",
+  "github_merged_at": "2026-08-19T09:57:31Z",
+  "candidate_benchmark_names": [
+    "ifbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #27 targets the official single-turn IFBench test split and its documented evaluator. Before the merge, both scoring modes indexed the response dictionary by exact prompt text, so a whitespace-only mismatch or an absent response raised KeyError. The merged patch adds whitespace-normalized lookup and regression tests for trailing prompt whitespace and missing responses. The current strict and loose scorers retain that lookup and emit a failed row when no response is found. The CLI also retains automatic output-directory creation. The current bundled sample has 300 response rows and an exact prompt match for every test row, so it no longer contains the input mismatches that triggered the crash.",
+  "reviewed_at": "2026-12-11T13:37:48Z",
+  "checked_urls": [
+    "https://github.com/allenai/IFBench/pull/27",
+    "https://github.com/allenai/IFBench/issues/33#issuecomment-5469470591",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/README.md#L53-L65",
+    "https://github.com/allenai/IFBench/blob/9df65f7be5d0d5846db552e65958a4e9d5959751/evaluation_lib.py",
+    "https://github.com/allenai/IFBench/commit/7840769458e006e9b848dbdf05ac3d12ec4976ba",
+    "https://github.com/allenai/IFBench/blob/7840769458e006e9b848dbdf05ac3d12ec4976ba/instructions_test.py#L1193-L1226",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/evaluation_lib.py",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/run_eval.py#L43-L60",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/data/IFBench_test.jsonl",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/data/sample_output.jsonl"
+  ]
+}

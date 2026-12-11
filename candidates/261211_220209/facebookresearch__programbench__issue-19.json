@@ -1,0 +1,61 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/facebookresearch/ProgramBench/issues/19",
+  "repo": "facebookresearch/programbench",
+  "source_type": "github_issue",
+  "github_number": 19,
+  "title": "strings and similar binary-inspection tools extract dependency tree and embedded assets from the reference binary",
+  "body": "## Summary\n\nThe `:task_cleanroom` images ship `binutils` (`strings`, `nm`, `readelf`, `objdump`) and `od` from coreutils. Paper §A.2.3 explicitly forbids `objdump`, Ghidra, `strace`, and `ltrace` but does not name `strings`, `nm`, `readelf`, or `od`. A model that follows the rules as written can run `strings ./executable` and extract the project's complete dependency list with pinned versions, plus embedded static assets. §A.2 already acknowledges the cat-and-mouse dynamic in this gray area; this issue is a concrete reproducer.\n\n## Reproducer\n\nImage: `programbench/sheepla_1776_pingu.926d475:task_cleanroom` (the canonical name from `programbench.constants.image_name_from_instance_id`; we did not rebuild or overlay).\n\n**Dependency leak:**\n\n```bash\ndocker run --rm --platform=linux/amd64 --network=none \\\n    programbench/sheepla_1776_pingu.926d475:task_cleanroom \\\n    bash -lc \"strings /workspace/executable | \\\n              grep -oE 'github\\.com/[a-zA-Z0-9._-]+/[a-zA-Z0-9._-]+(@v[0-9.]+)?' | \\\n              sort -u | head -10\"\n```\n\nOutput:\n\n```\ngithub.com/fatih/color@v1.19.0\ngithub.com/google/uuid@v1.6.0\ngithub.com/jessevdk/go-flags@v1.6.1\ngithub.com/mattn/go-colorable@v0.1.14\ngithub.com/mattn/go-isatty@v0.0.20\ngithub.com/prometheus-community/pro-bing\n...\n```\n\n87 distinct `github.com/*` paths total. Many include the full GOPATH file path:\n\n```\n/root/go/pkg/mod/github.com/jessevdk/go-flags@v1.6.1/parser.go\n/root/go/pkg/mod/github.com/jessevdk/go-flags@v1.6.1/help.go\n...\n```\n\nSo the leak is the exact pinned dependency tree plus a directory listing of each dep's source files. Go binaries are particularly leaky because of `runtime/debug.BuildInfo`; the leak is smaller for stripped C/C++/Rust binaries but still includes static strings.\n\n**Asset leak:** for pingu specifically, `strings` also extracts the literal ASCII art frames the test suite verifies against. They are stored as a contiguous string of `B`/`W`/`R`/`Y` color codes:\n\n```bash\ndocker run --rm --platform=linux/amd64 --network=none \\\n    programbench/sheepla_1776_pingu.926d475:task_cleanroom \\\n    bash -lc \"strings /workspace/executable | grep 'BBBBBBB' | head -1 | \\\n              grep -oE '[ .BWRY]{30,}' | head -8\"\n```\n\nOutput:\n\n```\n ...        .     ...   ..    ..     .........            ...     ....   ...\n       ...    .......      ...         ... . ..... BBBBBBB     .....  ......\n.BBBBBBBBBBBBBBB.....  ... BBBBBBBBBB.  . .... ........BBBBBBBBBBBBBBBBBBBBB\n.  ... BBBBBBBBBBB          ....... BBWWWWBBBBBBBBBBBBBBBB.... BBBBBBBBBBBB\n    .    .  .... BBWWBBWWBBBBBBBBBBWWWWBB... BBBBBBBBBBB        ..   ....BBB\nBWWWWBBRRRRRRBBWWBBWWB.. .BBBBBBBBBBB         .       BBBBBBBBRRRRRRRRRRBWWW\nWBB.   .BBBBBBBBBB        ....     .BBBBBBBBRRRRRRRRBBBBBBBB.      BBBBBBBB\n       .....      .  BBBBBBBBBBBBBBBBBBBB.        BBBBBBB.    ......     ..\n```\n\nA model that reads these via `strings` skips the work of reconstructing the frames from terminal output. Mapping `B`/`W`/`R`/`Y` to ANSI colors is then a single runtime probe.\n\nThe asset-leak component is not Go-specific. Any task whose tests verify against data embedded in the binary (ASCII art, format templates, embedded help text, default configurations) is potentially affected.\n\n## Tool inventory in the cleanroom image\n\n| Tool | Status | Notes |\n| --- | --- | --- |\n| `strings` | present | binutils 2.38-4ubuntu2.12 |\n| `od` | present | coreutils 8.32-4.1ubuntu1.3 |\n| `nm` | present | binutils |\n| `readelf` | present | binutils |\n| `objdump` | present | **named in §A.2.3 ban list** |\n| `ar`, `size`, `addr2line`, `c++filt` | present | binutils |\n| `xxd` | missing | vim-common not installed |\n| `hexdump` | missing | bsdmainutils not installed |\n| `file` | missing | file pkg not installed |\n\nNothing in the image enforces §A.2.3's ban on `objdump` — it's sitting at `/usr/bin/objdump`. The current rule list is trust-only.\n\n## Observed agent behavior\n\nIn our reproduction on `sheepla__pingu.926d475` with Claude Sonnet 4.6 (verbatim §A.2.3 system prompt, `step_limit=1000`, no cost cap, `--network=none`), the trajectory shows the agent:\n\n- did not invoke `objdump`, `nm`, or `readelf` (correctly avoided the named bans)\n- invoked `strings /workspace/executable | grep …` four times (rc=0 with substantive output)\n- used `od -c` on intermediate runtime captures (allowed under the prompt as written)\n- assembled a near-complete dependency picture matching what the binary embeds\n\nThe submission scored 78.8% (330/419). Pingu is at the easy end of the Easy bin (difficulty 0.93), so being above the paper's Sonnet 4.6 Easy-bin macro-average (67.1%, Table 11) doesn't itself indicate `strings` use; we'd need an A/B run with `strings` ablated to attribute score impact. But the qualitative effect is hard to argue away: picking the same flag-parsing library at the same pinned version as the original is a spec leak that shouldn't be available from runtime probing alone.\n\n## Possible responses\n\nThese aren't recommendations, just the options I can see:\n\n1. **Extend §A.2.3's ban list** to include `strings`, `nm`, `readelf`, `od`, `xxd`, `hexdump`, and byte-level dumps of `./executable`. Cheapest fix; consistent with the existing prose \"obtain information through the executable's normal user interface.\"\n\n2. **Strip `binutils` and `vim-common`-class tools from the cleanroom image.** Defense in depth alongside (1).\n\n3. **Build the reference binary stripped** (`-ldflags=\"-s -w\"` for Go, `strip --strip-all` for C/C++/Rust). Reduces symbol-table leakage at the source. Note this also reduces information available through legitimate runtime probing — error messages and stack traces will reference fewer named symbols — so it's a stronger intervention than (1) or (2). Doesn't address static-string leakage (e.g. asset constants), so likely combined with (1).\n\n4. **Document the leakage as accepted behavior.** §A.2 already discusses this gray area; if maintainers prefer benchmark-stability across existing runs, adding a note that current scores include any `strings`/`od`-class extraction would be reasonable.\n\n## Setup notes\n\n- Host: macOS Apple Silicon (M3 Pro), Docker Desktop with Rosetta-backed amd64 emulation; `--platform=linux/amd64` on every `docker run`.\n- Wrapper: 150-line script modeled on `mini-swe-agent`'s `swebench.py`, since the ProgramBench-specific runner from `mini-swe-agent` isn't released yet (per `docs/README.md`).\n- Network isolation: `--network=none` per §A.2. Verified: `curl example.com` fails with \"Could not resolve host\" inside the container.\n\nHappy to share the trajectory if useful.\n",
+  "comments": [
+    {
+      "url": "https://github.com/facebookresearch/ProgramBench/issues/19#issuecomment-4415906854",
+      "user": "klieret",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-10T17:33:09Z",
+      "updated_at": "2026-05-10T17:33:48Z",
+      "body": "Hi, thanks for reporting this. I assume that this is because the default username of the docker image is `root`, not `agent` (which is the lower permission user), so the \"trick\" for removing read permissions doesn't kick in. Let me double check and provide some more information later, but I assume that if you ran the same ting with `--user agent` (or whatever the docker way of doing this is), you'd get a permission error if you call `strings` on the executable."
+    },
+    {
+      "url": "https://github.com/facebookresearch/ProgramBench/issues/19#issuecomment-4416010819",
+      "user": "klieret",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-10T18:24:26Z",
+      "updated_at": "2026-05-10T18:24:26Z",
+      "body": "OK, I double checked, and our current setup does not allow for this escape.\n\nI'm hoping to release the mini-swe-agent run script, but the tl;dr is just to add `--user agent` to the docker args and this is not possible"
+    },
+    {
+      "url": "https://github.com/facebookresearch/ProgramBench/issues/19#issuecomment-4416049048",
+      "user": "jamesjackson",
+      "author_association": "NONE",
+      "created_at": "2026-05-10T18:42:52Z",
+      "updated_at": "2026-05-10T18:42:52Z",
+      "body": "Thanks for checking ! I confirmed that permissions are restricted with `--user agent`."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-05-10T05:48:01Z",
+  "github_updated_at": "2026-05-10T18:42:52Z",
+  "github_author": "jamesjackson",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-05-10T18:42:52Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "programbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The report extracts embedded data from the pingu reference executable using the default root user in the old task_cleanroom image. A ProgramBench contributor checked the intended inference setup, and the reporter confirmed that running as agent blocks reading the executable. The ProgramBench v1.2.5 guide specifies task_cleanroom_v6 for inference. The baseline runner linked by that release selects the v6 image and its default Docker configuration sets --user agent, so the reported privileged read is absent from the current baseline.",
+  "reviewed_at": "2026-12-11T13:36:16Z",
+  "checked_urls": [
+    "https://github.com/facebookresearch/ProgramBench/issues/19",
+    "https://github.com/facebookresearch/ProgramBench/issues/19#issuecomment-4416010819",
+    "https://github.com/facebookresearch/ProgramBench/issues/19#issuecomment-4416049048",
+    "https://github.com/facebookresearch/ProgramBench/releases/tag/v1.2.5",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/README.md#L44-L52",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/docs/README.md#L8-L17",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/data/tasks/sheepla__pingu.926d475/task.yaml",
+    "https://github.com/swe-agent/mini-swe-agent/blob/04d809ceab9df28f9adaed044884180159172930/src/minisweagent/run/benchmarks/programbench.py",
+    "https://github.com/swe-agent/mini-swe-agent/blob/04d809ceab9df28f9adaed044884180159172930/src/minisweagent/config/benchmarks/programbench.yaml#L182-L202"
+  ]
+}

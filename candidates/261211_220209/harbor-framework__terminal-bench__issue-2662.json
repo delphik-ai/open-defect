@@ -1,0 +1,67 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/2662",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 2662,
+  "title": "interleaved-vigenere: newline preservation is required but absent from the test inputs",
+  "body": "## Problem\n\nThe task explicitly requires non-alphabetic characters, including newlines, to be preserved at their original positions. None of the current test inputs contains a newline. As a result, the suite cannot distinguish an otherwise correct implementation from the same implementation with an erroneous final `output.replace(\"\\n\", \" \")` step.\n\nAffected release: **v4.1.0**, commit `4070d6cef56a7d20cb5dc98d5e10ada88a6b9440`. The instruction, oracle generator and tests are also text-identical at main commit `fbf8a8c02fd1ef7151b5bbb460baed51c15803dd`.\n\n## Evidence\n\n- [The task's newline-preservation requirement](https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/interleaved-vigenere/instruction.md#L4).\n- [`build_nonalpha_vector()`](https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/interleaved-vigenere/tests/oracle_data.py#L92) uses a short single-line string. [`generate_test_data()`](https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/interleaved-vigenere/tests/oracle_data.py#L184) joins single-line sentences with spaces; its optional tokens also contain no newlines. Fresh random seeds do not change this input-domain omission.\n- [`_alpha_match_ratio()`](https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/interleaved-vigenere/tests/test_outputs.py#L117) ignores non-alphabetic positions, and replacing one newline with one space preserves the output length.\n- [`test_non_alpha_preserved()`](https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/interleaved-vigenere/tests/test_outputs.py#L215) contains the right positional assertion, but only applies it to the single-line short fixture.\n\n## Minimal reproduction\n\nFrom a checkout at the affected commit, run this standard-library-only snippet. It uses the task's original oracle and alphabetic-match function; it does not modify the verifier.\n\n```python\nimport ast\nimport runpy\nfrom pathlib import Path\n\ntask = Path(\"tasks/interleaved-vigenere\")\noracle = runpy.run_path(str(task / \"tests/oracle_data.py\"))\ntree = ast.parse((task / \"tests/test_outputs.py\").read_text(encoding=\"utf-8\"))\nfn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)\n          and n.name == \"_alpha_match_ratio\")\nns = {}\nexec(compile(ast.Module(body=[fn], type_ignores=[]), \"ratio\", \"exec\"), ns)\n\nfor seed in range(1000):\n    plain, cipher, _, _ = oracle[\"generate_test_data\"](seed)\n    assert \"\\n\" not in plain and \"\\n\" not in cipher\nassert \"\\n\" not in oracle[\"build_nonalpha_vector\"]()[1]\n\nplain, _, pa, pb = oracle[\"generate_test_data\"](42)\nplain = plain.replace(\" \", \"\\n\", 1)\ncipher = oracle[\"encrypt\"](plain, pa, pb)\nbroken = plain.replace(\"\\n\", \" \")\nassert len(broken) == len(cipher)\nassert ns[\"_alpha_match_ratio\"](plain, broken) == 1.0\nassert any(broken[i] != c for i, c in enumerate(cipher) if not c.isalpha())\nprint(\"LF lost, but alphabetic accuracy is 1.0 and length is unchanged\")\n```\n\nObserved: all 1,000 generated vectors and the short fixture contain zero LF characters. The legal multiline example has alphabetic accuracy 1.0 and unchanged length after LF is incorrectly replaced with a space, but fails the required non-alphabetic positional comparison.\n\nThis reproduction checks the input generator and scoring predicate. The suite-level coverage conclusion follows because the erroneous LF replacement is a no-op on every input the current generators can produce; this report does not claim a new full-container cryptanalytic solver run.\n\n## Expected behavior\n\nA solution that changes newlines into spaces should fail the verifier. A solution that preserves internal newlines should pass the preservation check.\n\n## Proposed fix and regression coverage\n\n1. Include at least one internal newline in `build_nonalpha_vector()`; use an internal newline so this test is separate from the prohibition on appending a trailing newline to stdout.\n2. Generate multiline long plaintexts before encryption, and assert non-alphabetic positional preservation for every long accuracy vector as well as the short fixture.\n3. Add a regression control that compares a correct output with the same output after LF-to-space replacement. The original must pass and the mutation must fail even though their alphabetic match ratios and lengths are identical.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2662#issuecomment-6691112176",
+      "user": "JY-M666",
+      "author_association": "NONE",
+      "created_at": "2026-11-06T17:28:15Z",
+      "updated_at": "2026-11-06T17:28:15Z",
+      "body": "I am preparing a bounded verifier fix: generate multiline plaintexts, check non-alphabetic positions across long and short vectors, and include a mutation control for newline-to-space corruption. I will validate the regression before proposing a PR."
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2662#issuecomment-6981330599",
+      "user": "tan200000000",
+      "author_association": "NONE",
+      "created_at": "2026-11-18T14:22:40Z",
+      "updated_at": "2026-11-18T14:22:40Z",
+      "body": "A cracker can lose line breaks while preparing the ciphertext for analysis. For example, it might call `splitlines()` on the ciphertext, join the lines with spaces, and then use that flattened text to produce the decoded output. I tried that on a two-line ciphertext. The output had the same length and every letter was correct, but the line break came back as a space. The task requires that line break to stay in its original position, and the current single-line fixtures never exercise this case.\n\nFor the full verifier comparison, I used the reference cracker and a separate test variant that replaces internal line feeds with spaces in the decoded output. Both passed all six checks with the original verifier. With internal line feeds in the short and long fixtures, the reference still passes all six checks, while the variant fails both the short preservation check and the long decryption check (4/6, reward 0).\n\nThe patch keeps the existing letter-accuracy threshold. The long fixtures put line breaks where there were sentence-separating spaces, so the length and letter stream stay the same. A tested patch covering both paths is ready for review."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-06T15:17:26Z",
+  "github_updated_at": "2026-11-18T14:22:40Z",
+  "github_author": "tan200000000",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "terminal-bench-3-4",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench-3-4__harbor-framework__terminal-bench__issue-2662",
+  "task_names": [
+    "interleaved-vigenere"
+  ],
+  "resolution": "found",
+  "defect_title": "The interleaved-vigenere verifier accepts decoded output that loses internal newlines",
+  "summary": "Terminal-Bench 4.1 requires decoded text to preserve internal newlines at their original positions. The verifier uses only single-line ciphertexts, so a decoder that replaces internal newlines with spaces can pass every check.",
+  "decision_note": "The v4.1.0 task metadata identifies interleaved-vigenere as task version 2.2.1, and its instructions require preserving newlines. The fixed formatting fixture contains no line feed, and the randomized fixtures concatenate single-line sentences and optional tokens with spaces. This makes newline loss invisible to the short positional check, while the long accuracy score checks letters only and the separate length check cannot distinguish a line feed from a space. The task files are identical on the inspected default branch commit. PR #2865 adds multiline fixtures and positional checks for both verifier paths, but it was closed without merging and the audited release still has the coverage gap.",
+  "reviewed_at": "2026-12-11T14:47:15Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/2662",
+    "https://github.com/harbor-framework/terminal-bench/issues/2662#issuecomment-6981330599",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/interleaved-vigenere/task.toml#L7-L9",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/interleaved-vigenere/instruction.md#L4-L6",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/interleaved-vigenere/tests/oracle_data.py#L92-L100",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/interleaved-vigenere/tests/oracle_data.py#L124-L190",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/interleaved-vigenere/tests/test_outputs.py#L117-L132",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/interleaved-vigenere/tests/test_outputs.py#L166-L273",
+    "https://github.com/harbor-framework/terminal-bench/blob/d67599388f60e132642ea8b428f31a2f7e3268cc/tasks/interleaved-vigenere/tests/oracle_data.py",
+    "https://github.com/harbor-framework/terminal-bench/blob/d67599388f60e132642ea8b428f31a2f7e3268cc/tasks/interleaved-vigenere/tests/test_outputs.py",
+    "https://github.com/harbor-framework/terminal-bench/pull/2865",
+    "https://github.com/tan200000000/terminal-bench/blob/759dffef1dbfd44c1f4e5048e84c5c68c9cf1ee9/tasks/interleaved-vigenere/tests/oracle_data.py",
+    "https://github.com/tan200000000/terminal-bench/blob/759dffef1dbfd44c1f4e5048e84c5c68c9cf1ee9/tasks/interleaved-vigenere/tests/test_outputs.py"
+  ]
+}

@@ -1,0 +1,65 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/1287",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 1287,
+  "title": "Rubric review should be a harbor run; CI regression testing should run the reviewer across labeled task sets",
+  "body": "## Proposal\n\nRubric review CI is currently a bespoke pipeline: workflows shell out to `ci_checks/rubric_review.py` / `harbor check` per task, and regression coverage lives in `ci_checks/test-tasks/` as 30+ `fail-rubric-*` synthetic tasks that are exercised ad hoc — locally via `tools/rubric-tuning/run_eval.py`, or by hand-copying a test task into a fork PR to watch CI fire.\n\nGoing forward, this should be structured as Harbor evaluations:\n\n1. **Rubric review itself should be a harbor run.** Reviewing a task PR against `rubrics/task-implementation.toml` is an agent trial like any other — the task-under-review is the input, the per-criterion verdicts are the output. Running it through `harbor run` gets us trials, artifacts, parallelism, retries, model swaps, and trace export for free instead of maintaining a parallel bespoke path.\n\n2. **The CI test tasks should be a rubric-review task set with labeled examples.** The `fail-rubric-*` tasks plus `ci_checks/test-tasks/labels.json` are already a labeled dataset in disguise. Package them as a proper task set (registry dataset) where each example = (task to review, expected per-criterion labels).\n\n3. **Testing the CI itself = running the reviewer across that task set.** A regression run is then just a harbor run over the rubric-review task set, scoring predictions against labels (per-criterion accuracy/precision/recall, as `rubric-tuning` computes today). Rubric changes — new criteria, guidance edits, model swaps — get gated on eval metrics instead of one-off fork PR tests.\n\n## Context\n\nThis came up while adding the `artifact_efficiency` criterion (#1281, from the #1280 sweep): validating a new criterion today means running `harbor check` locally against hand-built test tasks and pushing a throwaway fork PR to see the CI behave. With a labeled task set and a harbor-run-based reviewer, that whole loop is one eval command with comparable metrics.\n\n`tools/rubric-tuning/README.md` already has a TODO pointing this direction (pulling a rubric-tuning dataset from the Harbor registry) — this issue generalizes it: the reviewer runs on Harbor, the test tasks are the dataset, and CI regression testing is an eval over it.",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1287#issuecomment-4953387822",
+      "user": "RyanMarten",
+      "author_association": "MEMBER",
+      "created_at": "2026-07-13T00:22:12Z",
+      "updated_at": "2026-07-13T00:22:12Z",
+      "body": "This can be a harbor-exec"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1287#issuecomment-4962260331",
+      "user": "walkerhughes",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-07-13T20:13:55Z",
+      "updated_at": "2026-07-13T20:13:55Z",
+      "body": "@RyanMarten a couple of logistical questions!\n\nfirst, seems like there are two main items: \n- rubric reviews are themselves harbor tasks\n- `test-tasks` should be registered datasets to catch the rubric review regressions, and maintain a harbor-first implementation via the hub\n\non the first:\n- my thought is if this runs as a harbor task, the verifier should just assert that some `review.json` exists as the agent's output and that a full response can be parsed from it. using the task format to run the review from the review prompt seems straightforward\n\non the second:\n- confirming that only the `fail-rubric-*` tasks w/ their associated labels from `labels.json` need to be registered as a dataset at this point\n- the CI workflow should then trigger on diffs to `rubrics/task-implementation.toml` / review instruction template / any `fail-rubric-*` task or `labels.json`\n- seems like there should be a `publish-dataset` stage after any diff to a `fail-rubric-*` task merges into main to update the dataset in the registry. is there support for auth to harbor hub in CI at this point to run `harbor publish`? at any rate, it seems like the dataset should be registered/maintained by harbor/terminal-bench\n- im guessing we are aiming for 100% pass on the regression tasks as a CI gate? \n\nlmk if I can clarify any of the above!"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1287#issuecomment-4963103989",
+      "user": "RyanMarten",
+      "author_association": "MEMBER",
+      "created_at": "2026-07-13T21:55:08Z",
+      "updated_at": "2026-07-13T21:56:00Z",
+      "body": "> first, seems like there are two main items:\n\nYes!\n\n> the verifier should just assert that some review.json exists as the agent's output and that a full response can be parsed from it. using the task format to run the review from the review prompt seems straightforward\n\nYes, you should reference the `/judge` workflow here: https://github.com/harbor-framework/terminal-bench-2-1/tree/main/leaderboard. \nFor that one, we used `harbor run` and a template task because it needed to download a trajectory from the hub (and we wanted to do it from the container, not from the host). For this workflow, the data is already local (task files in the repo) so no need to bake the data into the container like the judge task. Therefore, for this use case, I think it is sufficient to use `harbor exec` which compiles an ephemeral task that does not need a verifier. The verifier asserting review.json structure is nice though, so good idea to keep it. `harbor exec` is new so there might be things you run into that force you back to `run`. You can also see we have a `[verifier.collect]` in the judge task, which creates a `.md` verison of the judges output that is easier to read in the harbor hub artifact viewer. \n\n>  confirming that only the fail-rubric-* tasks w/ their associated labels from labels.json need to be registered as a dataset at this point\n\nYes, these tasks https://github.com/harbor-framework/terminal-bench-3/tree/main/ci_checks/test-tasks\n\n> the CI workflow should then trigger on diffs to rubrics/task-implementation.toml / review instruction template / any fail-rubric-* task or labels.json\n\nYes, for the CI for the rubric judging on the test tasks. The CI for _tasks_ (where the judging happens itself) is already wired up, you just need to drop in the new version you create here - this is \"prod\" for the rubric judge. \n\n> seems like there should be a publish-dataset \n\nLet's keep the publishing out of scope for now on. Harbor let's you run from local files or a github repo url (at specific folder). So we don't need to block on that. \n\n> we are aiming for 100% pass \n\nYes, and it might need some fixes to get there. Hopefully not since the tests are pretty simple.\n\nThanks @walkerhughes "
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1287#issuecomment-4972073449",
+      "user": "walkerhughes",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-07-14T17:26:22Z",
+      "updated_at": "2026-07-14T17:27:14Z",
+      "body": "@RyanMarten two PRs for you! can be merged in either order, but they share an `instruction.md` for the task review. I split them since they seemed like separate logical units of work, though very related.\n\n**suggested order**\n#1369: rubric review regression tests\n- runs regression tests for the rubric review in CI on changes to the reviewer (runs all `test-tasks/rubric-fail-*` tasks, except )\n- runs tests against a local dir to the CI environment, hydrating review tasks with the `test-tasks/rubric-fail-*` in the environment at runtime (does not publish to the hub - there was a comment on this in the pre-existing `run_eval.py` for the rubric tuner tool, hence why I was thinking we'd push to the hub but makes sense to run against local tasks)\n- adds comment on results with a few high-level summary stats on the PR and persists the trial output as a CI artifact\n\n#1370: rubric review running via `harbor exec`\n- shares the `instruction.md` used in #1369\n- runs the review via `harbor exec`"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-07-11T22:52:48Z",
+  "github_updated_at": "2026-08-10T16:23:58Z",
+  "github_author": "RyanMarten",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2026-08-10T16:23:58Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "decision_note": "The issue proposes running Terminal-Bench 3 task PR rubric reviews through Harbor and automating reviewer regression checks using synthetic tasks with deliberately planted rubric failures. PRs #1369 and #1370 implement the regression workflow and the reviewer migration, respectively. The proposal concerns contributor CI and identifies no defect in a released benchmark task, evaluator, or score.",
+  "reviewed_at": "2026-12-11T13:46:27Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/1287",
+    "https://github.com/harbor-framework/terminal-bench/issues/1287#issuecomment-4963103989",
+    "https://github.com/harbor-framework/terminal-bench/issues/1287#issuecomment-4972073449",
+    "https://github.com/harbor-framework/terminal-bench/pull/1369",
+    "https://github.com/harbor-framework/terminal-bench/pull/1370"
+  ]
+}

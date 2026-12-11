@@ -1,0 +1,68 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/zapier/AutomationBench/issues/12",
+  "repo": "zapier/automationbench",
+  "source_type": "github_issue",
+  "github_number": 12,
+  "title": "`api_fetch`: the JSON string `\"null\"` in `params`/`body` crashes any handler that unpacks the argument, surfacing a raw `TypeError` to the agent",
+  "body": "### Summary\n\nWhen an agent calls `api_fetch` with the four-character string `\"null\"` — the JSON-string\nencoding of \"no payload\" — as `params` or `body`, `_coerce_to_dict` returns Python `None`\ninstead of a dict, and any route handler that unpacks that argument crashes. The agent\nreceives the raw, unstructured string `'NoneType' object is not a mapping` instead of an\nAPI-style error.\n\nRoot cause (`automationbench/tools/api/fetch.py:66` @ `4a8e106`):\n\n```python\ndef _coerce_to_dict(value) -> dict:\n    if not value:\n        return {}\n    if isinstance(value, dict):\n        return value\n    return json.loads(value)      # json.loads(\"null\") -> None, escaping the -> dict contract\n```\n\n`\"null\"` is truthy and not a dict, so it falls through to `json.loads(\"null\")`, which\nreturns `None` despite the `-> dict` annotation. `api_fetch` catches only\n`json.JSONDecodeError` (fetch.py:317), so `None` flows into the route table and detonates\nwherever the handler unpacks it, e.g. Drive (`routes/google_drive.py:34`):\n\n```python\n\"files_list\": lambda w, ids, p, b: google_drive_files_list(w, **{**p, **b}),\n```\n\n### What makes this a defect rather than strictness\n\n1. **The punishment gradient is inverted.** Outright malformed input (`\"{bad\"`) gets the\n   graceful, designed, structured 400 (`Invalid JSON: ...`). *Valid* JSON — `null` — gets\n   an unhandled Python crash. No design intends that ordering; it falls out of the\n   unvalidated `json.loads` return.\n2. **Whether the call survives depends on which lambda happens to unpack the argument,\n   not on any documented contract.** The identical `body=\"null\"` succeeds on Gmail\n   `messages.list` (its handler ignores `b`) but crashes Drive `files.list` (its handler\n   unpacks it). The blast radius is wide: four of the six Drive handlers merge\n   `{**p, **b}` (and `files_get` crashes on `params=\"null\"` via `**p`; only\n   `files_delete` is immune), four of the seven Sheets values handlers merge the same way\n   (`routes/google_sheets.py:57-67`), and Gmail `messages_send` crashes via `**b` — with\n   analogous merges in several other services' routes.\n3. **The tool contract invites this input.** The signature declares\n   `body: Optional[str]` (fetch.py:297) and the docstring says *\"Request body as a JSON\n   string\"* (fetch.py:308). `\"null\"` is a defensible model reading of \"the JSON string\n   for no body\" — and at least one current model emits it habitually (below).\n4. **Tolerating natural model input is this file's own design posture.** `fetch.py`\n   already routes domains that \"models hallucinate\" and prefixes that \"models add\"\n   (comments at fetch.py:94, 111, 116, 119). Accepting valid-JSON `null` where `None` is\n   already accepted is squarely within that intent — and complementary to the open\n   natural-shapes work in #2, which widens the *accepted input shapes* (dict-typed\n   `params`/`body`, query-in-URL) but does not validate the `json.loads` result, so this\n   crash persists with #2 applied. (#3 applied the same tolerance posture to Gmail\n   payload parsing.)\n\n### Minimal reproduction (v1.0.5 and `main` @ `4a8e106`)\n\n```python\nfrom automationbench.schema.world import WorldState\nfrom automationbench.tools.api.fetch import api_fetch\n\nworld = WorldState()\nURL = \"https://www.googleapis.com/drive/v3/files\"\n\napi_fetch(world, \"GET\", URL, params='{\"q\": \"name contains \\'report\\'\"}', body=None)\n# -> {\"kind\": \"drive#fileList\", ...}                     OK\n\napi_fetch(world, \"GET\", URL, params='{\"q\": \"name contains \\'report\\'\"}', body=\"null\")\n# -> TypeError: 'NoneType' object is not a mapping       CRASH\n```\n\n### Observed impact\n\nIn a 432-episode internal study (DeepSeek V4-Flash, solo agent, 50-turn budget, 24\nAutomationBench tasks; the study's only manipulation was a short preamble prepended to\nthe task text), agents made 2,803 Drive `files` calls. **1,984 of them (70.8%) carried\n`\"null\"` in `body` and/or `params`** (1,928 in body, 218 in params, mostly overlapping).\nOf those, roughly 81% reached a merging handler and failed with the raw TypeError string;\nthe remainder happened to hit handlers that ignore the slot (mostly `files_get`'s body,\nplus a few `files_delete` calls — succeeded) or failed earlier on unrelated URL shapes. Because Drive listing is the discovery step for\nspreadsheet-centric tasks, episodes that hit this error five or more times went on to\nexhaust their 50-turn budget **57% of the time, versus 9% otherwise** — a pattern that\nholds, stronger, in the study's unmanipulated control arm (92% vs 8%) — often ending in\nbrute-force spreadsheet-ID guessing. The failure shape is model-dependent (it requires\nthe `\"null\"`-string calling habit), which may be why it hasn't surfaced before; for\nmodels that have the habit, it materially distorts task outcomes. (Run artifacts and\nextraction queries retained; happy to share.)\n\n### Proposed fix\n\nValidate the parse result in `_coerce_to_dict`:\n\n- JSON `null` → `{}` — consistent with the function's own handling of `None`/`\"\"`, and\n  semantically \"no payload\";\n- any other non-object JSON (list, number, string) → raise `json.JSONDecodeError`, so the\n  existing except-path converts it to the structured 400 already produced for malformed\n  JSON.\n\nIf you'd rather return a 400 for `\"null\"` as well (strict reading), the `is None` branch\ncollapses into the raise — a two-line variant. Either way the raw `TypeError` is gone.\n\nPatch with regression tests attached.\n",
+  "comments": [
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/12#issuecomment-5249621184",
+      "user": "GithubX-F",
+      "author_association": "NONE",
+      "created_at": "2026-08-11T06:09:38Z",
+      "updated_at": "2026-08-11T06:09:38Z",
+      "body": "We've also run into this exact issue with `\"null\"` in `params`/`body` – it's causing frequent agent crashes for us. We fully support the proposed fix and would really appreciate a timely merge. Thanks!"
+    },
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/12#issuecomment-5693134306",
+      "user": "LolerPanda",
+      "author_association": "NONE",
+      "created_at": "2026-09-16T06:37:04Z",
+      "updated_at": "2026-09-16T06:37:04Z",
+      "body": "Adding a data point from a larger run, in case it helps prioritise #13 / #16.\n\nAcross 2,216 archived rollouts of the public 600-task set (two different models, standard `api` toolset), the JSON string `\"null\"` in `params`/`body` produced a raw `'NoneType' object has no attribute 'get'` tool result **163 times**. By service:\n\n| service | crashes | distinct tasks |\n|---|---|---|\n| QuickBooks (`/invoice`, `/query`, …) | 102 | 6 |\n| Zoom | 9 | 6 |\n| Airtable | 7 | 4 |\n| Google Sheets / Drive / Gmail / Slack | 7 | 6 |\n\nReproduced deterministically on `main` (4a8e106) with a well-formed invoice body:\n\n```python\napi_fetch(world, method=\"POST\", url=\"https://quickbooks.api.intuit.com/v3/company/1/invoice\",\n          params=\"null\", body='{\"CustomerRef\": {\"value\": \"qc_001\"}, \"Line\": [...]}')\n# -> AttributeError in the route lambda's params.get(...)\n# same call with params=None -> invoice created\n```\n\nFor one task (`finance.qb_invoice_from_orders`) every attempt to create the required invoices crashed this way, so the task was effectively unsatisfiable for a model that emits `params: \"null\"`. Both open PRs would fix it."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-08-07T08:02:05Z",
+  "github_updated_at": "2026-09-16T06:37:04Z",
+  "github_author": "danshapiro",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "automationbench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "automationbench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "automationbench__zapier__automationbench__pr-13",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The shared api_fetch tool decodes the JSON string \"null\" in params or body to Python None. Route handlers that expect a mapping then raise a Python exception instead of returning a structured API response.",
+  "decision_note": "AutomationBench 1.0.6 uses the shared api_fetch tool for the 600-task public benchmark. The release and current main forward the unvalidated JSON decode result to route handlers. Drive files.list unpacks both arguments and raises TypeError for None, while the QuickBooks invoice route calls params.get and raises AttributeError. The public task finance.qb_invoice_from_orders requires invoice creation. Open PR #13 explicitly links this report, changes the same coercion helper to normalize JSON null to an empty mapping, and adds a regression test for Drive files.list. The source and patch establish the same shared root cause as PR #13. PR #16 closed without merging, and PR #13 remains open.",
+  "reviewed_at": "2026-12-11T13:58:12Z",
+  "checked_urls": [
+    "https://github.com/zapier/AutomationBench/issues/12",
+    "https://github.com/zapier/AutomationBench/issues/12#issuecomment-5693134306",
+    "https://github.com/zapier/AutomationBench/pull/13",
+    "https://github.com/zapier/AutomationBench/pull/16",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/README.md#L30-L36",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/CHANGELOG.md#L6-L13",
+    "https://github.com/zapier/AutomationBench/commit/6d210543b7a046f0f451c828cd2dadef774276eb",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/README.md#L95-L102",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/runner.py#L139-L148",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/tools/api/__init__.py#L6-L12",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/tools/api/fetch.py#L66-L71",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/tools/api/fetch.py#L292-L358",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/tools/api/routes/google_drive.py#L21-L39",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/tools/api/routes/quickbooks.py#L75-L88",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/domains/finance/tasks.py#L2461-L2493",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/domains/finance/tasks.py#L2614-L2634",
+    "https://github.com/zapier/AutomationBench/blob/44f384340ba0df736af0ff4ccf390910040757b8/automationbench/tools/api/fetch.py#L66-L81",
+    "https://github.com/zapier/AutomationBench/blob/44f384340ba0df736af0ff4ccf390910040757b8/tests/test_api_fetch.py#L249-L262"
+  ]
+}

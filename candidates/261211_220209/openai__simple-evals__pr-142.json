@@ -1,0 +1,38 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/142",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 142,
+  "title": "fix(drop): use exact match for the binary score",
+  "body": "## Why\n\nMake the DROP report's binary score agree with the normalized answer check. In one public development example, the reference is `2000`. A response of `2` gets full credit in `score` even though both exact match and F1 are zero.\n\nFixes #133.\n\n## What changed\n\nUse the existing DROP exact-match result for the per-example score and HTML result. Remove the second scorer that accepted substrings.\n\n## Scope\n\nThis changes DROP's binary `score`. The runner still reports the existing F1 metric for DROP in its benchmark table.\n\n## Verification\n\n- Five regression cases cover wrong numbers, partial names, extra answers, formatted numbers, and normalized alternative references. The three wrong answers failed on the base revision.\n- In the public DROP development example, `2` changed from score 1 to 0. Both `2000` and `2,000` scored 1 on both revisions, with the same F1.\n- All eight repository tests passed with `python -m pytest --import-mode=importlib simple-evals -q`.\n\nCodex implemented and tested this change.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/drop_eval.py b/drop_eval.py\nindex 6b587411..aac792d2 100644\n--- a/drop_eval.py\n+++ b/drop_eval.py\n@@ -202,26 +202,6 @@ def answer_json_to_string(answer_json):\n     return json.dumps(answer_json_to_strings(answer_json))\n \n \n-def normalize(s: str) -> str:\n-    \"\"\"Lower text and remove punctuation, articles and extra whitespace.\"\"\"\n-    s = s.lower()\n-    exclude = set(string.punctuation)\n-    s = \"\".join(char for char in s if char not in exclude)\n-    s = re.sub(r\"\\b(a|an|the)\\b\", \" \", s)\n-    s = \" \".join(s.split())\n-    return s\n-\n-\n-def fuzzy_match(s1: str, s2: str) -> bool:\n-    s1 = normalize(s1)\n-    s2 = normalize(s2)\n-\n-    if s1 == \"\" or s2 == \"\":\n-        return s1 == s2\n-\n-    return s1 in s2 or s2 in s1\n-\n-\n def drop_metric(sample: str, reference: list[str]) -> Tuple[float, float]:\n     em_scores = []\n     f1_scores = []\n@@ -286,25 +266,17 @@ def fn(example: dict[str, str]):\n                     match = re.search(ANSWER_PATTERN, response_text)\n                     extracted_answer = match.group(1) if match else response_text\n                     em_score, f1_score = drop_metric(extracted_answer, correct_answers)\n-                    matches = [\n-                        fuzzy_match(extracted_answer, correct_answer)\n-                        for correct_answer in correct_answers\n-                    ]\n-                    extracted_answers = [\n-                        extracted_answer for i in range(len(correct_answers)) if matches[i]\n-                    ]\n-                    score = True in matches\n                     html = common.jinja_env.from_string(HTML_JINJA).render(\n                         prompt_messages=actual_queried_prompt_messages,\n                         next_message=dict(content=extracted_answer, role=\"assistant\"),\n-                        score=score,\n+                        score=em_score,\n                         correct_answer=correct_answers,\n-                        extracted_answer=extracted_answers,\n+                        extracted_answer=[extracted_answer] if em_score else [],\n                     )\n                     convo = actual_queried_prompt_messages + [dict(content=extracted_answer, role=\"assistant\")]\n                     return SingleEvalResult(\n                         html=html,\n-                        score=score,\n+                        score=em_score,\n                         convo=convo,\n                         metrics={\"em_score\": em_score, \"f1_score\": f1_score},\n                     )\ndiff --git a/drop_eval_test.py b/drop_eval_test.py\nnew file mode 100644\nindex 00000000..9f98aa71\n--- /dev/null\n+++ b/drop_eval_test.py\n@@ -0,0 +1,42 @@\n+import gzip\n+import io\n+import json\n+\n+import pytest\n+\n+from . import common\n+from .drop_eval import DropEval\n+from .types import SamplerBase, SamplerResponse\n+\n+\n+class FixedSampler(SamplerBase):\n+    def __init__(self, answer):\n+        self.answer = answer\n+\n+    def _pack_message(self, *, content, role):\n+        return {\"content\": content, \"role\": role}\n+\n+    def __call__(self, message_list):\n+        return SamplerResponse(f\"Answer: {self.answer}\", message_list, {})\n+\n+\n+@pytest.mark.parametrize(\n+    (\"answer\", \"reference\", \"expected_score\", \"expected_f1\"),\n+    [\n+        (\"2\", \"2000\", 0.0, 0.0),\n+        (\"Jay\", \"Jay Feely\", 0.0, 66.67),\n+        (\"Jay Feely or Smith\", \"Jay Feely\", 0.0, 66.67),\n+        (\"2,000\", \"2000\", 1.0, 100.0),\n+        (\"JAY FEELY!\", \"Feely|Jay Feely\", 1.0, 100.0),\n+    ],\n+)\n+def test_drop_score_uses_exact_match(monkeypatch, answer, reference, expected_score, expected_f1):\n+    sample = {\"context\": \"A fixture passage.\", \"completion\": \"\", \"ref_text\": reference}\n+    archive = gzip.compress((json.dumps(sample) + \"\\n\").encode())\n+    monkeypatch.setattr(common, \"url_to_fileobj\", lambda url, binary: io.BytesIO(archive))\n+\n+    result = DropEval(train_samples_per_prompt=0)(FixedSampler(answer))\n+\n+    assert result.score == expected_score\n+    assert result.metrics[\"em_score\"] == expected_score\n+    assert result.metrics[\"f1_score\"] == expected_f1\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-04T08:15:19Z",
+  "github_updated_at": "2026-12-04T08:15:19Z",
+  "github_author": "ningsiyuan1024",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "The runner registers DropEval as the separate DROP benchmark, and DropEval loads the DROP development split. Issue #133 reports that substring containment can give an incorrect answer full credit in the DROP binary score. PR #142 switches that score to the existing exact-match result and leaves the reported DROP F1 metric unchanged. The patch only changes the DROP evaluator and its regression tests, placing it outside the scope of BrowseComp, HealthBench, multilingual MMLU, and SimpleQA.",
+  "reviewed_at": "2026-12-11T14:59:53Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/142",
+    "https://github.com/openai/simple-evals/issues/133",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py#L373-L383",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py#L515",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/drop_eval.py#L215-L250",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/drop_eval.py#L286-L309",
+    "https://github.com/openai/simple-evals/blob/df48ac6b129d5697620bbd69e8abd0405f3d240e/drop_eval.py#L266-L282",
+    "https://github.com/openai/simple-evals/blob/df48ac6b129d5697620bbd69e8abd0405f3d240e/drop_eval_test.py"
+  ]
+}

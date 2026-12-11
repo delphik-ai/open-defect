@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "toolathlon__hkust-nlp__toolathlon__issue-104",
+  "benchmark_name": "toolathlon",
+  "scope": "task_specific",
+  "task_names": [
+    "train-ticket-plan"
+  ],
+  "resolution": "fixed",
+  "title": "Railway MCP timeout teardown stalls train-ticket-plan grading",
+  "summary": "In Toolathlon-Verified, a railway MCP initialization timeout could leave an orphaned Node process holding the stdio pipes open. The resulting teardown hang blocked the train-ticket-plan evaluator before it could retry. The upstream fix terminates the npx process group.",
+  "canonical_source_url": "https://github.com/hkust-nlp/Toolathlon/issues/104",
+  "evidence_urls": [
+    "https://github.com/hkust-nlp/Toolathlon/issues/104",
+    "https://github.com/hkust-nlp/Toolathlon/pull/58",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/README.md#L17-L29",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/README.md#L185-L192",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/train-ticket-plan/task_config.json#L1-L7",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/train-ticket-plan/evaluation/main.py#L485-L503",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/utils/mcp/tool_servers.py#L84-L95",
+    "https://github.com/hkust-nlp/Toolathlon/blob/0a14f4ef43e77f9611ad95bcd88dc5df6fc15c34/configs/mcp_servers/12306.yaml#L4-L19",
+    "https://github.com/hkust-nlp/Toolathlon/commit/9eb723310375d62c427d8e4d56e571c5e866dffb",
+    "https://github.com/hkust-nlp/Toolathlon/commit/9ce428bf1af231dab0f7efbf7036ae7872b63800",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/configs/mcp_servers/12306.yaml#L7-L17",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/utils/local_servers/rail_12306_launcher.mjs#L19-L65"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-01T12:17:38Z",
+  "last_reviewed_at": "2026-12-11T14:59:56Z",
+  "decision_note": "The upstream README identifies the benchmark as Toolathlon-Verified. The train-ticket-plan task config declares rail_12306, and its evaluator awaits MCPServerStdio.connect() inside a retry loop. At the revision immediately before the fix, the server config invoked npx directly with a 20-second session timeout. PR #58 documents npm registry delays that can trigger a startup timeout. Issue #104 documents a separate failure during timeout teardown, when a surviving Node descendant holds the stdio pipes open. The December 9 fix merged into the default branch and routes npx through a launcher that signals the entire process group. The current config also increases the session timeout to 60 seconds.\n\nThe standalone container preflight loaded the MCP client and checked the pinned upstream launcher. Harbor preflight did not apply. The probe covered the rail_12306 connection path used by train-ticket-plan in the documented task image. It used an offline npm fixture that never answers initialization and held the client timeout at three seconds for both launches. With direct npx, connect() was still pending at eight seconds and the live Node descendant had PPID 1. Killing that descendant let connect() return the initialization timeout. With the upstream launcher, connect() returned the timeout in 3.01 seconds and the descendant was gone. This reproduces the reported teardown hang and verifies that the launcher clears the orphan under the same timeout. The probe used a local fixture in place of the live railway server and exercised the connection path in isolation.\n\nReproduction command\ncurl -fsSL https://raw.githubusercontent.com/hkust-nlp/Toolathlon/702e7ff5a0c49c341097642e42218431fca19018/utils/local_servers/rail_12306_launcher.mjs | docker run --rm -i --platform linux/amd64 --network none --workdir /workspace --cpus 1 --memory 2048m lockon0927/toolathlon-task-image:1016beta .venv/bin/python -u -c 'import asyncio\nimport json\nimport os\nfrom pathlib import Path\nimport sys\nimport tempfile\nimport time\n\nfrom agents.mcp import MCPServerStdio\n\nlauncher = sys.stdin.read()\nassert \"process.kill(-child.pid, sig)\" in launcher\n\nasync def probe(root, patched):\n    pid_file = root / \"server.pid\"\n    pid_file.unlink(missing_ok=True)\n    args = [\"-y\", \"--offline\", \"--package\", str(root), \"rail-fixture\"]\n    command = \"npx\"\n    if patched:\n        command = \"node\"\n        args = [\"--input-type=module\", \"-e\", launcher, \"--\", \"launcher\", *args]\n    server = MCPServerStdio(\n        name=\"rail_12306\",\n        params={\"command\": command, \"args\": args, \"cwd\": \".\",\n                \"env\": {\"RAIL_FIXTURE_PID\": str(pid_file)}},\n        client_session_timeout_seconds=3,\n    )\n    print((\"patched\" if patched else \"original\") + \" launcher\", flush=True)\n    started = time.monotonic()\n    connection = asyncio.create_task(server.connect())\n    done, _ = await asyncio.wait({connection}, timeout=8)\n    elapsed = time.monotonic() - started\n    pid = int(pid_file.read_text())\n    stat = Path(f\"/proc/{pid}/stat\")\n    state, ppid, *_ = stat.read_text().rsplit(\")\", 1)[1].split() if stat.exists() else (\"gone\", \"-\")\n    print(f\"elapsed={elapsed:.2f}s completed={bool(done)} node_state={state} ppid={ppid}\", flush=True)\n    try:\n        if patched:\n            assert done and 2.8 <= elapsed < 8 and state in {\"gone\", \"Z\"}\n            error = connection.exception()\n            print(f\"{type(error).__name__}: {error}\", flush=True)\n            assert \"timed out\" in str(error).lower()\n        else:\n            assert not done and state not in {\"gone\", \"Z\"}\n            assert ppid == \"1\"\n    finally:\n        if state not in {\"gone\", \"Z\"}:\n            os.kill(pid, 9)\n        try:\n            await asyncio.wait_for(connection, timeout=3)\n        except Exception as error:\n            print(f\"after cleanup: {type(error).__name__}: {error}\", flush=True)\n\nasync def main():\n    with tempfile.TemporaryDirectory() as directory:\n        root = Path(directory)\n        (root / \"package.json\").write_text(json.dumps({\n            \"name\": \"rail-fixture\", \"version\": \"1.0.0\", \"bin\": {\"rail-fixture\": \"server.cjs\"},\n        }))\n        executable = root / \"server.cjs\"\n        executable.write_text(\n            '\\''#!/usr/bin/env node\\n'\\''\n            '\\''require(\"node:fs\").writeFileSync(process.env.RAIL_FIXTURE_PID, String(process.pid));\\n'\\''\n            '\\''process.stdin.resume(); setInterval(() => {}, 1000);\\n'\\''\n        )\n        executable.chmod(0o755)\n        print(\"MCP client and upstream launcher loaded\", flush=True)\n        await probe(root, False)\n        await probe(root, True)\n\nasyncio.run(main())'",
+  "reported_by": {
+    "login": "fx147",
+    "association": "NONE",
+    "source_url": "https://github.com/hkust-nlp/Toolathlon/issues/104",
+    "reported_at": "2026-12-01T12:17:38Z"
+  }
+}

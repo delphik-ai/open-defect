@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "toolathlon__hkust-nlp__toolathlon__pr-96",
+  "benchmark_name": "toolathlon",
+  "scope": "task_specific",
+  "task_names": [
+    "academic-pdf-report",
+    "find-alita-paper",
+    "logical-datasets-collection",
+    "profile-update-online",
+    "vlm-history-completer"
+  ],
+  "resolution": "fixing",
+  "title": "Hard-coded Python path prevents arXiv MCP startup in five Toolathlon-Verified tasks",
+  "summary": "The arXiv MCP launcher starts Python in the agent workspace and sets PYTHONPATH to the container checkout. In a bare checkout outside that location, Python cannot find the repository's arXiv wrapper. Five Toolathlon-Verified tasks declare this server, including the documented non-container quick start.",
+  "canonical_source_url": "https://github.com/hkust-nlp/Toolathlon/pull/96",
+  "evidence_urls": [
+    "https://github.com/hkust-nlp/Toolathlon/pull/96",
+    "https://github.com/hkust-nlp/Toolathlon/commit/275d2833d1046afff873d193e2e1d2304a3a372e",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/README.md",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/README_nodocker.md",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/scripts/quick_start/quick_start_run.sh",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/utils/mcp/tool_servers.py",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/utils/local_servers/arxiv_local_wrapper.py",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/configs/mcp_servers/arxiv_local.yaml",
+    "https://github.com/hkust-nlp/Toolathlon/blob/275d2833d1046afff873d193e2e1d2304a3a372e/configs/mcp_servers/arxiv_local.yaml",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/academic-pdf-report/task_config.json",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/find-alita-paper/task_config.json",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/logical-datasets-collection/task_config.json",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/profile-update-online/task_config.json",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/vlm-history-completer/task_config.json"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-09-28T03:16:28Z",
+  "last_reviewed_at": "2026-12-11T14:23:23Z",
+  "decision_note": "The current README identifies Toolathlon-Verified as the final release. The seven proposed tasks are absent from its current final pool. The arXiv configuration change also applies to five existing tasks: academic-pdf-report, find-alita-paper, logical-datasets-collection, profile-update-online, vlm-history-completer. The MCP manager passes the agent workspace and configured environment to the stdio launcher, and the current arXiv configuration includes only the container checkout in PYTHONPATH. The non-container quick start selects find-alita-paper, which declares arxiv_local.\n\nThe standalone container probe required no Harbor preflight. For each of the five task configurations, the current launcher's Python module invocation exited with status 1 and ModuleNotFoundError for utils. The PR configuration produced the same failure at an ordinary checkout location. Python resolved the wrapper in all five cases when the checkout matched the path added by the PR. This reproduces the module lookup failure and shows the limited effect of the open patch. The probe exercised module lookup before MCP initialization or grading.\n\nReproduction command:\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 1024m python:3.12.11-slim python - <<'PY'\nimport json\nimport os\nfrom pathlib import Path\nimport re\nimport subprocess\nimport sys\nfrom tempfile import TemporaryDirectory\nfrom urllib.request import urlopen\n\nbase = \"https://raw.githubusercontent.com/hkust-nlp/Toolathlon\"\ncurrent = \"702e7ff5a0c49c341097642e42218431fca19018\"\nproposed = \"275d2833d1046afff873d193e2e1d2304a3a372e\"\nconfig = \"configs/mcp_servers/arxiv_local.yaml\"\nmodule = \"utils.local_servers.arxiv_local_wrapper\"\ntasks = (\n    \"academic-pdf-report\", \"find-alita-paper\", \"logical-datasets-collection\",\n    \"profile-update-online\", \"vlm-history-completer\",\n)\n\ndef read(rev, path):\n    with urlopen(f\"{base}/{rev}/{path}\", timeout=30) as response:\n        return response.read()\n\ndef pythonpath(rev):\n    return re.search(r'^    PYTHONPATH: \"([^\"]+)\"', read(rev, config).decode(), re.M)[1]\n\ndef fixture(root):\n    for path in (\"utils/__init__.py\", \"utils/local_servers/__init__.py\",\n                 \"utils/local_servers/arxiv_local_wrapper.py\"):\n        target = root / path\n        target.parent.mkdir(parents=True, exist_ok=True)\n        target.write_bytes(read(current, path))\n\nbefore, after = pythonpath(current), pythonpath(proposed)\npr_checkout = Path(after.split(os.pathsep)[-1])\nfor task in tasks:\n    spec = json.loads(read(current, f\"tasks/finalpool/{task}/task_config.json\"))\n    assert \"arxiv_local\" in spec[\"needed_mcp_servers\"]\n\nwith TemporaryDirectory() as scratch:\n    ordinary_checkout = Path(scratch) / \"checkout\"\n    for label, checkout, path, expected in (\n        (\"current\", ordinary_checkout, before, False),\n        (\"PR at ordinary checkout\", ordinary_checkout, after, False),\n        (\"PR at configured checkout\", pr_checkout, after, True),\n    ):\n        fixture(checkout)\n        for task in tasks:\n            workspace = checkout / \"workspaces\" / task\n            workspace.mkdir(parents=True, exist_ok=True)\n            command = [sys.executable, \"-m\", module, \"--help\"]\n            if expected:\n                command = [sys.executable, \"-c\",\n                           \"from importlib.util import find_spec; import sys; \"\n                           \"assert find_spec(sys.argv[1]).has_location; print('module resolved')\",\n                           module]\n            result = subprocess.run(\n                command, cwd=workspace, env={**os.environ, \"PYTHONPATH\": path},\n                text=True, capture_output=True, timeout=20,\n            )\n            print(task, label, result.returncode, (result.stdout or result.stderr).strip())\n            if expected:\n                assert result.returncode == 0 and \"module resolved\" in result.stdout\n            else:\n                assert result.returncode != 0 and \"No module named 'utils'\" in result.stderr\nPY",
+  "reported_by": {
+    "login": "lwy114514",
+    "association": "NONE",
+    "source_url": "https://github.com/hkust-nlp/Toolathlon/pull/96",
+    "reported_at": "2026-09-28T03:16:28Z"
+  }
+}

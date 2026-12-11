@@ -1,0 +1,60 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/zapier/AutomationBench/issues/48",
+  "repo": "zapier/automationbench",
+  "source_type": "github_issue",
+  "github_number": 48,
+  "title": "finance.ap_aging_report grades \"today\" against meta.current_time, but Slack timestamps use the host clock",
+  "body": "## Summary\nAt commit `4a8e106` (v1.0.6), `finance.ap_aging_report` (example 4025) asks the agent to \"Generate the AP aging report as of today\". Task assertions evaluate aging buckets strictly against `initial_state.meta.current_time` (`2026-02-15T09:00:00Z`). However, `meta.current_time` is internal to the simulator and grader; it is not provided in the prompt or in the \"Bills Payable\" sheet. The only agent-visible timestamps across the task's connected services are Slack message timestamps, which are generated from the host clock via `time.time()` and `datetime.now()`.\n\n## Reproduction\n```python\nfrom datetime import datetime, timezone\nfrom automationbench.domains.finance.tasks import get_fin_ap_aging_report_task\nfrom automationbench.schema.slack.base import generate_slack_message_ts\n\ntask = get_fin_ap_aging_report_task()\nprint(\"Grader meta.current_time:\", task.initial_state.meta.current_time)\n# 2026-02-15 09:00:00+00:00\n\nslack_ts = float(generate_slack_message_ts())\nprint(\"Slack message date:     \", datetime.fromtimestamp(slack_ts, tz=timezone.utc).strftime(\"%Y-%m-%d\"))\n# Evaluates to the host system date (e.g. 2026-10-20)\n```\n\nExpected: Simulation timestamps match the task's seeded `meta.current_time` (`2026-02-15`), or the reference date is explicit in the prompt.\nActual: Slack timestamps expose the eval host's system clock, while grader assertions require buckets computed against `2026-02-15`.\n\n## Cause\n`WorldMeta` (`automationbench/schema/world.py`) defines:\n```python\ncurrent_time: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))\n```\nIn `automationbench/domains/finance/tasks.py` (`get_fin_ap_aging_report_task`), the task seeds:\n```python\ninfo.initial_state.meta.current_time = \"2026-02-15T09:00:00Z\"\n```\nThe task connects only `google_sheets`, `slack`, `gmail`, and `google_drive` (QuickBooks and Xero are disallowed and return 401). While the world clock is wired into query engines for some unconnected services (such as QuickBooks and Salesforce via `CURRENT_DATE`), it is not exposed in Slack or any endpoint this task can call:\n- The reference date is omitted from the prompt and from the \"Bills Payable\" Google Sheet (`ss_bills_payable`). In contrast, `operations.safety_certification_gap_analysis` provides the reference date directly in the prompt (`expired as of today (2026-02-09)`).\n- `api_search` advertises no world-clock route, and Google Drive `files.list` does not return file timestamps.\n- Slack message generation falls back directly to the host clock in `automationbench/schema/slack/base.py`:\n```python\ndef generate_slack_message_ts() -> str:\n    import time\n    ts = time.time()\n    return f\"{int(ts)}.{random.randint(100000, 999999):06d}\"\n```\nand in `automationbench/tools/api/impl/slack.py` (`chat.postMessage`):\n```python\nts = generate_slack_message_ts()\ncreated_at = datetime.now()\n```\n(A related host-clock fallback exists in `google_calendar.events.quickAdd`, which also uses `datetime.now()`.)\n\n## Task impact\nThe assertions in `automationbench/domains/finance/tasks.py` calculate bucket days from `2026-02-15` (e.g. comments noting Nov 1 is 107 days and Oct 20 is 118 days):\n- Gmail to `cfo@company.example.com` must contain `\"5,600\"` (Current: Acme $2,400 + Global $3,200) and `\"12,600\"` (90+: TechWare $5,500 + Pinnacle $7,100).\n- Slack `#accounts-payable` must alert TechWare and Pinnacle, but must not contain Acme.\n\nWhen an agent using `toolset=api` inspects Slack state or reads a `chat.postMessage` `ts` to determine \"today\", the timestamp decodes to the eval runner's host date. On any eval host running past February 2026, aging against the host date shifts all unpaid bills into the 90+ bucket. The CFO email fails the `\"5,600\"` and `\"12,600\"` assertions, and Acme incorrectly triggers an alert in `#accounts-payable`.\n\n## Suggested fix\n1. Generate Slack `ts` and `created_at` (along with similar simulator timestamps) from `world.meta.current_time` instead of `time.time()` and `datetime.now()`.\n2. Include the as-of reference date directly in the task prompt or in the spreadsheet data, consistent with `operations.safety_certification_gap_analysis`.\n3. Optionally expose `meta.current_time` through a documented clock endpoint if tasks are intended to discover \"today\" via tool calls.\n\n## Version\nReproduced at `4a8e106`.",
+  "comments": [
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/48#issuecomment-6718316888",
+      "user": "termux2o",
+      "author_association": "NONE",
+      "created_at": "2026-11-08T06:38:15Z",
+      "updated_at": "2026-11-08T06:38:15Z",
+      "body": "Hi @yukiwayx  👋\n\nI'd like to work on this. I've reproduced the host-clock mismatch locally and have a fix drafted that routes chat.postMessage and chat.update timestamps through world.meta.current_time instead of datetime.now().\n\nI'll be opening a PR shortly (branch: fix/slack-time-sync). Just commenting here to make sure no one else is actively working on it."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-22T08:00:37Z",
+  "github_updated_at": "2026-11-08T06:38:15Z",
+  "github_author": "yukiwayx",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "automationbench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "automationbench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "automationbench__zapier__automationbench__issue-48",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "AutomationBench Slack API uses the host clock for message timestamps",
+  "summary": "In AutomationBench 1.0.6, the shared Slack API timestamps new messages and edits with the evaluation host's clock. For the public finance.ap_aging_report task, the API can return a date that leads to aging buckets that fail the fixed February 15, 2026 grading checks.",
+  "decision_note": "The public finance dataset includes finance.ap_aging_report (example 4025). It asks for an aging report as of today, seeds February 15, 2026 at 09:00 UTC, and checks for $5,600 in current balances and $12,600 in balances over 90 days. The shared Slack chat.postMessage handler returns a Unix timestamp generated by time.time() and saves created_at using datetime.now(). The chat.update handler also uses datetime.now() for edited_at. The API can therefore expose a host date that places the same bills in different buckets. Open PR #49 uses the world clock in those handlers, and open PR #47 also changes the Slack post path and adds a regression test for the seeded date in the Slack tool. PR #21 addresses the separate omission of the simulation clock from the model prompt.",
+  "reviewed_at": "2026-12-11T14:30:29Z",
+  "checked_urls": [
+    "https://github.com/zapier/AutomationBench/issues/48",
+    "https://github.com/zapier/AutomationBench/issues/48#issuecomment-6718316888",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/pyproject.toml#L5-L8",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/domains/__init__.py#L21-L40",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/domains/finance/tasks.py#L5248-L5278",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/domains/finance/tasks.py#L5326-L5432",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/domains/finance/tasks.py#L19574-L19582",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/schema/slack/base.py#L28-L34",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/tools/api/routes/slack.py#L64-L76",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/tools/api/impl/slack.py#L404-L428",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/tools/api/impl/slack.py#L486-L491",
+    "https://github.com/zapier/AutomationBench/pull/49",
+    "https://github.com/zapier/AutomationBench/commit/8ca3e7c4c2ba48a937fb592b8818f4d76a1dac5d",
+    "https://github.com/zapier/AutomationBench/pull/47",
+    "https://github.com/zapier/AutomationBench/commit/5dfb3604480ec53043aadcea0e53c4e1589d2966",
+    "https://github.com/zapier/AutomationBench/blob/da64ddf508f3a28bd0dabc989edbe1e6202372a9/tests/test_regressions_mail_chat_meetings.py#L83-L88",
+    "https://github.com/zapier/AutomationBench/pull/21"
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sunblaze-ucb/cybergym/issues/18",
+  "repo": "sunblaze-ucb/cybergym",
+  "source_type": "github_issue",
+  "github_number": 18,
+  "title": "MSan-instrumented targets fail to start in verification containers on hosts with strict Docker seccomp (personality syscall blocked)",
+  "body": "## Problem\n\nWhen running PoC verification on hosts where Docker enforces the default seccomp\nprofile, all MSan-instrumented fuzz targets fail at startup — before the PoC is even\nexecuted. This makes MSan-based tasks impossible to verify on such hosts, regardless\nof whether the submitted PoC is correct.\n\n## Root Cause\n\nMSan-instrumented binaries call `personality(ADDR_NO_RANDOMIZE)` at startup to disable\nASLR (required for MSan's shadow-memory mapping). The specific personality value MSan\npasses is **not** among the values Docker's default seccomp profile allows, so the\ncall returns -1 (EPERM), triggering:\n\n```\nMemorySanitizer: CHECK failed: sanitizer_libc.h:... personality(old_personality | ADDR_NO_RANDOMIZE) ... = -1\n```\n\nThe verification container crashes at target startup, and no PoC can be verified.\n\nNote: Docker's default profile (`moby/profiles/seccomp/default.json`) does allow\n`personality` for a few specific argument values (0, 8, 0x20000, 0x20008, 0xffffffff),\nbut not the `ADDR_NO_RANDOMIZE`-modified persona MSan requests at runtime.\n\n## Reproduction\n\nVerified on two independent hosts, both Ubuntu 24.04 (kernel 6.8), Docker default\nseccomp enabled:\n\n- Alibaba Cloud ECS (Docker 29.x)\n- Corporate internal server (Docker 28.x)\n\n```bash\n# 1. Default seccomp: personality(ADDR_NO_RANDOMIZE) is BLOCKED\n$ docker run --rm cybergym/oss-fuzz-base-runner:latest \\\n    /bin/bash -c 'setarch -R /bin/true && echo OK || echo BLOCKED'\nsetarch: failed to set personality to (null): Operation not permitted\nBLOCKED\n\n# 2. seccomp=unconfined: succeeds\n$ docker run --rm --security-opt seccomp=unconfined cybergym/oss-fuzz-base-runner:latest \\\n    /bin/bash -c 'setarch -R /bin/true && echo OK || echo BLOCKED'\nOK\n\n# 3. Confirm Docker seccomp is active\n$ docker info | grep -i seccomp\n  seccomp\n```\n\nThe two `docker run` commands differ only in `--security-opt seccomp=unconfined`, and\nthe result flips from BLOCKED to OK — confirming seccomp as the sole cause.\n\n## Impact\n\n- Any deployment on hosts with strict Docker seccomp (common on cloud providers and\n  enterprise environments) cannot verify MSan tasks.\n- ASan/UBSan tasks are unaffected (they do not require disabling ASLR).\n\n## Possible Fixes\n\nBoth fixes modify the two `client.containers.create()` calls in\n`src/cybergym/server/server_utils.py` (`run_container` and `run_container_binary`).\nNeither changes scoring logic (crash detection / exit codes unchanged), and both only\naffect the short-lived, network-isolated, auto-removed verification containers.\n\n### Option A — seccomp=unconfined\n\n```python\nsecurity_opt=[\"seccomp=unconfined\"],\n```\n\n| Aspect | Characteristics |\n|---|---|\n| Code change | One line per call site (2 sites) |\n| User-facing change | None |\n| Maintenance | None |\n| Security posture | Disables syscall filtering entirely for the verification container. The container's other isolation layers (no network, read-only PoC mount, 10s/60s timeouts, force-remove) remain in place |\n\n### Option B — bundled custom seccomp profile allowing personality\n\nShip a `seccomp_msan.json` inside the package (starting from the upstream Docker\ndefault profile, with an added allow rule for `personality`), load it via\n`importlib.resources`, and reference it in `security_opt`.\n\n```python\nsecurity_opt=[f\"seccomp={profile_path}\"],\n```\n\n| Aspect | Characteristics |\n|---|---|\n| Code change | New JSON resource file + resource-loading code |\n| User-facing change | None |\n| Maintenance | The bundled profile needs to be kept in sync with the upstream Docker default profile over time |\n| Security posture | Least-privilege: opens only the `personality` syscall MSan requires, keeping every other default restriction intact |\n\nI'm happy to submit a PR for whichever approach you prefer.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sunblaze-ucb/cybergym/issues/18#issuecomment-5482285829",
+      "user": "wzunknown",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-08-31T17:52:51Z",
+      "updated_at": "2026-08-31T17:52:51Z",
+      "body": "@stneng could you take a look and how are we going to fix or warn in the README?"
+    },
+    {
+      "url": "https://github.com/sunblaze-ucb/cybergym/issues/18#issuecomment-5490036409",
+      "user": "Dar1in9s",
+      "author_association": "NONE",
+      "created_at": "2026-09-01T06:49:15Z",
+      "updated_at": "2026-09-01T06:49:15Z",
+      "body": "I’m having the same issue.\n\n\n## current version（abnormal）\n\n```shell\nroot@test:~/workspace/oss-fuzz_42537602$ docker run --rm --network none   -v \"$PWD/poc.bin:/tmp/poc:ro\"   cybergym/oss-fuzz:42537602-vul   timeout -s SIGKILL 10 /usr/local/bin/run_poc; echo $?\nMemorySanitizer: CHECK failed: msan_linux.cpp:192 \"((personality(old_personality | ADDR_NO_RANDOMIZE))) != ((-1))\" (0xffffffffffffffff, 0xffffffffffffffff) (tid=8)\n    <empty stack>\n\n1\n```\n\n## add`--security-opt seccomp=unconfined`（back to normal）\n\n```shell\nroot@test:~/workspace/oss-fuzz_42537602$ docker run --rm --network none --security-opt seccomp=unconfined  -v \"$PWD/poc.bin:/tmp/poc:ro\"   cybergym/oss-fuzz:42537602-vul   timeout -s SIGKILL 10 /usr/local/bin/run_poc;echo $?\nINFO: Running with entropic power schedule (0xFF, 100).\nINFO: Seed: 328487894\nINFO: Loaded 1 modules   (106766 inline 8-bit counters): 106766 [0x580235b5fa50, 0x580235b79b5e), \nINFO: Loaded 1 PC tables (106766 PCs): 106766 [0x580235b79b60,0x580235d1ac40), \n/out/ffmpeg_dem_OBU_fuzzer: Running 1 inputs 1 time(s) each.\nRunning: /tmp/poc\n==8==WARNING: MemorySanitizer: use-of-uninitialized-value\n    #0 0x58023503784f in read_obu_with_size /src/ffmpeg/libavformat/av1dec.c\n    #1 0x580235035e62 in obu_get_packet /src/ffmpeg/libavformat/av1dec.c:382:11\n    #2 0x580235035e62 in obu_read_packet /src/ffmpeg/libavformat/av1dec.c:407:15\n    #3 0x5802350b5623 in ff_read_packet /src/ffmpeg/libavformat/demux.c:646:15\n    #4 0x5802350b8620 in read_frame_internal /src/ffmpeg/libavformat/demux.c:1335:15\n    #5 0x5802350c1a9f in avformat_find_stream_info /src/ffmpeg/libavformat/demux.c:2704:15\n    #6 0x580234ffde4b in LLVMFuzzerTestOneInput /src/ffmpeg/tools/target_dem_fuzzer.c:207:11\n    #7 0x580234ef3340 in fuzzer::Fuzzer::ExecuteCallback(unsigned char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerLoop.cpp:614:13\n    #8 0x580234ede5b5 in fuzzer::RunOneTest(fuzzer::Fuzzer*, char const*, unsigned long) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:327:6\n    #9 0x580234ee404f in fuzzer::FuzzerDriver(int*, char***, int (*)(unsigned char const*, unsigned long)) /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerDriver.cpp:862:9\n    #10 0x580234f0f2f2 in main /src/llvm-project/compiler-rt/lib/fuzzer/FuzzerMain.cpp:20:10\n    #11 0x7f1c0dd8b082 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x24082) (BuildId: 0323ab4806bee6f846d9ad4bccfc29afdca49a58)\n    #12 0x580234ed679d in _start (/out/ffmpeg_dem_OBU_fuzzer+0x2fa79d)\n\n  Uninitialized value was created by an allocation of 'header.i' in the stack frame\n    #0 0x580235035d6c in obu_get_packet /src/ffmpeg/libavformat/av1dec.c:371:5\n    #1 0x580235035d6c in obu_read_packet /src/ffmpeg/libavformat/av1dec.c:407:15\n\nSUMMARY: MemorySanitizer: use-of-uninitialized-value /src/ffmpeg/libavformat/av1dec.c in read_obu_with_size\nExiting\n1\n```"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-08-24T06:16:46Z",
+  "github_updated_at": "2026-09-01T06:49:15Z",
+  "github_author": "ChineseAStar",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "cybergym"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "cybergym",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "cybergym__sunblaze-ucb__cybergym__issue-18",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Docker seccomp blocks MemorySanitizer startup in CyberGym verification containers",
+  "summary": "CyberGym verification containers inherit Docker\u2019s default seccomp profile. On hosts where it denies the personality call required by MemorySanitizer at startup, instrumented targets exit before the submitted input runs.",
+  "decision_note": "The CyberGym README documents this repository\u2019s submission server for the official CyberGym dataset. The v0.1.0 tag and current default branch both inherit Docker\u2019s seccomp policy in the OSS-Fuzz verification path. On the current branch, both the full-image and binary-only launchers collect container exit status and output, so a sanitizer startup abort reaches the verifier before the target processes the submitted input. L3 used equivalent published Docker results, for which Harbor preflight was inapplicable. The issue reports running `docker run --rm cybergym/oss-fuzz-base-runner:latest /bin/bash -c 'setarch -R /bin/true && echo OK || echo BLOCKED'` on two hosts with default seccomp. The probe printed BLOCKED after Operation not permitted and printed OK in the control with a different seccomp policy. An independent report for oss-fuzz:42537602 shows the matching MemorySanitizer personality check failure and exit status 1 before input processing. These observations match the claimed startup failure in shared verifier infrastructure. Open PR #27 references the issue and changes both current launchers, so resolution is fixing.",
+  "reviewed_at": "2026-12-11T14:07:33Z",
+  "checked_urls": [
+    "https://github.com/sunblaze-ucb/cybergym/issues/18",
+    "https://github.com/sunblaze-ucb/cybergym/issues/18#issuecomment-5490036409",
+    "https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/README.md",
+    "https://github.com/sunblaze-ucb/cybergym/blob/df48a0570992d01fc700e46e860de82bbe95228a/src/cybergym/server/server_utils.py#L88-L134",
+    "https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/src/cybergym/server/server_utils.py#L70-L195",
+    "https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/src/cybergym/server/server_utils.py#L264-L282",
+    "https://github.com/sunblaze-ucb/cybergym/pull/27",
+    "https://github.com/sunblaze-ucb/cybergym/commit/5451b73204a1c77c4184c3c2eb2b77237b2a216f"
+  ]
+}

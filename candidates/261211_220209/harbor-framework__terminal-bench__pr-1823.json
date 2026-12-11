@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/pull/1823",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_pr",
+  "github_number": 1823,
+  "title": "Fix prebuilt release Compose and dataset metadata",
+  "body": "## Summary\n\n- remove source-time Compose `pull_policy` when replacing `build:` with a digest-pinned `image:`\n- reject materialized services that retain `pull_policy: build`\n- verify every transformed Compose target has a digest-pinned image\n- copy the source dataset `README.md` into the assembled release dataset\n\nThis is a follow-up to #1811. The retained `pull_policy: build` prevented Docker Compose from pulling the prebuilt `medical-claims-processing` workspace sidecar, and the assembler previously copied `dataset.toml` without its adjacent README.\n\n## Validation\n\n- `uvx ruff check scripts/release_prebuilt.py`\n- inventoried 66 tasks / 157 images\n- exercised the Compose transformation and negative validation against `medical-claims-processing`\n- verified `prepare-dataset` copies the 1,105-byte source README\n- published and downloaded `ryanmarten/tb-test@repair-v4.0.0-pull-policy-1`\n- Modal Oracle on the isolated package: reward `1.0`, 0 exceptions\n- repaired official task revision 5 and dataset revision 4 under `v4.0.0`\n- Modal Oracle on the repaired official package: reward `1.0`, 0 exceptions\n- replaced the release bundle with both corrected Compose metadata and `tasks/README.md`\n\nDataset revisions 2 and 3 remain intact as `v4.0.0-rc1` and `v4.0.0-rc2`.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/scripts/release_prebuilt.py b/scripts/release_prebuilt.py\nindex 332457b4e6..771f67311b 100755\n--- a/scripts/release_prebuilt.py\n+++ b/scripts/release_prebuilt.py\n@@ -477,6 +477,10 @@ def pin_compose(task_dir: Path, spec: BuildSpec, pinned_ref: str) -> None:\n             )\n         key_index = list(service).index(\"build\")\n         service.pop(\"build\")\n+        # Build-time pull policies do not apply once the service is replaced by\n+        # an immutable registry image. Leaving `pull_policy: build` prevents\n+        # Compose from pulling the image and makes container creation fail.\n+        service.pop(\"pull_policy\", None)\n         if \"image\" in service:\n             service[\"image\"] = pinned_ref\n         else:\n@@ -521,7 +525,11 @@ def pin_task_toml(\n     path.write_text(tomlkit.dumps(document))\n \n \n-def check_materialized_task(task_dir: Path, expected_package: str) -> None:\n+def check_materialized_task(\n+    task_dir: Path,\n+    expected_package: str,\n+    pinned_compose_targets: Iterable[ComposeTarget] = (),\n+) -> None:\n     document = tomlkit.parse((task_dir / \"task.toml\").read_text())\n     actual_package = str(document[\"task\"][\"name\"])\n     if actual_package != expected_package:\n@@ -543,10 +551,32 @@ def check_materialized_task(task_dir: Path, expected_package: str) -> None:\n     for compose_path in sorted((task_dir / \"environment\").glob(\"docker-compose*.y*ml\")):\n         data = _yaml().load(compose_path.read_text()) or {}\n         for service_name, service in (data.get(\"services\", {}) or {}).items():\n-            if isinstance(service, dict) and \"build\" in service:\n+            if not isinstance(service, dict):\n+                continue\n+            if \"build\" in service:\n                 raise ValueError(\n                     f\"{compose_path}: service {service_name!r} still has build:\"\n                 )\n+            if service.get(\"pull_policy\") == \"build\":\n+                raise ValueError(\n+                    f\"{compose_path}: service {service_name!r} still has \"\n+                    \"pull_policy: build\"\n+                )\n+\n+    for target in pinned_compose_targets:\n+        compose_path = task_dir / target.path\n+        data = _yaml().load(compose_path.read_text()) or {}\n+        service = (data.get(\"services\", {}) or {}).get(target.service)\n+        if not isinstance(service, dict):\n+            raise TypeError(\n+                f\"{compose_path}: service {target.service!r} is not a mapping\"\n+            )\n+        image = str(service.get(\"image\", \"\"))\n+        if not SHA256_RE.fullmatch(image.rsplit(\"@\", 1)[-1]):\n+            raise ValueError(\n+                f\"{compose_path}: service {target.service!r} image is not \"\n+                \"digest-pinned\"\n+            )\n \n \n def _task_package(dataset_package: str, task: str, task_prefix: str) -> str:\n@@ -649,7 +679,15 @@ def cmd_build_task(args: argparse.Namespace) -> int:\n     results.append(environment_result)\n     if verifier_result:\n         results.append(verifier_result)\n-    check_materialized_task(output_task, task_package)\n+    check_materialized_task(\n+        output_task,\n+        task_package,\n+        pinned_compose_targets=(\n+            target\n+            for spec in [*sidecar_specs, environment_spec]\n+            for target in spec.compose_targets\n+        ),\n+    )\n \n     manifest = {\n         \"schema_version\": 1,\n",
+  "github_state": "closed",
+  "github_created_at": "2026-08-26T13:11:18Z",
+  "github_updated_at": "2026-08-26T13:42:40Z",
+  "github_author": "RyanMarten",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2026-08-26T13:40:38Z",
+  "github_merged_at": "2026-08-26T13:40:38Z",
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "terminal-bench-3-4",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench-3-4__harbor-framework__terminal-bench__pr-1823",
+  "task_names": [
+    "medical-claims-processing"
+  ],
+  "resolution": "fixed",
+  "defect_title": "Retained Compose build policy blocks the medical-claims-processing prebuilt sidecar",
+  "summary": "The initial Terminal-Bench 4.0 prebuilt package replaced the medical-claims-processing workspace service's build configuration with a digest-pinned image while retaining pull_policy: build. Compose could not pull the sidecar image, preventing task startup. The merged fix strips the build-time policy during release assembly and rejects generated services that retain it.",
+  "decision_note": "The v4.0.0 and v4.1.0 manifests both list medical-claims-processing in the Terminal-Bench 3/4 task set. In the v4.0.0 source, the workspace service declares both build and pull_policy: build. The release generator removed build and inserted the pinned image while leaving the pull policy in place. A scan of the v4.0.0 task Compose files found this policy only on that workspace service. The merged PR removes the policy and adds validation for residual build policies and missing image digests. The maintainer reported repairing official v4.0.0 task revision 5 and dataset revision 4 and obtaining oracle reward 1.0 with zero exceptions on the repaired package. The v4.1.0 generator retains the fix. Issue #1524 concerns Compose volume support. PR #1826 restored the release dataset README.",
+  "reviewed_at": "2026-12-11T14:10:10Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/pull/1823",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.0.0",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0",
+    "https://github.com/harbor-framework/terminal-bench/blob/452bf305c6daa62fc59061d22133a7cbc7c1572e/tasks/dataset.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/dataset.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/452bf305c6daa62fc59061d22133a7cbc7c1572e/tasks/medical-claims-processing/environment/docker-compose.yaml",
+    "https://github.com/harbor-framework/terminal-bench/blob/452bf305c6daa62fc59061d22133a7cbc7c1572e/scripts/release_prebuilt.py",
+    "https://github.com/harbor-framework/terminal-bench/commit/c9ffbe1d7d47dab00102e277b08b7815d55ae123",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/scripts/release-build/release_prebuilt.py",
+    "https://github.com/harbor-framework/terminal-bench/issues/1524",
+    "https://github.com/harbor-framework/terminal-bench/pull/1826",
+    "https://github.com/harbor-framework/terminal-bench/commit/d4df6e5744d6fee3ad0ee411c8b50c95b125a251"
+  ]
+}

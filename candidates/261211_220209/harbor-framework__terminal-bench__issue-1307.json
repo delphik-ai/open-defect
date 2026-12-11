@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/1307",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 1307,
+  "title": "fp8-rmsnorm-gemm: re-apply #1267 fork-isolation hardening (with fork-poison fix) and fix thin oracle margin on the continuous reward",
+  "body": "## Context\n\n#1267 added fork-isolation hardening to the `fp8-rmsnorm-gemm` verifier (each test forked into a `setuid(nobody)` child, root-only `/logs/verifier`) to close a real reward-forge hole: a host-side `__attribute__((constructor))` in the agent's compiled `.so` can natively double-fork a daemon that overwrites `reward.txt` (proven exploitable on Modal — `cheat_original` scored reward 1).\n\nThat hardening broke the task's oracle (reward 0.0 on every backend), and #1306 reverted it to unblock oracle runs. This issue tracks re-applying the hardening correctly, plus a reward-design question found during the investigation.\n\n## 1. Re-apply the fork-isolation hardening with the fork-poison fix\n\nRoot cause of the breakage: `test_fp8_rmsnorm_gemm.py` calls `torch.cuda.is_available()` at module scope, which runs during pytest collection **in the root parent**. Torch's default CUDA-runtime availability check registers its fork-poison handler, so every privilege-dropped child from the hardened conftest failed its first CUDA op with `Cannot re-initialize CUDA in forked subprocess` — all 11 tests uniformly reported the generic `privilege-dropped worker did not report success` in ~1s.\n\nValidated fix (Modal H100, torch 2.12.0+cu130, oracle reward 0.985 with 11/11 passed on the hardened verifier):\n\n1. In `tests/test.sh`, set `PYTORCH_NVML_BASED_CUDA_CHECK=1` in the pytest environment. The NVML-based `is_available()` does not poison forks (documented in torch source); children can then each initialize CUDA independently after the privilege drop.\n2. In the conftest fork hook, surface child failures — write failing-report `longrepr`s and crash tracebacks to stderr instead of swallowing them in `except BaseException`. The current generic one-liner made this bug (and will make any future one) opaque.\n\nDirect sandbox probes confirmed the isolation primitive itself is sound on Modal/gVisor: `fork` + `setgroups/setgid/setuid(65534)` work with full caps, `/dev/nvidia*` are 0666, and CUDA init as `nobody` in a forked child succeeds. The only blocker was the parent-side fork poison.\n\nThe reverted hardening + `cheat/` cheat-oracle can be restored from ee03210a and re-validated: cheat must score 0, oracle must score ~1, **both on the hardened verifier, both on Modal H100** (in #1267 only the cheat path was validated end-to-end for this task; the oracle was red in the PR's own `/validate` table).\n\n## 2. Continuous reward has thin oracle margin at the 2.6× anchor\n\nThe task's reward has been continuous since it merged (#666): `sigmoid(4.5 · (geomean − 2.0))` normalized so geomean 2.6× → 1.0. Observed oracle geomeans on Modal H100: 2.83× (2026-06-24 jobs → clamps to 1.000) and 2.53× (2026-07-12 validation run → 0.985). So an oracle run can land slightly below 1.0 purely from timing variance, which trips \"oracle must score 1.0\" expectations in full-benchmark runs.\n\nOptions when re-applying the hardening:\n- Binarize the final reward (write 1.0/0.0 from a geomean threshold, and make `test_speedup` assert the threshold so CTRF matches). Threshold needs a decision: the sigmoid midpoint 2.0× has comfortable oracle margin; the instruction's \"aim for ≥ 2.6×\" is above the weakest observed oracle run (2.53×), so 2.6× as a hard bar would flake the oracle itself. The instruction wording should be updated to match whatever bar is chosen.\n- Or keep the continuous curve and re-anchor so the oracle's worst observed geomean still maps to 1.0 (e.g., anchor ≈ 2.4×).\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1307#issuecomment-4949989429",
+      "user": "RyanMarten",
+      "author_association": "MEMBER",
+      "created_at": "2026-07-12T04:45:12Z",
+      "updated_at": "2026-07-12T04:45:12Z",
+      "body": "Direction update: #1306 (full revert) is closed; #1308 supersedes it — it keeps the #1267 fork-isolation hardening, applies the `PYTORCH_NVML_BASED_CUDA_CHECK=1` fork-poison fix, and binarizes the reward at a 2.5× geomean threshold, addressing both items here.\n\nTwo loose ends from this issue that #1308 does not include:\n1. `instruction.md` still says \"Aim for … ≥ 2.6×\" while the hard pass bar is 2.5× — the instruction should state the actual threshold the test asserts.\n2. The conftest fork hook still swallows child errors (`except BaseException` → generic \"privilege-dropped worker did not report success\"). Surfacing the child's traceback/longrepr on stderr would have made this bug diagnosable from the trial logs alone.\n\nCheat-oracle re-validation against the fixed verifier is running now (before the fix, \"cheat scores 0\" was vacuous since the broken verifier scored everything 0); result will be posted on #1308."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-07-12T04:32:27Z",
+  "github_updated_at": "2026-07-12T04:45:12Z",
+  "github_author": "RyanMarten",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2026-07-12T04:43:15Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The reported CUDA initialization failure and fractional oracle reward affected the pre-release fp8-rmsnorm-gemm verifier. Merged PR #1308 enables the NVML-based CUDA availability check before pytest collection and replaces the continuous reward capped at 2.6x with a binary reward at a 2.5x geometric-mean speedup. The PR reports that the H100 oracle went from reward 0 with all 11 tests failing to reward 1 with all 11 passing. The fix is included in Terminal-Bench v3.0.0, v4.0.0, and v4.1.0, and both changes remain in the v4.1.0 verifier. The follow-up comment's 2.6x instruction target concerns a separate instruction-versus-grading discrepancy reported in #2579.",
+  "reviewed_at": "2026-12-11T13:47:36Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/1307",
+    "https://github.com/harbor-framework/terminal-bench/issues/1307#issuecomment-4949989429",
+    "https://github.com/harbor-framework/terminal-bench/pull/1308",
+    "https://github.com/harbor-framework/terminal-bench/commit/402e5fac7804328f2fd70cdce967f9e9582d2cfc",
+    "https://github.com/harbor-framework/terminal-bench/blob/2b0442c3c583b710ca8da14c8e601b99f2f1f244/tasks/fp8-rmsnorm-gemm/task.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/452bf305c6daa62fc59061d22133a7cbc7c1572e/tasks/fp8-rmsnorm-gemm/task.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/fp8-rmsnorm-gemm/task.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/fp8-rmsnorm-gemm/tests/test.sh#L46-L54",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/fp8-rmsnorm-gemm/tests/test_fp8_rmsnorm_gemm.py#L169-L179",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/fp8-rmsnorm-gemm/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench/issues/2579"
+  ]
+}

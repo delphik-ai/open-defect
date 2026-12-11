@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/facebookresearch/ProgramBench/pull/31",
+  "repo": "facebookresearch/programbench",
+  "source_type": "github_pr",
+  "github_number": 31,
+  "title": "fix(container): kill orphaned in-container process on execute() timeout",
+  "body": "## What's going on\n\nWhen `ContainerEnvironment.execute()` hits its host-side `subprocess.run(..., timeout=N)` deadline, Python SIGKILLs the local `docker exec` CLI. The docker daemon does not propagate that into the container - only graceful SIGINT/SIGTERM propagate. So the test process inside the container keeps running. With the sleep-as-PID-1 cleanroom design, it never gets reaped: it just orphans onto PID 1 and keeps consuming CPU while the next `docker exec` call competes for the same resources.\n\nFor most workloads this is fine because tests exit cleanly. The corpus has a lot of CLI tools where they don't: TUIs that wait for input, watchers that loop until signaled, network listeners that bind forever. When the test runner invokes one of these as a subprocess and never tells it to exit, pytest blocks waiting for it, programbench's `_run_step` hits its outer timeout, the in-container process is orphaned, programbench retries the branch, the retry spawns another instance alongside the orphan, and so on.\n\n## What I observed\n\nRunning an 8-arm per-language evaluation over 200 tasks, this was the dominant cost on hang-prone tasks:\n\n- `blacknon__hwatch.edfcb62` consistently spent 3600s + retry (~2 hr per arm) timing out in `run_tests`\n- ~14 min of CPU contention on the eval host even after the timeout returned, because the orphan inside the container kept running\n- Across 8 arms in a single stripe, the cumulative waste was ~1.5-2 hr of wall clock just on one task\n\nThe user-visible symptom from the perspective of the eval pipeline is correct (the eval returns `results_read_failed` and moves on), but the underlying container is left in a state where the next exec call has to fight an orphan for CPU.\n\n## The fix\n\nOn `TimeoutExpired`, send a follow-up:\n\n```python\ndocker exec <container> bash -c \"kill -KILL -1 2>/dev/null; sleep 0.2; kill -KILL -1 2>/dev/null; true\"\n```\n\n`kill -KILL -1` from a non-PID-1 process sends SIGKILL to every other process the caller can signal in its PID namespace, except PID 1. Running it as root inside the cleanroom hits everything we spawned (the bash login shell, pytest, the test subprocess tree).\n\nThis is safe specifically because `ContainerEnvironment` starts the cleanroom with a long-lived `sleep` as PID 1 (see the existing `__init__`). The only non-PID-1 processes are the ones we created via the exec we just timed out on. The double-kill with a short sleep is to catch stragglers that the first round didn't reap.\n\nThe kill itself is bounded by its own 30s timeout, so a wedged docker daemon can't pin us a second time. On failure it emits a warning rather than swallowing the error silently.\n\n## Backwards compatibility\n\nBehavior on successful runs is unchanged. On timeout, the dict returned from `execute()` is identical to before; only the in-container side effect is new.\n\n## How I'd test it\n\nSmoke test against a known hang-prone task (chroma's pprof test, hwatch's TUI tests). Before this PR: after the run_tests timeout fires, `docker top <container>` still shows the test process running. After this PR: `docker top` shows only PID 1 (sleep). The next `compile_env.execute(...)` call inside the same evaluator completes at normal speed instead of fighting for CPU.\n\nHappy to add a focused unit test that mocks the docker exec and asserts the second exec is issued on TimeoutExpired - let me know if you want that in this PR or a follow-up.",
+  "comments": [
+    {
+      "url": "https://github.com/facebookresearch/ProgramBench/pull/31#issuecomment-4524668442",
+      "user": "meta-cla[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-05-23T07:47:07Z",
+      "updated_at": "2026-05-23T07:47:07Z",
+      "body": "Hi @kunchenguid! \n\nThank you for your pull request and welcome to our community. \n\n# Action Required\n\nIn order to merge **any pull request** (code, docs, etc.), we **require** contributors to sign our **Contributor License Agreement**, and we don't seem to have one on file for you.\n\n# Process\n\nIn order for us to review and merge your suggested changes, please sign at <https://code.facebook.com/cla>. **If you are contributing on behalf of someone else (eg your employer)**, the individual CLA may not be sufficient and your employer may need to sign the corporate CLA.\n\nOnce the CLA is signed, our tooling will perform checks and validations. Afterwards, the **pull request will be tagged** with `CLA signed`. The tagging process may take up to 1 hour after signing. Please give it that time before contacting us about it.\n\nIf you have received this in error or have any questions, please contact us at [cla@meta.com](mailto:cla@meta.com?subject=CLA%20for%20facebookresearch%2FProgramBench%20%2331). Thanks!"
+    },
+    {
+      "url": "https://github.com/facebookresearch/ProgramBench/pull/31#issuecomment-4525037924",
+      "user": "meta-cla[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-05-23T10:17:00Z",
+      "updated_at": "2026-05-23T10:17:00Z",
+      "body": "Thank you for signing our Contributor License Agreement. We can now accept your code for this (and any) Meta Open Source project. Thanks!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/programbench/container.py b/src/programbench/container.py\nindex 4c24e57ce..8c419a86f 100644\n--- a/src/programbench/container.py\n+++ b/src/programbench/container.py\n@@ -89,6 +89,37 @@ def execute(self, command: str, *, timeout: int | None = None) -> dict[str, Any]\n                 \"exception_info\": \"\",\n             }\n         except subprocess.TimeoutExpired:\n+            # When subprocess.run hits its host-side timeout, Python SIGKILLs\n+            # the local `docker exec` CLI. The docker daemon does not\n+            # propagate that into the container (only SIGINT/SIGTERM\n+            # propagate gracefully), so the process spawned inside the\n+            # container keeps running. With sleep-as-PID-1 cleanrooms it\n+            # never gets reaped and competes with the next docker exec call.\n+            #\n+            # Sweep the in-container processes by SIGKILL-ing every non-\n+            # PID-1 process. Safe here because the cleanroom's only PID-1\n+            # process is the long-lived `sleep` that keeps the container\n+            # alive; everything else is the test subprocess tree we just\n+            # spawned. Bounded with a short timeout so a stuck daemon\n+            # cannot wedge us a second time.\n+            try:\n+                subprocess.run(\n+                    [\n+                        self.executable,\n+                        \"exec\",\n+                        self.container_id,\n+                        \"bash\",\n+                        \"-c\",\n+                        \"kill -KILL -1 2>/dev/null; sleep 0.2; kill -KILL -1 2>/dev/null; true\",\n+                    ],\n+                    capture_output=True,\n+                    text=True,\n+                    timeout=30,\n+                )\n+            except Exception as e:\n+                log.warning(\n+                    \"in-container teardown after execute() timeout failed: %s\", e\n+                )\n             return {\n                 \"output\": \"\",\n                 \"returncode\": -1,\n",
+  "github_state": "closed",
+  "github_created_at": "2026-05-23T07:47:02Z",
+  "github_updated_at": "2026-06-29T15:23:12Z",
+  "github_author": "kunchenguid",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-06-29T15:23:12Z",
+  "github_merged_at": "2026-06-29T15:23:12Z",
+  "candidate_benchmark_names": [
+    "programbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #31 fixed a timeout cleanup defect in ProgramBench's shared evaluation harness. Before the fix, ContainerEnvironment.execute() returned immediately after the host-side docker exec timeout without cleaning up the processes started inside the container. The merged fix shipped in v1.2.3. The latest public release, v1.2.5, retains the bounded in-container cleanup step before returning the timeout result.",
+  "reviewed_at": "2026-12-11T13:38:21Z",
+  "checked_urls": [
+    "https://github.com/facebookresearch/ProgramBench/pull/31",
+    "https://github.com/facebookresearch/ProgramBench/commit/2ce8d20ebe6460dd066a02ee5a07f2e8da384a18",
+    "https://github.com/facebookresearch/ProgramBench/releases/tag/v1.2.3",
+    "https://github.com/facebookresearch/ProgramBench/releases/tag/v1.2.5",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/container.py#L91-L125"
+  ]
+}

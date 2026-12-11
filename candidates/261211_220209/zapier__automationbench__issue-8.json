@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/zapier/AutomationBench/issues/8",
+  "repo": "zapier/automationbench",
+  "source_type": "github_issue",
+  "github_number": 8,
+  "title": "WorldState round-trip is not self-consistent: model_dump() output fails re-validation (validation_alias + extra=\"forbid\", and unvalidated Literal mutations)",
+  "body": "# WorldState serialization round-trip failure due to schema aliasing and unchecked mutations\n\n## Summary\n\n`WorldState` (including nested service models) cannot reliably\nround-trip through its own serialization format.\n\nFor some valid in-memory worlds:\n\n``` python\nWorldState(**world.model_dump(mode=\"json\"))\n```\n\nraises `ValidationError`.\n\nThe upstream harness does not expose this issue because it passes the\nsame live object from `setup_state` to the rubric. However, this breaks\nany workflow that relies on serializing and restoring world state,\nincluding:\n\n-   Distributed evaluation\n-   Checkpoint/resume\n-   Multi-process RL environments\n-   Snapshot-based scoring pipelines\n\nWe identified two root causes.\n\n------------------------------------------------------------------------\n\n## Bug 1: `validation_alias` without matching serialization alias under `extra=\"forbid\"`\n\n### Location\n\n    automationbench/schema/linkedin/company.py\n\n### Current implementation\n\n``` python\nclass Company(LinkedInRecord):\n    # LinkedInRecord: model_config = ConfigDict(extra=\"forbid\")\n\n    company_size: Optional[str] = Field(\n        default=None,\n        validation_alias=\"employee_count_range\",\n    )\n```\n\n### Problem\n\n`validation_alias` only affects input validation.\n\nHowever, `model_dump()` serializes the field using the Python attribute\nname:\n\n    company_size\n\nrather than the validation alias:\n\n    employee_count_range\n\nTherefore:\n\n``` python\nfrom automationbench.schema.linkedin.company import Company\n\nc = Company(id=\"c1\", name=\"X\")\n\nCompany(**c.model_dump())\n```\n\nproduces:\n\n    pydantic_core.ValidationError:\n\n    company_size\n    Extra inputs are not permitted\n\nbecause `company_size` is treated as an unknown field when\n`extra=\"forbid\"` is enabled.\n\n### Impact\n\nAny task whose world state contains:\n\n    linkedin.companies\n\nproduces a `WorldState` dump that cannot be loaded again.\n\n### Suggested fixes\n\n#### Option 1: Use a bidirectional alias\n\n``` python\ncompany_size: Optional[str] = Field(\n    default=None,\n    alias=\"employee_count_range\",\n)\n```\n\nand enable:\n\n``` python\nmodel_config = ConfigDict(\n    populate_by_name=True,\n    extra=\"forbid\",\n)\n```\n\n#### Option 2: Allow both input names\n\n``` python\ncompany_size: Optional[str] = Field(\n    default=None,\n    validation_alias=AliasChoices(\n        \"employee_count_range\",\n        \"company_size\",\n    ),\n)\n```\n\n------------------------------------------------------------------------\n\n## Bug 2: Tool mutations bypass validation and create invalid snapshots\n\n### Location\n\n    automationbench/schema/zoho_desk.py\n\n### Current schema\n\n``` python\npriority: Optional[Literal[\"Low\", \"Medium\", \"High\"]] = None\n```\n\n### Problem\n\nTool implementations mutate records using normal attribute assignment:\n\n``` python\nticket.priority = \"Urgent\"\n```\n\nHowever, the Pydantic models do not enable:\n\n``` python\nvalidate_assignment=True\n```\n\nAs a result, invalid states can exist in memory.\n\nThe live world may still score normally in-process because the rubric\nonly checks expected behavior. However, the serialized snapshot cannot\nbe revalidated.\n\nExample:\n\n``` python\nticket.priority = \"Urgent\"\n\ndumped = ticket.model_dump()\n\nTicket(**dumped)\n```\n\nfails validation.\n\n### Suggested fixes\n\n#### Option 1: Enable assignment validation\n\n``` python\nmodel_config = ConfigDict(\n    validate_assignment=True,\n)\n```\n\n#### Option 2: Validate values at the tool boundary\n\nBefore mutating records, ensure all values conform to the schema\nconstraints.\n\n------------------------------------------------------------------------\n\n## Reproduction environment\n\n-   AutomationBench: `a321764` (`v1.0.5`)\n-   Pydantic: `2.x`\n-   Python: `3.12 / 3.13`\n\n------------------------------------------------------------------------\n\n## Real-world impact\n\nWe encountered these failures while running AutomationBench with:\n\n-   World state hosted in a sandboxed process\n-   Scoring performed in a separate host process\n-   State transferred through `model_dump()` snapshots\n\nObserved failures:\n\n    7 / 600 public tasks\n\nAffected tasks:\n\n-   6 tasks involving `linkedin.companies`\n-   1 task involving `zoho_desk`\n\nA temporary repair layer was required to restore these snapshots before\nscoring.\n\n------------------------------------------------------------------------\n\n",
+  "comments": [
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/8#issuecomment-5146836181",
+      "user": "sheparddw",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-07-31T19:46:17Z",
+      "updated_at": "2026-07-31T19:46:17Z",
+      "body": "Thanks for reporting! I will look into this in our next version."
+    },
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/8#issuecomment-5184917306",
+      "user": "sheparddw",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-08-04T21:38:03Z",
+      "updated_at": "2026-08-04T21:38:03Z",
+      "body": "Worked on a fix for this in 1.0.6."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-07-23T03:09:35Z",
+  "github_updated_at": "2026-08-04T21:38:03Z",
+  "github_author": "Zeng-WH",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-08-04T21:38:03Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "automationbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The report concerns the shared WorldState schema in AutomationBench 1.0.5. The collaborator identified 1.0.6 as the fix release. The 1.0.6 source enables populate_by_name on LinkedInRecord so Company accepts the company_size key emitted by model_dump() as well as the employee_count_range seed alias. ZohoDeskTicket now validates assignments against the priority Literal, so assigning Urgent raises a validation error before the ticket changes. The current public source retains both fixes and includes regression tests for the nested WorldState round-trip and invalid priority updates.",
+  "reviewed_at": "2026-12-11T13:52:31Z",
+  "checked_urls": [
+    "https://github.com/zapier/AutomationBench/issues/8",
+    "https://github.com/zapier/AutomationBench/issues/8#issuecomment-5184917306",
+    "https://github.com/zapier/automationbench/commit/6d210543b7a046f0f451c828cd2dadef774276eb",
+    "https://github.com/zapier/automationbench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/pyproject.toml#L5-L10",
+    "https://github.com/zapier/automationbench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/schema/linkedin/company.py#L15-L26",
+    "https://github.com/zapier/automationbench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/schema/linkedin/base.py#L39-L45",
+    "https://github.com/zapier/automationbench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/schema/zoho_desk.py#L32-L41",
+    "https://github.com/zapier/automationbench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/tests/test_schema_roundtrip.py#L25-L90"
+  ]
+}

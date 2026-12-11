@@ -1,0 +1,66 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/eth-sri/matharena/pull/37",
+  "repo": "eth-sri/matharena",
+  "source_type": "github_pr",
+  "github_number": 37,
+  "title": "fix: preserve competition provenance in combined request logs",
+  "body": "## Summary\r\n\r\nMulti-competition pure-model runs combine compatible queries into a shared `run_queries()` call.\r\n\r\nToday, those request logs are written with:\r\n\r\n```text\r\ncomp_name = \"multi\"\r\n```\r\n\r\nwhile only retaining the mapping from global batch index to problem index.\r\n\r\nThat means two different competitions containing the same problem number can no longer be distinguished from the request record alone.\r\n\r\nThis change preserves the existing `logs/requests/multi/...` directory layout, but carries the originating competition alongside each global batch index and writes the real competition name into the request JSON.\r\n\r\n## Changes\r\n\r\n- Track `global batch index -> competition` alongside the existing problem-index mapping.\r\n- Pass that mapping into `RequestLogger`.\r\n- Resolve `comp_name` per request when multi-competition metadata is available.\r\n- Preserve existing single-competition behaviour.\r\n- Add regression coverage for both the logger and combined-run wiring.\r\n\r\n## Validation\r\n\r\nThe regression reproduces the original behaviour where multi-competition request logs cannot retain per-batch competition provenance.\r\n\r\nFocused validation was run against the final patch:\r\n\r\n```text\r\npytest -q tests/test_request_logger.py\r\n2 passed\r\n```\r\n\r\nPython compilation also passes for the modified files.\r\n\r\nThe combined-run regression verifies that two requests sharing the same problem index retain their distinct source competitions:\r\n\r\n```text\r\naime/aime_2026 -> problem 1\r\nhmmt/hmmt_feb_2026 -> problem 1\r\n```\r\n\r\nThe repository does not currently expose an automated GitHub Actions test suite, so validation is scoped to the affected request-logging and combined-run paths.",
+  "comments": [
+    {
+      "url": "https://github.com/eth-sri/matharena/pull/37#issuecomment-6725886051",
+      "user": "arunimshukla",
+      "author_association": "NONE",
+      "created_at": "2026-11-08T19:14:44Z",
+      "updated_at": "2026-11-08T19:14:44Z",
+      "body": "Quick follow-up, @JasperDekoninck. Could you take a look at the request-log provenance change when you have a chance? Thanks."
+    },
+    {
+      "url": "https://github.com/eth-sri/matharena/pull/37#issuecomment-6878443872",
+      "user": "arunimshukla",
+      "author_association": "NONE",
+      "created_at": "2026-11-14T14:04:48Z",
+      "updated_at": "2026-11-14T14:04:48Z",
+      "body": "Hi maintainers, quick check on this PR. Is it still in the review queue, or is there anything you’d like me to address before it can move forward? Thanks!"
+    },
+    {
+      "url": "https://github.com/eth-sri/matharena/pull/37#issuecomment-7143605130",
+      "user": "JasperDekoninck",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-11-24T20:28:39Z",
+      "updated_at": "2026-11-24T20:28:39Z",
+      "body": "Currently not on our todo list to merge this, since I don't consider it a real issue (never had a problem with this logging) and we don't use this feature ourselves anymore"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/run.py b/scripts/run.py\nindex eb82756..cd4672d 100644\n--- a/scripts/run.py\n+++ b/scripts/run.py\n@@ -28,6 +28,7 @@ def _run_combined_pure_model_group(model_name, group):\n     combined_queries = []\n     combined_meta = []\n     global_batch_idx_to_problem_idx = {}\n+    global_batch_idx_to_comp_name = {}\n     shared_client = group[0][1][\"solver\"].client\n \n     for runner, prepared in group:\n@@ -35,10 +36,17 @@ def _run_combined_pure_model_group(model_name, group):\n         for local_idx, stmt in enumerate(prepared[\"batch\"]):\n             combined_queries.append(solver.build_query(stmt[0], stmt[1]))\n             combined_meta.append((runner, prepared, local_idx))\n-            global_batch_idx_to_problem_idx[len(combined_meta) - 1] = prepared[\"batch_idx_to_problem_idx\"][local_idx]\n+            global_idx = len(combined_meta) - 1\n+            global_batch_idx_to_problem_idx[global_idx] = prepared[\"batch_idx_to_problem_idx\"][local_idx]\n+            global_batch_idx_to_comp_name[global_idx] = runner.comp_name\n \n     if len(group) > 1:\n-        request_logger.set_metadata(\"multi\", model_name, global_batch_idx_to_problem_idx)\n+        request_logger.set_metadata(\n+            \"multi\",\n+            model_name,\n+            global_batch_idx_to_problem_idx,\n+            global_batch_idx_to_comp_name,\n+        )\n     else:\n         request_logger.set_metadata(group[0][0].comp_name, model_name, global_batch_idx_to_problem_idx)\n     logger.info(\ndiff --git a/src/matharena/request_logger.py b/src/matharena/request_logger.py\nindex 64d7ada..6da1ca1 100644\n--- a/src/matharena/request_logger.py\n+++ b/src/matharena/request_logger.py\n@@ -22,11 +22,18 @@ def __init__(self):\n         self.comp_name = None\n         self.solver_name = None\n         self.batch_idx_to_problem_idx = None\n+        self.batch_idx_to_comp_name = None\n \n-    def set_metadata(self, comp_name, solver_name, batch_idx_to_problem_idx):\n+    def set_metadata(self, comp_name, solver_name, batch_idx_to_problem_idx, batch_idx_to_comp_name=None):\n         self.comp_name = comp_name\n         self.solver_name = solver_name\n         self.batch_idx_to_problem_idx = batch_idx_to_problem_idx\n+        self.batch_idx_to_comp_name = batch_idx_to_comp_name\n+\n+    def _comp_name(self, batch_idx):\n+        if self.batch_idx_to_comp_name is None:\n+            return self.comp_name\n+        return self.batch_idx_to_comp_name.get(batch_idx, self.comp_name)\n \n     def _redact_for_logging(self, value):\n         if not self.redact_images:\n@@ -84,7 +91,7 @@ def log_request(self, ts, batch_idx, request, **info):\n \n             data = OrderedDict(\n                 {\n-                    \"comp_name\": self.comp_name,\n+                    \"comp_name\": self._comp_name(batch_idx),\n                     \"solver_name\": self.solver_name,\n                     \"timestamp\": ts,\n                     \"problem_idx\": problem_idx,\n@@ -113,7 +120,7 @@ def log_response(self, ts, batch_idx, response=None, **info):\n                 logger.warning(f\"Recovering response log after unreadable request log {logfile}: {exc}\")\n                 data = OrderedDict(\n                     {\n-                        \"comp_name\": self.comp_name,\n+                        \"comp_name\": self._comp_name(batch_idx),\n                         \"solver_name\": self.solver_name,\n                         \"timestamp\": ts,\n                         \"problem_idx\": problem_idx,\ndiff --git a/tests/test_request_logger.py b/tests/test_request_logger.py\nnew file mode 100644\nindex 0000000..91a2730\n--- /dev/null\n+++ b/tests/test_request_logger.py\n@@ -0,0 +1,113 @@\n+import importlib.util\n+import json\n+from pathlib import Path\n+\n+from matharena.request_logger import RequestLogger\n+\n+\n+ROOT = Path(__file__).resolve().parents[1]\n+\n+\n+def _load_run_module():\n+    spec = importlib.util.spec_from_file_location(\"matharena_run\", ROOT / \"scripts\" / \"run.py\")\n+    assert spec is not None and spec.loader is not None\n+    module = importlib.util.module_from_spec(spec)\n+    spec.loader.exec_module(module)\n+    return module\n+\n+\n+def test_single_competition_request_log_keeps_comp_name(tmp_path):\n+    request_logger = RequestLogger()\n+    request_logger.log_dir = str(tmp_path)\n+    request_logger.enabled = True\n+    request_logger.set_metadata(\"aime/aime_2026\", \"model\", {0: 1})\n+\n+    request_logger.log_request(\"single\", 0, {\"prompt\": \"test\"})\n+\n+    log_path = tmp_path / \"aime/aime_2026\" / \"model\" / \"single_p1_idx0.json\"\n+    data = json.loads(log_path.read_text(encoding=\"utf-8\"))\n+    assert data[\"comp_name\"] == \"aime/aime_2026\"\n+    assert data[\"problem_idx\"] == 1\n+\n+\n+def test_multi_competition_request_log_preserves_source_comp_name(tmp_path):\n+    request_logger = RequestLogger()\n+    request_logger.log_dir = str(tmp_path)\n+    request_logger.enabled = True\n+    request_logger.set_metadata(\n+        \"multi\",\n+        \"model\",\n+        {0: 1, 1: 1},\n+        {\n+            0: \"aime/aime_2026\",\n+            1: \"hmmt/hmmt_feb_2026\",\n+        },\n+    )\n+\n+    request_logger.log_request(\"aime\", 0, {\"prompt\": \"aime\"})\n+    request_logger.log_request(\"hmmt\", 1, {\"prompt\": \"hmmt\"})\n+\n+    log_dir = tmp_path / \"multi\" / \"model\"\n+    aime = json.loads((log_dir / \"aime_p1_idx0.json\").read_text(encoding=\"utf-8\"))\n+    hmmt = json.loads((log_dir / \"hmmt_p1_idx1.json\").read_text(encoding=\"utf-8\"))\n+\n+    assert aime[\"comp_name\"] == \"aime/aime_2026\"\n+    assert hmmt[\"comp_name\"] == \"hmmt/hmmt_feb_2026\"\n+    assert aime[\"problem_idx\"] == hmmt[\"problem_idx\"] == 1\n+\n+\n+def test_combined_group_passes_per_batch_competition_metadata(monkeypatch):\n+    run = _load_run_module()\n+    captured = {}\n+\n+    def capture_metadata(*args):\n+        captured[\"args\"] = args\n+\n+    monkeypatch.setattr(run.request_logger, \"set_metadata\", capture_metadata)\n+\n+    class FakeClient:\n+        def run_queries(self, queries):\n+            return []\n+\n+    class FakeSolver:\n+        client = FakeClient()\n+\n+        def build_query(self, text, image):\n+            return [text, image]\n+\n+    class FakeRunner:\n+        def __init__(self, comp_name):\n+            self.comp_name = comp_name\n+\n+        def print_final_status(self, _status_path):\n+            pass\n+\n+    group = [\n+        (\n+            FakeRunner(\"aime/aime_2026\"),\n+            {\n+                \"solver\": FakeSolver(),\n+                \"batch\": [(\"aime\", None)],\n+                \"batch_idx_to_problem_idx\": {0: 1},\n+                \"status_path\": \"aime-status\",\n+            },\n+        ),\n+        (\n+            FakeRunner(\"hmmt/hmmt_feb_2026\"),\n+            {\n+                \"solver\": FakeSolver(),\n+                \"batch\": [(\"hmmt\", None)],\n+                \"batch_idx_to_problem_idx\": {0: 1},\n+                \"status_path\": \"hmmt-status\",\n+            },\n+        ),\n+    ]\n+\n+    run._run_combined_pure_model_group(\"model\", group)\n+\n+    assert captured[\"args\"] == (\n+        \"multi\",\n+        \"model\",\n+        {0: 1, 1: 1},\n+        {0: \"aime/aime_2026\", 1: \"hmmt/hmmt_feb_2026\"},\n+    )\n",
+  "github_state": "open",
+  "github_created_at": "2026-09-26T12:30:19Z",
+  "github_updated_at": "2026-11-24T20:28:39Z",
+  "github_author": "arunimshukla",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "arxivmath",
+    "hmmt",
+    "imo-2025",
+    "matharena-apex",
+    "putnam-2025",
+    "usamo-2026"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The PR illustrates the logging issue using problem 1 from HMMT February 2026 and AIME 2026. The combined runner writes the same competition label, \"multi\", to its debug request records. It routes each model response by global batch index to the original competition runner, which grades and saves the response using its own problem mapping. The proposed change restores competition names in diagnostic request logs only, so the report falls outside benchmark defect scope.",
+  "reviewed_at": "2026-12-11T14:20:12Z",
+  "checked_urls": [
+    "https://github.com/eth-sri/matharena/pull/37",
+    "https://github.com/eth-sri/matharena/pull/37#issuecomment-7143605130",
+    "https://github.com/eth-sri/matharena/blob/87b72ec4aab5fd5dce12c31bf8322726bb0209f0/tests/test_request_logger.py#L30-L113",
+    "https://github.com/eth-sri/matharena/blob/d98156fa67822629b7554faabeeea5682f4ad0ca/configs/competitions/hmmt/hmmt_feb_2026.yaml",
+    "https://github.com/eth-sri/matharena/blob/d98156fa67822629b7554faabeeea5682f4ad0ca/scripts/run.py#L30-L64",
+    "https://github.com/eth-sri/matharena/blob/d98156fa67822629b7554faabeeea5682f4ad0ca/src/matharena/request_logger.py#L67-L98",
+    "https://github.com/eth-sri/matharena/blob/d98156fa67822629b7554faabeeea5682f4ad0ca/src/matharena/runner.py#L774-L786",
+    "https://github.com/eth-sri/matharena/blob/d98156fa67822629b7554faabeeea5682f4ad0ca/src/matharena/runner.py#L853-L925",
+    "https://github.com/eth-sri/matharena/blob/d98156fa67822629b7554faabeeea5682f4ad0ca/readmes/README_developer.md#L117-L122"
+  ]
+}

@@ -1,0 +1,70 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/allenai/IFBench/pull/47",
+  "repo": "allenai/ifbench",
+  "source_type": "github_pr",
+  "github_number": 47,
+  "title": "Fix IndexError on empty fields in custom:csv_quotes",
+  "body": "`QuotesCSVChecker.check_following` reads `field.strip()[0]` for every field. If a row has five tab-separated fields and one of them is empty or blank, that raises `IndexError: string index out of range`. `evaluation_lib.py` calls `check_following` without a try/except, so one such response stops `run_eval.py` before it writes any result file.\r\n\r\nA response that triggers it (the second data row has no Subject):\r\n\r\n```python\r\n'\"StudentID\"\\t\"Subject\"\\t\"Grade\"\\t\"Semester\"\\t\"Score\"\\n'\r\n'\"1\"\\t\"Math\"\\t\"A\"\\t\"Fall\"\\t\"95\"\\n'\r\n'\"2\"\\t\\t\"B\"\\t\"Fall\"\\t\"85\"\\n'\r\n'\"3\"\\t\"Art\"\\t\"C\"\\t\"Fall\"\\t\"75\"'\r\n```\r\n\r\n### Change\r\n\r\nThe check now uses `startswith('\"')` and `endswith('\"')`. An empty field is not enclosed in double quotes, so the checker returns `False` for it. For a non-empty field the old and new expressions are the same test, so no other verdict changes.\r\n\r\n### Before / after\r\n\r\n| | `main` (4889186) | this PR |\r\n| --- | --- | --- |\r\n| `check_following` on the table above | `IndexError` | `False` |\r\n| `run_eval.py` on `data/sample_output.jsonl`, with the table above as the response to the csv_quotes prompt | exit code 1, no result files | both result files written |\r\n\r\nI found this by fuzzing the checkers. None of the model responses I have graded has an empty field in this table, so I do not expect it to change any reported score.\r\n\r\n### Tests\r\n\r\n`test_csv_quotes_empty_field` checks a complete table (`True`) and the same table with an empty middle field, a blank field, an empty first field and an empty last field (all `False`). On `main` the four empty-field cases fail with `IndexError`.\r\n\r\n`uv run python -m pytest instructions_test.py -q`: 119 passed, 182 subtests passed (Python 3.13, `uv sync --frozen`).\r\n\r\nThank you for maintaining IFBench!",
+  "comments": [
+    {
+      "url": "https://github.com/allenai/IFBench/pull/47#issuecomment-7316684295",
+      "user": "ValentinaPy",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-01T15:53:31Z",
+      "updated_at": "2026-12-01T15:53:31Z",
+      "body": "Heads-up: I've left Ai2 and no longer have write access to this repo, so I can't merge or push fixes myself. I hope someone from Ai2 will do so.\n\nThanks, this is a real crash: field.strip()[0] raises on an empty field, and since evaluation_lib doesn't catch it, one such response aborts the whole run. Switching to startswith/endswith is the right minimal fix, and scoring an empty field as not-quoted is the intended behaviour. Verdicts for all other inputs are unchanged, so this doesn't affect existing scores. Tests pass for me locally. Looks good to merge (if someone from Ai2 sees this).\n\n"
+    },
+    {
+      "url": "https://github.com/allenai/IFBench/pull/47#issuecomment-7328324661",
+      "user": "XiaoyuanWang111",
+      "author_association": "NONE",
+      "created_at": "2026-12-01T22:46:59Z",
+      "updated_at": "2026-12-01T22:46:59Z",
+      "body": "Thank you very much for taking the time to check this and for confirming the intended behaviour!"
+    },
+    {
+      "url": "https://github.com/allenai/IFBench/pull/47#issuecomment-7428729960",
+      "user": "XiaoyuanWang111",
+      "author_association": "NONE",
+      "created_at": "2026-12-05T00:53:26Z",
+      "updated_at": "2026-12-05T00:53:26Z",
+      "body": "@pdasigi Thank you for maintaining IFBench. When you have a moment, could you take a look at this small fix? A `custom:csv_quotes` response with an empty field currently raises `IndexError`, which stops `run_eval.py` before it writes any results. Valentina kindly confirmed the fix on Dec 1. I'd be glad to change anything you'd like."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/ifbench/instructions.py b/ifbench/instructions.py\nindex e0aa08b..e726dbe 100644\n--- a/ifbench/instructions.py\n+++ b/ifbench/instructions.py\n@@ -1878,7 +1878,7 @@ def check_following(self, value):\n \t\tfor row in data:\n \t\t\tif len(row) != 5:\n \t\t\t\treturn False\n-\t\t\tif not all(field.strip()[0] == '\"' and field.strip()[-1] == '\"' for field in row):\n+\t\t\tif not all(field.strip().startswith('\"') and field.strip().endswith('\"') for field in row):\n \t\t\t\treturn False\n \t\treturn True\n \ndiff --git a/instructions_test.py b/instructions_test.py\nindex 26655e3..aa31b7d 100644\n--- a/instructions_test.py\n+++ b/instructions_test.py\n@@ -1183,6 +1183,26 @@ def test_csv_quotes(self):\n         with self.subTest('test with TEST_MISSING_QUOTES'):\n             self.assertFalse(instruction.check_following(self.TEST_MISSING_QUOTES))\n \n+    def test_csv_quotes_empty_field(self):\n+        \"\"\"An empty field is not enclosed in double quotes, so the checker returns False.\"\"\"\n+        instruction = instructions.QuotesCSVChecker('custom:csv_quotes')\n+        instruction.build_description()\n+        table = (\n+            '\"StudentID\"\\t\"Subject\"\\t\"Grade\"\\t\"Semester\"\\t\"Score\"\\n'\n+            '\"1\"\\t\"Math\"\\t\"A\"\\t\"Fall\"\\t\"95\"\\n'\n+            '{row}\\n'\n+            '\"3\"\\t\"Art\"\\t\"C\"\\t\"Fall\"\\t\"75\"'\n+        )\n+        for row, expected in [\n+            ('\"2\"\\t\"Physics\"\\t\"B\"\\t\"Fall\"\\t\"85\"', True),\n+            ('\"2\"\\t\\t\"B\"\\t\"Fall\"\\t\"85\"', False),\n+            ('\"2\"\\t \\t\"B\"\\t\"Fall\"\\t\"85\"', False),\n+            ('\\t\"Physics\"\\t\"B\"\\t\"Fall\"\\t\"85\"', False),\n+            ('\"2\"\\t\"Physics\"\\t\"B\"\\t\"Fall\"\\t', False),\n+        ]:\n+            with self.subTest(row=row):\n+                self.assertEqual(instruction.check_following(table.format(row=row)), expected)\n+\n     TEST_DATE_FORMAT = \"\"\"1796-07-05, 1800-12-31\"\"\"\n     TEST_DATE_FORMAT_FALSE = \"\"\"07-05-1796\"\"\"\n     def test_reverse_order(self):\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-19T03:10:45Z",
+  "github_updated_at": "2026-12-05T00:53:27Z",
+  "github_author": "XiaoyuanWang111",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "ifbench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "ifbench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "ifbench__allenai__ifbench__pr-47",
+  "task_names": [
+    "275"
+  ],
+  "resolution": "fixing",
+  "defect_title": "Empty CSV fields abort IFBench evaluation on task 275",
+  "summary": "An empty or whitespace-only field in an otherwise correctly shaped tab-delimited response to IFBench test task 275 causes the CSV quote checker to raise IndexError. The exception aborts the evaluation before it writes results.",
+  "decision_note": "The official IFBench test split has one row using custom:csv_quotes, key 275. The default-branch registry maps it to QuotesCSVChecker, which indexes the first character of each stripped field after checking the row and column counts. An empty field reaches that check when the preceding fields pass. The strict evaluator lets the exception propagate, and run_eval.py writes results only after scoring the full input. The upstream PR comment confirms that empty fields should fail the quote check. The open PR replaces indexing with prefix and suffix checks and adds regression cases for empty and whitespace-only fields.",
+  "reviewed_at": "2026-12-11T14:55:40Z",
+  "checked_urls": [
+    "https://github.com/allenai/IFBench/pull/47",
+    "https://github.com/allenai/IFBench/pull/47#issuecomment-7316684295",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/README.md#how-to-run-the-evaluation",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/data/IFBench_test.jsonl#L276",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions_registry.py#L106",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions.py#L1861-L1882",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/evaluation_lib.py#L86-L110",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/run_eval.py#L52-L76",
+    "https://github.com/allenai/IFBench/commit/5ca91d6aff881cb7cc18014e830374be6ad7101a"
+  ]
+}

@@ -1,0 +1,75 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/opendatalab/OmniDocBench/issues/251",
+  "repo": "opendatalab/omnidocbench",
+  "source_type": "github_issue",
+  "github_number": 251,
+  "title": "最新开源模型OvisOCR2的VLLM推理评测整合（附代码）",
+  "body": "您好，\n\n感谢贵团队在该项目中的持续付出和努力，尤其是v1.6的更新修复。最近我们[ATH-MaaS Ovis团队](https://huggingface.co/ATH-MaaS)发布了新版模型[OvisOCR2](https://huggingface.co/ATH-MaaS/OvisOCR2)，在OmniDocBench指标上达到96.58的分数，以end2end方式暂时领先其他模型。为了方便其他开源社区工作者复现该结果，我们提供了新版模型的最小化VLLM推理脚本。具体如下：\n\n### 环境安装\n```pip install \"vllm==0.22.1\" pillow```\n### 使用方式\n```\nCUDA_VISIBLE_DEVICES=0 python ovisocr2_img2md.py \\\n  --data-root /path/to/OmniDocBench-v1.6 \\\n  --output-dir ./ovisocr2_predictions\n```\n### 推理脚本`ovisocr2_img2md.py`\n```\n#!/usr/bin/env python3\n\nimport argparse\nimport json\nfrom pathlib import Path\n\nfrom PIL import Image\nfrom vllm import LLM, SamplingParams\n\n\nPROMPT = (\n    \"Extract all readable content from the image in natural human reading order \"\n    \"and output the result as a single Markdown document. For charts or images, \"\n    'represent them using an HTML image tag: <img src=\"images/bbox_{left}_{top}_'\n    '{right}_{bottom}.jpg\" />, where left, top, right, bottom are bounding box '\n    \"coordinates scaled to [0, 1000). Format formulas as LaTeX. Format tables as \"\n    \"HTML: <table>...</table>. Transcribe all other text as standard Markdown. \"\n    \"Preserve the original text without translation or paraphrasing.\"\n)\n\n\ndef clean_truncated_repeats(text, min_len=8000, max_period=200):\n    \"\"\"Remove a pathological repeated tail (same logic as the model card).\"\"\"\n    if len(text) < min_len:\n        return text\n    for period in range(1, min(max_period, len(text) - 1) + 1):\n        if text[-1] != text[-1 - period]:\n            continue\n        matched, index = 1, len(text) - 2\n        while index >= period and text[index] == text[index - period]:\n            matched += 1\n            index -= 1\n        total = matched + period\n        if total // period >= 5 and total >= 100:\n            tail = total % period\n            return text[: len(text) - total + period] + text[len(text) - tail :]\n    return text\n\n\ndef main():\n    parser = argparse.ArgumentParser()\n    parser.add_argument(\"--data-root\", type=Path, required=True,\n                        help=\"Directory containing OmniDocBench.json and images/\")\n    parser.add_argument(\"--output-dir\", type=Path, required=True)\n    parser.add_argument(\"--model\", default=\"ATH-MaaS/OvisOCR2\")\n    parser.add_argument(\"--batch-size\", type=int, default=32)\n    parser.add_argument(\"--limit\", type=int, help=\"Optional smoke-test page count\")\n    args = parser.parse_args()\n\n    samples = json.loads((args.data_root / \"OmniDocBench.json\").read_text())\n    if len(samples) != 1651:\n        raise ValueError(f\"Expected 1651 OmniDocBench v1.6 pages, got {len(samples)}\")\n    image_paths = [\n        args.data_root / \"images\" / Path(x[\"page_info\"][\"image_path\"]).name\n        for x in samples\n    ][: args.limit]\n    args.output_dir.mkdir(parents=True, exist_ok=True)\n\n    llm = LLM(\n        model=args.model,\n        tensor_parallel_size=1,\n        gpu_memory_utilization=0.8,\n        gdn_prefill_backend=\"triton\",\n    )\n    prompt = llm.get_tokenizer().apply_chat_template(\n        [{\"role\": \"user\", \"content\": [\n            {\"type\": \"image\"}, {\"type\": \"text\", \"text\": PROMPT}\n        ]}],\n        tokenize=False,\n        add_generation_prompt=True,\n        enable_thinking=False,\n    )\n    sampling = SamplingParams(max_tokens=16384, temperature=0.0)\n\n    for start in range(0, len(image_paths), args.batch_size):\n        batch = image_paths[start:start + args.batch_size]\n        images = []\n        for path in batch:\n            with Image.open(path) as image:\n                images.append(image.copy())\n        inputs = [{\n            \"prompt\": prompt,\n            \"multi_modal_data\": {\"image\": image},\n            \"mm_processor_kwargs\": {\"images_kwargs\": {\n                \"min_pixels\": 448 * 448,\n                \"max_pixels\": 2880 * 2880,\n            }},\n        } for image in images]\n\n        outputs = llm.generate(inputs, sampling)\n        for path, output in zip(batch, outputs):\n            text = output.outputs[0].text.strip()\n            text = \"\\n\\n\".join(\n                block for block in text.split(\"\\n\\n\")\n                if not block.strip().startswith('<img src=\"images/bbox_')\n            )\n            text = clean_truncated_repeats(text)\n            (args.output_dir / f\"{path.stem}.md\").write_text(text, encoding=\"utf-8\")\n        print(f\"done {min(start + len(batch), len(image_paths))}/{len(image_paths)}\")\n\n\nif __name__ == \"__main__\":\n    main()\n```\n如贵团队在评测和代码整合过程中遇到任何问题，请随时与我们联系。非常感谢您的理解与合作！",
+  "comments": [
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/251#issuecomment-5127921080",
+      "user": "dt-yy",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-07-30T07:27:45Z",
+      "updated_at": "2026-07-30T07:27:45Z",
+      "body": "感谢您的关注 我们将会复现榜单后与您确认 无误后再更新榜单~"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/251#issuecomment-5595005543",
+      "user": "dt-yy",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-09-09T02:47:49Z",
+      "updated_at": "2026-09-09T02:47:49Z",
+      "body": "您好 我们内部复测后分数如下，请您帮忙确认下，无误后我们将更新版leadboard~\noverall | text_block_Edit_dist | display_formula_CDM | table_TEDS | table_TEDS_structure_only | reading_order_Edit_dist\n-- | -- | -- | -- | -- | --\n96.4739 | 0.0265 | 97.4854 | 94.5842 | 96.9768 | 0.1120\n\n"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/251#issuecomment-5595329353",
+      "user": "b762927",
+      "author_association": "NONE",
+      "created_at": "2026-09-09T03:27:53Z",
+      "updated_at": "2026-09-09T03:27:53Z",
+      "body": "@dt-yy \n你好，我使用官方代码好像得不出这个分数，这是为何呢！会有0.2~0.3的波动，是因为环境问题吗\n\n> 您好 我们内部复测后分数如下，请您帮忙确认下，无误后我们将更新版leadboard~\n> \n> overall\ttext_block_Edit_dist\tdisplay_formula_CDM\ttable_TEDS\ttable_TEDS_structure_only\treading_order_Edit_dist\n> 96.4739\t0.0265\t97.4854\t94.5842\t96.9768\t0.1120\n\n"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/251#issuecomment-5616003120",
+      "user": "GeraltLee",
+      "author_association": "NONE",
+      "created_at": "2026-09-10T09:02:39Z",
+      "updated_at": "2026-09-10T09:11:45Z",
+      "body": "> 您好 我们内部复测后分数如下，请您帮忙确认下，无误后我们将更新版leadboard~\n> \n> overall\ttext_block_Edit_dist\tdisplay_formula_CDM\ttable_TEDS\ttable_TEDS_structure_only\treading_order_Edit_dist\n> 96.4739\t0.0265\t97.4854\t94.5842\t96.9768\t0.1120\n\n@dt-yy 您好，由于差距超过0.1分，我们内部又用上面提供的脚本复现了一次，分数是96.5763、与汇报几乎一致。为了方便贵团队复核结果，现提供附件zip，包含完整的推理结果、评测结果、打分汇总、复核验证，评分环境采用官方docker：[ghcr.io/zeng-weijun/omnidocbench-eval:repro-ubuntu2204](https://github.com/users/zeng-weijun/packages/container/package/omnidocbench-eval)，其他环境参数如下：\n\n项目 | 版本 / 配置\n-- | --\nPython | 3.12.13\nvLLM | 0.22.1\nPyTorch | 2.11.0+cu130\ntorchvision | 0.26.0\nTransformers / Tokenizers | 5.14.1 / 0.22.2\nTriton | 3.6.0\nFlashAttention | vLLM 内置 FA3，未独立安装 flash-attn\nFlashInfer Python / cubin | 均为 0.6.11.post2\nCUDA：PyTorch 构建 / runtime | 13.0 / 13.0.96\nCUDA Toolkit：nvcc | 13.0.88\nNVIDIA 驱动 | 570.133.20\ncuDNN / NCCL | 9.19.0.56 / 2.28.9\n实际使用 GPU | 单卡 NVIDIA H100 GPU，81,559 MiB\n推理配置 | BF16、TP=1、显存利用率 0.8、batch=32\n\n如贵团队在复核过程中遇到任何问题，请随时与我们联系，再次感谢您的理解与合作！\n\n附件如下：\n[ovisocr2_issue251_odb16_96.5763_20260910.zip](https://github.com/user-attachments/files/32050655/ovisocr2_issue251_odb16_96.5763_20260910.zip)"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/251#issuecomment-5629096690",
+      "user": "dt-yy",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-09-11T03:40:35Z",
+      "updated_at": "2026-09-11T03:42:11Z",
+      "body": "不同环境和硬件差异会引起一定的波动，参考 https://github.com/opendatalab/OmniDocBench/issues/182\n@GeraltLee "
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-07-30T03:52:23Z",
+  "github_updated_at": "2026-11-25T01:50:17Z",
+  "github_author": "GeraltLee",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-11-25T01:50:17Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "omnidocbench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "decision_note": "This thread submits OvisOCR2 inference code and an OmniDocBench v1.6 leaderboard result. The collaborator reported an overall score of 96.4739, the submitter reported 96.5763 on a rerun, and the collaborator noted that hardware and environment differences can cause variation. The public leaderboard lists the collaborator's rounded score of 96.47. The thread identifies no failure in benchmark data or scoring for identical predictions.",
+  "reviewed_at": "2026-12-11T13:53:24Z",
+  "checked_urls": [
+    "https://github.com/opendatalab/OmniDocBench/issues/251",
+    "https://github.com/opendatalab/OmniDocBench/issues/251#issuecomment-5595005543",
+    "https://github.com/opendatalab/OmniDocBench/issues/251#issuecomment-5595329353",
+    "https://github.com/opendatalab/OmniDocBench/issues/251#issuecomment-5616003120",
+    "https://github.com/opendatalab/OmniDocBench/issues/251#issuecomment-5629096690",
+    "https://github.com/opendatalab/OmniDocBench/issues/182",
+    "https://github.com/opendatalab/omnidocbench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L626-L636"
+  ]
+}

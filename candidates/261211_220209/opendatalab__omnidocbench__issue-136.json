@@ -1,0 +1,198 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/opendatalab/OmniDocBench/issues/136",
+  "repo": "opendatalab/omnidocbench",
+  "source_type": "github_issue",
+  "github_number": 136,
+  "title": "PaddleOCR-VL测评精度更正",
+  "body": "您好，\n\n非常感谢贵团队在该项目中的付出和努力。最近，我们注意到您对 `PaddleOCR-VL` 的评估指标与我们实测精度存在一些不一致的地方。经过我们的分析评估指标不同的来源可能在以下两个方面：\n1. 不同的推理脚本\n\n    我们在评测 `PaddleOCR-VL` 的时候采用了关闭文档方向分类、版面校正以及美化 Markdown 等美化功能方式推理，这些功能均会影响评估的准确性。为了能够对齐我们的推理方式，您可以使用如下的推理脚本进行推理，得到全部的 Markdown 结果以用于评估：\n```\nimport os\nimport time\nfrom tqdm import tqdm\nfrom multiprocessing import Process, Lock, Queue, current_process, Manager\nfrom paddleocr import PaddleOCRVL\n\nGPU_NUM = 8\nPROCESS_NUM = 16\nDATASET_PATH = r\"/path/to/minibench_v1_5\"\nVLLM_REC_SERVER_URL=\"http://127.0.0.1:8118/v1\"\nOUTPUT_DIR = \"output\"\n\n\ndef worker(task_queue, gpu_id, lock, output_dir, progress_dict):\n    pipeline = PaddleOCRVL(vl_rec_backend=\"vllm-server\", vl_rec_server_url=VLLM_REC_SERVER_URL,device=f'gpu:{gpu_id}')\n    while True:\n        task = task_queue.get()\n        if task is None:\n            task_queue.put(None)\n            break\n        input_dir, file = task\n        output = pipeline.predict(\n            f\"{input_dir}/{file}\",\n            use_doc_orientation_classify=False,\n            use_doc_unwarping=False,\n        )\n        for res in output:\n            res.save_to_markdown(output_dir, pretty=False)\n        \n        with lock:\n            progress_dict['processed'] += 1\n\nif __name__ == \"__main__\":\n    manager = Manager()\n    progress_dict = manager.dict({'processed': 0, 'total': 0})\n    files = os.listdir(f\"{DATASET_PATH}\")\n    progress_dict['total'] = len(files)\n    progress_dict['processed'] = 0\n\n    task_queue = Queue()\n    for file in files:\n        task_queue.put((DATASET_PATH, file))\n    for _ in range(PROCESS_NUM):\n        task_queue.put(None)\n    lock = Lock()\n    processes = []\n    for i in range(PROCESS_NUM):\n        p = Process(\n            target=worker,\n            args=(\n                task_queue, \n                i % GPU_NUM, \n                lock, \n                OUTPUT_DIR, \n                progress_dict, \n            )\n        )\n        p.start()\n        processes.append(p)\n\n    with tqdm(total=progress_dict['total'], desc=\"Processing\", ncols=100) as pbar:\n        while progress_dict['processed'] < progress_dict['total']:\n            processed = progress_dict['processed']\n            pbar.update(processed - pbar.n)\n            time.sleep(0.1)\n        pbar.update(progress_dict['total'] - pbar.n)\n\n    for p in processes:\n        p.join()\n```\n\n2. 不同的评估环境/评估方式\n\n    在 `OminDocBech v1.5` 中使用 `CDM` 来对公式进行评估，该评估方式能够有效的避免不同模型对于公式表达式的差异而带来的指标差异，能够更加客观公正的评估公式的实际指标。 为了尽可能的对齐官方提供的评估方法，我们参考了 `UniMERNet` 中关于 `CDM` 环境构建的方法（ https://github.com/opendatalab/UniMERNet/blob/main/cdm/DockerFile） 构建了一个标准的 Docker 镜像，并在此环境下进行指标测评。经过我们的测试和验证，发现评测指标的结果除了 `CDM` 指标本身外，其他指标不受该环境影响，但无论是 `CDM` 指标本身还是其他指标均未能正确的评测出您在官网提供的指标结果，所以我们在此附上我们构建好的标准 Docker 镜像，辛苦帮忙看下是否哪里存在差异：\n```\ndocker pull ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlex/paddlex:cdm-env\n```\n\n除了以上的两个问题外，我们也注意到在 `README.md` 文档的 `Text OCR Evaluation` 部分，给出了 `PaddleOCR` 的评测指标，希望能写明一下该处的指标来源是 `PaddleOCR` 的 `PP-StructureV3` 算法还是最新的 `PaddleOCR-VL` 算法。\n\n我们已在 #135  提交中提供了修正后的评估结果。如您在评估过程中遇到任何问题，请随时与我们联系。非常感谢您的理解与合作！",
+  "comments": [
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3465917566",
+      "user": "bailvwangzi",
+      "author_association": "NONE",
+      "created_at": "2025-10-30T02:49:03Z",
+      "updated_at": "2025-10-30T02:49:03Z",
+      "body": "@changdazhou 这个镜像里面，默认的/usr/bin/python环境缺很多包，而且也没有convert或者magick，无法运行python pdf_validation.py "
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3465963665",
+      "user": "changdazhou",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-10-30T03:18:24Z",
+      "updated_at": "2025-10-30T03:18:24Z",
+      "body": "不好意思，昨天上传的镜像可能有点问题，我们刚刚更新了一下，辛苦重新pull一下，另外我们的镜像中只是安装了 `ImageMagick` 等相关系统依赖, 需要手动安装 `CDM` 和 `OmniDocBench` 等相关 requirements 后使用。感谢支持！"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3478747008",
+      "user": "ouyanglinke",
+      "author_association": "COLLABORATOR",
+      "created_at": "2025-11-03T03:01:04Z",
+      "updated_at": "2025-11-03T03:04:57Z",
+      "body": "感谢贵团队提供的推理脚本，我们进行了重新推理和评测，确实分数有提升，我们会尽快更新结果。\n我们之前评测使用的是paddle的官方命令，`paddleocr doc_parser -I xxx`，想请教一下这两种推理方法的主要区别是什么呢？从指标上看，公式有较为显著的提升，从具体案例上看，新的推理脚本在行间公式漏检和中文部分漏识别上都有提升。\n另外，Text OCR部分已经是很久之前测的，用的是`paddleocr  2.9.1`，具体调用代码在：[paddleOCR_ocr](https://github.com/opendatalab/OmniDocBench/blob/main/tools/model_infer/paddleOCR_ocr.py)，如果该模型有对应的版本名称可以提供一下，感谢！"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3485066194",
+      "user": "changdazhou",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-11-04T10:09:47Z",
+      "updated_at": "2025-11-04T10:09:47Z",
+      "body": "@ouyanglinke  您提出的问题非常好，目前我们也已经发现了这两种推理方式之间存在的差异，初步猜测是在默认的并行推理模式下，框架的推理精度可能存在一定概率的扰动引起的。目前可以明确的是该问题本身和模型的识别解析能力是解耦的，只需要采用之前提供的推理脚本即可实现正确评估，目前我们也正在针对此问题进行进一步的排查和确认。对于 Text OCR 部分，你可以使用我们最新的 `paddleocr 3.0` 以上版本，将推理部分关键代码更换为如下代码，得到最新 `PP-OCRv5` 的评测结果：\n```python\nfrom paddleocr import PaddleOCR\n\ndef test_paddle(img: Image, lan: str ):\n    if lan == 'text_simplified_chinese':\n        ocr = PaddleOCR(use_textline_orientation=True, lang='ch')\n    elif lan == 'text_english':\n        ocr = PaddleOCR(use_textline_orientation=True, lang='en')\n    else:\n        ocr = PaddleOCR(use_textline_orientation=True)\n\n    img_add_border = add_white_border(img)\n    img_ndarray = numpy.array(img_add_border)\n    result = ocr.predict(img_ndarray)\n    text = ''\n    for idx in range(len(result)):\n        res = result[idx]\n        if not res:\n            continue\n        rec_texts = res[\"rec_texts\"]\n        for t in rec_texts:\n            print(t)\n            text += t\n    return text\n```"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3485518269",
+      "user": "ouyanglinke",
+      "author_association": "COLLABORATOR",
+      "created_at": "2025-11-04T11:32:04Z",
+      "updated_at": "2025-11-04T11:32:04Z",
+      "body": "以下是我们利用您新提供的infer脚本评测出来的结果，请确认一下是否对齐，我们将更新这一版结果：\n\n<table style=\"width:100%; border-collapse: collapse;\">\n    <caption>Comprehensive evaluation of document parsing on OmniDocBench (v1.5)</caption>\n    <thead>\n        <tr>\n            <th>Model Type</th>\n            <th>Methods</th>\n            <th>Size</th>\n            <th>Overall&#x2191;</th>\n            <th>Text<sup>Edit</sup>&#x2193;</th>\n            <th>Formula<sup>CDM</sup>&#x2191;</th>\n            <th>Table<sup>TEDS</sup>&#x2191;</th>\n            <th>Table<sup>TEDS-S</sup>&#x2191;</th>\n            <th>Read Order<sup>Edit</sup>&#x2193;</th>\n        </tr>\n    </thead>\n    <tbody>\n        <tr>\n            <td rowspan=\"1\"><strong>Specialized</strong><br><strong>VLMs</strong></td>\n            <td>PaddleOCR-VL</td>\n            <td>0.9B</td>\n            <td><strong>92.86</strong></td>\n            <td><strong>0.035</strong></td>\n            <td><strong>91.22</strong></td>\n            <td><strong>90.89</strong></td>\n            <td><strong>94.76</strong></td>\n            <td><strong>0.043</strong></td>\n        </tr>\n\n另外，感谢提供脚本，Text OCR 部分暂时没有进行更新和维护，后续统一更新的时候再换成最新版本模型结果，本次更新将先注明一下版本号，谢谢。"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3485978643",
+      "user": "changdazhou",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-11-04T13:19:54Z",
+      "updated_at": "2025-11-04T13:19:54Z",
+      "body": "@ouyanglinke 十分感谢您的评测和反馈，根据您提供的评测精度结果来看，整体指标相比于我们自己评测的指标略高一些，特别是在表格方面会比我们自己评测的结果高 1% 左右。想问下您这边用于评测的原始 `markdown` 文件以及 `OmniDocBench` 评估脚本的 `commit` 是否方便提供一下呢？我们这边将会使用您提供的相关数据来检验我们自己准备的测评环境，以确保后续我们自己的评测仍然能够取得客观的指标结果。"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3489844744",
+      "user": "ouyanglinke",
+      "author_association": "COLLABORATOR",
+      "created_at": "2025-11-05T08:06:08Z",
+      "updated_at": "2025-11-05T08:10:08Z",
+      "body": "好的，我们已将VLLM infer的markdown结果打包上传到[Google Drive](https://drive.google.com/file/d/1azPPkS3k0DlS1xcX0mg7GgJRm0OGlzeO/view?usp=drive_link)，评测环境可以参考我们新上传的docker，拉目前的main分支代码即可（[918c550](https://github.com/opendatalab/OmniDocBench/commit/959155a6bd1caabc50d0b68f32b79e82f918c550)）"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3489868602",
+      "user": "changdazhou",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-11-05T08:14:14Z",
+      "updated_at": "2025-11-05T08:14:14Z",
+      "body": "十分感谢！我们会尽快在您提供的环境和Markdown文件基础上对齐评测环境。"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3494577202",
+      "user": "changdazhou",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-11-06T02:29:03Z",
+      "updated_at": "2025-11-06T02:29:03Z",
+      "body": "@ouyanglinke 十分感谢提供环境，但是您提供的Markdown结果尚无权限打开，我这边提交了查看申请，辛苦帮忙通过一下。"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3494614828",
+      "user": "ouyanglinke",
+      "author_association": "COLLABORATOR",
+      "created_at": "2025-11-06T02:47:59Z",
+      "updated_at": "2025-11-06T02:47:59Z",
+      "body": "已共享，请查收。"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3495243613",
+      "user": "changdazhou",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-11-06T06:10:14Z",
+      "updated_at": "2025-11-06T06:39:49Z",
+      "body": "@ouyanglinke 感谢您的反馈，我们已经找到了指标差异原因，我们这边采用的都是在 `quick_match_metric_result.json` 下的 `table.all.TEDS.all`的结果，发现您提供的指标使用的是`table.page.TEDS.ALL`，想问下这两者想表达的侧重点有什么区别呢，为什么最终的指标采用`table.page.TEDS.ALL`展示呢。如果您采用的方法是更加客观的话，前文提供的指标是正确且和我们自测对齐了的，也辛苦直接更新到最新的模型指标结果当中。"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3509608305",
+      "user": "ouyanglinke",
+      "author_association": "COLLABORATOR",
+      "created_at": "2025-11-10T06:12:47Z",
+      "updated_at": "2025-11-10T06:12:47Z",
+      "body": "好的，`table.all.TEDS.all`是sample级别的avg，`table.page.TEDS.ALL`是页面内部做了avg之后，在页面间再做avg的，这个是和文本的分数统计方式统一的。\n我们会尽快将leaderboard更新。"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3509646933",
+      "user": "changdazhou",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-11-10T06:28:02Z",
+      "updated_at": "2025-11-10T06:28:02Z",
+      "body": "好的，非常感谢。"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3521650220",
+      "user": "ouyanglinke",
+      "author_association": "COLLABORATOR",
+      "created_at": "2025-11-12T12:17:11Z",
+      "updated_at": "2025-11-12T12:17:11Z",
+      "body": "已更新"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3530754502",
+      "user": "changdazhou",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-11-14T04:14:06Z",
+      "updated_at": "2025-11-14T04:14:06Z",
+      "body": "好的，非常感谢您的支持，祝好！"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3645725597",
+      "user": "tinafengfun",
+      "author_association": "NONE",
+      "created_at": "2025-12-12T09:46:15Z",
+      "updated_at": "2025-12-12T09:46:15Z",
+      "body": "+1 非常感谢这个pr，因为非n卡需要验证精度，很需要这个脚本 ：）"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3645740140",
+      "user": "tinafengfun",
+      "author_association": "NONE",
+      "created_at": "2025-12-12T09:50:40Z",
+      "updated_at": "2025-12-12T09:50:40Z",
+      "body": "是否可以把paddleOCR-VL 完整评估的脚步也提交社区，这样可以方便非n卡厂商进行公开测评，十分感谢。"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3673731807",
+      "user": "ouyanglinke",
+      "author_association": "COLLABORATOR",
+      "created_at": "2025-12-19T06:28:36Z",
+      "updated_at": "2025-12-19T06:28:36Z",
+      "body": "已增加：https://github.com/opendatalab/OmniDocBench/blob/main/tools/model_infer/PaddleOCR_img2md.py"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3674511375",
+      "user": "liziwl",
+      "author_association": "NONE",
+      "created_at": "2025-12-19T10:29:03Z",
+      "updated_at": "2025-12-19T10:53:44Z",
+      "body": "@ouyanglinke 想请教下，ALL_page_avg 看起来还是和您的测试结果有差距，我不太清楚这3个值的区别，如果是 edit_sample_avg 看起来比较接近，您的测试环境是咋样的？\n```\n【text_block】\nEdit_dist:\n---------------  ---------\nALL_page_avg     0.0386176\nedit_whole       0.0409601\nedit_sample_avg  0.0347411\n---------------  ---------\n```\n\n我的调用方式\n```python\ndef call_paddleocr_vl(pdf_path):\n    \"\"\"Call PaddleOCR VL to convert PDF to markdown\"\"\"\n    start_time = time.time()\n    temp_dir = None\n    try:\n        # 创建临时目录用于保存输出\n        temp_dir = tempfile.mkdtemp()\n\n        # 使用 PaddleOCR VL 处理 PDF\n        output = pipeline.predict(\n            str(pdf_path), use_doc_orientation_classify=False, use_doc_unwarping=False\n        )\n\n        elapsed_time = time.time() - start_time\n\n        # 使用 save_to_markdown 方法保存到临时目录\n        if output and len(output) > 0:\n            # 保存所有结果到临时目录\n            for idx, result in enumerate(output):\n                result.save_to_markdown(save_path=temp_dir, pretty=False)\n\n            # 读取保存的 markdown 文件（处理 page 后缀）\n            markdown_files = []\n            for file in os.listdir(temp_dir):\n                if file.endswith(\".md\"):\n                    markdown_files.append(os.path.join(temp_dir, file))\n\n            # 按文件名排序（处理 page_0, page_1 等后缀）\n            markdown_files.sort()\n\n            # 合并所有页面的 markdown 内容\n            markdown_content = \"\"\n            print(f\"[INFO] markdown_files: {markdown_files}\")\n            for md_file in markdown_files:\n                with open(md_file, \"r\", encoding=\"utf-8\") as f:\n                    content = f.read()\n                    if content:\n                        if markdown_content:\n                            markdown_content += \"\\n\\n\" + content\n                        else:\n                            markdown_content = content\n\n            if markdown_content:\n                print(f\"[INFO] PaddleOCR VL 处理成功，耗时: {elapsed_time:.2f}秒\")\n                return markdown_content\n            else:\n                print(f\"[WARNING] PaddleOCR VL 返回空内容，耗时: {elapsed_time:.2f}秒\")\n                return \"\"\n        else:\n            print(f\"[WARNING] PaddleOCR VL 未返回结果，耗时: {elapsed_time:.2f}秒\")\n            return \"\"\n\n    except Exception as e:\n        elapsed_time = time.time() - start_time\n        print(f\"[ERROR] Failed to call PaddleOCR VL: {e}\")\n        print(f\"[ERROR] 请求耗时: {elapsed_time:.2f}秒\")\n        return \"\"\n\n    finally:\n        # 清理临时目录\n        if temp_dir and os.path.exists(temp_dir):\n            try:\n                shutil.rmtree(temp_dir)\n            except Exception:\n                pass\n\n```"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3680265948",
+      "user": "ouyanglinke",
+      "author_association": "COLLABORATOR",
+      "created_at": "2025-12-22T03:35:29Z",
+      "updated_at": "2025-12-22T03:35:29Z",
+      "body": "使用的是\"ALL_page_avg\"，模型infer代码请参考：https://github.com/opendatalab/OmniDocBench/blob/main/tools/model_infer/PaddleOCR_img2md.py"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2025-10-29T11:10:39Z",
+  "github_updated_at": "2025-12-22T03:35:29Z",
+  "github_author": "changdazhou",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2025-11-14T04:14:06Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "omnidocbench"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "The report concerns the PaddleOCR-VL leaderboard row for OmniDocBench v1.5. The maintainer reran inference with the supplied script, then updated the v1.5 row from 91.93 to 92.86 overall in the November 12 leaderboard commit. The parties traced the remaining TEDS discrepancy to averaging over individual tables versus averaging within each page and then across pages. The current report code still deliberately selects the page-level TEDS field. The current README announces v1.7 and reports a separate v1.6_full leaderboard result for PaddleOCR-VL. The historical v1.5 score discrepancy does not establish a defect in the current benchmark.",
+  "reviewed_at": "2026-12-11T13:25:02Z",
+  "checked_urls": [
+    "https://github.com/opendatalab/OmniDocBench/issues/136",
+    "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3478747008",
+    "https://github.com/opendatalab/OmniDocBench/issues/136#issuecomment-3509608305",
+    "https://github.com/opendatalab/OmniDocBench/pull/135",
+    "https://github.com/opendatalab/OmniDocBench/commit/dfa4f72b9b7097f4b7a6893a25e85809dadbcef8",
+    "https://github.com/opendatalab/OmniDocBench/commit/85f760aa60e5f9f087e3f582109f55277937a565",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L81-L86",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L527-L545",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L692-L702",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/runtime/eval_report.py#L91-L102"
+  ]
+}

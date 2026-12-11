@@ -1,0 +1,67 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/hkust-nlp/Toolathlon/issues/47",
+  "repo": "hkust-nlp/toolathlon",
+  "source_type": "github_issue",
+  "github_number": 47,
+  "title": "[Bug/Question] .mcp-auth docker cp race, auth lifecycle, and concurrency guidance",
+  "body": "## [BUG] `.mcp-auth` `docker cp` race kills tasks during container setup\n\nUnder parallel execution, tasks intermittently die during the container setup phase, before `preprocess` even runs. These tasks produce no `eval_res.json` and show up as `Eval res: ?`.\n\nIn one batch, 5 tasks that started in the same ~1 second window all died identically.\n\n### Symptom\n\nFrom each task’s `run.log`:\n\n```text\nStep 2.5: Copying project files to container...\n  Copying configs to container...\nError response from daemon: Error processing tar file(exit status 1): failed to Lchown\n\".../configs/.mcp-auth/mcp-remote-0.1.16/<hash>_client_info.json\" for UID 1109, GID 1110:\nno such file or directory\n...\n[..] Process ended with code: 1\n```\n\nWe also saw the same issue surface as:\n\n```text\nchmod \".../<hash>_client_info.json\": no such file or directory\n```\n\n### Root cause\n\n`configs/.mcp-auth` is the Notion online MCP / `mcp-remote` OAuth state directory.\n\nIt is currently both:\n\n1. **Bind-mounted into every task container**\n\n   ```bash\n   -v \"$PROJECT_ROOT/configs/.mcp-auth:/workspace/configs/.mcp-auth\"\n   ```\n\n   in `scripts/run_single_containerized.sh`, so refreshes propagate.\n\n2. **Copied during container setup via `docker cp`**\n\n   because `configs` is in `FILES_TO_COPY`, and the directory-copy branch runs:\n\n   ```bash\n   docker cp \"$PROJECT_ROOT/configs/.\" <container>:/workspace/configs/\n   ```\n\n`mcp-remote` rotates its OAuth files whenever it refreshes or re-authenticates, including files like:\n\n```text\n<hash>_client_info.json\n<hash>_tokens.json\n<hash>_code_verifier.txt\n<hash>_lock.json\n```\n\nThe lock file can also end up root-owned because it is written from inside a container.\n\nWith `N` concurrent workers, while one task’s `docker cp` is tarring the host `.mcp-auth` directory, another container’s `mcp-remote` can delete/recreate one of those files mid-tar. That causes `docker cp` to fail with `no such file or directory`, which aborts setup and kills the task before `preprocess`.\n\nThis is purely timing-dependent: it works sometimes, fails sometimes, and gets worse as `--workers` increases.\n\n### Suggested fix\n\nDo not `docker cp` `.mcp-auth` at all. It is already bind-mounted, so copying it appears redundant, and the copy itself is what races.\n\nWe applied this locally by staging a snapshot of `configs/` without `.mcp-auth`, then copying that snapshot:\n\n```bash\n# in run_single_containerized.sh, the directory-copy branch\nif [ -d \"$PROJECT_ROOT/$item/.mcp-auth\" ]; then\n    _stage=$(mktemp -d)\n    (\n        cd \"$PROJECT_ROOT/$item\" && \\\n        find . -mindepth 1 -maxdepth 1 ! -name '.mcp-auth' -exec cp -a {} \"$_stage/\" \\;\n    )\n    docker cp \"$_stage/.\" \"<container>:/workspace/$item/\"\n    rm -rf \"$_stage\"\nelse\n    docker cp \"$PROJECT_ROOT/$item/.\" \"<container>:/workspace/$item/\"\nfi\n```\n\nA retry around `docker cp`, or using `tar --exclude=.mcp-auth`, would probably also work.\n\n### Question\n\nCould you confirm whether `docker cp`-ing `.mcp-auth` is needed at all, given that it is already bind-mounted into the task containers?\n\n---\n\n## [QUESTION] Authentication lifecycle — what persists vs. what must be renewed?\n\nIn practice, we keep having to re-establish credentials between eval runs. Could you document, per service, which credentials are intended to be one-time setup vs. periodic renewal?\n\n### Snowflake RSA key-pair / JWT\n\nThe MCP uses:\n\n```text\n--private_key_path configs/snowflake_rsa_key.p8\n```\n\nThe corresponding public key is registered once.\n\nIs this credential intended to be permanent, or should users expect periodic renewal, such as:\n\n* key rotation,\n* re-registering `RSA_PUBLIC_KEY`,\n* trial-account refresh,\n* or another Snowflake-side lifecycle event?\n\n### BigQuery / Google OAuth scope\n\nThe scope list that mints `configs/google_credentials.json`, via `create_google_credentials.py` / `simple_google_auth.py`, currently requests scopes for:\n\n```text\nDrive\nGmail modify\nCalendar\nYouTube\nDocuments\nSpreadsheets\nForms\n```\n\nBut it does not include a BigQuery or `cloud-platform` scope.\n\nWe had to add a BigQuery scope manually.\n\nIs this deliberate because BigQuery is expected to be accessed only via the service account, or is the missing BigQuery OAuth scope an oversight in the default setup?\n\n### Google token refresh behavior\n\nThe token-refresh path in:\n\n```text\nutils/app_specific/google_oauth/ops.py\n```\n\nauto-refreshes from the stored `refresh_token`, which implies credentials should persist across runs.\n\nHowever, Google refresh tokens expire after 7 days while the OAuth consent screen is in `Testing` status. This may be what forces re-authentication.\n\nIs re-running the full `global_preparation` auth flow before every eval expected, or should a one-time setup survive across many runs with only occasional renewal?\n\n---\n\n## [QUESTION] Concurrency — max/recommended `--workers`, and is it OK to edit `task_conflict.json`?\n\nWhat maximum number of `--workers` do you support or regularly test?\n\nIs there a recommended value?\n\nEach task launches its own container and shares several rate-limited or stateful backends, including:\n\n```text\ninference endpoint\nSnowflake\nBigQuery\nNotion\nHugging Face\nGoogle services\n```\n\nSo we assume there is a practical ceiling.\n\n### Editing `tasks/finalpool/task_conflict.json`\n\nIs it acceptable and intended for users to edit:\n\n```text\ntasks/finalpool/task_conflict.json\n```\n\nthemselves?\n\nFor example, can users add their own `conflict_groups` when scaling up concurrency and discovering tasks that corrupt each other’s shared state?\n\nConcretely:\n\n* Are the existing `conflict_groups` meant to be exhaustive?\n* Or are users expected to extend them as needed?\n* Would adding entries affect scoring or the validity of eval results in any way?\n\nThanks!\n",
+  "comments": [
+    {
+      "url": "https://github.com/hkust-nlp/Toolathlon/issues/47#issuecomment-4606859750",
+      "user": "lockon-n",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-06-02T20:44:00Z",
+      "updated_at": "2026-06-02T20:44:00Z",
+      "body": "I have fixed the bug, thanks.\n\nFor the Authentication lifecycle question, I think they are all set in the current codebase and do not need to be renewed from time to time. But if you have more concrete evidences, please provide them and we will check further.\n\n--workers = 10 is the default value and it works well on most of the setting, sometimes we also set --workers=20. And if you are deploying your own eval service, task_conflict.json can be modified as you wish. "
+    },
+    {
+      "url": "https://github.com/hkust-nlp/Toolathlon/issues/47#issuecomment-4618257112",
+      "user": "KaeHyun",
+      "author_association": "NONE",
+      "created_at": "2026-06-04T01:49:40Z",
+      "updated_at": "2026-06-04T01:49:40Z",
+      "body": "Thanks a lot for the response and for fixing the issue!\n\nI have one follow-up question about the worker count. Would it be okay to increase `--workers` to something like 30, or even 100?\n\nI understand that this may be too aggressive, but I’m wondering whether there are any known risks of task conflicts or shared-state corruption at that level. For example, Notion tasks seem to operate on independent pages, so I’m not sure whether conflicts would still occur across different tasks.\n\nI’m not trying to deploy a separate eval service; I’m mainly asking because I’d like to speed up evaluation runs as much as possible.\n\nDo you have any guidance on whether `--workers=30` or `--workers=100` would be safe, or what practical bottlenecks we should expect when going beyond the default?\n"
+    },
+    {
+      "url": "https://github.com/hkust-nlp/Toolathlon/issues/47#issuecomment-4624228890",
+      "user": "lockon-n",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-06-04T16:40:44Z",
+      "updated_at": "2026-06-04T16:40:44Z",
+      "body": "If you are using our public service, I wont recommand that larger parallelism as the server we are using is just a normal one with limited CPU cores and memory. The bottlenecks are mainly the allowed concurrency of your model, and the resources on the eval server."
+    },
+    {
+      "url": "https://github.com/hkust-nlp/Toolathlon/issues/47#issuecomment-4714231939",
+      "user": "KaeHyun",
+      "author_association": "NONE",
+      "created_at": "2026-06-16T02:17:32Z",
+      "updated_at": "2026-06-16T02:17:32Z",
+      "body": "Thank you!"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-06-02T07:11:27Z",
+  "github_updated_at": "2026-06-16T02:17:32Z",
+  "github_author": "KaeHyun",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-16T02:17:32Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "toolathlon"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The Toolathlon README identifies the reported script as the shared containerized runner for finalpool tasks. The collaborator acknowledged the fix, and commit 7110914df4814468d777ad6bbabdb8d2b4a2faba removed both setup copies of the live project OAuth directory. The current runner still bind-mounts configs/.mcp-auth, excludes it from the staged configs copied into the container, and uses the mount in the later authentication setup step. This removes the copy of files that could disappear during concurrent OAuth refresh. The other parts of the thread ask for guidance on credentials and worker counts.",
+  "reviewed_at": "2026-12-11T13:40:28Z",
+  "checked_urls": [
+    "https://github.com/hkust-nlp/Toolathlon/issues/47",
+    "https://github.com/hkust-nlp/Toolathlon/issues/47#issuecomment-4606859750",
+    "https://github.com/hkust-nlp/toolathlon/commit/7110914df4814468d777ad6bbabdb8d2b4a2faba",
+    "https://github.com/hkust-nlp/toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/README.md#L175-L181",
+    "https://github.com/hkust-nlp/toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/scripts/run_single_containerized.sh#L324-L336",
+    "https://github.com/hkust-nlp/toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/scripts/run_single_containerized.sh#L420-L445",
+    "https://github.com/hkust-nlp/toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/scripts/run_single_containerized.sh#L496-L507"
+  ]
+}

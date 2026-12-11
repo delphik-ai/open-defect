@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mmmlu__openai__simple-evals__issue-33",
+  "benchmark_name": "mmmlu",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "MMMLU misgrades correct final answers after an earlier matching answer marker",
+  "summary": "The MMMLU evaluator takes the first match for a given answer marker and accepts an option letter at the start of a word. A response ending in `Antwort: Antwort: C` is graded as A, even though the final answer is C.",
+  "canonical_source_url": "https://github.com/openai/simple-evals/issues/33",
+  "evidence_urls": [
+    "https://github.com/openai/simple-evals/issues/33",
+    "https://github.com/openai/simple-evals/issues/33#issuecomment-2644069208",
+    "https://github.com/openai/simple-evals/issues/33#issuecomment-5799270903",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/multilingual_mmlu_benchmark_results.md#L26-L30",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/run_multilingual_mmlu.py#L48-L79",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/mmlu_eval.py#L84-L114",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/common.py#L28-L75",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/common.py#L355-L395",
+    "https://github.com/openai/simple-evals/commit/18eba9d23d3a2fb39b5e8cf31036ea07148eae84",
+    "https://github.com/openai/simple-evals/pull/34",
+    "https://github.com/openai/simple-evals/blob/74591e5dbecd30f0ee6b8f12b2f2ffc80fe23920/common.py#L28-L39",
+    "https://github.com/openai/simple-evals/blob/74591e5dbecd30f0ee6b8f12b2f2ffc80fe23920/common.py#L355-L395",
+    "https://github.com/openai/simple-evals/blob/74591e5dbecd30f0ee6b8f12b2f2ffc80fe23920/mmlu_eval.py#L103-L112",
+    "https://github.com/openai/simple-evals/issues/115"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2024-12-10T18:37:25Z",
+  "last_reviewed_at": "2026-12-11T15:10:13Z",
+  "decision_note": "The published MMMLU reproduction entry point runs the German and Indonesian test splits through MMLUEval and its shared answer parser. The current evaluator uses re.search and stops at the first match for the selected answer marker. The pattern accepts the initial A of a second Antwort marker because the captured letter has no trailing boundary. Commit 18eba9d restricts whitespace after the colon to spaces and tabs, which fixes the original newline-separated example. The same-line overlap and repeated answer markers still misgrade at 652c89d. Open PR #34 uses overlapping matches and selects the last match for the same marker. The Python container started and loaded both pinned revisions. The parser reproduction ran four synthetic German responses with gold C and used no dataset task rows. The current evaluator returned A and 0.0 for `Antwort: Antwort: C` and `Antwort: A\\nAntwort: C`. It returned C and 1.0 for the newline-separated example and the single-marker control. The PR head returned C and 1.0 for all four fixtures. The fixtures verify the parser error and its effect on individual scores. The frequency in model outputs and the effect on published benchmark scores were not measured.\n\nReproduction command\n```sh\ndocker run --rm -i python:3.12-slim python -W ignore::SyntaxWarning - <<'PY'\nimport ast\nimport re\nfrom urllib.request import urlopen\n\ndef read(rev, path):\n    url = f\"https://raw.githubusercontent.com/openai/simple-evals/{rev}/{path}\"\n    with urlopen(url, timeout=30) as response:\n        return ast.parse(response.read())\n\ndef scorer(rev):\n    common = read(rev, \"common.py\")\n    names = {\"MULTILINGUAL_ANSWER_PATTERN_TEMPLATE\", \"MULTILINGUAL_ANSWER_REGEXES\",\n             \"normalize_response\", \"normalize_extracted_answer\"}\n    helpers = [node for node in common.body if\n               (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in names)\n               or (isinstance(node, ast.FunctionDef) and node.name in names)]\n    evaluator = read(rev, \"mmlu_eval.py\")\n    cls = next(n for n in evaluator.body if isinstance(n, ast.ClassDef) and n.name == \"MMLUEval\")\n    call = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == \"__call__\")\n    body = call.body[0].body\n    start = next(i for i, n in enumerate(body) if isinstance(n, ast.Assign)\n                 and isinstance(n.targets[0], ast.Name) and n.targets[0].id == \"extracted_answer\")\n    end = next(i for i, n in enumerate(body) if isinstance(n, ast.Assign)\n               and isinstance(n.targets[0], ast.Name) and n.targets[0].id == \"score\")\n    env = {\"re\": re}\n    exec(compile(ast.Module(body=helpers, type_ignores=[]), \"common.py\", \"exec\"), env)\n    return compile(ast.Module(body=body[start:end + 1], type_ignores=[]), \"mmlu_eval.py\", \"exec\"), env\n\ncases = [\"Antwort: Antwort: C\", \"Antwort: A\\nAntwort: C\", \"Antwort:\\n\\nAntwort: C\", \"Antwort: C\"]\nfor label, rev, expected in [\n    (\"current\", \"652c89d0ca9df547706735883097e9537d40dc47\", [(\"A\", 0.0), (\"A\", 0.0), (\"C\", 1.0), (\"C\", 1.0)]),\n    (\"PR 34\", \"74591e5dbecd30f0ee6b8f12b2f2ffc80fe23920\", [(\"C\", 1.0)] * 4),\n]:\n    grader, env = scorer(rev)\n    for response, target in zip(cases, expected):\n        env.update(response_text=env[\"normalize_response\"](response), row={\"Answer\": \"C\"})\n        exec(grader, env)\n        result = env[\"extracted_answer\"], env[\"score\"]\n        print(label, repr(response), result)\n        assert result == target, (response, result, target)\nPY\n```",
+  "reported_by": {
+    "login": "lucasresck",
+    "association": "NONE",
+    "source_url": "https://github.com/openai/simple-evals/issues/33",
+    "reported_at": "2024-12-10T18:37:25Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "AUTHENSOR",
+      "source_url": "https://github.com/openai/simple-evals/issues/115",
+      "reported_at": "2026-08-14T05:38:42Z"
+    },
+    {
+      "login": "lucasresck",
+      "source_url": "https://github.com/openai/simple-evals/pull/34",
+      "reported_at": "2024-12-10T18:38:47Z"
+    }
+  ]
+}

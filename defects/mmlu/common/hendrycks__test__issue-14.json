@@ -1,0 +1,28 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mmlu__hendrycks__test__issue-14",
+  "benchmark_name": "mmlu",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "MMLU's OpenAI evaluator retries an out-of-range logprobs request indefinitely",
+  "summary": "The official MMLU OpenAI evaluator requests logprobs=100 for every test question, exceeding the legacy Completions API's documented maximum of 5. When the endpoint rejects the invalid parameter, the evaluator retries the unchanged request indefinitely and cannot score the question.",
+  "canonical_source_url": "https://github.com/hendrycks/test/issues/14",
+  "evidence_urls": [
+    "https://github.com/hendrycks/test/issues/14",
+    "https://github.com/hendrycks/test/issues/14#issuecomment-1725276924",
+    "https://github.com/hendrycks/test/blob/4450500f923c49f1fb1dd3d99108a0bd9717b660/README.md#L1-L5",
+    "https://github.com/hendrycks/test/blob/4450500f923c49f1fb1dd3d99108a0bd9717b660/evaluate.py#L65-L79",
+    "https://github.com/openai/openai-python/blob/cdf455a50c579c4a5ee279d627a138828e1db2b3/src/openai/types/completion_create_params.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2023-09-17T00:37:03Z",
+  "last_reviewed_at": "2026-12-11T13:14:02Z",
+  "decision_note": "The current upstream MMLU evaluator still passes logprobs=100 and retries every exception with the same request. The OpenAI Completions request type documents a maximum of 5. In a network-disabled Python container, the unmodified evaluator's request loop retried 100 three times against a stub enforcing that maximum before the test stopped it. The control changed only the request value to 5 and exited the loop after one call. This reproduces the reported parameter mismatch and its retry behavior under the documented API contract. The test exercised the shared request loop with a synthetic prompt and made no live API call or measurement of historical scores. No dataset tasks were sampled. Harbor preflight was inapplicable to this container-only check.\n\nReproduction command:\ncurl -fsSL https://raw.githubusercontent.com/hendrycks/test/4450500f923c49f1fb1dd3d99108a0bd9717b660/evaluate.py | docker run --rm -i --network none python:3.11-slim python -c 'import ast\nimport sys\nfrom types import SimpleNamespace\n\nsource = sys.stdin.read()\n\nclass RetryLimit(Exception):\n    pass\n\ndef probe(text):\n    tree = ast.parse(text)\n    evaluator = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == \"eval\")\n    loop = next(n for n in ast.walk(evaluator) if isinstance(n, ast.While) and isinstance(n.test, ast.Constant) and n.test.value is True)\n    requests = []\n\n    def create(**kwargs):\n        value = kwargs[\"logprobs\"]\n        requests.append(value)\n        if not 0 <= value <= 5:\n            raise ValueError(\"logprobs exceeds the documented maximum of 5\")\n        return {}\n\n    def sleep(seconds):\n        if len(requests) == 3:\n            raise RetryLimit\n\n    api = SimpleNamespace(Completion=SimpleNamespace(create=create))\n    namespace = dict(openai=api, time=SimpleNamespace(sleep=sleep), engine=\"davinci\", prompt=\"Answer:\")\n    try:\n        exec(compile(ast.Module(body=[loop], type_ignores=[]), \"evaluate.py\", \"exec\"), namespace)\n    except RetryLimit:\n        return requests, \"retry limit reached\"\n    return requests, \"request loop exited\"\n\noriginal = probe(source)\ncontrol = probe(source.replace(\"logprobs=100\", \"logprobs=5\", 1))\nprint(\"original:\", original)\nprint(\"control:\", control)\nassert original == ([100, 100, 100], \"retry limit reached\")\nassert control == ([5], \"request loop exited\")\n'",
+  "reported_by": {
+    "login": "KL4805",
+    "association": "NONE",
+    "source_url": "https://github.com/hendrycks/test/issues/14",
+    "reported_at": "2023-09-17T00:37:03Z"
+  }
+}

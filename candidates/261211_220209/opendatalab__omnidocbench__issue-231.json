@@ -1,0 +1,91 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/opendatalab/OmniDocBench/issues/231",
+  "repo": "opendatalab/omnidocbench",
+  "source_type": "github_issue",
+  "github_number": 231,
+  "title": "TypeError: string indices must be integers, not 'str'",
+  "body": "运行脚本：\npython pdf_validation.py --config ./configs/end2end.yaml\n\n报错堆栈：\n```txt\nProcessing yanbaopptmerge_6b6ed54523980841c1a28a656d0295ec638cf50c991c16cafec715237c83919f.pdf_31.md:  18%|1| 299/1647 [00:19<01:27, 15.41it\n\n!!! Task end2end_eval failed !!!\nError type: TypeError\nError message: string indices must be integers, not 'str'\nFull traceback:\nTraceback (most recent call last):\n  File \"/workspace/ModelZoo-PyTorch/ACL_PyTorch/built-in/ocr/PP-DocLayoutV2/OmniDocBench/pdf_validation_new.py\", line 53, in <module>\n    val_dataset = DATASET_REGISTRY.get(dataset_name)(cfg[task_name])\n                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/ModelZoo-PyTorch/ACL_PyTorch/built-in/ocr/PP-DocLayoutV2/OmniDocBench/dataset/end2end_dataset.py\", line 45, in __init__\n    self.samples = self.get_matched_elements(filtered_gt_samples, pred_folder)\n                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/ModelZoo-PyTorch/ACL_PyTorch/built-in/ocr/PP-DocLayoutV2/OmniDocBench/dataset/end2end_dataset.py\", line 180, in get_matched_elements\n    result = self.process_get_matched_elements(sample, pred_content, img_name, save_time) # Don't use timeout logic\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/ModelZoo-PyTorch/ACL_PyTorch/built-in/ocr/PP-DocLayoutV2/OmniDocBench/dataset/end2end_dataset.py\", line 265, in process_get_matched_elements\n    gt_page_elements = self.get_page_elements(sample)\n                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/ModelZoo-PyTorch/ACL_PyTorch/built-in/ocr/PP-DocLayoutV2/OmniDocBench/dataset/end2end_dataset.py\", line 79, in get_page_elements\n    sorted_block = sorted(text_block_list, key=lambda x: x['order'])\n                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/ModelZoo-PyTorch/ACL_PyTorch/built-in/ocr/PP-DocLayoutV2/OmniDocBench/dataset/end2end_dataset.py\", line 79, in <lambda>\n    sorted_block = sorted(text_block_list, key=lambda x: x['order'])\n                                                         ~^^^^^^^^^\nTypeError: string indices must be integers, not 'str'\n========== Skipping task end2end_eval, continue to next task ==========\n```\n\n原因是：\nOmniDocBench_filtered.json文件中anno_id有多种格式，如box_id_{数字}、数字、box_id_{字符串}等，想问下这个问题怎么解决。",
+  "comments": [
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/231#issuecomment-4470201130",
+      "user": "tonnwu",
+      "author_association": "NONE",
+      "created_at": "2026-05-17T09:49:03Z",
+      "updated_at": "2026-05-17T09:49:03Z",
+      "body": "OmniDocBench 版本 main\ncommit 523fd1d529c3e9d0088c662e983aa70fb9585c9a"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/231#issuecomment-4473983932",
+      "user": "Zeng-Weijun",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-18T03:26:35Z",
+      "updated_at": "2026-05-18T03:26:35Z",
+      "body": "\n这个报错看起来不是因为 `anno_id` 有多种格式本身，而是旧版本 `get_page_elements()` 对 `truncated` relation 中缺失或未匹配到的 `anno_id` 处理不够鲁棒。\n\n旧代码会先用空字符串占位：\n\n```python\ntruncated_all[relation[\"source_anno_id\"]] = \"\"\ntruncated_all[relation[\"target_anno_id\"]] = \"\"\n```\n\n后面如果某个 relation id 没有在 `layout_dets` 中匹配到实际 annotation dict，`text_block_list` 里就会残留 `\"\"`。然后执行：\n\n```python\nsorted_block = sorted(text_block_list, key=lambda x: x['order'])\n```\n\n就会把字符串当 dict 访问，从而触发：\n\n```text\nTypeError: string indices must be integers, not 'str'\n```\n\n你补充的版本是：\n\n```text\n523fd1d529c3e9d0088c662e983aa70fb9585c9a\n```\n\n这个不是当前最新 `main`。当前 `main` 是：\n\n```text\n176a7813e41427d21acac3c243308cb2fdff9054\n```\n\n当前 `main` 已经加了过滤逻辑：\n\n```python\ntext_block_list = [truncated_all[key] for key in merge_list if truncated_all.get(key)]\nif not text_block_list or any(block.get('ignore', False) for block in text_block_list):\n    continue\nsorted_block = sorted(text_block_list, key=lambda x: x['order'])\n```\n\n所以这个 exact crash 在最新 `main` 上应该已经不会出现。建议先更新代码后重新跑：\n\n```bash\ngit fetch origin\ngit checkout main\ngit pull\npip install -e .\npython pdf_validation.py --config ./configs/end2end.yaml\n```\n\n如果必须停留在旧 commit，可以把上面这段过滤逻辑手动补到 `get_page_elements()` 里。  \n如果更新后仍然有问题，建议检查 GT 中是否存在 `truncated` relation 引用了 `layout_dets` 里不存在的 `anno_id`，这种情况当前 `main` 会跳过缺失片段避免崩溃，但最好确认数据版本和代码版本是否匹配。\n"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/231#issuecomment-4473990050",
+      "user": "Zeng-Weijun",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-18T03:27:29Z",
+      "updated_at": "2026-05-18T03:27:29Z",
+      "body": "建议更新到最新版本"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/231#issuecomment-4487203200",
+      "user": "tonnwu",
+      "author_association": "NONE",
+      "created_at": "2026-05-19T11:18:07Z",
+      "updated_at": "2026-05-19T11:18:07Z",
+      "body": "升级到最新版本，已经解决。 "
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-05-17T09:46:24Z",
+  "github_updated_at": "2026-05-19T11:18:08Z",
+  "github_author": "tonnwu",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-05-19T11:18:08Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "omnidocbench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "omnidocbench",
+  "scope": "task_specific",
+  "linked_defect_id": "omnidocbench__opendatalab__omnidocbench__issue-219",
+  "task_names": [
+    "docstructbench_llm-raw-scihub-o.O-bf03175144.pdf_4.jpg",
+    "newspaper_2a6b4fa088699701a6fa9ccecfb5c25d_1.jpg",
+    "newspaper_2a6b4fa088699701a6fa9ccecfb5c25d_2.jpg",
+    "newspaper_The Times UK_0801@magazinesclubnew_page_031.png",
+    "newspaper_The Wall Street Journal - 2025-01-08@magazinesclubnew_page_018.png",
+    "newspaper_TheBostonGlobe-2025-1-8@magazinesclubnew_page_025.png",
+    "newspaper_bf784eedb0c377adb9a0f286954af785_2.jpg",
+    "newspaper_fe5ed29024932fad071afc53807b16ba_2.jpg",
+    "newspaper_fe5ed29024932fad071afc53807b16ba_4.jpg",
+    "scihub_s00586-010-1656-7.pdf_3.jpg",
+    "scihub_s00894-012-1568-z.pdf_2.jpg",
+    "yanbaopptmerge_6b6ed54523980841c1a28a656d0295ec638cf50c991c16cafec715237c83919f.pdf_31.jpg"
+  ],
+  "resolution": "found",
+  "summary": "Issue #231 documents a historical evaluator crash on a page affected by the dangling truncation links tracked in #219. The OmniDocBench v1.7 evaluator skips empty merge groups, and the published reference annotations still contain the dangling links.",
+  "decision_note": "The pinned README identifies v1.7 as the current OmniDocBench release. Comparing each truncated relation against the exact anno_id values in its page's layout_dets confirms 37 relations with both endpoints missing across the same 12 pages tracked in #219. On the page named in the #231 traceback, neither endpoint of the numeric links 5 to 6 and 6 to 7 resolves. The reported evaluator revision sorted unresolved empty-string placeholders as annotation dictionaries, causing the reported TypeError. The current evaluator filters the placeholders before sorting, and the reporter confirmed that updating stopped the crash. This report is additional evidence for the same annotation defect as #219. The published links still fail to resolve, so the annotation defect remains open.",
+  "reviewed_at": "2026-12-11T13:37:25Z",
+  "checked_urls": [
+    "https://github.com/opendatalab/OmniDocBench/issues/231",
+    "https://github.com/opendatalab/OmniDocBench/issues/231#issuecomment-4470201130",
+    "https://github.com/opendatalab/OmniDocBench/issues/231#issuecomment-4473983932",
+    "https://github.com/opendatalab/OmniDocBench/issues/231#issuecomment-4487203200",
+    "https://github.com/opendatalab/OmniDocBench/issues/219",
+    "https://github.com/opendatalab/OmniDocBench/issues/219#issuecomment-4277564158",
+    "https://github.com/opendatalab/OmniDocBench/issues/219#issuecomment-4285726602",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L79-L86",
+    "https://github.com/opendatalab/OmniDocBench/blob/523fd1d529c3e9d0088c662e983aa70fb9585c9a/dataset/end2end_dataset.py#L53-L90",
+    "https://github.com/opendatalab/OmniDocBench/commit/be7a44d371e43801fabd2e31e02976f106b6aa16",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/dataset/end2end_dataset.py#L161-L205",
+    "https://huggingface.co/datasets/opendatalab/OmniDocBench/blob/aa1ee96d106dbe53d0ae59474d75c6e6d9b53fec/OmniDocBench.json"
+  ]
+}

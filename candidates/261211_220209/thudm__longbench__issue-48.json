@@ -1,0 +1,75 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/THUDM/LongBench/issues/48",
+  "repo": "thudm/longbench",
+  "source_type": "github_issue",
+  "github_number": 48,
+  "title": "Evaluate on long context (32k,64k etc..) on 30B/70B large models",
+  "body": "Hi,\r\n\r\nI found that the original script cannot handle large models on long context effectively, since it use multiprocess to load an entire model on a single gpu.\r\n\r\n I also tried different methods to add support 30B/70B models such as deepspeed-inference ,accelerate, vllm. Finally vllm can support benchmark on large models with long context (34B with 32k context with a 8*a800 node in my case) and it requires minimum changes to the original code. \r\n\r\nI hope this information can help people who also want to evaluate on large models",
+  "comments": [
+    {
+      "url": "https://github.com/THUDM/LongBench/issues/48#issuecomment-1885151206",
+      "user": "bys0318",
+      "author_association": "MEMBER",
+      "created_at": "2024-01-10T16:08:23Z",
+      "updated_at": "2024-01-10T16:08:38Z",
+      "body": "You are right. We will update soon to also support 30B/70B models with accelerate/deepspeed."
+    },
+    {
+      "url": "https://github.com/THUDM/LongBench/issues/48#issuecomment-1889528053",
+      "user": "lvjianxin",
+      "author_association": "NONE",
+      "created_at": "2024-01-12T15:39:51Z",
+      "updated_at": "2024-01-12T15:39:51Z",
+      "body": "> You are right. We will update soon to also support 30B/70B models with accelerate/deepspeed.\r\n\r\nwaiting"
+    },
+    {
+      "url": "https://github.com/THUDM/LongBench/issues/48#issuecomment-1889569250",
+      "user": "lvjianxin",
+      "author_association": "NONE",
+      "created_at": "2024-01-12T16:05:34Z",
+      "updated_at": "2024-01-12T16:05:34Z",
+      "body": "> Hi,\r\n> \r\n> I found that the original script cannot handle large models on long context effectively, since it use multiprocess to load an entire model on a single gpu.\r\n> \r\n> I also tried different methods to add support 30B/70B models such as deepspeed-inference ,accelerate, vllm. Finally vllm can support benchmark on large models with long context (34B with 32k context with a 8*a800 node in my case) and it requires minimum changes to the original code.\r\n> \r\n> I hope this information can help people who also want to evaluate on large models\r\n\r\nhow todo it，can you share your codes？"
+    },
+    {
+      "url": "https://github.com/THUDM/LongBench/issues/48#issuecomment-1891166060",
+      "user": "CaesarWWK",
+      "author_association": "NONE",
+      "created_at": "2024-01-15T01:31:38Z",
+      "updated_at": "2024-01-15T01:33:20Z",
+      "body": "> > Hi,\r\n> > I found that the original script cannot handle large models on long context effectively, since it use multiprocess to load an entire model on a single gpu.\r\n> > I also tried different methods to add support 30B/70B models such as deepspeed-inference ,accelerate, vllm. Finally vllm can support benchmark on large models with long context (34B with 32k context with a 8*a800 node in my case) and it requires minimum changes to the original code.\r\n> > I hope this information can help people who also want to evaluate on large models\r\n> \r\n> how todo it，can you share your codes？\r\n\r\nYou may need some modification to the code, I removed model2path and some other stuff. World_size and args.s are useless in this version, you can remove them \r\n```\r\nimport os\r\nfrom datasets import load_dataset\r\nimport torch\r\nimport json\r\nfrom tqdm import tqdm\r\nimport numpy as np\r\nimport random\r\nimport argparse\r\nimport torch.distributed as dist\r\nimport torch.multiprocessing as mp\r\nfrom vllm import LLM, SamplingParams\r\ndef parse_args(args=None):\r\n    parser = argparse.ArgumentParser()\r\n    parser.add_argument('--model', type=str, default=None, )\r\n    parser.add_argument('--e', action='store_true', help=\"Evaluate on LongBench-E\")\r\n    parser.add_argument('--s',help='model size in B')\r\n    parser.add_argument('--debug', action='store_true', help=\"Debug mode\")\r\n    parser.add_argument('--checkpoint', type=str, help=\"checkpoint_path\")\r\n    parser.add_argument('--quantize',  action='store_true', help=\"Debug mode\")\r\n\r\n    return parser.parse_args(args)\r\n\r\n# This is the customized building prompt for chat models\r\ndef build_chat(tokenizer, prompt, model_name):\r\n    if \"chatglm3\" in model_name:\r\n        prompt = tokenizer.build_chat_input(prompt)\r\n    elif \"chatglm\" in model_name:\r\n        prompt = tokenizer.build_prompt(prompt)\r\n    elif \"longchat\" in model_name or \"vicuna\" in model_name:\r\n        from fastchat.model import get_conversation_template\r\n        conv = get_conversation_template(\"vicuna\")\r\n        conv.append_message(conv.roles[0], prompt)\r\n        conv.append_message(conv.roles[1], None)\r\n        prompt = conv.get_prompt()\r\n    elif \"llama2\" in model_name:\r\n        prompt = f\"[INST]{prompt}[/INST]\"\r\n    elif \"xgen\" in model_name:\r\n        header = (\r\n            \"A chat between a curious human and an artificial intelligence assistant. \"\r\n            \"The assistant gives helpful, detailed, and polite answers to the human's questions.\\n\\n\"\r\n        )\r\n        prompt = header + f\" ### Human: {prompt}\\n###\"\r\n    elif \"internlm\" in model_name:\r\n        prompt = f\"<|User|>:{prompt}<eoh>\\n<|Bot|>:\"\r\n    return prompt\r\n\r\ndef post_process(response, model_name):\r\n    if \"xgen\" in model_name:\r\n        response = response.strip().replace(\"Assistant:\", \"\")\r\n    elif \"internlm\" in model_name:\r\n        response = response.split(\"<eoa>\")[0]\r\n    return response\r\n\r\n\r\n    # dist.destroy_process_group()\r\n\r\ndef seed_everything(seed):\r\n    torch.manual_seed(seed)\r\n    torch.cuda.manual_seed(seed)\r\n    np.random.seed(seed)\r\n    random.seed(seed)\r\n    torch.backends.cudnn.benchmark = False\r\n    torch.backends.cudnn.deterministic = True\r\n    torch.cuda.manual_seed_all(seed)\r\n\r\n\r\n\r\nif __name__ == '__main__':\r\n    seed_everything(42)\r\n    args = parse_args()\r\n   \r\n\r\n\r\n    mp.set_start_method('spawn', force=True)\r\n\r\n    model2path = json.load(open(\"config/model2path.json\", \"r\"))\r\n    model2maxlen = json.load(open(\"config/model2maxlen.json\", \"r\"))\r\n    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')\r\n    model_name = args.model\r\n    # define your model\r\n    max_length = model2maxlen[model_name]\r\n    if args.e:\r\n        datasets = [\"trec\",\r\n \"samsum\",\"triviaqa\"]\r\n                  #  \r\n    else:\r\n        # datasets = [\"narrativeqa\", \"qasper\", \"multifieldqa_en\", \"multifieldqa_zh\", \"hotpotqa\", \"2wikimqa\", \"musique\", \\\r\n        #             \"dureader\", \"gov_report\", \"qmsum\", \"multi_news\", \"vcsum\", \"trec\", \"triviaqa\", \"samsum\", \"lsht\", \\\r\n        #             \"passage_count\", \"passage_retrieval_en\", \"passage_retrieval_zh\", \"lcc\", \"repobench-p\"]\r\n        datasets = [\"lsht\",\"narrativeqa\"]\r\n    # we design specific prompt format and max generation length for each task, feel free to modify them to optimize model output\r\n    dataset2prompt = json.load(open(\"config/dataset2prompt.json\", \"r\"))\r\n    dataset2maxlen = json.load(open(\"config/dataset2maxlen.json\", \"r\"))\r\n    # predict on each dataset\r\n    if not os.path.exists(\"pred\"):\r\n        os.makedirs(\"pred\")\r\n    if not os.path.exists(\"pred_e\"):\r\n        os.makedirs(\"pred_e\")\r\n    print(args.checkpoint)\r\n   \r\n    if args.quantize:\r\n            model = LLM(model=args.checkpoint,tensor_parallel_size=8,trust_remote_code=True,quantization=\"AWQ\")\r\n    else:\r\n        model = LLM(model=args.checkpoint,tensor_parallel_size=8,trust_remote_code=True)\r\n \r\n    for dataset in datasets:\r\n        if args.e:\r\n            data=load_dataset(\"json\", data_files=f\"/home/wangweikuan1996/llm-eval/long_benchmark_data/{dataset}_e.jsonl\", split=\"train\")\r\n            # data = load_dataset('THUDM/LongBench', f\"{dataset}_e\", split='test')\r\n            if not os.path.exists(f\"pred_e/{model_name}\"):\r\n                os.makedirs(f\"pred_e/{model_name}\")\r\n            out_path = f\"pred_e/{model_name}/{dataset}.jsonl\"\r\n        else:\r\n            data = load_dataset(\"json\", data_files=f\"/home/wangweikuan1996/llm-eval/long_benchmark_data/{dataset}.jsonl\", split=\"train\")\r\n            if not os.path.exists(f\"pred/{model_name}\"):\r\n                os.makedirs(f\"pred/{model_name}\")\r\n            out_path = f\"pred/{model_name}/{dataset}.jsonl\"\r\n        if os.path.exists(out_path):\r\n            os.remove(out_path)\r\n        prompt_format = dataset2prompt[dataset]\r\n        max_gen = dataset2maxlen[dataset]\r\n        data_all = [data_sample for data_sample in data]\r\n        if int(args.s)>18:\r\n            world_size=8\r\n        else:\r\n            world_size = 8\r\n        print(world_size)\r\n        if args.debug:\r\n            world_size=1\r\n        data_split=8//world_size\r\n        data_subsets = [data_all[i::data_split] for i in range(data_split)]\r\n        sampling_params = SamplingParams(max_tokens=dataset2maxlen[dataset],use_beam_search=True,n=2,\r\n                        temperature=0.0)\r\n        for json_obj in tqdm(data):\r\n            prompt = prompt_format.format(**json_obj)\r\n            output=model.generate(prompt, sampling_params)\r\n            pred=output[0].outputs[0].text\r\n            if pred=='':\r\n                print(output)\r\n           \r\n            pred = post_process(pred, model_name)\r\n            with open(out_path, \"a\", encoding=\"utf-8\") as f:\r\n                json.dump({\"pred\": pred, \"answers\": json_obj[\"answers\"], \"all_classes\": json_obj[\"all_classes\"], \"length\": json_obj[\"length\"]}, f, ensure_ascii=False)\r\n                f.write('\\n')\r\n            # get_pred(0,1,data_all,max_length,max_gen,prompt_format,dataset,device,model_name,model2path,out_path)\r\n        \r\n```"
+    },
+    {
+      "url": "https://github.com/THUDM/LongBench/issues/48#issuecomment-1901887006",
+      "user": "bys0318",
+      "author_association": "MEMBER",
+      "created_at": "2024-01-20T07:50:36Z",
+      "updated_at": "2024-01-20T07:50:36Z",
+      "body": "Hi, @CaesarWWK Thanks for your reply! @lvjianxin An easy way (without modifying much to the current codebase) might be to add `device_map=\"auto\"` to the model loading lines in `load_model_and_tokenizer()`. It will support model inference on multi-gpus."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2024-01-09T02:49:56Z",
+  "github_updated_at": "2024-01-20T07:50:37Z",
+  "github_author": "CaesarWWK",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "longbench-v2"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "Issue #48 concerns the original LongBench (v1) prediction runner, including its LongBench-E mode. The issue-era pred.py loads the THUDM/LongBench test split, with the _e configuration suffix in LongBench-E mode, and loads a full model on each worker's assigned GPU. A project member acknowledged that limitation. The repository README identifies the original runner as LongBench v1, and the LongBench v2 runner loads the separate THUDM/LongBench-v2 dataset and sends inference requests through a chat completions API. The reported model-loading limitation belongs to the v1 runner, outside the watched LongBench v2 variant.",
+  "reviewed_at": "2026-12-11T13:14:03Z",
+  "checked_urls": [
+    "https://github.com/THUDM/LongBench/issues/48",
+    "https://github.com/THUDM/LongBench/issues/48#issuecomment-1885151206",
+    "https://github.com/THUDM/LongBench/issues/48#issuecomment-1891166060",
+    "https://github.com/THUDM/LongBench/issues/48#issuecomment-1901887006",
+    "https://github.com/thudm/longbench/blob/cce6593694084541d615e29c2307718b26c4e5c0/pred.py",
+    "https://github.com/thudm/longbench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/README.md#L10",
+    "https://github.com/thudm/longbench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/pred.py"
+  ]
+}

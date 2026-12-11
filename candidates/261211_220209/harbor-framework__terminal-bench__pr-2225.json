@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/pull/2225",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_pr",
+  "github_number": 2225,
+  "title": "fix(ci): preserve existing task changelog entries during validation",
+  "body": "This update strengthens the changelog validation to block deleted or rewritten historical entries, regardless of the net entry count. It protects past change history and introduces regression tests confirming that valid additions and reordered entries continue to pass.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/pull/2225#issuecomment-7067834178",
+      "user": "stbenjam",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-11-21T19:11:38Z",
+      "updated_at": "2026-11-21T19:11:38Z",
+      "body": "Thanks!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/docs/TASK_REVIEW_AUTOMATION.md b/docs/TASK_REVIEW_AUTOMATION.md\nindex 0fcfc3ed44..3bbfd92090 100644\n--- a/docs/TASK_REVIEW_AUTOMATION.md\n+++ b/docs/TASK_REVIEW_AUTOMATION.md\n@@ -136,7 +136,7 @@ Enforces required structural metadata in `task.toml`: `author_name`, `author_ema\n \n #### check-task-changelog\n \n-When a PR changes functional files in an existing task, its `README.md` must gain a one-sentence bullet under `## Change Log` starting with a Markdown link to that PR, followed by the new task version as `X.Y.Z` in backticks. The `ctr-optimization` task contains a real example: ``- [#1585](https://github.com/harbor-framework/terminal-bench/pull/1585) `2.1.0` Updated verifier to include accumulated ad fatigue.`` New tasks and README-only edits are exempt.\n+When a PR changes functional files in an existing task, its `README.md` must gain a one-sentence bullet under `## Change Log` starting with a Markdown link to that PR, followed by the new task version as `X.Y.Z` in backticks. Existing entries must remain unchanged when adding a new entry; do not delete or rewrite earlier entries. The `ctr-optimization` task contains a real example: ``- [#1585](https://github.com/harbor-framework/terminal-bench/pull/1585) `2.1.0` Updated verifier to include accumulated ad fatigue.`` New tasks and README-only edits are exempt.\n \n #### check-task-timeout\n \ndiff --git a/scripts/checks/check-task-changelog.sh b/scripts/checks/check-task-changelog.sh\nindex 98201f2993..8e1960daf9 100644\n--- a/scripts/checks/check-task-changelog.sh\n+++ b/scripts/checks/check-task-changelog.sh\n@@ -26,6 +26,13 @@ for fixed in $FIX_DIRS; do\n \n     base_entries=$(entries \"$base_readme\")\n     current_entries=$(entries \"$readme\")\n+    removed_entries=$(comm -23 <(printf '%s\\n' \"$base_entries\") <(printf '%s\\n' \"$current_entries\"))\n+    if [ -n \"$removed_entries\" ]; then\n+        while IFS= read -r entry; do\n+            echo \"FAIL $readme: preserve existing Change Log entry: $entry\"\n+        done <<< \"$removed_entries\"\n+        exit 1\n+    fi\n     base_count=$(grep -c '^-' <<< \"$base_entries\" || true)\n     current_count=$(grep -c '^-' <<< \"$current_entries\" || true)\n     if [ \"$current_count\" -le \"$base_count\" ]; then\ndiff --git a/scripts/checks/test-task-changelog.sh b/scripts/checks/test-task-changelog.sh\nindex cc82423de7..69b901dd48 100644\n--- a/scripts/checks/test-task-changelog.sh\n+++ b/scripts/checks/test-task-changelog.sh\n@@ -56,6 +56,81 @@ if check tasks/existing tasks/existing; then\n     exit 1\n fi\n \n+# More entries must not hide removal or replacement of an existing entry.\n+cat > \"$root/pr/tasks/existing/README.md\" <<'EOF'\n+## Change Log\n+\n+- `1.0.1` Corrected the verifier threshold.\n+- `1.0.2` Corrected the environment configuration.\n+EOF\n+if check tasks/existing tasks/existing; then\n+    echo \"Expected removal of an old entry to fail even with more new entries\" >&2\n+    exit 1\n+fi\n+\n+cat > \"$root/pr/tasks/existing/README.md\" <<'EOF'\n+## Change Log\n+\n+- `1.0.0` Replaced the earlier explanation.\n+- `1.0.1` Corrected the verifier threshold.\n+EOF\n+if check tasks/existing tasks/existing; then\n+    echo \"Expected replacement of an old entry to fail even with a new entry\" >&2\n+    exit 1\n+fi\n+\n+# Preserving existing entries is valid regardless of their position.\n+cat > \"$root/pr/tasks/existing/README.md\" <<'EOF'\n+## Change Log\n+\n+- `1.0.2` Corrected the environment configuration.\n+- `1.0.1` Corrected the verifier threshold.\n+- `1.0.0` Fixed an earlier issue.\n+EOF\n+check tasks/existing tasks/existing\n+\n+# An existing task without prior entries can add its first entry.\n+mkdir -p \"$root/base/tasks/first-entry\" \"$root/pr/tasks/first-entry\"\n+cat > \"$root/pr/tasks/first-entry/README.md\" <<'EOF'\n+## Change Log\n+\n+- `1.0.1` Corrected the verifier threshold.\n+EOF\n+check tasks/first-entry tasks/first-entry\n+\n+# Report every missing entry without reporting preserved history.\n+mkdir -p \"$root/base/tasks/multiple-removed\" \"$root/pr/tasks/multiple-removed\"\n+cat > \"$root/base/tasks/multiple-removed/README.md\" <<'EOF'\n+## Change Log\n+\n+- `0.9.0` Added the initial task.\n+- `1.0.0` Fixed an earlier issue.\n+- `1.0.1` Corrected the verifier threshold.\n+EOF\n+cat > \"$root/pr/tasks/multiple-removed/README.md\" <<'EOF'\n+## Change Log\n+\n+- `0.9.0` Added the initial task.\n+- `1.0.2` Corrected the environment configuration.\n+- `1.0.3` Added missing validation.\n+- `1.0.4` Updated the test fixtures.\n+EOF\n+if output=$(check tasks/multiple-removed tasks/multiple-removed); then\n+    echo \"Expected removal of multiple old entries to fail\" >&2\n+    exit 1\n+fi\n+# CI keeps only FAIL lines; every removed entry must remain visible there.\n+fail_lines=$(printf '%s\\n' \"$output\" | grep '^FAIL ')\n+expected=$(cat <<'EOF'\n+FAIL tasks/multiple-removed/README.md: preserve existing Change Log entry: - `1.0.0` Fixed an earlier issue.\n+FAIL tasks/multiple-removed/README.md: preserve existing Change Log entry: - `1.0.1` Corrected the verifier threshold.\n+EOF\n+)\n+if [ \"$fail_lines\" != \"$expected\" ]; then\n+    echo \"Expected one FAIL line identifying each removed entry, got: $output\" >&2\n+    exit 1\n+fi\n+\n # Documentation-only changes and newly added tasks are exempt.\n check '' tasks/existing\n mkdir -p \"$root/pr/tasks/new\"\n",
+  "github_state": "closed",
+  "github_created_at": "2026-10-10T13:14:07Z",
+  "github_updated_at": "2026-11-21T19:11:43Z",
+  "github_author": "Ibrahimboudagga",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-11-21T19:11:43Z",
+  "github_merged_at": "2026-11-21T19:11:43Z",
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The previous task changelog check could accept a pull request that deleted or rewrote an existing README changelog entry if enough valid new entries increased the total. The merged fix checks for missing entries and adds regression tests for deletion and replacement. This check runs in Terminal-Bench 3/4 contributor pull request CI and governs README change history. The patch changes review automation, with no impact on released task execution or scoring.",
+  "reviewed_at": "2026-12-11T14:25:22Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/pull/2225",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/README.md",
+    "https://github.com/harbor-framework/terminal-bench/blob/a256f4350d46515c4f3ed633d7620784e1df0c04/scripts/checks/check-task-changelog.sh",
+    "https://github.com/harbor-framework/terminal-bench/commit/6062739d77eb3efbb1fe79c815591d0d03378ae1",
+    "https://github.com/harbor-framework/terminal-bench/blob/6062739d77eb3efbb1fe79c815591d0d03378ae1/scripts/checks/test-task-changelog.sh",
+    "https://github.com/harbor-framework/terminal-bench/blob/6062739d77eb3efbb1fe79c815591d0d03378ae1/.github/workflows/static-checks.yml"
+  ]
+}

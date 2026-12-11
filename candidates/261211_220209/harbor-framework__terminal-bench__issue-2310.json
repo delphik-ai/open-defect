@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/2310",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 2310,
+  "title": "cargo-flight-dispatch: artifacts drop new modules (correct geo.py split scores 0)",
+  "body": "Task `cargo-flight-dispatch` 2.0.4 (`e67a2cb`, still on `main`) can reject a correct submission that only restructures code.\n\nA fix that applies the same corrections as the reference, then moves `EARTH_RADIUS_NM`, `great_circle_distance` and `initial_bearing` from `navigation.py` into a new `geo.py` that `navigation.py` imports, still writes the same `/output/flight_plan.json` (sha256 `a07b898f0aaf286c439ed78bfe50aeee9d57186032318c3a7563012ad3b10c6b`). `artifacts` lists five individual paths. The verifier runs separately, so `geo.py` never crosses. Every test then errors at setup with `ModuleNotFoundError: No module named 'geo'` from `/app/navigation.py`.\n\nArtifact-only transfer is intentional (harbor #1607–#1626); this task's list is incomplete, not separate mode itself. The instruction asks the agent to create `/app/requirements.txt` and `/app/apt-packages.txt` and only forbids modifying the data files. No task Dockerfile copies `task.toml`, so the allowlist is invisible to the submitter.\n\nRelated, different cause: #1641 (open since August) is also a false negative on this task; PR #2045 addresses #1641 and does not touch `task.toml`. The oracle and nop gates cannot catch this: neither adds a file.\n\n**Repro**\n\nOn Harbor 0.24.0 (repo pins `.github/harbor-version` to `0.23.1.dev202609170426`; `artifact_handler.py` collection path matches between v0.23.0 and v0.24.0 by diff; we did not run the pinned build):\n\n1. Score the shipped reference.\n2. Score a nop.\n3. Run `solution/fix_dispatch.py`, then move `EARTH_RADIUS_NM`, `great_circle_distance` and `initial_bearing` from `navigation.py` into `/app/geo.py` and import them back.\n\n**Result**\n\n| Submission | Reward | Tests |\n|---|---|---|\n| reference | 1.0 (×2) | 27/27 |\n| nop | 0.0 (×2) | 9/27 |\n| restructured correct fix | 0.0 (×2) | **0/27** |\n\n**Suggested fix (either, Minor)**\n\nDo not widen the allowlist to `/app`. Harbor empties a declared directory before upload, which would wipe the verifier image's `COPY data/ /app/data/` and break the \"data files must not be modified\" guarantee (`exclude` does not prevent the empty). Prefer:\n\n1. Move trusted data to a sibling and declare the source tree (in-repo precedent: `batched-eval-parity` declares `/app/evalbench/` and bakes trusted content at `/app/model/`). One line in `task.toml`, two in `test.sh`. Verifier-side → Minor per CONTRIBUTING.\n2. `[[verifier.collect]]` git diff of `/app` against a pinned baseline, applied in the verifier (PR #1277 / #1280; rewarded by `artifact_efficiency` in #1281). Captures new files while keeping anti-tamper.\n\nListing the five paths in `instruction.md` would be Major (leaderboard reruns) and is not what this issue asks for.\n\ncc @pankajjajoo-turing (task / `artifacts` author in #646)\n\n---\n\nContext only (not the ask): 41/66 separate-verifier tasks declare individual files only with no whole-tree capture; 14 of those have the verifier compile or import the agent's code. A sharper example is `mvcc-lsm-compaction` (Makefile + six headers + six `.cc` listed individually), where adding one translation unit drops the new file and the build fails. A follow-up on `check-separate-verifier.sh` / `docs/SEPARATE_VERIFIER_CONVERSION.md` can cover the class; per #1387 this stays one task per issue.",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2310#issuecomment-6390076717",
+      "user": "AysajanE",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-10-24T22:01:56Z",
+      "updated_at": "2026-10-24T22:01:56Z",
+      "body": "@bd317 Follow-up on the open question here, since you're maintaining the task in #2045.\n\nWe changed only task.toml's artifact list, adding /app/geo.py. Tests and image were untouched. The refactor went from 0 of 27 to 27 of 27. A copy with a deliberately wrong Earth radius went from 0 of 27 to 24 of 27, still rejected. The reference passed 27 of 27 both ways, and the empty submission 9 of 27. Two attempts each.\n\nSo the list alone causes the rejection, and adding the file keeps the tests effective. Is the five-file list meant to bind what an agent may create? If yes, the instruction could say so. If no, the one-line list change fixes it."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-24T12:16:04Z",
+  "github_updated_at": "2026-11-04T22:47:14Z",
+  "github_author": "AysajanE",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "terminal-bench-3-4",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench-3-4__harbor-framework__terminal-bench__issue-2310",
+  "task_names": [
+    "cargo-flight-dispatch"
+  ],
+  "resolution": "found",
+  "defect_title": "The cargo-flight-dispatch verifier drops new Python modules required by correct submissions",
+  "summary": "The separate verifier receives only five declared files from the agent environment. A correct planner that moves navigation functions into a new geo.py loses that module during transfer and fails to import it before generating the flight plan.",
+  "decision_note": "Terminal-Bench 4.1.0 ships cargo-flight-dispatch at task version 2.4.0. Its instructions require a working planner and impose no file-layout restriction on the source. The published separate-verifier guide specifies that only declared artifacts cross the container boundary. The release keeps the same five explicit paths as task version 2.0.4, and the verifier image supplies the input data while the verifier runs the transferred planner. That planner imports navigation.py, so a refactor that makes navigation.py import an undeclared geo.py still fails at startup. In the public comparison on 2.0.4, adding only geo.py to the artifact list raised the same refactor from 0/27 to 27/27 in both attempts, while the wrong-radius control still failed. The merged RewardKit change preserved the file list, and the TB 4.1 review still tracks the omission. Issue #1641 concerns turnaround-time semantics. The artifact omission remains open.",
+  "reviewed_at": "2026-12-11T14:31:49Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/2310",
+    "https://github.com/harbor-framework/terminal-bench/issues/2310#issuecomment-6390076717",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0",
+    "https://github.com/harbor-framework/terminal-bench/blob/e67a2cb7db4d9795c212909b3395d8c22ad60aec/tasks/cargo-flight-dispatch/task.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/cargo-flight-dispatch/task.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/cargo-flight-dispatch/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/cargo-flight-dispatch/environment/dispatch.py",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/cargo-flight-dispatch/tests/Dockerfile",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/cargo-flight-dispatch/tests/verify.py",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/docs/SEPARATE_VERIFIER_CONVERSION.md",
+    "https://github.com/harbor-framework/terminal-bench/commit/f25833e6f533d442bb0f37b3ff20d0a2b7866189",
+    "https://github.com/harbor-framework/terminal-bench/issues/2891",
+    "https://github.com/harbor-framework/terminal-bench/issues/1641",
+    "https://github.com/harbor-framework/terminal-bench/blob/d67599388f60e132642ea8b428f31a2f7e3268cc/tasks/cargo-flight-dispatch/task.toml"
+  ]
+}

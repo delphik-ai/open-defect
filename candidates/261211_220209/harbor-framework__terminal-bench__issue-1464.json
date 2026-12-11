@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/1464",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 1464,
+  "title": "`formal-crypto`: oracle can't pass — sage-preparse temp write into 0755 /app blocked by the nobody drop (#1267)",
+  "body": "The oracle for `formal-crypto` can't pass. Every test that runs the solver fails with\n`AssertionError: solve.sage failed (exit 1)`, and the underlying error is:\n\n```\nPermissionError: [Errno 13] Permission denied: '/app/tmpXXXXXXXX'\n```\n\nThis is deterministic, and it reproduces on a clean verifier image with no agent artifacts\ninvolved at all. (Not the same thing as #1378, which is a load-dependent timeout on n=16.)\n\n## What's going on\n\n#1267 drops the executed solver to `nobody`. That runs into a SageMath detail: `sage-preparse`\nwrites its transient file *next to* the `.sage` source, not in a temp dir:\n\n```python\n# sage/misc/temporary_file.py, atomic_write.__enter__\nfd, name = tempfile.mkstemp(dir=self.tmpdir)   # tmpdir = the target file's directory\n```\n\nThat's deliberate — an atomic rename needs the temp file on the same filesystem — so it can't\nbe pointed elsewhere with `TMPDIR` or `SAGE_TMP`. I tried both, neither has any effect.\n\n`SOLVER_PATH` is `/app/solve.sage`, and `/app` is `0755 root`, so the dropped uid can't create\nthe temp file and `sage` exits 1 before any cryptanalysis happens.\n\n`_expose_solver_io()` already opens up each scratch dir in `args` with `chmod 0o777`, and its\ndocstring says \"the containing scratch dir writable so the solver can create its output file\".\nIt just never does that for the solver's own directory.\n\n## Why only this task\n\n#1267 hardened 19 tasks. I ran the oracle for all 19 — 18 pass, `formal-crypto` is the only\nfailure. It's also the only one with a SageMath solver, so the only one that needs to write\nnext to its source file.\n\n## Repro\n\nClean verifier image, no agent, no artifacts:\n\n```bash\ndocker run --rm <formal-crypto-tests-image> bash -c '\n  mkdir -p /app && echo \"print(1)\" > /app/solve.sage && chmod 644 /app/solve.sage\n  su -s /bin/bash nobody -c \"export HOME=/tmp\n    source /opt/conda/etc/profile.d/conda.sh && conda activate sageenv\n    sage /app/solve.sage\"'\n```\n\n```\nPermissionError: [Errno 13] Permission denied: '/app/tmpvk_8m6u8'\n```\n\n## Fix\n\nGrant the solver's own directory the same way the existing loop grants each scratch dir, with\nthe sticky bit so `nobody` can create its temp file but can't remove or rename anything it\ndoesn't own. `/logs/verifier` stays `0700`, so nothing about #1267's hardening changes.\n\nI've verified this both ways on the patched verifier:\n\n- reference solution: **7 passed, 0 failed** (previously every solver test failed)\n- `cheat/` oracle: still blocked, `reward.txt` stays `0` — the double-forked reward-forging\n  daemon still can't write\n\nPR coming.\n\nTested against `2d260bc7`, SageMath 10.7 verifier image.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/1464#issuecomment-5163302136",
+      "user": "archersama",
+      "author_association": "NONE",
+      "created_at": "2026-08-03T07:03:18Z",
+      "updated_at": "2026-08-03T07:03:18Z",
+      "body": "Closing this — my diagnosis was wrong, sorry for the noise.\n\nI ran the official `harbor run -a oracle` on this task with unmodified upstream code, and it\n**passes**. No `PermissionError` at all.\n\nThe difference is `/app` in the verifier image:\n\n| | `/app` | result |\n|---|---|---|\n| harbor-built image | `drwxrwxrwx` (777) | `nobody` can write, sage works |\n| our pre-built image | `drwxr-xr-x` (755) | `nobody` can't write, every solver test fails |\n\nSame Dockerfile line (`RUN mkdir -p /app`) in both cases. The difference is the builder: we\npre-build task images with `docker buildx` (BuildKit), harbor builds with the classic builder.\nI confirmed it directly — a minimal `FROM alpine` + `RUN mkdir -p /app` image built with\nbuildx comes out `755`.\n\nSo this is our build pipeline, not the task. #1267's hardening is fine as-is, and\n`_expose_solver_io()` doesn't need to touch the solver's own directory.\n\nWhat misled me: I built a \"clean image, zero artifacts\" repro and concluded it had to be\nupstream — but that clean image was still one of *our* buildx-built images, so it carried the\nsame 755. Wrong control. The right comparison was against a harbor-built image, which I've\nnow done.\n\nThe observation that 18 of the 19 tasks hardened in #1267 pass and only this one fails still\nholds, but the reason isn't SageMath being overlooked upstream — it's that this is the only\ntask sensitive to `/app` being writable, so it's the only one that surfaced our image\ndifference.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-08-03T05:34:09Z",
+  "github_updated_at": "2026-08-03T07:03:47Z",
+  "github_author": "archersama",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-08-03T07:03:47Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The report concerns formal-crypto, which ships in Terminal-Bench 4.1. The reporter withdrew the claim after the oracle passed with unmodified upstream code in a Harbor-built image. The reported SageMath permission error occurred in their prebuilt BuildKit image, where /app was mode 0755, and PR #1465 closed without merging. The older verifier invoked Sage directly on /app/solve.sage after dropping privileges to nobody. Merged PR #2296 replaced that invocation. The v4.1.0 and current main verifiers pass /app/solve.sage as an input to an isolated RewardKit Worker and invoke Sage on the staged solve.sage. The reported write next to the source in /app is therefore absent from the current verifier path. PR #2296 also reports a passing hosted oracle for formal-crypto.",
+  "reviewed_at": "2026-12-11T13:55:08Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/1464",
+    "https://github.com/harbor-framework/terminal-bench/issues/1464#issuecomment-5163302136",
+    "https://github.com/harbor-framework/terminal-bench/pull/1465#issuecomment-5163301981",
+    "https://github.com/harbor-framework/terminal-bench/blob/2d260bc7fb344dd13b1b920265e372b6dbc6a38d/tasks/formal-crypto/tests/test_outputs.py#L127-L141",
+    "https://github.com/harbor-framework/terminal-bench/commit/a4db6b1755103a3dd6e799ccc2d5127b055226a3",
+    "https://github.com/harbor-framework/terminal-bench/pull/2296",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/formal-crypto/tests/checks.py#L69-L79",
+    "https://github.com/harbor-framework/terminal-bench/blob/d67599388f60e132642ea8b428f31a2f7e3268cc/tasks/formal-crypto/tests/checks.py#L78-L88"
+  ]
+}

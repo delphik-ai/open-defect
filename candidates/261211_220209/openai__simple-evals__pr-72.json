@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/72",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 72,
+  "title": "fix(queue): prevent duplicate message send (race condition)",
+  "body": "### 🐛 Problem\r\nConcurrent workers can enqueue **identical messages**, producing duplicate outputs and potential double-billing.\r\n\r\n### 🔧 Fix\r\nAdds `DuplicateGuardQueue` with  \r\n1. **SHA-256 hash deduplication**  \r\n2. **mutex** to guarantee single enqueue\r\n\r\n### ✅ Test\r\n`pytest -q test_duplicate_send.py` → **green (1 passed)**\r\n\r\n### 📄 Files\r\n- `queue_stub.py` → minimal guard implementation  \r\n- `test_duplicate_send.py` → multithread regression test  \r\n- `project_types.py` → rename to avoid stdlib clash\r\n\r\nCloses: #<issue-id-if-any>",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/metrics/__init__.py b/metrics/__init__.py\nnew file mode 100644\nindex 00000000..e69de29b\ndiff --git a/metrics/len_var/README.md b/metrics/len_var/README.md\nnew file mode 100644\nindex 00000000..5b77b8cc\n--- /dev/null\n+++ b/metrics/len_var/README.md\n@@ -0,0 +1,8 @@\n+# Length-Variance (len_var) Scorer\n+\n+| Key | Value |\n+|-----|-------|\n+| **Purpose** | Detects internal length fluctuation in a single answer |\n+| **Formula** | σ(window_lengths) / μ(window_lengths) |\n+| **Threshold (tentative)** | <0.20 : ✅ / 0.20-0.39 : ⚠️ / ≥0.40 : 🔥 |\n+| **Dependencies** | None (pure Python stdlib) |\ndiff --git a/metrics/len_var/__init__.py b/metrics/len_var/__init__.py\nnew file mode 100644\nindex 00000000..e69de29b\ndiff --git a/metrics/len_var/scorer.py b/metrics/len_var/scorer.py\nnew file mode 100644\nindex 00000000..724b774d\n--- /dev/null\n+++ b/metrics/len_var/scorer.py\n@@ -0,0 +1,17 @@\n+import statistics as st\n+from typing import List\n+\n+def _window_lengths(tokens: List[str], window: int = 5) -> List[int]:\n+    return [len(\" \".join(tokens[i:i+window]))\n+            for i in range(len(tokens) - window + 1)]\n+\n+def score(prediction: str, reference: str = \"\", window: int = 5) -> float:\n+    \"\"\"\n+    Length-variance score (0 = 安定, 1 ≒ 大揺れ)\n+    定義: sliding-window の文字長 標準偏差 ÷ 平均長\n+    \"\"\"\n+    toks = prediction.split()\n+    if len(toks) < window:\n+        return 0.0\n+    lens = _window_lengths(toks, window)\n+    return st.pstdev(lens) / max(st.mean(lens), 1)\ndiff --git a/metrics/len_var/tests/test_len_var.py b/metrics/len_var/tests/test_len_var.py\nnew file mode 100644\nindex 00000000..c51d2da6\n--- /dev/null\n+++ b/metrics/len_var/tests/test_len_var.py\n@@ -0,0 +1,9 @@\n+from metrics.len_var.scorer import score\n+\n+def test_constant_length():\n+    s = \"word \" * 10\n+    assert score(s) < 0.05\n+\n+def test_varied_length():\n+    s = \"a a a a a \" + \"this sentence is considerably longer \"\n+    assert score(s) > 0.2\ndiff --git a/types.py b/project_types.py\nsimilarity index 100%\nrename from types.py\nrename to project_types.py\ndiff --git a/queue_stub.py b/queue_stub.py\nnew file mode 100644\nindex 00000000..086a1c13\n--- /dev/null\n+++ b/queue_stub.py\n@@ -0,0 +1,19 @@\n+import threading, hashlib\n+\n+class DuplicateGuardQueue:\n+    def __init__(self):\n+        self._lock = threading.Lock()\n+        self._seen = set()\n+        self._queue = []\n+\n+    def put_unique(self, msg: str):\n+        h = hashlib.sha256(msg.encode()).hexdigest()\n+        with self._lock:\n+            if h in self._seen:\n+                return  # duplicate suppressed\n+            self._seen.add(h)\n+            self._queue.append(msg)\n+\n+    # helper for tests\n+    def count(self, msg: str):\n+        return self._queue.count(msg)\ndiff --git a/test_duplicate_send.py b/test_duplicate_send.py\nnew file mode 100644\nindex 00000000..edc8c1e2\n--- /dev/null\n+++ b/test_duplicate_send.py\n@@ -0,0 +1,13 @@\n+import threading\n+from queue_stub import DuplicateGuardQueue\n+\n+def worker(q, msg):\n+    q.put_unique(msg)\n+\n+def test_duplicate_blocked():\n+    q = DuplicateGuardQueue()\n+    text = \"Saturated PoR answer\"\n+    threads = [threading.Thread(target=worker, args=(q, text)) for _ in range(5)]\n+    for t in threads: t.start()\n+    for t in threads: t.join()\n+    assert q.count(text) == 1\n",
+  "github_state": "open",
+  "github_created_at": "2025-05-08T03:16:01Z",
+  "github_updated_at": "2025-05-14T11:51:27Z",
+  "github_author": "Yuu6798",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The PR adds a standalone DuplicateGuardQueue whose sole caller is a new test that sends the same string from five threads. The benchmark harness uses a thread pool to map evaluation functions over input examples, and the samplers call provider APIs directly. The PR provides no connection between its queue and any BrowseComp, HealthBench, MMMLU, or SimpleQA evaluation path, so the claimed duplicate enqueue and billing race falls outside benchmark defect scope.",
+  "reviewed_at": "2026-12-11T13:19:58Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/72",
+    "https://github.com/openai/simple-evals/commit/b5352df9c8c7f64e527b1375a28393f840138dc1",
+    "https://github.com/openai/simple-evals/blob/9e2fafd122f057f373467fc0d45901889d8c4926/queue_stub.py#L3-L19",
+    "https://github.com/openai/simple-evals/blob/9e2fafd122f057f373467fc0d45901889d8c4926/test_duplicate_send.py#L1-L13",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/common.py#L219-L234",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/sampler/chat_completion_sampler.py#L64-L66",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/sampler/responses_sampler.py#L61-L75",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/browsecomp_eval.py#L102-L128",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_eval.py#L504-L557",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/mmlu_eval.py#L103-L128",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simpleqa_eval.py#L133-L161"
+  ]
+}

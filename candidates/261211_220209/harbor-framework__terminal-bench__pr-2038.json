@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/pull/2038",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_pr",
+  "github_number": 2038,
+  "title": "fix(ci): require exact Oracle and Nop validation rewards",
+  "body": "Hosted Task Validation marks Oracle reward `2` and Nop rewards `0.5` or `-1` as successful because it uses `>= 1` and `< 1`. Require numeric `1` for Oracle and numeric `0` for Nop, and reject boolean rewards before converting hosted summaries to floats.\n\nValidation: `python3 scripts/checks/test-hosted-validation-rewards.py` passes all seven regression tests, covering expected and reversed outcomes, fractional and out-of-range rewards, non-finite values, missing results, booleans and execution errors. `git diff --check` passes.\n\nFixes #2037.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/pull/2038#issuecomment-6059215628",
+      "user": "jqLi1626",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-10-08T11:49:53Z",
+      "updated_at": "2026-10-08T11:49:53Z",
+      "body": "This is now synced with main and all seven regression tests pass. The hosted validation logic still accepts Oracle rewards above 1 and nonzero Nop rewards below 1; this change requires exactly 1 and 0 respectively and rejects boolean rewards. A review when convenient would be appreciated."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/checks/test-hosted-validation-rewards.py b/scripts/checks/test-hosted-validation-rewards.py\nnew file mode 100644\nindex 0000000000..632198ed50\n--- /dev/null\n+++ b/scripts/checks/test-hosted-validation-rewards.py\n@@ -0,0 +1,85 @@\n+\"\"\"Run with python3 scripts/checks/test-hosted-validation-rewards.py.\"\"\"\n+\n+import sys\n+import unittest\n+from pathlib import Path\n+from types import SimpleNamespace\n+\n+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / \"ci\"))\n+from hosted_job_report import (\n+    JobStatus, ValidationTiming, _parse_trial_items, _validation_cell, validation_passes,\n+)\n+\n+\n+class ValidationRewardTests(unittest.TestCase):\n+    def trial(self, reward, oracle, error=None):\n+        return SimpleNamespace(\n+            reward=reward, error_type=error, hosted_error=None,\n+            duration_seconds=1, agent_name=\"oracle\" if oracle else \"nop\",\n+            trial_id=\"oracle\" if oracle else \"nop\", task_name=\"sample\",\n+            status=\"completed\", attempt=1, retry_index=0,\n+        )\n+\n+    def cell(self, reward, oracle, error=None):\n+        trial = self.trial(reward, oracle, error)\n+        timing = ValidationTiming(trial.trial_id, 1, 1)\n+        return _validation_cell(trial, timing, should_pass=oracle)\n+\n+    def test_exact_expected_rewards_pass(self):\n+        for oracle, rewards in ((True, (1, 1.0)), (False, (0, 0.0))):\n+            for reward in rewards:\n+                with self.subTest(oracle=oracle, reward=reward):\n+                    self.assertTrue(self.cell(reward, oracle).startswith(\"✅\"))\n+\n+    def test_fractional_and_out_of_range_rewards_fail(self):\n+        for oracle in (True, False):\n+            for reward in (-1, 0.5, 0.9999, 1.0001, 2, float(\"inf\"), float(\"-inf\"), float(\"nan\")):\n+                with self.subTest(oracle=oracle, reward=reward):\n+                    self.assertTrue(self.cell(reward, oracle).startswith(\"❌\"))\n+\n+    def test_wrong_binary_reward_fails(self):\n+        self.assertTrue(self.cell(0, True).startswith(\"❌\"))\n+        self.assertTrue(self.cell(1, False).startswith(\"❌\"))\n+\n+    def test_missing_reward_and_boolean_rewards_fail(self):\n+        for reward in (None, True, False):\n+            for oracle in (True, False):\n+                with self.subTest(oracle=oracle, reward=reward):\n+                    self.assertTrue(self.cell(reward, oracle).startswith(\"❌\"))\n+\n+    def test_execution_error_overrides_expected_reward(self):\n+        self.assertTrue(self.cell(1, True, \"VerifierTimeoutError\").startswith(\"⚠️\"))\n+        self.assertTrue(self.cell(0, False, \"VerifierTimeoutError\").startswith(\"⚠️\"))\n+\n+    def test_missing_trial_remains_unknown(self):\n+        self.assertTrue(_validation_cell(None, None, should_pass=True).startswith(\"❓\"))\n+\n+    def test_validation_status_requires_exact_rewards(self):\n+        status = JobStatus(\"completed\", 0, 0, 2, 0, 0, 2)\n+        timings = [ValidationTiming(agent, 1, 1) for agent in (\"oracle\", \"nop\")]\n+        for oracle, nop, expected in (\n+            (1, 0, True), (0, 1, False), (2, 0, False),\n+            (1, 0.5, False), (1, -1, False), (0.9999, 0, False),\n+        ):\n+            with self.subTest(oracle=oracle, nop=nop):\n+                trials = [self.trial(oracle, True), self.trial(nop, False)]\n+                self.assertEqual(validation_passes(status, trials, timings), expected)\n+\n+    def test_expected_rewards_still_require_completed_trials_and_valid_reports(self):\n+        trial = self.trial(1, True)\n+        self.assertTrue(_validation_cell(trial, None, should_pass=True).startswith(\"❌\"))\n+        timing = ValidationTiming(trial.trial_id, 1, 1, report_error=\"Invalid CTRF\")\n+        self.assertTrue(_validation_cell(trial, timing, should_pass=True).startswith(\"❌\"))\n+        trial.status = \"running\"\n+        timing = ValidationTiming(trial.trial_id, 1, 1)\n+        self.assertTrue(_validation_cell(trial, timing, should_pass=True).startswith(\"❌\"))\n+\n+    def test_parser_rejects_booleans_before_float_conversion(self):\n+        for reward in (True, False, \"1\"):\n+            with self.subTest(reward=reward):\n+                with self.assertRaisesRegex(ValueError, \"reward must be numeric\"):\n+                    _parse_trial_items({\"items\": [{\"reward\": reward}]})\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\ndiff --git a/scripts/ci/hosted_job_report.py b/scripts/ci/hosted_job_report.py\nindex a1e88f453e..bfc2add016 100755\n--- a/scripts/ci/hosted_job_report.py\n+++ b/scripts/ci/hosted_job_report.py\n@@ -479,7 +479,7 @@ def _parse_trial_items(data: dict[str, Any]) -> list[TrialSummary]:\n         if not isinstance(item, dict):\n             raise TypeError(\"each job trial must be an object\")\n         reward = item.get(\"reward\")\n-        if reward is not None and not isinstance(reward, (int, float)):\n+        if reward is not None and type(reward) not in (int, float):\n             raise ValueError(\"trial reward must be numeric or null\")\n         cost_usd = item.get(\"cost_usd\")\n         if cost_usd is not None and not isinstance(cost_usd, (int, float)):\n@@ -1169,8 +1169,8 @@ def _validation_trial_passes(\n         and not (trial.error_type or trial.hosted_error)\n         and timing is not None\n         and timing.report_error is None\n-        and trial.reward is not None\n-        and ((trial.reward >= 1) if should_pass else (trial.reward < 1))\n+        and type(trial.reward) in (int, float)\n+        and trial.reward == (1 if should_pass else 0)\n     )\n \n \n",
+  "github_state": "closed",
+  "github_created_at": "2026-09-21T14:47:58Z",
+  "github_updated_at": "2026-12-09T15:37:44Z",
+  "github_author": "jqLi1626",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-09T15:37:44Z",
+  "github_merged_at": "2026-12-09T15:37:44Z",
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "audit_level": "L2",
+  "benchmark_name": "terminal-bench-3-4",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "Terminal-Bench 4.1's shared Hosted Task Validation could pass Oracle reward 2 or Nop rewards 0.5 and -1. The merged fix requires exact numeric rewards of 1 for Oracle and 0 for Nop and rejects boolean rewards before conversion.",
+  "decision_note": "The Terminal-Bench v4.1.0 source uses the shared reward predicate for the hosted validation table and the GitHub validation status. For completed trials with valid verifier reports, the predicate treated Oracle rewards at least 1 and Nop rewards below 1 as passing. Issue #2037 reports this same mismatch. PR #2038 changes both consumers through the shared predicate, rejects boolean inputs before float conversion, and adds regression tests for the validation table, overall status, and parser.",
+  "reviewed_at": "2026-12-11T14:18:15Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/pull/2038",
+    "https://github.com/harbor-framework/terminal-bench/issues/2037",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/scripts/ci/hosted_job_report.py#L1122-L1136",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/scripts/ci/poll_hosted_jobs.py#L863-L867",
+    "https://github.com/harbor-framework/terminal-bench/commit/075e636fc5d1f11013450dc32d138281cd54285d",
+    "https://github.com/harbor-framework/terminal-bench/blob/075e636fc5d1f11013450dc32d138281cd54285d/scripts/checks/test-hosted-validation-rewards.py"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "linked_defect_id": "terminal-bench-3-4__harbor-framework__terminal-bench__issue-2037"
+}

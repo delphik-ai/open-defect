@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/pull/2094",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_pr",
+  "github_number": 2094,
+  "title": "Add static CI check for task image digest pins",
+  "body": "Adds an offline `dockerfile-pin check --syntax-only` check to static CI, requiring digest pins for task Dockerfiles, external `COPY --from` images, and Compose image references.\n\nInstalls the `dockerfile-pin` v1.5.0 binary with SHA-256 verification. The binary download is faster and avoids needing Go, which the alternative [supported installation method](https://github.com/azu/dockerfile-pin#go) requires.\n\n#1824 has merged. This PR is rebased onto `main` and contains only the CI check and documentation. Of the 66 benchmark tasks, #1824 changes 61 because five already had pinned images.\n\n## Validation\n\n| Test | Result | Evidence |\n| --- | --- | --- |\n| Pinned environment and verifier images | Accepted, both reported `OK` | [Positive output](https://github.com/walkerhughes/terminal-bench/actions/runs/36065171318/job/107853138478#step:4:1) |\n| Environment image digest removed | Rejected with `missing digest`; workflow failed as expected | [Negative output](https://github.com/walkerhughes/terminal-bench/actions/runs/36064613926/job/107851337795#step:4:1) |\n| All tasks changed by #1824 | 61/61 passed | [Task-by-task output](https://github.com/walkerhughes/terminal-bench/actions/runs/37550542732/job/112564686102#step:6:1) |\n| Entire benchmark | 66/66 passed | [Full-benchmark output](https://github.com/walkerhughes/terminal-bench/actions/runs/37551950183/job/112569259430#step:6:1) |\n\nThe positive and negative tests use `batched-eval-parity` in the fork. Dual-architecture image enforcement for CPU and GPU tasks follows separately in #2188, after the compatibility fixes in #2095.\n\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/pull/2094#issuecomment-5823117145",
+      "user": "github-actions[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-09-24T22:14:57Z",
+      "updated_at": "2026-10-07T22:08:49Z",
+      "body": "### Static Checks ❌\nStatic checks could not run. See the workflow log for details.\n\n<sub><a href=\"https://github.com/harbor-framework/terminal-bench/actions/runs/37694195664\">Ran</a> on <a href=\"https://github.com/walkerhughes/terminal-bench/commit/5cb05c943177fd86611bd211fb2b9fee36876995\"><code>5cb05c9</code></a>. Automatically runs on each push.</sub>\n\n<!-- Sticky Pull Request Commentstatic-checks -->"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/pull/2094#issuecomment-5823118740",
+      "user": "github-actions[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-09-24T22:15:05Z",
+      "updated_at": "2026-10-07T00:10:32Z",
+      "body": "### Task Overview\n\n> ⚠️ This PR modifies files outside the task folder. Remove non-task changes and push to refresh.\n> If this is caused by upstream changes to shared files, rebase onto main: `git rebase origin/main && git push --force-with-lease`\n\n> ⚠️ This PR modifies multiple tasks. Close this PR and separate tasks into their own PRs.\n\n<sub><a href=\"https://github.com/harbor-framework/terminal-bench/actions/runs/37550513282\">Ran</a> on <a href=\"https://github.com/walkerhughes/terminal-bench/commit/f824e4d9042662ffd012172af6810f4473f8761e\"><code>f824e4d</code></a>. Automatically runs on each push.</sub>\n\n<!-- Sticky Pull Request Commenttask-overview -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/.github/workflows/static-checks.yml b/.github/workflows/static-checks.yml\nindex ff54020bc8..b98d1eb4da 100644\n--- a/.github/workflows/static-checks.yml\n+++ b/.github/workflows/static-checks.yml\n@@ -101,6 +101,18 @@ jobs:\n           echo \"Detected task directories:\"\n           echo \"$TASK_DIRS\"\n \n+      - name: Install dockerfile-pin\n+        if: steps.detect.outputs.has_tasks == 'true'\n+        env:\n+          DOCKERFILE_PIN_SHA256: 88845bfbe4918596f00eb77ebeec8a0826026c9b24bcc83053cae48402e95ea6\n+        run: |\n+          curl --fail --silent --show-error --location \\\n+            https://github.com/azu/dockerfile-pin/releases/download/v1.5.0/dockerfile-pin_linux_amd64.tar.gz \\\n+            --output /tmp/dockerfile-pin.tar.gz\n+          echo \"$DOCKERFILE_PIN_SHA256  /tmp/dockerfile-pin.tar.gz\" | sha256sum --check\n+          tar --extract --gzip --file /tmp/dockerfile-pin.tar.gz --directory /tmp dockerfile-pin\n+          echo /tmp >> \"$GITHUB_PATH\"\n+\n       - name: Run all static checks\n         if: steps.detect.outputs.has_tasks == 'true'\n         id: checks\n@@ -121,6 +133,7 @@ jobs:\n             \"Canary strings|check-canary.sh\"\n             \"No cheat directory|check-no-cheat-dir.sh\"\n             \"Dockerfile refs|check-dockerfile-references.sh\"\n+            \"Image digest pins|check-image-digests.sh\"\n             \"Dockerfile sanity|check-dockerfile-sanity.sh\"\n             \"Dockerfile platform|check-dockerfile-platform.sh\"\n             \"Absolute paths|check-task-absolute-path.sh\"\ndiff --git a/docs/TASK_REVIEW_AUTOMATION.md b/docs/TASK_REVIEW_AUTOMATION.md\nindex 35d9216e23..0fcfc3ed44 100644\n--- a/docs/TASK_REVIEW_AUTOMATION.md\n+++ b/docs/TASK_REVIEW_AUTOMATION.md\n@@ -106,6 +106,10 @@ Rejects Markdown headings in `instruction.md`, including `#` headings and underl\n \n Prevents Dockerfiles from copying solution or test files into the container image. Scans for references to `solution/solve.sh`, `tests/test.sh`, or `tests/test_*.py`.\n \n+#### check-image-digests\n+\n+Requires external images referenced by task Dockerfiles, `COPY --from`, and Compose files to include an immutable `@sha256:<digest>` pin. Uses `dockerfile-pin check --syntax-only`, so it validates pin presence and syntax without contacting container registries. Run `dockerfile-pin run --write --glob 'tasks/**/{Dockerfile,Dockerfile.*,docker-compose*.yml,docker-compose*.yaml,compose*.yml,compose*.yaml}'` to add missing pins locally.\n+\n #### check-dockerfile-sanity\n \n Enforces Dockerfile best practices. **Fails** if apt packages are pinned to specific versions. **Warns** if `apt install` is called without a preceding `apt update` or without `rm -rf /var/lib/apt/lists/*` cleanup.\ndiff --git a/scripts/checks/check-image-digests.sh b/scripts/checks/check-image-digests.sh\nnew file mode 100755\nindex 0000000000..55f510f653\n--- /dev/null\n+++ b/scripts/checks/check-image-digests.sh\n@@ -0,0 +1,8 @@\n+#!/bin/bash\n+\n+set -e\n+\n+task_dir=${1:-tasks}\n+\n+dockerfile-pin check --syntax-only \\\n+    --glob \"$task_dir/**/{Dockerfile,Dockerfile.*,docker-compose*.yml,docker-compose*.yaml,compose*.yml,compose*.yaml}\"\n",
+  "github_state": "closed",
+  "github_created_at": "2026-09-24T22:14:48Z",
+  "github_updated_at": "2026-10-07T22:12:08Z",
+  "github_author": "walkerhughes",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-10-07T22:12:08Z",
+  "github_merged_at": "2026-10-07T22:12:08Z",
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The Terminal-Bench v4.1.0 manifest identifies the 66-task Terminal-Bench 3/4 release. PR #2094 adds a syntax-only digest pin check to the contributor CI workflow and documents it. Its merged diff leaves task images and evaluation behavior unchanged. PR #1824 had already replaced mutable image references with digest pins. The CI check guards against future regressions and identifies no separate benchmark defect.",
+  "reviewed_at": "2026-12-11T14:19:56Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/pull/2094",
+    "https://github.com/harbor-framework/terminal-bench/commit/f17878d6fc7d13c857a37b0b4325fd9613788052",
+    "https://github.com/harbor-framework/terminal-bench/commit/889a05f4c919c3acf2a7bfbc089639e0bbcfda6d",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/dataset.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/.github/workflows/static-checks.yml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/scripts/checks/check-image-digests.sh"
+  ]
+}

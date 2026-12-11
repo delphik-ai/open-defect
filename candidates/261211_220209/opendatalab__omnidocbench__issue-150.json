@@ -1,0 +1,64 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/opendatalab/OmniDocBench/issues/150",
+  "repo": "opendatalab/omnidocbench",
+  "source_type": "github_issue",
+  "github_number": 150,
+  "title": "文本匹配失败",
+  "body": "你好，我在测试指标的时候，遇到文本匹配失败的情况，请问这种情况该如何解决。\n具体是我的输出里面有标题框，对应内容：## 4 标准不确定度一览表，GT也有对应的title: 4 标准不确定度一览表；\n但是用match_quick的方式却没有将二者匹配上，这两个是完全一样的，GT却匹配到了空文本，编辑距离就为1了，请问这是怎么回事呢。\n图片：book_zh_CNASGL082006_extracted_page_50.png\n\n还有其他的类似的图也遇到了这个情况。\n\n辛苦解答一下，谢谢！\n\n",
+  "comments": [
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/150#issuecomment-3521666591",
+      "user": "ouyanglinke",
+      "author_association": "COLLABORATOR",
+      "created_at": "2025-11-12T12:21:12Z",
+      "updated_at": "2025-11-12T12:21:12Z",
+      "body": "感谢反馈。可以给我们发一下你们模型预测的结果吗，就这个页面的就好，我们复现一下"
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/150#issuecomment-3522276731",
+      "user": "xioatian1",
+      "author_association": "NONE",
+      "created_at": "2025-11-12T14:37:10Z",
+      "updated_at": "2025-11-12T14:37:10Z",
+      "body": "> 感谢反馈。可以给我们发一下你们模型预测的结果吗，就这个页面的就好，我们复现一下\n\n感谢回复，已经找到问题了，是match_gt2pred_quick有点小bug，ignore_matches这里，如果需要忽略的文本正好出现在原文中，而原文那条数据正好用来计算指标，原文的文本就不再能匹配上了，将pred里面的结果给筛掉了\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2025-11-11T12:51:41Z",
+  "github_updated_at": "2025-11-12T14:37:10Z",
+  "github_author": "xioatian1",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "omnidocbench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "omnidocbench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "omnidocbench__opendatalab__omnidocbench__issue-150",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "Quick matching lets ignored captions take correct title predictions",
+  "summary": "OmniDocBench v1.7 quick matching can assign a correct Markdown heading to a similar ground-truth caption that is excluded from text scoring. On the reported page, the scored title is then paired with empty text and receives a normalized edit distance of 1.",
+  "decision_note": "The public OmniDocBench v1.7 end-to-end config uses quick_match for text Edit_dist. The current public annotations still contain the reported page with a scored title at reading order 6 and a similar table caption at order 7. The shared matcher reserves every prediction whose normalized distance to an ignored ground-truth entry is below 0.25, then excludes those predictions from scored matching. The evaluator's local text fallback also blocks predictions already assigned to another ground-truth row, and the evaluator subsequently drops the caption from text scoring. The standalone Linux amd64 container setup and reproduction succeeded. Using a minimal Markdown prediction with the reported heading and two nearby lines on book_zh_CNASGL082006_extracted_page_50.png, the raw matcher assigned the exact heading to the table caption. The evaluator returned an empty title prediction with edit 1. Removing only the order-7 caption restored the exact heading with edit 0.0 on the same page and prediction. This reproduces the reported failure in the current shared evaluator.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 2 --memory 4096m python:3.11-slim bash <<'SH'\nset -e\nmkdir bench\npython -c 'from urllib.request import urlretrieve; urlretrieve(\"https://codeload.github.com/opendatalab/OmniDocBench/tar.gz/ae0617a6d15daadc7f80ccb26dfee7f25503bca3\", \"source.tar.gz\")'\ntar -xzf source.tar.gz --strip-components=1 -C bench\ncd bench\npip install -q -e . langid datasets==3.6.0 pyarrow==19.0.1\npython - <<'PY'\nfrom copy import deepcopy\nimport json\nfrom urllib.request import urlopen\nfrom unittest.mock import patch\n\nimport yaml\nfrom src.dataset import end2end_dataset as evaluator\n\nEnd2EndDataset = evaluator.End2EndDataset\n\nurl = \"https://huggingface.co/datasets/opendatalab/OmniDocBench/resolve/aa1ee96d106dbe53d0ae59474d75c6e6d9b53fec/OmniDocBench.json\"\nname = \"book_zh_CNASGL082006_extracted_page_50.png\"\ntitle = \"4 标准不确定度一览表\"\nwith urlopen(url) as response:\n    page = next(p for p in json.load(response) if p[\"page_info\"][\"image_path\"] == name)\ncontrol = deepcopy(page)\ncontrol[\"layout_dets\"] = [a for a in control[\"layout_dets\"] if not (\n    a[\"category_type\"] == \"table_caption\" and a[\"order\"] == 7\n)]\nwith open(\"configs/end2end.yaml\") as source:\n    config = yaml.safe_load(source)[\"end2end_eval\"]\nwith open(\"empty.json\", \"w\") as target:\n    json.dump([], target)\nconfig[\"dataset\"][\"ground_truth\"][\"data_path\"] = \"empty.json\"\nbenchmark = End2EndDataset(config)\nprediction = \"## 3 方差与传播系数\\n\\n本不确定度分析以榨汁机为例\\n\\n## \" + title + \"\\n\"\noutcomes = []\nraw_matches = []\nquick_match = evaluator.match_gt2pred_quick\n\ndef record_matches(*args, **kwargs):\n    rows = quick_match(*args, **kwargs)\n    raw_matches.extend(rows)\n    return rows\n\nfor label, sample in [(\"published page\", page), (\"caption removed\", control)]:\n    raw_matches.clear()\n    with patch.object(evaluator, \"match_gt2pred_quick\", record_matches):\n        text, *_ = benchmark.process_get_matched_elements(sample, prediction, name)\n    if label == \"published page\":\n        caption = next(row for row in raw_matches if row[\"gt_category_type\"] == \"table_caption\")\n        print(\"caption received\", repr(caption[\"pred\"]), flush=True)\n        assert caption[\"pred\"] == \"## \" + title, caption\n    row = next(row for row in text if row[\"gt\"].strip() == title)\n    outcome = (row[\"pred\"], row[\"edit\"])\n    outcomes.append(outcome)\n    print(label, repr(outcome), flush=True)\nassert outcomes == [(\"\", 1), (\"## \" + title, 0)], outcomes\nPY\nSH\n```",
+  "checked_urls": [
+    "https://github.com/opendatalab/OmniDocBench/issues/150",
+    "https://github.com/opendatalab/OmniDocBench/issues/150#issuecomment-3522276731",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L78-L86",
+    "https://huggingface.co/datasets/opendatalab/OmniDocBench/blob/aa1ee96d106dbe53d0ae59474d75c6e6d9b53fec/OmniDocBench.json",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/configs/end2end.yaml#L1-L29",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/core/matching/match.py#L29-L38",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/core/matching/match_quick.py#L869-L950",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/core/matching/match_quick.py#L1012-L1038",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/dataset/end2end_dataset.py#L593-L615",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/dataset/end2end_dataset.py#L2126-L2168",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/dataset/end2end_dataset.py#L2192-L2235",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/dataset/end2end_dataset.py#L2254-L2261",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/metrics/cal_metric.py#L365-L379"
+  ],
+  "reviewed_at": "2026-12-11T13:27:59Z"
+}

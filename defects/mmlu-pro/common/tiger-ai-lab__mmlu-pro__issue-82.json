@@ -1,0 +1,38 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mmlu-pro__tiger-ai-lab__mmlu-pro__issue-82",
+  "benchmark_name": "mmlu-pro",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "MMLU-Pro's API evaluator drops failed requests from accuracy calculations",
+  "summary": "The documented MMLU-Pro API evaluator omits questions whose API requests raise an exception from both the results file and the accuracy denominator. Partial failures can raise or lower the reported accuracy, and a run with no successful requests crashes. Open PR #83 retains errored questions in the denominator.",
+  "canonical_source_url": "https://github.com/TIGER-AI-Lab/MMLU-Pro/issues/82",
+  "evidence_urls": [
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/issues/82",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f418b116db00b065c2aea046518d8fcf74d39872/README.md#L29-L34",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f418b116db00b065c2aea046518d8fcf74d39872/evaluate_from_api.py#L147-L152",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f418b116db00b065c2aea046518d8fcf74d39872/evaluate_from_api.py#L234-L241",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f418b116db00b065c2aea046518d8fcf74d39872/evaluate_from_api.py#L285-L319",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f418b116db00b065c2aea046518d8fcf74d39872/evaluate_from_api.py#L336-L349",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/pull/83",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f58e1f177b16b856624a409363069a24b776f1ec/evaluate_from_api.py#L234-L241"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-09-23T19:24:40Z",
+  "last_reviewed_at": "2026-12-11T14:20:34Z",
+  "decision_note": "The upstream README documents this API evaluator, which loads the public MMLU-Pro test split and uses the validation split for prompt examples. On the current default branch, single_request returns a null response after an API exception. The evaluate loop skips result storage and scoring for null responses, and save_summary divides by the number of scored responses. The Python container started successfully. This direct container audit did not use Harbor, so Harbor preflight was inapplicable. The audit ran the upstream evaluator functions with a stub provider and ten synthetic questions to exercise the shared scoring path. No published question IDs were sampled. The no-error control saved ten rows and scored 50.0%. Injecting four timeouts on otherwise incorrect answers saved six rows and scored 83.3%. Injecting four timeouts on otherwise correct answers saved six rows and scored 16.7%. Ten timeouts saved zero rows and raised ZeroDivisionError. These results match the report. The open PR #83 head retained all ten rows and scored 50.0%, 10.0%, and 0.0% in the three timeout cases respectively.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.12-slim python - <<'PY'\nimport ast\nimport json\nimport os\nimport re\nfrom contextlib import redirect_stdout\nfrom io import StringIO\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom types import SimpleNamespace\nfrom urllib.request import urlopen\n\nREVISIONS = {\n    \"current\": \"f418b116db00b065c2aea046518d8fcf74d39872\",\n    \"pr83\": \"f58e1f177b16b856624a409363069a24b776f1ec\",\n}\nSCENARIOS = {\n    \"control\": set(),\n    \"four_wrong_fail\": {5, 6, 7, 8},\n    \"four_right_fail\": {0, 1, 2, 3},\n    \"all_fail\": set(range(10)),\n}\nEXPECTED = {\n    \"current\": [(10, 5, 5, 0.5), (6, 5, 1, 5/6), (6, 1, 5, 1/6), (0, \"ZeroDivisionError\")],\n    \"pr83\": [(10, 5, 5, 0.5), (10, 5, 5, 0.5), (10, 1, 9, 0.1), (10, 0, 10, 0.0)],\n}\n\ndef run(code, errors):\n    rows = [\n        {\"question_id\": i, \"question\": f\"Question {i}\", \"category\": \"sample\",\n         \"options\": [\"yes\", \"no\"], \"answer\": \"A\", \"answer_index\": 0}\n        for i in range(10)\n    ]\n    calls = iter(range(10))\n\n    def call_api(client, prompt, question):\n        i = next(calls)\n        assert question.startswith(f\"Question: Question {i}\\n\")\n        if i in errors:\n            raise TimeoutError(\"simulated timeout\")\n        return \"The answer is (A).\" if i < 5 else \"The answer is (B).\"\n\n    with TemporaryDirectory() as directory:\n        out = Path(directory)\n        scope = {\n            \"os\": os, \"json\": json, \"re\": re, \"tqdm\": lambda items: items,\n            \"args\": SimpleNamespace(output_dir=directory), \"get_client\": lambda: None,\n            \"load_mmlu_pro\": lambda: ({\"sample\": rows}, {\"sample\": []}),\n            \"call_api\": call_api,\n        }\n        exec(code, scope)\n        failure = None\n        with redirect_stdout(StringIO()):\n            try:\n                scope[\"evaluate\"]([\"sample\"])\n            except ZeroDivisionError as error:\n                failure = type(error).__name__\n        saved = json.loads((out / \"sample_result.json\").read_text())\n        if failure:\n            assert not (out / \"sample_summary.json\").exists()\n            return len(saved), failure\n        total = json.loads((out / \"sample_summary.json\").read_text())[\"total\"]\n        return len(saved), total[\"corr\"], total[\"wrong\"], total[\"acc\"]\n\nfor label, revision in REVISIONS.items():\n    url = f\"https://raw.githubusercontent.com/TIGER-AI-Lab/MMLU-Pro/{revision}/evaluate_from_api.py\"\n    with urlopen(url, timeout=20) as response:\n        tree = ast.parse(response.read(), filename=url)\n    replaced = {\"get_client\", \"load_mmlu_pro\", \"call_api\"}\n    functions = [\n        node for node in tree.body\n        if isinstance(node, ast.FunctionDef) and node.name not in replaced\n    ]\n    code = compile(ast.Module(body=functions, type_ignores=[]), url, \"exec\")\n    observed = []\n    for scenario, errors in SCENARIOS.items():\n        result = run(code, errors)\n        print(label, scenario, result, flush=True)\n        observed.append(result)\n    assert observed == EXPECTED[label]\nPY\n```",
+  "reported_by": {
+    "login": "shaurya416",
+    "association": "NONE",
+    "source_url": "https://github.com/TIGER-AI-Lab/MMLU-Pro/issues/82",
+    "reported_at": "2026-09-23T19:24:40Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "shaurya416",
+      "source_url": "https://github.com/TIGER-AI-Lab/MMLU-Pro/pull/83",
+      "reported_at": "2026-09-25T10:19:18Z"
+    }
+  ]
+}

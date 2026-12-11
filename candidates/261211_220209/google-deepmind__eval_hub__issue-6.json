@@ -1,0 +1,31 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/google-deepmind/eval_hub/issues/6",
+  "repo": "google-deepmind/eval_hub",
+  "source_type": "github_issue",
+  "github_number": 6,
+  "title": "Proposal: canonical bundle_hash to bind raw responses ↔ grades for post-hoc audit",
+  "body": "Hi maintainers,\n\nPublishing per-sample raw responses alongside grades in `putnam_like` and `live_math` is genuinely unusual — full `sample.md` + `grade.json` pairs are rarer and more useful than aggregate leaderboard numbers, so thank you.\n\nOne structural gap I noticed: there's currently no cryptographic link between a `sample.md` and its paired `grade.json`. Issues #2 and #3 both flag correct rubric errors, but they surface a deeper problem: once a grade is corrected in-place, there's no record of which grade version was in effect when any external comparison was made. Results benchmarked against `putnam_like` before those fixes are silently non-comparable to results benchmarked after.\n\n**The structural gap:**\n\n```\nSet_1/A1/samples/gemini-2-5-pro_20250718/\n├── sample.md           # raw model response\n└── grade_...json       # assigned by Gemini API grader; no hash binds it to the response above\n```\n\nNothing in the repo anchors these two files together at a point in time. A grade can be corrected (legitimately) or drift (accidentally) without any external signal.\n\n**A lightweight fix: a committed `bundle_hash` per benchmark**\n\nI've been building [`valichord_attestation`](https://github.com/topeuph-ai/ValiChord/tree/main/valichord_attestation), a small MIT-licensed Python library that generates canonical Merkle commitments over per-sample evaluation outputs. It has no external dependencies beyond `jcs` (the RFC 8785 encoder) and the standard library.\n\nThe mechanics:\n\n- **RFC 8785 (JCS) encoding** — deterministic JSON byte representation, key-order and float-representation independent\n- **SHA-256 Merkle root** over per-sample `{id, response, grade}` dicts — commits to both files simultaneously\n- **`bundle_hash`** = `SHA-256(JCS(bundle))` — a single 64-char hex string covering the Merkle root, aggregate metrics, model, and task\n\nFor `putnam_like`, the adapter is direct — each \"sample\" is one (problem × model) evaluation pair:\n\n```python\nfrom valichord_attestation import build_bundle, hash_bundle\nfrom pathlib import Path\n\nsamples = []\nfor problem_dir in sorted(Path(\"putnam_like\").glob(\"Set_*/*/samples/*/\")):\n    response_file = next(problem_dir.glob(\"sample*.md\"), None)\n    grade_file    = next(problem_dir.glob(\"grade*.json\"), None)\n    if response_file and grade_file:\n        samples.append({\n            \"id\":       str(problem_dir.relative_to(\"putnam_like\")),\n            \"response\": response_file.read_text(),\n            \"grade\":    grade_file.read_text(),\n        })\n\nbundle = build_bundle(\n    model_id=\"putnam_like-v1\",\n    task_id=\"putnam_like\",\n    raw_metrics=[{\"key\": \"mean_grade\", \"value\": mean_grade}],\n    samples=samples,\n    repo_commit=\"<git SHA at time of this publication>\",\n)\nprint(hash_bundle(bundle))  # 64-char hex; publish this in the README\n```\n\n**What this enables without changing your evaluation workflow:**\n\n1. **Grade-to-response binding.** The Merkle root commits to both the response text and the grade text for every sample simultaneously. A silently modified grade changes the root and therefore the `bundle_hash`.\n\n2. **Version anchoring for corrections.** When grades are corrected (as in #2 and #3), publishing a new `bundle_hash` makes the correction explicit and traceable. Downstream users know exactly which hash their results were computed against.\n\n3. **Partial-download audit.** The library includes a challenge-response protocol: a verifier sends a nonce and requests k samples; the challenger returns Merkle proof paths for those k samples (derived from `HMAC-SHA256(nonce, bundle_hash)` — the verifier controls selection, so the holder cannot cherry-pick). The verifier downloads only those k files and checks them against the published root. For a 2,214-sample corpus, k=60 gives >99% confidence of detecting any single-sample discrepancy.\n\n**The minimal proposal**\n\nEven a single `bundle_hash:` line in each benchmark's README would close the version-anchoring gap. I'd be happy to submit a PR with:\n\n- `attestation/adapter.py` — reads the `putnam_like` directory structure, produces a `bundle.json`\n- `attestation/bundle.json` — committed hash for the current state of the benchmark\n- `attestation/verify.py` — ~15-line script: download any sample, check its Merkle proof against the committed root\n\nHappy to scope it to just the hash in the README if a full adapter adds more maintenance than warranted. The key value is a published commitment that makes any grade-level change in the corpus visible.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-05-16T15:56:26Z",
+  "github_updated_at": "2026-05-16T15:56:26Z",
+  "github_author": "topeuph-ai",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mrcr"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "Issue #6 proposes cryptographic commitments for published response and grade pairs in Putnam-like and LiveMath. The upstream documentation identifies both as mathematical reasoning benchmarks and MRCR V2 as a separate long-context coreference benchmark. The proposal therefore falls outside the MRCR benchmark.",
+  "reviewed_at": "2026-12-11T13:36:35Z",
+  "checked_urls": [
+    "https://github.com/google-deepmind/eval_hub/issues/6",
+    "https://github.com/google-deepmind/eval_hub/blob/d5637d5cfb420a040ad550b2125c6aa23f71f9e4/eval_hub/putnam_like/README.md",
+    "https://github.com/google-deepmind/eval_hub/blob/d5637d5cfb420a040ad550b2125c6aa23f71f9e4/eval_hub/live_math/README.md",
+    "https://github.com/google-deepmind/eval_hub/blob/d5637d5cfb420a040ad550b2125c6aa23f71f9e4/eval_hub/mrcr_v2/README.md"
+  ]
+}

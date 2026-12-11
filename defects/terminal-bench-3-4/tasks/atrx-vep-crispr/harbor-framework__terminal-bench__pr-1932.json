@@ -1,0 +1,35 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "terminal-bench-3-4__harbor-framework__terminal-bench__pr-1932",
+  "benchmark_name": "terminal-bench-3-4",
+  "scope": "task_specific",
+  "task_names": [
+    "atrx-vep-crispr"
+  ],
+  "resolution": "found",
+  "title": "VEP archive ownership blocks atrx-vep-crispr image layers under Docker user namespace remapping",
+  "summary": "Both atrx-vep-crispr Dockerfiles restore ownership from the bundled VEP archives. The VEP release archive contains UID 197609 and GID 197121, which exceed a 65,536-ID user namespace mapping. Moby rejects the resulting layer, blocking the agent and verifier images on affected Docker runtimes.",
+  "canonical_source_url": "https://github.com/harbor-framework/terminal-bench/pull/1932",
+  "evidence_urls": [
+    "https://github.com/harbor-framework/terminal-bench/pull/1932",
+    "https://github.com/harbor-framework/terminal-bench/commit/b6d21c16a527cf49fc852acc954b6f12e232b5d0",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/atrx-vep-crispr/task.toml#L7-L8",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/atrx-vep-crispr/environment/Dockerfile#L40-L48",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/atrx-vep-crispr/tests/Dockerfile#L63-L70",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/atrx-vep-crispr/environment/data/ensembl-vep-release-115.tar.gz",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/atrx-vep-crispr/environment/data/homo_sapiens_refseq_115_GRCh38.tar.gz",
+    "https://github.com/moby/moby/blob/4c9b3b011ae4c30145a7b344c870bdda01b454e2/pkg/archive/diff.go#L183-L187",
+    "https://github.com/moby/moby/blob/4c9b3b011ae4c30145a7b344c870bdda01b454e2/pkg/archive/archive.go#L1401-L1416",
+    "https://github.com/moby/moby/blob/4c9b3b011ae4c30145a7b344c870bdda01b454e2/daemon/graphdriver/overlay2/overlay.go#L676-L692"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-09-09T21:24:12Z",
+  "last_reviewed_at": "2026-12-11T14:16:54Z",
+  "decision_note": "The v4.1.0 task manifest identifies atrx-vep-crispr. Its agent and verifier Dockerfiles extract the same two archives as root and preserve their ownership. The published archive headers contain 197609:197121 for the VEP release and 502:20 for the RefSeq cache. PR #1932 adds --no-same-owner to both extractions in each Dockerfile and was closed unmerged. The released Dockerfiles retain both original extraction commands.\n\nThe sampled task was atrx-vep-crispr. This audit exercised GNU tar and Moby's layer unpacker directly, so Harbor preflight was inapplicable. The fixture uses empty files with the two measured archive owners and a 65,536-ID UID/GID mapping. Default extraction preserved both owners and the layer unpacker returned \"Container ID 197609 cannot be mapped to a host ID\". With --no-same-owner, extraction produced 0:0 owners and the same unpacker accepted the layer. This reproduces the reported remapped layer failure and verifies the proposed extraction change at that boundary.\n\nReproduction command:\n\n```sh\ndocker run --rm -i golang:1.24-bookworm sh -s <<'AUDIT'\nset -eu\ncurl -fsSL https://codeload.github.com/moby/moby/tar.gz/4c9b3b011ae4c30145a7b344c870bdda01b454e2 | tar -xz\ncd moby-4c9b3b011ae4c30145a7b344c870bdda01b454e2\nmkdir input before after\ntouch input/vep input/refseq\ntar --numeric-owner --owner=197609 --group=197121 -cf input.tar -C input vep\ntar --numeric-owner --owner=502 --group=20 -rf input.tar -C input refseq\ntar -xf input.tar -C before\ntar --no-same-owner -xf input.tar -C after\nfor stage in before after; do\n  stat -c '%n %u:%g' \"$stage/vep\" \"$stage/refseq\"\n  tar -cf \"$stage.tar\" -C \"$stage\" vep refseq\ndone\ncat > owner-audit.go <<'GO'\npackage main\n\nimport (\n    \"fmt\"\n    \"os\"\n    \"strings\"\n\n    \"github.com/docker/docker/pkg/archive\"\n    \"github.com/docker/docker/pkg/idtools\"\n)\n\nfunc main() {\n    mapping := []idtools.IDMap{{ContainerID: 0, HostID: 100000, Size: 65536}}\n    options := &archive.TarOptions{IDMap: idtools.IdentityMapping{UIDMaps: mapping, GIDMaps: mapping}}\n    for _, stage := range []string{\"before\", \"after\"} {\n        input, err := os.Open(stage + \".tar\")\n        if err != nil {\n            panic(err)\n        }\n        root, err := os.MkdirTemp(\"\", \"layer-\")\n        if err != nil {\n            panic(err)\n        }\n        _, err = archive.ApplyUncompressedLayer(root, input, options)\n        input.Close()\n        os.RemoveAll(root)\n        fmt.Printf(\"%s layer: %v\\n\", stage, err)\n        if stage == \"before\" && (err == nil || !strings.Contains(err.Error(), \"Container ID 197609 cannot be mapped\")) {\n            os.Exit(1)\n        }\n        if stage == \"after\" && err != nil {\n            os.Exit(1)\n        }\n    }\n}\nGO\ncp vendor.mod go.mod\ncp vendor.sum go.sum\ngo run -mod=vendor owner-audit.go\nAUDIT\n```",
+  "reported_by": {
+    "login": "conjfrnk",
+    "association": "NONE",
+    "source_url": "https://github.com/harbor-framework/terminal-bench/pull/1932",
+    "reported_at": "2026-09-09T21:24:12Z"
+  }
+}

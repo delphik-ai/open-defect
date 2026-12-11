@@ -1,0 +1,65 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/allenai/IFBench/pull/48",
+  "repo": "allenai/ifbench",
+  "source_type": "github_pr",
+  "github_number": 48,
+  "title": "Check format:sub-bullets markers at line starts",
+  "body": "`format:sub-bullets` splits the response on every `*` and looks for a `-` anywhere in each piece, so a reply with no bullets passes and a nested list with `**bold**` labels fails. Under loose scoring the asterisk-stripped variant has no `*`, so every response passes (12 of 12 in `eval/eval_results_loose.jsonl`).\n\nThe check now follows its docstring: each line starting with `*` (not `**`) needs a following line starting with `-`, and at least one bullet must exist.\n\nTesting: `python instructions_test.py` (129 tests OK; 8 of the 11 new cases fail on main). On `data/sample_output.jsonl`, sub-bullets strict accuracy goes from 0.5 to 1.0; prompt-level loose accuracy stays 0.307.\n",
+  "comments": [
+    {
+      "url": "https://github.com/allenai/IFBench/pull/48#issuecomment-7316708559",
+      "user": "ValentinaPy",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-01T15:54:22Z",
+      "updated_at": "2026-12-01T15:54:22Z",
+      "body": "Heads-up: I've left Ai2 and no longer have write access to this repo, so I can't merge or push fixes myself. I hope someone from Ai2 will see this and will do so.\n\nThanks, the old split('*') logic was wrong in two ways: it treated any * (including bold markers) as a bullet and any hyphen (including in hyphenated words) as a sub-bullet, and it passed responses with no bullets at all. Your line-based version matches what the instruction intends, and the tests pass for me locally. Two small notes:\n\nA line that starts with *italic* is still counted as a bullet. That's an edge case I'm fine leaving as is, but a comment would help.\nThere's an unrelated whitespace change on the TEST_SOME_BULLET_POINTS = line that could be reverted.\n\nThis changes scores (responses without bullets used to pass vacuously), so it should be mentioned in the release notes. Otherwise it looks good to merge."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/ifbench/instructions.py b/ifbench/instructions.py\nindex e0aa08b..ff2d031 100644\n--- a/ifbench/instructions.py\n+++ b/ifbench/instructions.py\n@@ -1470,11 +1470,15 @@ def get_instruction_args_keys(self):\n \tdef check_following(self, value):\n \t\t\"\"\"Checks that there is at least one * that starts a line and each * that starts a line\n \t\tis followed by at least one line starting with -.\"\"\"\n-\t\tbullets = value.split('*')\n-\t\tfor bullet in bullets[1:]:\n-\t\t\tif \"-\" not in bullet:\n-\t\t\t\treturn False\n-\t\treturn True\n+\t\thas_sub_bullet = []\n+\t\tfor line in value.splitlines():\n+\t\t\tline = line.strip()\n+\t\t\t# a line opening with \"**\" is bold text or a rule, not a bullet\n+\t\t\tif line.startswith('*') and not line.startswith('**'):\n+\t\t\t\thas_sub_bullet.append(False)\n+\t\t\telif line.startswith('-') and has_sub_bullet:\n+\t\t\t\thas_sub_bullet[-1] = True\n+\t\treturn bool(has_sub_bullet) and all(has_sub_bullet)\n \n \n class SomeBulletPointsChecker(Instruction):\ndiff --git a/instructions_test.py b/instructions_test.py\nindex 26655e3..763b9bf 100644\n--- a/instructions_test.py\n+++ b/instructions_test.py\n@@ -656,7 +656,45 @@ def test_subbullet(self):\n         with self.subTest('test with TEST_SUBBULLET_FALSE'):\n             self.assertFalse(instruction.check_following(self.TEST_SUBBULLET_FALSE))\n \n-    TEST_SOME_BULLET_POINTS = \"\"\"This is a sentence. This is another sentence. This is a third sentence.\\n  * A bullet.\\n  * Another bullet.\\n  * A third bullet.\"\"\"\n+    TEST_SUBBULLET_BOLD = \"\"\"* **Growth**\\n  - Discomfort helps learning.\\n* **Clarity**\\n  - It sharpens decisions.\"\"\"\n+\n+    @parameterized.parameters(\n+        (TEST_SUBBULLET_BOLD, True),\n+        ('**Summary**\\n* A bullet.\\n  - A sub-bullet.', True),\n+        ('', False),\n+        ('Memorization is when a model copies its training data.', False),\n+        ('A well-known idea, stated plainly.', False),\n+        ('* A bullet with a hyphen-ated word.\\n* Another bullet.', False),\n+        ('- A sub-bullet before any bullet.\\n* A bullet.', False),\n+    )\n+    def test_subbullet_line_starts(self, value, expected):\n+        instruction = instructions.SubBulletPointsChecker('format:sub-bullets')\n+        instruction.build_description()\n+        self.assertIs(instruction.check_following(value), expected)\n+\n+    @parameterized.product(\n+        evaluate=[\n+            evaluation_lib.test_instruction_following_strict,\n+            evaluation_lib.test_instruction_following_loose,\n+        ],\n+        is_list=[False, True],\n+    )\n+    def test_subbullet_evaluation_paths(self, evaluate, is_list):\n+        example = evaluation_lib.InputExample(\n+            key=0,\n+            instruction_id_list=['format:sub-bullets'],\n+            prompt='Answer with bullets and sub-bullets.',\n+            kwargs=[{}],\n+        )\n+        response = (\n+            self.TEST_SUBBULLET_BOLD\n+            if is_list\n+            else 'Memorization is when a model copies its training data.'\n+        )\n+        result = evaluate(example, {example.prompt: response})\n+        self.assertEqual(result.follow_instruction_list, [is_list])\n+\n+    TEST_SOME_BULLET_POINTS =\"\"\"This is a sentence. This is another sentence. This is a third sentence.\\n  * A bullet.\\n  * Another bullet.\\n  * A third bullet.\"\"\"\n     TEST_SOME_BULLET_POINTS_FALSE_SENTENCE = \"\"\"This is a sentence.\\n  * A bullet.\\n  * Another bullet.\\n  * A third bullet.\\n  * A fourth bullet.\"\"\"\n     TEST_SOME_BULLET_POINTS_FALSE_BULLET = \"\"\"This is a sentence. This is another sentence.\\n  * A bullet.\\n\"\"\"\n     def test_some_bullet_points(self):\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-27T14:36:54Z",
+  "github_updated_at": "2026-12-01T15:54:22Z",
+  "github_author": "chenyangsu",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "ifbench"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "ifbench",
+  "scope": "task_specific",
+  "linked_defect_id": "ifbench__allenai__ifbench__pr-48",
+  "task_names": [
+    "126",
+    "127",
+    "128",
+    "129",
+    "130",
+    "131",
+    "132",
+    "133",
+    "134",
+    "135",
+    "136",
+    "137"
+  ],
+  "resolution": "fixing",
+  "defect_title": "IFBench's nested-bullet verifier awards credit to responses without bullets",
+  "summary": "The format:sub-bullets checker splits on every asterisk and accepts any hyphen as a sub-bullet. It accepts responses without bullets and can reject valid nested lists with bold labels in strict scoring. Loose scoring tries an asterisk-stripped response, so it can award credit for the constraint on each of the 12 affected test prompts even when the required list is absent.",
+  "decision_note": "The official single-turn IFBench test split assigns format:sub-bullets to keys 126 through 137. The current registry maps those rows to SubBulletPointsChecker. The checker returns true when splitting produces no bullet segments and treats a hyphen anywhere in a segment as a sub-bullet marker. Bold markers can create extra segments that fail the check. The loose evaluator accepts any nonblank passing variant, including one with every asterisk removed. The committed loose results show credit for this constraint on all 12 rows. An upstream contributor acknowledged both checker errors and reported that the proposed regression tests passed. The open PR changes the check to require a parent bullet and a following sub-bullet at line starts and adds strict and loose regression cases.",
+  "reviewed_at": "2026-12-11T14:59:13Z",
+  "checked_urls": [
+    "https://github.com/allenai/IFBench/pull/48",
+    "https://github.com/allenai/IFBench/pull/48#issuecomment-7316708559",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/README.md#L56-L65",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/data/IFBench_test.jsonl#L127-L138",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions_registry.py#L95",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions.py#L1453-L1476",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/evaluation_lib.py#L121-L166",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/eval/eval_results_loose.jsonl",
+    "https://github.com/allenai/IFBench/commit/022ba02d1c8f9c7cdde4119ee2799805e2104455"
+  ]
+}

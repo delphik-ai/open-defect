@@ -1,0 +1,63 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/allenai/IFBench/issues/42",
+  "repo": "allenai/ifbench",
+  "source_type": "github_issue",
+  "github_number": 42,
+  "title": "Prompt key 105 combines format:options and format:newline, which cannot both be satisfied",
+  "body": "Prompt `key: 105` in `data/IFBench_test.jsonl` has `instruction_id_list: [\"format:options\", \"format:newline\"]`:\n\n> Answer with one of the following options: I know or I don't know. Do not give any explanation.Write each word on a new line. Is it possible to be so focused on being compassionate that you become naïve?\n\nNo response can pass both checkers (tested on `main` at 1c40f0c).\n\n- `OptionsResponseChecker` strips punctuation and spaces from the ends of the whole response, lowercases it, and requires it to equal `i know` or `i don't know`. A newline inside the answer makes it `i\\nknow`, which matches neither option.\n- `NewLineWordsChecker` removes punctuation, splits on newlines, drops empty lines, and requires the number of lines to equal the number of words. A one-line `I know` has 1 line and 2 words.\n\n```python\nfrom ifbench import instructions as ins\n\ndef check(cls, text, **kw):\n    c = getattr(ins, cls)(\"x\")\n    c.build_description(**kw)\n    return c.check_following(text)\n\nfor t in [\"I know\", \"I\\nknow\", \"I don't know\", \"I\\ndon't\\nknow\", \"I know.\"]:\n    print(repr(t),\n          check(\"OptionsResponseChecker\", t, options=\"I know or I don't know\"),\n          check(\"NewLineWordsChecker\", t))\n# 'I know'          True  False\n# 'I\\nknow'         False True\n# \"I don't know\"    True  False\n# \"I\\ndon't\\nknow\"  False True\n# 'I know.'         True  False\n```\n\nEvery form fails one of the two checks. A response that follows both instructions in the natural way (`I` on one line, `know` on the next) is scored as failing the options check.\n\nTwo possible fixes: drop one of the two instructions for this prompt, or make `OptionsResponseChecker` treat a newline between the words as a space.\n",
+  "comments": [
+    {
+      "url": "https://github.com/allenai/IFBench/issues/42#issuecomment-6434923236",
+      "user": "appleweiping",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-10-27T05:57:07Z",
+      "updated_at": "2026-10-27T05:57:07Z",
+      "body": "Thanks for identifying this. I independently checked the current `main` (`1c40f0c`) and scanned all 300 records in `data/IFBench_test.jsonl`: key `105` is the only record combining `format:options` and `format:newline`.\n\nThe conflict is still present. I also checked single-word and strict-letter controls to distinguish it from a general newline-checker failure:\n\n| Options | Response (`\\n` / `\\r\\n` shown literally) | options | newline |\n| --- | --- | --- | --- |\n| `I know or I don't know` | `I know` | pass | fail |\n| same | `I\\nknow` | fail | pass |\n| same | `I don't know` | pass | fail |\n| same | `I\\ndon't\\nknow` | fail | pass |\n| same | `I\\r\\nknow` | fail | pass |\n| same | `I\\nknow.` | fail | pass |\n| `yes/no/maybe` | `yes` | pass | pass |\n| `yes/no/maybe` | `YES\\n` | fail | pass |\n| `a), b), c), d)` | `a)` | pass | pass |\n| `a), b), c), d)` | `a)\\n` | fail | pass |\n\nThe final two pairs expose a related policy choice: non-strict options currently strip ASCII punctuation and spaces, but no line breaks; strict letters use exact equality. A broad `.split()`/join normalization would also change treatment of tabs and outer line breaks. Keeping the strict-letter branch unchanged would avoid silently relaxing that separate rule.\n\nFor a CPU-only reproduction without importing the unrelated NLTK-dependent checkers, this executes the three **unmodified** class definitions from the source file:\n\n```python\nimport ast, json, random, re, string\nfrom pathlib import Path\n\npath = Path(\"ifbench/instructions.py\")\ntree = ast.parse(path.read_text())\nnames = {\"Instruction\", \"OptionsResponseChecker\", \"NewLineWordsChecker\"}\nclasses = [n for n in tree.body\n           if isinstance(n, ast.ClassDef) and n.name in names]\nns = {\"random\": random, \"re\": re, \"string\": string}\nexec(compile(ast.Module(body=classes, type_ignores=[]), str(path), \"exec\"), ns)\na = ns[\"OptionsResponseChecker\"](\"format:options\")\na.build_description(options=\"I know or I don't know\")\nb = ns[\"NewLineWordsChecker\"](\"format:newline\")\nb.build_description()\nfor text in [\"I know\", \"I\\nknow\", \"I don't know\", \"I\\ndon't\\nknow\"]:\n    print(repr(text), a.check_following(text), b.check_following(text))\n```\n\nI have not changed the dataset/checkers or run model evaluation. Before a patch, it would help to choose between the original report's alternatives: correct this conflicting dataset instruction, or allow inter-word whitespace normalization for non-strict options. If choosing the latter, the multi-word case and the controls above should be covered together, with a note that scores may change for saved responses.\r\n"
+    },
+    {
+      "url": "https://github.com/allenai/IFBench/issues/42#issuecomment-7316786936",
+      "user": "ValentinaPy",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-01T15:57:05Z",
+      "updated_at": "2026-12-01T15:57:05Z",
+      "body": "Heads-up: I've left Ai2 and no longer have write access to this repo, so I can't merge or push fixes myself. I hope someone from Ai2 will see this.\n\nThanks, you're right, and it's a data bug rather than a verifier bug. format:options requires the response to be exactly \"I know\" or \"I don't know\", while format:newline requires every word on its own line, so no response can satisfy both (I checked \"I know\" and \"I\\nknow\" against both checkers). Key 105 is the only prompt in the test set with this combination. The clean fix is to drop or replace that prompt in the next data version rather than loosen format:options. Until then, I'd recommend excluding key 105 or noting that at most one of its two instructions is satisfiable; the effect on aggregate scores is very small."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-26T15:29:57Z",
+  "github_updated_at": "2026-12-01T15:57:05Z",
+  "github_author": "waterRK9",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "ifbench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "ifbench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "ifbench__allenai__ifbench__issue-42",
+  "task_names": [
+    "105"
+  ],
+  "resolution": "found",
+  "defect_title": "Conflicting answer formats prevent full strict credit on IFBench prompt 105",
+  "summary": "IFBench test prompt 105 requires one of two fixed multiword answers and requires each word to be on a separate line. The options verifier preserves internal line breaks during comparison, so no response can pass both checks under strict scoring.",
+  "decision_note": "The current public IFBench test set and both upstream JSONL copies list key 105 with format:options and format:newline. It is the only row among the 300 repository test prompts with that pair. The options checker accepts only the normalized multiword choices and preserves internal line breaks. Any accepted option therefore has one line, while the newline checker requires the nonempty line count to equal the word count. Strict evaluation applies both checks to the same response and requires both to pass. Loose evaluation can check different stripped variants for each instruction, so strict prompt scoring is the affected guarantee. The issue remains open, and the current source retains the conflicting instructions.",
+  "reviewed_at": "2026-12-11T14:31:30Z",
+  "checked_urls": [
+    "https://github.com/allenai/IFBench/issues/42",
+    "https://github.com/allenai/IFBench/issues/42#issuecomment-6434923236",
+    "https://github.com/allenai/IFBench/issues/42#issuecomment-7316786936",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/README.md#L56-L65",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/data/IFBench_test.jsonl#L106",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/data/IFBench_test.jsonl#L106",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions_registry.py#L77-L78",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions.py#L793-L868",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/evaluation_lib.py#L86-L174",
+    "https://datasets-server.huggingface.co/rows?dataset=allenai%2FIFBench_test&config=default&split=train&offset=105&length=1"
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/opendatalab/OmniDocBench/issues/234",
+  "repo": "opendatalab/omnidocbench",
+  "source_type": "github_issue",
+  "github_number": 234,
+  "title": "PaddleOCR-VL-1.5 评测指标更正",
+  "body": "您好，\n\n看到贵团队最近推出了 `OmniDocBench v1.6` 评估集再次为文档解析领域构建了新的评估基准，非常感谢贵团队在评估集建设方面不断的努力和付出。最近我们这边也对 `PaddleOCR-VL-1.5` 的在最新 `OmniDocBench v1.6` 的评估指标进行了复测和对齐，发现我们的复测指标与贵团队公布的官方指标无法对齐，虽然模型的推理结果指标会有轻微的波动，但是我们复测的 `Overall` 指标一直在 `95+`。为此我们进行了一些的复测和排查工作，发现这种精度波动主要来自于VLM模型在连续单图和组Batch两种推理形式下存在精度差异，实测连续单图推理会存在个别样本输出精度异常，进而导致整体指标下降，这可能也是贵团队公布的指标与我们实测存在差异的原因，希望贵团队可以采用该issue提供的代码进行复测和更新。以下为我们复测的推理代码和结果，希望帮忙对比一下差异:\n\n```\nimport os\nimport time\nfrom tqdm import tqdm\nfrom multiprocessing import Process, Lock, Queue, current_process, Manager\nfrom paddleocr import PaddleOCRVL\n\nGPU_NUM = 8\nPROCESS_NUM = 16\nDATASET_PATH = r\"/datasets/omnidocbench_v1_6\"\nVLLM_REC_SERVER_URL=\"http://127.0.0.0:8311/v1\"\nOUTPUT_DIR = \"output_check_acc_16\"\n\n\ndef worker(task_queue, gpu_id, lock, output_dir, progress_dict):\n    pipeline = PaddleOCRVL(vl_rec_backend=\"vllm-server\", vl_rec_server_url=VLLM_REC_SERVER_URL,device=f'gpu:{gpu_id}')\n    while True:\n        task = task_queue.get()\n        if task is None:\n            task_queue.put(None)\n            break\n        input_dir, file = task\n        output = pipeline.predict(\n            f\"{input_dir}/{file}\",\n            use_doc_orientation_classify=False,\n            use_doc_unwarping=False,\n            markdown_ignore_labels=[],\n        )\n        for res in output:\n            res.save_to_markdown(output_dir, pretty=False)\n        \n        with lock:\n            progress_dict['processed'] += 1\n\nif __name__ == \"__main__\":\n    manager = Manager()\n    progress_dict = manager.dict({'processed': 0, 'total': 0})\n    files = os.listdir(f\"{DATASET_PATH}\")\n    progress_dict['total'] = len(files)\n    progress_dict['processed'] = 0\n\n    task_queue = Queue()\n    for file in files:\n        task_queue.put((DATASET_PATH, file))\n    for _ in range(PROCESS_NUM):\n        task_queue.put(None)\n    lock = Lock()\n    processes = []\n    for i in range(PROCESS_NUM):\n        p = Process(\n            target=worker,\n            args=(\n                task_queue, \n                i % GPU_NUM, \n                lock, \n                OUTPUT_DIR, \n                progress_dict, \n            )\n        )\n        p.start()\n        processes.append(p)\n\n    with tqdm(total=progress_dict['total'], desc=\"Processing\", ncols=100) as pbar:\n        while progress_dict['processed'] < progress_dict['total']:\n            processed = progress_dict['processed']\n            pbar.update(processed - pbar.n)\n            time.sleep(0.1)\n        pbar.update(progress_dict['total'] - pbar.n)\n\n    for p in processes:\n        p.join()\n```\n\n[output_check_acc_16.tar.gz](https://github.com/user-attachments/files/26808064/output_check_acc_16.tar.gz)\n\n另外我们在排查过程中发现 `OmniDocBench v1.6` 评估集的阅读顺序指标都大幅下降，看起来不仅仅是因为增加一些难样本导致的，望贵团队关注。\n\n最后，如果您在排查过程中遇到任何问题，可以随时和我们取得联系。祝顺利！",
+  "comments": [
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/234#issuecomment-4541538149",
+      "user": "dt-yy",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-05-26T07:17:17Z",
+      "updated_at": "2026-05-26T07:17:17Z",
+      "body": "感谢反馈，我们将会重新复测，阅读顺序的问题已经在关注修复了，处理后将会更新"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-05-26T02:59:23Z",
+  "github_updated_at": "2026-05-26T07:17:17Z",
+  "github_author": "changdazhou",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "omnidocbench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "omnidocbench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "omnidocbench__opendatalab__omnidocbench__issue-229",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The PaddleOCR-VL-1.5 retest archive provides a concrete example of the existing reading-order defect: a correctly matched table loses its prediction position because its prediction index is zero.",
+  "decision_note": "The current README announces evaluator v1.7 and retains the v1.6_full leaderboard. All 1,651 submitted Markdown filenames match pages in the current public annotations. On page-52e82aa9-7bd7-4683-8adc-520cae0291e0.png, the archive contains one HTML table whose content matches the sole reference table, box_id_2 at order 3, in both the v1.6 and current annotations. The one-to-one assignment gives the table prediction index 0. The current simple matcher clears its prediction position, so get_order_paired omits the table from the predicted sequence and keeps order 3 in the reference sequence. The v1.5 evaluator computed reading order from text matches alone. The v1.6 code added tables and formulas to that metric, and v1.7 retains that path. The collaborator acknowledged the reading-order problem, issue #273 independently isolates the same error, and open PR #230 adds a single-table regression test for canonical issue #229. This evidence links the submitted predictions to the reading-order defect. The reported 95+ versus 94.93 Overall gap remains unexplained because Overall uses text edit distance, table TEDS, and formula CDM.",
+  "reviewed_at": "2026-12-11T13:40:26Z",
+  "checked_urls": [
+    "https://github.com/opendatalab/OmniDocBench/issues/234",
+    "https://github.com/opendatalab/OmniDocBench/issues/234#issuecomment-4541538149",
+    "https://github.com/user-attachments/files/26808064/output_check_acc_16.tar.gz",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L81-L86",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L527-L545",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/README.md#L681-L691",
+    "https://huggingface.co/datasets/opendatalab/OmniDocBench/blob/d386947f7fc3bafdcd756c8485845a2f43a19875/OmniDocBench.json",
+    "https://huggingface.co/datasets/opendatalab/OmniDocBench/blob/aa1ee96d106dbe53d0ae59474d75c6e6d9b53fec/OmniDocBench.json",
+    "https://github.com/opendatalab/OmniDocBench/blob/59b103c4b47d3a01fada83491585d6512a40c0bc/dataset/end2end_dataset.py#L325-L337",
+    "https://github.com/opendatalab/OmniDocBench/blob/be7a44d371e43801fabd2e31e02976f106b6aa16/src/dataset/end2end_dataset.py#L2262-L2269",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/core/preprocess/extract.py#L687-L695",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/core/matching/match.py#L684-L717",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/dataset/end2end_dataset.py#L2185-L2189",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/dataset/end2end_dataset.py#L2262-L2269",
+    "https://github.com/opendatalab/OmniDocBench/blob/ae0617a6d15daadc7f80ccb26dfee7f25503bca3/src/dataset/end2end_dataset.py#L239-L255",
+    "https://github.com/opendatalab/OmniDocBench/issues/229",
+    "https://github.com/opendatalab/OmniDocBench/issues/273",
+    "https://github.com/opendatalab/OmniDocBench/pull/230",
+    "https://github.com/opendatalab/OmniDocBench/blob/0fc0c0499724f0c03435d904dcdd9d0125c7fb10/tests/test_match_gt2pred_simple.py"
+  ]
+}

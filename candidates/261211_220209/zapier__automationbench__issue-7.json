@@ -1,0 +1,89 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/zapier/AutomationBench/issues/7",
+  "repo": "zapier/automationbench",
+  "source_type": "github_issue",
+  "github_number": 7,
+  "title": "Discrepancy of gemini-3.5-flash public-set pass rate: independent rerun measures 29.9% vs README's 14.83%",
+  "body": "Hi team! \nThanks for sharing the public scores in README. We independently reran the public 600-task set to calibrate against the pass rates recently published in the README. Six of the seven models we share with your table reproduce within 0.04–6.8pp — but **gemini-3.5-flash comes out at 29.9% on our side vs 14.83% in the README**, a 2× gap that stands completely alone. \n\n## Our setup\n\n- Task content: commit id = `eda21410`\n- Scoring: your own code, vendored byte-identically — the reported number is the mean of your `task_completed_correctly` over the 600 scored tasks.\n- Config: `api` toolset (api_search / api_fetch / base64_encode), 50-step cap, temperature 1.0, 4 rollouts per task (2,400 graded rollouts per model).\n- Gemini is called through the **native `google.genai` SDK**: `thinkingLevel=HIGH`, 65,536 max output tokens, and thought signatures re-attached across turns.\n\n## Results on shared models (your README pass rate vs ours)\n\n| model (effort) | README | ours | Δ |\n|---|---|---|---|\n| claude-opus-4-8 (max) | 30.33% | 33.00% | +2.7pp |\n| gpt-5.6-sol (max) | 29.17% | 35.96% | +6.8pp |\n| gpt-5.6-terra (max) | 25.83% | 30.04% | +4.2pp |\n| claude-fable-5 (max) | 25.83% | 25.58% | −0.3pp |\n| claude-sonnet-5 (max) | 24.00% | 27.62% | +3.6pp |\n| glm-5.2 (self-hosted) | 20.33% | 19.92% | −0.4pp |\n| **gemini-3.5-flash (high)** | **14.83%** | **29.92%** | **+15.1pp** |\n\n## Your own private leaderboard corroborates our number\n\nComparing the README's public-set pass rates to the private-set \"Score\" on [zapier.com/benchmarks](https://zapier.com/benchmarks), every model completes roughly half as many private tasks as public ones — except gemini-3.5-flash, whose private score (14.5%) is nearly **equal** to its public one (14.83%):\n\n| model | private / README-public ratio | private / our-public ratio |\n|---|---|---|\n| claude-opus-4-8 | 15.4 / 30.33 = 0.51 | 15.4 / 33.00 = 0.47 |\n| gpt-5.6-sol (max) | 18.1 / 29.17 = 0.62 | 18.1 / 35.96 = 0.50 |\n| gpt-5.6-terra (max) | 15.2 / 25.83 = 0.59 | 15.2 / 30.04 = 0.51 |\n| claude-fable-5 | 17.4 / 25.83 = 0.67 | 17.4 / 25.58 = 0.68 |\n| claude-sonnet-5 | 13.5 / 24.00 = 0.56 | 13.5 / 27.62 = 0.49 |\n| **gemini-3.5-flash** | **14.5 / 14.83 = 0.98** | **14.5 / 29.92 = 0.48** |\n\nAgainst the README's public number, gemini is a wild outlier (0.98 vs the 0.5–0.7 band). Against **our** public number, its ratio (0.48) falls exactly in line with every other model. In other words: your own private-leaderboard score for flash predicts a public-set pass rate of ~29–30%, which is what we measure.\n\n## Where Claude Code suspect the divergence\n\nThe runner has no native Google client — Gemini goes through OpenAI chat-completions to a proxy. Two flash-specific hazards in `scripts/eval.py`:\n\n1. **The `thinkingLevel` special case is keyed on the literal substring `\"litellm\"` in `base_url`** (`eval.py` ~L199–207). If the gateway URL doesn't contain that substring, flash models fall through to `sampling_args={\"reasoning_effort\": ...}` — which the comment directly above (~L196) notes LiteLLM **rejects** for vertex gemini flash variants. Depending on the proxy that either 400s rollouts (non-retryable in `clients.py`) or silently yields a different effective thinking level than \"high\".\n2. **Thought-signature / reasoning continuity is not round-tripped** on the OpenAI-compat path. Gemini relies on thought signatures for multi-turn tool planning; losing them degrades exactly the long-horizon behavior this benchmark measures, while leaving non-Gemini models untouched.\n\n\n## Questions\n\n1. Which endpoint/proxy did the README's flash run use — and does its `base_url` contain `\"litellm\"` (i.e., which branch of the `_gemini_flash_needs_native` check did it take)?\n2. Could you check the flash run's per-rollout error/abort rate and the effective `thinkingLevel` that reached the API?\n3. How many rollouts per task back the README numbers, and roughly when did the runs execute (model snapshot drift)?\n\nHappy to share our per-task pass-rate vector (600 task ids × pass rate) so we can diff exactly where the two harnesses disagree — the divergence should be concentrated and diagnosable. Thanks for publishing the public scores; the calibration exercise has been genuinely useful, and flash looks a lot stronger on this benchmark than the current table suggests.\n",
+  "comments": [
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/7#issuecomment-5025166095",
+      "user": "shizhediao",
+      "author_association": "NONE",
+      "created_at": "2026-07-20T17:29:28Z",
+      "updated_at": "2026-07-20T17:29:28Z",
+      "body": "Separately, our gpt-5.6-sol result is 6.8 percentage points higher than the README result (35.96% vs. 29.17%), making it the next-largest discrepancy among the shared models. Would you consider this within the expected run-to-run variance for your setup, or is it more likely to reflect differences in configuration or model snapshot? If available, any repeated-run variance or confidence interval would be helpful. Thanks!"
+    },
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/7#issuecomment-5088777092",
+      "user": "GithubX-F",
+      "author_association": "NONE",
+      "created_at": "2026-07-27T07:59:33Z",
+      "updated_at": "2026-07-27T07:59:33Z",
+      "body": "I ran gemini-3.5-flash with the author's default configuration and got around 14.8 as well. What changes do I need to make to achieve the score you mentioned?"
+    },
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/7#issuecomment-5096438547",
+      "user": "shizhediao",
+      "author_association": "NONE",
+      "created_at": "2026-07-27T20:26:49Z",
+      "updated_at": "2026-07-27T20:26:49Z",
+      "body": "Could you check the OpenAI chat-completions surface, if they \n(1) silently downgrade or reject `thinkingLevel` for flash variants depending on whether `base_url` contains \"litellm\". See https://github.com/zapier/AutomationBench/blob/main/automationbench/scripts/eval.py#L199\n(2) does not round-trip Gemini's thought signatures across turns which degrades multi-turn tool planning specifically. \n\nTo reproduce ~29.9%, I'm calling Gemini though the native google.genai SDK with thinkingLevel=HIGH."
+    },
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/7#issuecomment-5146839658",
+      "user": "sheparddw",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-07-31T19:46:45Z",
+      "updated_at": "2026-07-31T19:46:45Z",
+      "body": "Hey, good question. I will look into this."
+    },
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/7#issuecomment-5184906557",
+      "user": "sheparddw",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-08-04T21:36:47Z",
+      "updated_at": "2026-08-04T21:37:31Z",
+      "body": "We do use a proxy internally. I asked for access to test directly to double check scores. Can also check on those points with the proxy."
+    },
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/7#issuecomment-6484728123",
+      "user": "gburachas",
+      "author_association": "NONE",
+      "created_at": "2026-10-29T00:48:01Z",
+      "updated_at": "2026-10-29T00:48:01Z",
+      "body": "@shizhediao is there a chance you could share the trajectories of your public 600-task set rerun? We want to use public traces as a reference to evaluate some local models.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-07-20T17:08:08Z",
+  "github_updated_at": "2026-10-29T00:48:02Z",
+  "github_author": "shizhediao",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "automationbench"
+  ],
+  "terminal_status": "unverified",
+  "audit_level": "L3",
+  "decision_note": "The report concerns the 600 scored public AutomationBench tasks. Its independent native Google SDK run reports 29.92% for Gemini 3.5 Flash versus 14.83% in the July README. The collaborator confirms use of a proxy and describes plans to investigate. The thread does not give the original endpoint configuration, model snapshot, or rollout traces needed for a matched reproduction. Release 1.0.6 changed tasks and evaluation infrastructure, replaced the published score with 38.33%, and removed the LiteLLM URL-substring branch for Gemini Flash reasoning effort. These changes do not isolate what caused the July gap. The public reproduction in issue #59 uses `uv run auto-bench --model gemini-3.6-flash --domains simple --tasks simple.mailchimp_conference_lead` and reports a second-turn HTTP 400 after the direct Gemini Interactions client drops a thought step. That command exercises a different model and client on an unscored task and does not reproduce the reported public-set score gap or its suspected proxy cause. A matched run could not be specified from the public evidence, so no new reproduction or task sampling was performed. Harbor preflight was not applicable.",
+  "reviewed_at": "2026-12-11T13:51:47Z",
+  "checked_urls": [
+    "https://github.com/zapier/AutomationBench/issues/7",
+    "https://github.com/zapier/AutomationBench/issues/7#issuecomment-5096438547",
+    "https://github.com/zapier/AutomationBench/issues/7#issuecomment-5184906557",
+    "https://github.com/zapier/AutomationBench/blob/a321764ace3cfbe42289e6a13abef2f0f4f56fad/README.md#L30-L44",
+    "https://github.com/zapier/AutomationBench/blob/a321764ace3cfbe42289e6a13abef2f0f4f56fad/automationbench/scripts/eval.py#L195-L215",
+    "https://github.com/zapier/AutomationBench/commit/6d210543b7a046f0f451c828cd2dadef774276eb",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/CHANGELOG.md#L6-L13",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/README.md#L26-L46",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/scripts/eval.py#L110-L126",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/scripts/eval.py#L266-L279",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/clients.py#L736-L757",
+    "https://github.com/zapier/AutomationBench/blob/4a8e1061254004d9dac807054eed33fad7d1ff14/automationbench/clients.py#L903-L927",
+    "https://github.com/zapier/AutomationBench/issues/59"
+  ]
+}
