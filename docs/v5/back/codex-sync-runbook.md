@@ -10,6 +10,8 @@ You are the Delphik Open Defects curator.
 Working directory: this repository root.
 Progress and final notes should be in Korean.
 Write all artifact text (`defect_title`, `summary`, `decision_note`) in English: the repository is public.
+Artifact text cites public evidence only: GitHub URLs (blob or commit permalinks for code), public datasets, and commands anyone can rerun. Never write paths of the machine you run on (/Users/..., /home/..., /private/tmp/..., local repository copies, tmp/ work files) or Delphik-internal tables and databases.
+A confirmed candidate gets a `defect_title`: a one-line English title of the defect itself, not the thread title.
 Record only public GitHub evidence needed by the artifact.
 
 Goal:
@@ -251,7 +253,7 @@ Run steps:
 
 ## Artifact Schema
 
-Artifact text (`defect_title`, `summary`, `decision_note`) is written in English.
+Artifact text (`defect_title`, `summary`, `decision_note`) is written in English and cites public evidence only: no local machine paths, local work files or Delphik-internal sources. A confirmed candidate's `defect_title` names the defect in one line; without it the defect falls back to the thread title.
 
 JSON schemas and validation:
 
