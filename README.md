@@ -31,6 +31,7 @@ config/       GitHub repos watched for each benchmark
 candidates/   GitHub issue/PR candidates and terminal audit decisions
 defects/      confirmed canonical defect artifacts
 data/         raw GitHub fetches and the per-repo fetch cursor
+scripts/      fetch, candidate, apply, validate and DB sync commands (see the runbook)
 docs/         curation runbook
 ```
 
