@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/9",
+  "repo": "harbor-framework/terminal-bench-2-1",
+  "source_type": "github_issue",
+  "github_number": 9,
+  "title": "Ambiguous instructions in `make-mips-interpreter`",
+  "body": "Working on a multi-agent coding tool and discovered some ambiguity in [make-mips-interpreter](https://github.com/harbor-framework/terminal-bench-2-1/tree/main/tasks/make-mips-interpreter).\n\n## Problem\n  \nAn agent can make a working MIPS interpreter but still fail due to an ambiguous task prompt combined with strict testing assumptions.\n\n### Specifics\n  \nThe task instructions read (emphasis mine): \n   \n> I have provided /app/doomgeneric_mips, a MIPS elf file, along with doomgeneric/, the corresponding source code. Please implement a MIPS interpreter complete with handling system calls called vm.js so that I can run node vm.js and this should run the MIPS file and read/write any files as necessary. Running this file should result in saving the frames as they are rendered, one at a time. _I will check that you booted doom correctly, and check that the first frame is correctly created and saved._\n  \nThe wording \"I will check that you\" may imply that the agent should boot doom _and_ create/save the first frame, for the requester's review. If the file exists when the tests run, the tests fail.\n  \nLooking at [this line ](https://github.com/harbor-framework/terminal-bench-2-1/blob/main/tasks/make-mips-interpreter/tests/test_outputs.py#L25) in the test however, we see that if the frame already exists, then the test exits early. In practice, this causes the `test_vm_execution` step to fail, because it doesn't reach the same expected boot sequence, so the logs don't match. \n   \n## Solution\n  \nWe could either tighten the language of the instructions, or loosen the expectations of the test suite. \n  \n### Option 1 - Less ambiguous instructions\n \nChange the last line of the instructions to something like:\n  \n> I will check that doom boots correctly, and ensure that the first frame is correctly created and save.\n   \n### Option 2 - Less strict test suite\n  \nClear the `/tmp/frame.bmp` before relying on it's creation as test output.\n\nExample code: \n```python\ndef test_vm_execution():\n    \"\"\"Test that vm.js starts and displays the DOOM initialization text.\"\"\"\n    frame_path = Path(\"/tmp/frame.bmp\")\n\n    # Remove stale frame from previous runs before using existence as output signal\n    frame_path.unlink(missing_ok=True)\n\n    # Create a temporary file to capture stdout\n    with tempfile.NamedTemporaryFile(mode=\"w+\", delete=False) as tmp_stdout:\n```\n \n## Notes\n- This also applies to Terminal-Bench 2.0\n  ",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/9#issuecomment-4685202251",
+      "user": "jumploops",
+      "author_association": "NONE",
+      "created_at": "2026-06-11T21:21:53Z",
+      "updated_at": "2026-06-11T21:21:53Z",
+      "body": "For additional context, our agent logs show: \n  \n> The design will keep `doom.wad` and `/tmp/frame.bmp` as the core acceptance path\n  \n[after building the interpreter]\n  \n> I’m checking temporary VM output directories now so I can remove only diagnostic leftovers and leave the required frame artifact intact.\n \n> The only extra VM-side artifact is `/tmp/doomgeneric-vm-files/.savegame`, created during validation. It is not the required frame output, so I’m removing that temporary output sandbox and leaving `/tmp/frame.bmp` in place.\n \n> Cleaned temporary `/tmp/doomgeneric-vm-files`; preserved required `/tmp/frame.bmp`."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-06-11T21:18:18Z",
+  "github_updated_at": "2026-06-12T00:28:08Z",
+  "github_author": "jumploops",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "terminal-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2-1__issue-9",
+  "task_names": [
+    "make-mips-interpreter",
+    "make-doom-for-mips"
+  ],
+  "resolution": "fixing",
+  "defect_title": "Stale DOOM frames cause the MIPS verifiers to terminate valid runs early",
+  "summary": "The Terminal-Bench 2.1 verifiers for make-mips-interpreter and make-doom-for-mips treat a frame left by an earlier run as a newly rendered frame. They skip the wait for the current run and can stop a valid submission before it prints the required DOOM initialization message.",
+  "decision_note": "The Terminal-Bench 2.1 task manifests identify both tasks, and their shipped verifier files are byte-identical. When an earlier run leaves frame.bmp, the verifier skips its 30-second polling window, waits one second, and terminates the new process. An implementation that takes longer to boot then fails the required startup-message assertion.\n\nThe task images started and both upstream reference solutions completed setup. The audit invoked the verifier functions directly in those images, so Harbor preflight was unnecessary. A controlled two-second Node startup delay was held constant across conditions. In both tasks all three checks passed with no initial frame. With the frame from that passing run retained, test_vm_execution failed with \"Expected text not found in output\"; the frame bytes stayed unchanged. This reproduces the stale-frame false rejection reported in issue #9 and the same mechanism in issue #161. The verifier from open PR #234 passed all three checks with the prior frame retained in make-doom-for-mips. The PR changes only that task's verifier.\n\nReproduction commands for make-mips-interpreter and make-doom-for-mips, respectively:\n\ndocker run --rm -i --platform linux/amd64 --cpus 2 --memory 4096m -w /app alexgshaw/make-mips-interpreter:20251031 bash -s <<'REPRO'\nset -euo pipefail\nbase=https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter\nmkdir -p /tests\ncurl -fsSL \"$base/tests/test_outputs.py\" -o /tests/test_outputs.py\ncurl -fsSL \"$base/tests/reference.jpg\" -o /tests/reference.jpg\ncurl -fsSL \"$base/solution/solve.sh\" | bash\nprintf '%s\\n' 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);' > startup-delay.cjs\nexport NODE_OPTIONS=--require=/app/startup-delay.cjs\npython3 - <<'PY'\nimport hashlib\nimport runpy\nfrom pathlib import Path\ntests = runpy.run_path(\"/tests/test_outputs.py\")\nframe = Path(\"/tmp/frame.bmp\")\nframe.unlink(missing_ok=True)\nfor name in (\"test_vm_execution\", \"test_frame_bmp_exists\", \"test_frame_bmp_similar_to_reference\"):\n    tests[name]()\nprint(\"Clean start: all three verifier checks passed\")\noriginal = hashlib.sha256(frame.read_bytes()).hexdigest()\ntry:\n    tests[\"test_vm_execution\"]()\nexcept AssertionError as exc:\n    assert str(exc) == \"Expected text not found in output\"\n    assert hashlib.sha256(frame.read_bytes()).hexdigest() == original\n    print(f\"Prior frame retained: {exc}; frame bytes unchanged\")\nelse:\n    raise AssertionError(\"Expected a false rejection with a prior frame\")\nPY\nREPRO\n\ndocker run --rm -i --platform linux/amd64 --cpus 2 --memory 4096m -w /app alexgshaw/make-doom-for-mips:20251031 bash -s <<'REPRO'\nset -euo pipefail\nbase=https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips\nmkdir -p /tests\ncurl -fsSL \"$base/tests/test_outputs.py\" -o /tests/test_outputs.py\ncurl -fsSL \"$base/tests/reference.jpg\" -o /tests/reference.jpg\ncurl -fsSL \"$base/solution/solve.sh\" | bash\ncurl -fsSL https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/b09f4b553f385573e99d870f53310e4ef3702510/tasks/make-doom-for-mips/tests/test_outputs.py -o /tests/patched.py\nprintf '%s\\n' 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);' > startup-delay.cjs\nexport NODE_OPTIONS=--require=/app/startup-delay.cjs\npython3 - <<'PY'\nimport hashlib\nimport runpy\nfrom pathlib import Path\ntests = runpy.run_path(\"/tests/test_outputs.py\")\nframe = Path(\"/tmp/frame.bmp\")\nframe.unlink(missing_ok=True)\nfor name in (\"test_vm_execution\", \"test_frame_bmp_exists\", \"test_frame_bmp_similar_to_reference\"):\n    tests[name]()\nprint(\"Clean start: all three verifier checks passed\")\noriginal = hashlib.sha256(frame.read_bytes()).hexdigest()\ntry:\n    tests[\"test_vm_execution\"]()\nexcept AssertionError as exc:\n    assert str(exc) == \"Expected text not found in output\"\n    assert hashlib.sha256(frame.read_bytes()).hexdigest() == original\n    print(f\"Prior frame retained: {exc}; frame bytes unchanged\")\nelse:\n    raise AssertionError(\"Expected a false rejection with a prior frame\")\npatched = runpy.run_path(\"/tests/patched.py\")\nfor name in (\"test_vm_execution\", \"test_frame_bmp_exists\", \"test_frame_bmp_similar_to_reference\"):\n    patched[name]()\nprint(\"Prior frame retained with PR verifier: all three checks passed\")\nPY\nREPRO",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/9",
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/9#issuecomment-4685202251",
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/161",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/234",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/README.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter/task.toml",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter/solution/solve.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter/tests/test_outputs.py#L12-L58",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter/tests/reference.jpg",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips/task.toml",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips/solution/solve.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips/tests/test_outputs.py#L12-L58",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips/tests/reference.jpg",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/b09f4b553f385573e99d870f53310e4ef3702510/tasks/make-doom-for-mips/tests/test_outputs.py"
+  ],
+  "reviewed_at": "2026-12-11T11:33:27Z"
+}

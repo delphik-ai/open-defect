@@ -1,0 +1,57 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/issues/709",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_issue",
+  "github_number": 709,
+  "title": "parse_log_pytest_v2 keeps \" - <message>\" in ERROR and XFAIL ids",
+  "body": "### Describe the bug\n\n`parse_log_pytest_v2` (astropy, scikit-learn, sphinx) strips the trailing ` - <message>` only from `FAILED` lines. For `ERROR` and `XFAIL` lines the message stays in the key. Two wrong grades follow:\n\n- A test that passes its body but errors in fixture teardown is listed by `pytest -rA` as `PASSED <id>` and then `ERROR <id> - <message>`. The ERROR goes under a different key, so the real id stays PASSED and the test is graded as passed.\n- With pytest 8 or later, an xfail test is listed as `XFAIL <id> - <reason>`. The real id is never recorded, so `test_passed` is false for it and a correct patch can be graded unresolved.\n\n`parse_log_pytest` handles both lines correctly on the same log.\n\n### Steps/Code to Reproduce\n\n```python\nfrom swebench.harness.log_parsers.python import parse_log_pytest_v2\nfrom swebench.harness.grading import test_passed, test_failed\n\nlog = (\"PASSED t.py::test_a\\nXFAIL t.py::test_x - known bug\\n\"\n       \"ERROR t.py::test_a - RuntimeError: teardown broke\\n\")\nsm = parse_log_pytest_v2(log, None)\nprint(sm)\nprint(\"test_a graded failed: observed\", test_failed(\"t.py::test_a\", sm), \"expected True\")\nprint(\"test_x graded passed: observed\", test_passed(\"t.py::test_x\", sm), \"expected True\")\n```\n\nRun against a checkout of `main` (`pip install .` from the repo root, Python 3.13).\n\n### Expected Results\n\n```\n{'t.py::test_a': 'ERROR', 't.py::test_x': 'XFAIL'}\ntest_a graded failed: observed True expected True\ntest_x graded passed: observed True expected True\n```\n\n### Actual Results\n\n```\n{'t.py::test_a': 'PASSED', 't.py::test_x - known bug': 'XFAIL', 't.py::test_a - RuntimeError: teardown broke': 'ERROR'}\ntest_a graded failed: observed False expected True\ntest_x graded passed: observed False expected True\n```\n\nIn a live pytest 9.1.1 run with `-rA` on a test whose teardown raises, the summary lists `PASSED test_case.py::test_cleanup` and `ERROR test_case.py::test_cleanup - RuntimeError: cleanup failed`. After parsing the cleanup test is `PASSED`, and the xfail test is missing from the map (expected `XFAIL`).\n\nI did not check which pytest versions the SWE-bench astropy, scikit-learn and sphinx images use, or how many dataset tests are affected.\n\n### System Information\n\nLinux, Python 3.13. Still reproduces on `main` at 02e7a74ffd0b (also on the 5.0.2 release commit 490635b2e9e7).\n\n### Related\n\n#692 touches the same id extraction in parse_log_pytest_v2 for whitespace inside node ids, and #655 handles the \"[NOTRUN]\" XFAIL suffix in parse_log_pytest and parse_log_pytest_options. Neither strips the \" - <message>\" suffix from ERROR and XFAIL lines in parse_log_pytest_v2, which is what this issue is about.\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/709#issuecomment-6657700077",
+      "user": "JY-M666",
+      "author_association": "NONE",
+      "created_at": "2026-11-05T12:13:40Z",
+      "updated_at": "2026-11-05T12:13:40Z",
+      "body": "I’d like to work on this issue. I have a focused fix and regression tests for stripping the trailing details from ERROR and XFAIL summaries, and I’m preparing the pull request."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-02T15:29:56Z",
+  "github_updated_at": "2026-11-05T12:13:40Z",
+  "github_author": "damienen",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "swebench-verified",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swebench-verified__swe-bench__swe-bench__issue-709",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "SWE-bench Verified pytest parser misgrades teardown errors and expected failures",
+  "summary": "The shared pytest parser retains summary details in ERROR and XFAIL test IDs. A teardown error can leave the true test ID marked PASSED, and an expected failure can be graded as a missing test.",
+  "decision_note": "The official SWE-bench Verified test split includes Astropy, scikit-learn, and Sphinx rows. The current harness routes those repositories to parse_log_pytest_v2, which strips trailing details only for FAILED. The grader checks the expected test ID against the parsed status map. PR #714 is open and adds regression coverage for the same root cause. L3 used a standalone container with a real pytest 9.1.1 run. Harbor preflight applies to Harbor runs. The fixture exercised test_case.py::test_cleanup and test_case.py::test_xfail. No dataset tasks were sampled because this reproduces the shared parser and grading behavior with controlled log input, and it does not establish how often either symptom occurs in shipped task images. The unpatched parser left the cleanup ID PASSED and stored each suffixed status under a separate key. test_failed for cleanup and test_passed for xfail both returned False. The PR parser keyed the statuses as ERROR and XFAIL under the true IDs, and both checks returned True. The observed results match the report.\n\nReproduce with:\n\n```sh\ndocker run --rm -i python:3.13-slim sh -c 'pip install -q pytest==9.1.1 && exec python -' <<'PY'\nimport ast, pathlib, re, subprocess, sys, tempfile, urllib.request\nfrom enum import Enum\nbase = \"https://raw.githubusercontent.com/swe-bench/swe-bench/\"\nold = \"02e7a74ffd0b707aab73d203fe87bdc7c76afc8e\"\nnew = \"6acd9e6b989dfe993036f5581a71a1fc1a1c0a85\"\nns = {\"Enum\": Enum, \"re\": re, \"TestSpec\": object}\ndef load(rev, path, names):\n    src = urllib.request.urlopen(base + rev + \"/swebench/harness/\" + path).read()\n    tree = ast.parse(src)\n    tree.body = [n for n in tree.body if getattr(n, \"name\", None) in names or isinstance(n, ast.Assign) and any(getattr(t, \"id\", None) in names for t in n.targets)]\n    exec(compile(tree, path, \"exec\"), ns)\nload(old, \"constants/__init__.py\", {\"TestStatus\"})\nload(old, \"grading.py\", {\"_resolve_case\", \"test_passed\", \"test_failed\"})\nwith tempfile.TemporaryDirectory() as d:\n    pathlib.Path(d, \"test_case.py\").write_text(\"import pytest\\n@pytest.fixture\\ndef cleanup():\\n    yield\\n    raise RuntimeError('cleanup failed')\\ndef test_cleanup(cleanup):\\n    pass\\n@pytest.mark.xfail(reason='known bug')\\ndef test_xfail():\\n    assert False\\n\")\n    p = subprocess.run([sys.executable, \"-m\", \"pytest\", \"-rA\", \"-q\"], cwd=d, text=True, capture_output=True)\n    print(p.stdout, p.stderr, flush=True)\n    assert p.returncode == 1\n    assert \"ERROR test_case.py::test_cleanup - RuntimeError: cleanup failed\" in p.stdout\n    assert \"known bug\" in p.stdout and \"XFAIL\" in p.stdout\nfor rev, expected in ((old, (False, False)), (new, (True, True))):\n    load(rev, \"log_parsers/python.py\", {\"parse_log_pytest_v2\", \"_is_skip_summary\", \"_SKIP_SUMMARY_COUNT\"})\n    sm = ns[\"parse_log_pytest_v2\"](p.stdout, None)\n    result = (ns[\"test_failed\"](\"test_case.py::test_cleanup\", sm), ns[\"test_passed\"](\"test_case.py::test_xfail\", sm))\n    print(rev, sm, result, flush=True)\n    assert result == expected\nPY\n```",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/issues/709",
+    "https://github.com/SWE-bench/SWE-bench/issues/709#issuecomment-6657700077",
+    "https://huggingface.co/datasets/SWE-bench/SWE-bench_Verified",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/log_parsers/python.py#L162-L189",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/log_parsers/python.py#L287-L309",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/grading.py#L67-L109",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/constants/__init__.py#L12-L17",
+    "https://github.com/swe-bench/swe-bench/pull/714",
+    "https://github.com/swe-bench/swe-bench/commit/6acd9e6b989dfe993036f5581a71a1fc1a1c0a85",
+    "https://github.com/swe-bench/swe-bench/blob/6acd9e6b989dfe993036f5581a71a1fc1a1c0a85/tests/test_log_parsers_pytest_v2.py",
+    "https://github.com/SWE-bench/SWE-bench/pull/582#issuecomment-5260961878"
+  ],
+  "reviewed_at": "2026-12-11T12:05:00Z"
+}

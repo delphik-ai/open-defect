@@ -1,0 +1,81 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau-bench/issues/57",
+  "repo": "sierra-research/tau-bench",
+  "source_type": "github_issue",
+  "github_number": 57,
+  "title": "High Variance in final accuracy",
+  "body": "The variance in accuracy for 3 different k^1 runs are extremely high for any given setup. Is this an expected behaviour?",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau-bench/issues/57#issuecomment-3232685574",
+      "user": "zhangsan0301",
+      "author_association": "NONE",
+      "created_at": "2025-08-28T09:24:47Z",
+      "updated_at": "2025-08-28T09:24:47Z",
+      "body": "Hello, I have encountered a similar issue. Have you found out the reason?"
+    },
+    {
+      "url": "https://github.com/sierra-research/tau-bench/issues/57#issuecomment-3309017819",
+      "user": "MovingKyu",
+      "author_association": "NONE",
+      "created_at": "2025-09-18T18:28:31Z",
+      "updated_at": "2025-09-18T18:28:31Z",
+      "body": "I also encountered same issue, having 8-9 points difference even with same command (same model, same env). I hypothesize that the variance is inevitable as user is also an llm and llm in nature has non-deterministic aspect. however, i believe this is still an issue as running several times will always result in high variance in accuracy. I am wondering how to deal with this issue as well."
+    },
+    {
+      "url": "https://github.com/sierra-research/tau-bench/issues/57#issuecomment-3759511150",
+      "user": "rahulvigneswaran",
+      "author_association": "NONE",
+      "created_at": "2026-01-16T11:05:58Z",
+      "updated_at": "2026-01-16T11:05:58Z",
+      "body": "Hi @noahshinn! Can you look into this and let me know if this is an expected behaviour?"
+    },
+    {
+      "url": "https://github.com/sierra-research/tau-bench/issues/57#issuecomment-4613395632",
+      "user": "Bhartendu-Kumar",
+      "author_association": "NONE",
+      "created_at": "2026-06-03T14:25:21Z",
+      "updated_at": "2026-06-03T14:25:21Z",
+      "body": "@noahshinn — it may help to separate two distinct sources of the variance reported here, because only one of them is inherent:\n\n**1. True (model) variance — inherent.** As @MovingKyu notes, both the agent *and* the user simulator are LLMs, so each run samples a different conversation. This is irreducible without fixing generations. Worth noting explicitly for anyone chasing it: `--seed` does **not** remove this — it only shuffles task order and is never forwarded to the completion calls (PR #88 adds a one-line help-text clarification, since this is a common misconception that makes people expect determinism they won't get).\n\n**2. Measurement-induced variance — reducible.** Some run-to-run swing is an artifact of how `calculate_reward` scores required outputs. The current check is a bare substring test:\n```python\noutput.lower() in action.kwargs[\"content\"].lower().replace(\",\", \"\")\n```\nso a required `\"10\"` is credited by `\"100\"` (or any longer token) appearing anywhere in the reply. Whether that spurious credit lands flips with phrasing between runs, adding noise on top of the real model variance. PR #89 adds a whole-token matcher behind a **default-OFF** flag (`TAU_STRICT_OUTPUT_MATCH=1`), so upstream scoring is byte-identical unless enabled — but turning it on removes that class of false positives and tightens reproducibility.\n\nNeither PR eliminates source (1) — nothing short of greedy/fixed generations can — but they remove the avoidable measurement noise and the `--seed` confusion, which is the part that's actually in our control. Tests included on both. Happy to help quantify the variance contribution of (2) if useful."
+    },
+    {
+      "url": "https://github.com/sierra-research/tau-bench/issues/57#issuecomment-5386178668",
+      "user": "t1mdurden",
+      "author_association": "NONE",
+      "created_at": "2026-08-23T13:12:50Z",
+      "updated_at": "2026-08-23T13:12:50Z",
+      "body": "The variance in this thread has been described but never counted, so here is a number for it — computed from `historical_trajectories/`, which is already in this repository and carries every task's outcome on every trial for `gpt-4o` (4 trials) and `sonnet-35-new` (8 trials), in both environments.\n\n**Parity first**, because nothing below is worth reading otherwise. All four published `pass^k` rows reproduce from those files exactly, to three decimals:\n\n```\ngpt-4o        airline   50 tasks, 4 trials   pass^1..4 = 0.420 0.273 0.220 0.200   MATCH\nsonnet-35-new airline   50 tasks, 8 trials   pass^1..4 = 0.460 0.326 0.263 0.224   MATCH\ngpt-4o        retail   115 tasks, 4 trials   pass^1..4 = 0.604 0.491 0.430 0.383   MATCH\nsonnet-35-new retail   115 tasks, 8 trials   pass^1..4 = 0.692 0.576 0.509 0.462   MATCH\n```\n\n**The variance, counted three ways.**\n\n| | tasks | trials | tasks that flip | ICC(1) | pass^1 per trial | spread |\n|---|---:|---:|---:|---:|---|---:|\n| airline gpt-4o | 50 | 4 | **52%** | 0.405 | .42 .44 .40 .42 | 0.040 |\n| airline sonnet | 50 | 8 | **64%** | 0.465 | .50 .40 .44 .48 .46 .46 .42 .52 | **0.120** |\n| retail gpt-4o | 115 | 4 | 43% | 0.530 | .617 .617 .600 .583 | 0.035 |\n| retail sonnet | 115 | 8 | 58% | 0.456 | .730 .704 .704 .687 .704 .609 .748 .652 | **0.139** |\n\n*flips* = tasks that neither always pass nor always fail across that system's own trials. No model, no assumption. Between 43% and 64% of the set.\n\n*ICC(1)* = the share of total variance that sits **between tasks** rather than within one, one-way random effects. **0.41 to 0.53.** Less than half of what a score measures is a property of the system; the rest is the same agent on the same task in a different run. That is the direct answer to @rahulvigneswaran's original question — yes, it is expected, and it is roughly half.\n\n@MovingKyu's \"8-9 points difference even with same command\" is not an outlier. Sonnet's own `pass^1` ranges 0.400 to 0.520 across its eight airline trials. **That is 12 points, and the published gap between #1 and #2 on the airline board is 4.**\n\n**What one run can therefore resolve.** Restricted to trial 0 only:\n\n```\nairline  gpt-4o .420 [.294,.558]   sonnet .500 [.366,.634]\n         exact McNemar on the 18 discordant tasks: b=7 c=11, p=0.481  -> not separated\n         minimum detectable difference at n=50, power .80: 23.77 pp\n\nretail   gpt-4o .617 [.526,.701]   sonnet .730 [.643,.803]\n         exact McNemar on the 31 discordant tasks: b=9 c=22, p=0.029  -> separated\n         minimum detectable difference at n=115, power .80: 13.56 pp\n```\n\nThe airline number is the one to sit with: the entire published airline board spans 22.5 to 46.0, which is **23.5 points**, against an MDD of **23.77**. On a single run the airline environment can barely separate its best entry from its worst. Retail is the control — the same machinery does fire when the gap is real.\n\n**And more trials do not fix it.** This is the part that matters for anyone acting on the thread: the between-task component does not shrink with reruns. Drive the within-task term to zero and 50 airline tasks still leave a half-width of **±10.2 pp**, 115 retail tasks **±6.1 pp**. Reruns buy precision on *this* task sample; only more tasks move that floor. So @Bhartendu-Kumar's split is right and worth extending — source (2), measurement-induced noise, is worth removing because it is free, but even a perfectly deterministic scorer leaves the ±10 pp above, and that one is a benchmark-size problem, not a scoring problem.\n\n**Two things about the board itself**, offered as observations rather than complaints. `gpt-4o` was run 4 times and `sonnet-35-new` 8, and they sit in one table as though they were the same measurement — `pass^4` estimated from 8 trials is a tighter estimate than `pass^4` from 4. And per-task data ships for two of seven strategies, so five rows cannot be checked this way by anyone.\n\n**If it is useful**, the smallest thing that would help a reader is a per-trial column, or the range across trials, next to `pass^1` — the data for the two entries that ship trajectories already supports it, and it would have answered this issue at a glance in July 2025.\n\nEverything above is reproducible with the standard library, no keys, from a fresh clone:\n\n```bash\ngit clone --depth 1 https://github.com/t1mdurden/benchmark-resolution && cd benchmark-resolution\npython3 src/tau.py --root ./tau-data --env airline --fetch\npython3 src/tau.py --root ./tau-data --env retail\n```\n\nMIT, and CI re-fetches your trajectories on every push and fails if the parity above stops holding. Happy to open a PR against this repo instead if a `--report-variance` flag on `run.py` would be more useful than an outside tool.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2025-07-04T05:20:56Z",
+  "github_updated_at": "2026-08-23T13:12:50Z",
+  "github_author": "rahulvigneswaran",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The issue and its trajectory analysis concern the original Airline and Retail benchmark. The published trials illustrate ordinary variation across model-generated conversations and do not establish a scoring error in the current release. In the original runner, the Python seed controls task shuffling, and PR #88 only proposes help text about that behavior. The concrete grading defect described in the follow-up is real in the original evaluator: it credits the required string 10 when the response contains 100. PR #89 proposes a default-off whole-token check and includes a regression case for this false positive. The original README directs users to the successor repository, whose latest public release is v2.0.0. Its standard text and voice evaluations use a semantic communication judge that checks whether the expected fact was conveyed and rejects contradictory information. The legacy substring rule is available only through an explicit custom scorer selection, so the reported root cause is absent from the current standard benchmark.",
+  "reviewed_at": "2026-12-11T10:37:52Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau-bench/issues/57",
+    "https://github.com/sierra-research/tau-bench/issues/57#issuecomment-4613395632",
+    "https://github.com/sierra-research/tau-bench/issues/57#issuecomment-5386178668",
+    "https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/README.md#L3-L5",
+    "https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/tau_bench/run.py#L28-L74",
+    "https://github.com/sierra-research/tau-bench/blob/c84f2921fe9c207247f115e267eedb09bce391bc/run.py#L62-L72",
+    "https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/tau_bench/envs/base.py#L144-L164",
+    "https://github.com/sierra-research/tau-bench/blob/daae0fdab65e8ef36f2fc922b377c9fea41f8403/tests/test_reward_precision.py#L53-L64",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/running-the-benchmark.md#L209-L221",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/semantic_communication.py#L42-L59",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_communicate.py#L21-L33",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_communicate.py#L121-L175"
+  ]
+}

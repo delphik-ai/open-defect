@@ -1,0 +1,36 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "tau-bench__sierra-research__tau2-bench__pr-457",
+  "benchmark_name": "tau-bench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "Unbounded caller synthesis can drop speech inserts in τ-bench voice runs",
+  "summary": "In the τ-bench v2.0.0 voice harness, out-of-turn speech generation can send ten concurrent caller synthesis requests without enforcing the ElevenLabs account limit. When concurrency errors exhaust the synthesis retries, the harness continues with missing caller speech inserts.",
+  "canonical_source_url": "https://github.com/sierra-research/tau2-bench/pull/457",
+  "evidence_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/457",
+    "https://github.com/sierra-research/tau2-bench/pull/457#issuecomment-5197015844",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/README.md",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/user/user_simulator_streaming.py#L641-L649",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice_config.py#L99-L122",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/synthesis/audio_effects/speech_generator.py#L59-L105",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/synthesis/synthesize.py",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/retry.py",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/voice/synthesis/synthesize.py",
+    "https://github.com/sierra-research/tau2-bench/commit/3906d96d0ea2af9f86c2657b8d18d44e093d3e01",
+    "https://github.com/sierra-research/tau2-bench/blob/3906d96d0ea2af9f86c2657b8d18d44e093d3e01/src/tau2/voice/synthesis/synthesize.py",
+    "https://github.com/sierra-research/tau2-bench/blob/3906d96d0ea2af9f86c2657b8d18d44e093d3e01/tests/test_voice/test_synthesis_concurrency.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-08-05T20:32:37Z",
+  "last_reviewed_at": "2026-12-11T11:43:31.035Z",
+  "decision_note": "The v2.0.0 release runs voice-v2 by default in audio-native mode. Its streaming caller initializes an out-of-turn speech generator that can dispatch ten concurrent synthesis calls. The shared synthesis function has no provider concurrency guard. The retry decorator makes three attempts on HTTP 429, then the generator logs the failure and omits the insert from its audio cache. This is shared voice harness behavior with regular speech effects enabled. PR #457 was closed without merging, and the default branch still contains the unguarded synthesis call.\n\nL3 direct-container reproduction exited successfully. The units sampled were ten synthetic speech inserts (insert-0 through insert-9), with no benchmark task rows or live provider calls. The fixture executes the pinned release generator and retry decorator against a simulated five-request account cap. The released synthesis function produced 15 HTTP 429 concurrent_limit_exceeded responses and omitted 5 of 10 inserts after all three attempts failed. Swapping in the proposed synthesis function reduced peak concurrent requests to four, with zero HTTP 429 responses and all 10 inserts cached. This reproduces the reported concurrency failure at the caller-synthesis boundary. The retail authentication and score effects were outside the fixture.\n\nExact reproduction command:\n\ndocker run --rm -i python:3.12-slim sh -c 'unset TAU2_TTS_MAX_CONCURRENCY; python -m pip -q install httpx==0.28.1 loguru==0.7.3 tenacity==9.1.2 && python -' <<'PY'\nimport sys\nfrom collections import Counter\nfrom threading import Event, Lock\nfrom types import ModuleType, SimpleNamespace as NS\nfrom urllib.request import urlopen\nfrom loguru import logger\n\nrepo = \"https://raw.githubusercontent.com/sierra-research/tau2-bench\"\nrelease = \"989d3285ae669e49503324bdb9981bf14fccedeb\"\nproposed = \"3906d96d0ea2af9f86c2657b8d18d44e093d3e01\"\n\ndef load(name, path, commit=release):\n    url = f\"{repo}/{commit}/src/{path}\"\n    module = ModuleType(name)\n    sys.modules[name] = module\n    exec(compile(urlopen(url, timeout=30).read(), url, \"exec\"), vars(module))\n    return module\n\ndef stub(name, **attributes):\n    module = ModuleType(name)\n    vars(module).update(attributes)\n    sys.modules[name] = module\n\nconfig = load(\"tau2.config\", \"tau2/config.py\")\nconfig.DEFAULT_TTS_MAX_CONCURRENCY = 4\nstub(\"dotenv\", load_dotenv=lambda: None)\nload(\"tau2.utils.retry\", \"tau2/utils/retry.py\")\nstub(\"tau2.data_model.audio\", AudioData=object)\nstub(\"tau2.data_model.audio_effects\", UserSpeechInsert=object)\nstub(\"tau2.data_model.voice\", ElevenLabsTTSConfig=object, SynthesisConfig=object)\nstub(\"tau2.data_model.voice_personas\", get_elevenlabs_voice_id=None)\nstub(\"tau2.voice.synthesis.audio_effects.effects\", apply_constant_muffling=None)\nstub(\"tau2.voice.utils.audio_preprocessing\", resample_audio=None)\nstub(\"tau2.voice.utils.probability\", poisson_should_trigger=None)\nstub(\"tau2.voice.synthesis.audio_effects.noise_generator\",\n     BackgroundNoiseGenerator=object, create_background_noise_generator=None)\n\nclass Provider429(Exception):\n    status_code = 429\n\ndef run(commit, expected_missing):\n    lock, release_slots = Lock(), Event()\n    rejects = Counter()\n    active = peak = 0\n\n    def tts(text, config):\n        nonlocal active, peak\n        with lock:\n            if active == 5:\n                rejects[text] += 1\n                if sum(rejects.values()) == 5 * 3:\n                    release_slots.set()\n                raise Provider429(\"concurrent_limit_exceeded\")\n            active += 1\n            peak = max(peak, active)\n        try:\n            release_slots.wait(5)\n            return NS(format=NS(is_pcm16=True, sample_rate=8000))\n        finally:\n            with lock:\n                active -= 1\n\n    stub(\"tau2.voice.utils.elevenlabs_utils\", tts_elevenlabs=tts)\n    load(\"tau2.voice.synthesis.synthesize\", \"tau2/voice/synthesis/synthesize.py\", commit)\n    speech = load(\"tau2.voice.synthesis.audio_effects.speech_generator\",\n                  \"tau2/voice/synthesis/audio_effects/speech_generator.py\")\n    generator = speech.OutOfTurnSpeechGenerator(voice_id=\"fixture\")\n    items = [NS(text=f\"insert-{i}\", is_muffled=False) for i in range(10)]\n    generator.generate_all(items)\n    missing = sum(not generator.has_audio(item) for item in items)\n    print(f\"{commit} peak={peak} HTTP_429={sum(rejects.values())} missing={missing}/10\", flush=True)\n    assert missing == expected_missing\n    assert (peak, sorted(rejects.values())) == (\n        (5, [3] * 5) if expected_missing else (4, [])\n    )\n\nrun(release, 5)\nrun(proposed, 0)\nPY",
+  "reported_by": {
+    "login": "alexkroman",
+    "association": "NONE",
+    "source_url": "https://github.com/sierra-research/tau2-bench/pull/457",
+    "reported_at": "2026-08-05T20:32:37Z"
+  }
+}

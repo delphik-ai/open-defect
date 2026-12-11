@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/552",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 552,
+  "title": "Base install fails on `websockets`: `data_model.simulation` imports voice-only module at import time",
+  "body": "## Summary\n\nOn current `main` (`b7ea907`), a base install without the `voice` extra cannot import `tau2` at all: `tau2/data_model/simulation.py` imports a voice-only module at module scope, which transitively requires `websockets`. `websockets` is declared only in the `voice` extra, so every CLI command fails with `ModuleNotFoundError: No module named 'websockets'` before doing any work.\n\nThis is the same class of problem as #390 (SciPy on a base install), which was closed as fixed by #197. The `websockets` path appears not to be covered by that fix.\n\n## Reproduction\n\n```bash\ngit clone https://github.com/sierra-research/tau2-bench.git && cd tau2-bench\nuv sync                      # base install, no --extra voice\nuv run tau2 run --domain retail --agent llm_agent --user user_simulator\n```\n\nResult: `ModuleNotFoundError: No module named 'websockets'`.\n\n## Import chain\n\n```\ntau2/__init__.py:13                  import tau2.runner\ntau2/runner/__init__.py:16           from tau2.runner.batch import run_domain, ...\ntau2/runner/batch.py:28              from tau2.data_model.simulation import ...\ntau2/data_model/simulation.py:62     from tau2.voice.audio_native.openai.live_config import LiveConfig\ntau2/voice/audio_native/openai/__init__.py:5\n                                     from ...discrete_time_adapter import ...\ntau2/voice/audio_native/openai/discrete_time_adapter.py:52\n                                     from ...provider import ...\ntau2/voice/audio_native/openai/provider.py:12\n                                     import websockets      # <-- fails\n```\n\nThe trigger is that `tau2/voice/audio_native/openai/__init__.py` re-exports the realtime provider, so importing the lightweight `live_config` submodule pulls in the whole WebSocket provider.\n\n`tau2/agent/discrete_time_audio_native_agent.py:80` reaches the same provider through `tau2.voice.audio_native.adapter`, and is imported unconditionally by `tau2/registry.py:7`, so that is a second path to the same failure.\n\n## Why this looks unintended\n\nThe codebase clearly means voice to be optional: `registry.py` guards voice *user* registration with a try/except that logs \"Voice dependencies not installed, skipping voice user registration\", and `discrete_time_audio_native_agent.py` puts six VAD config imports behind `if TYPE_CHECKING:`. The `websockets`-bearing imports just were not given the same treatment.\n\nIt is easy to miss in development because `[voice]`, `[live]`, and `[all]` installs all pull `websockets` in, so the failure only appears on a core-only install.\n\n## Suggested fix\n\nKeep `websockets` optional and break the import chain, consistent with #197:\n\n1. In `data_model/simulation.py`, `LiveConfig` is used only at line 96, as the annotation of the `live_config` field. A plain `if TYPE_CHECKING:` import is not enough on its own here, since Pydantic resolves annotations at runtime to build the model; it would need `from __future__ import annotations` plus a `model_rebuild()` once the real type is available. Option 2 below may be the cleaner lever.\n2. Avoid re-exporting `provider` from `voice/audio_native/openai/__init__.py`, so `live_config` can be imported without the WebSocket stack.\n3. Make the `discrete_time_audio_native_agent` registration in `registry.py` lazy, the way the voice-user registration already is.\n\nA regression test that imports `tau2.runner` in an environment without the voice extras would catch this class of bug; #390 mentions one was intended.\n\nThe alternative, moving `websockets` into core `dependencies`, also works but gives up the optionality the extras are designed for.\n\n## Environment\n\n- tau2-bench `main` @ `b7ea907`, version 1.0.1\n- Python 3.12, macOS (Darwin 25.6.0), `uv`\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/552#issuecomment-6048414860",
+      "user": "takeiteasydragon",
+      "author_association": "NONE",
+      "created_at": "2026-10-07T22:47:10Z",
+      "updated_at": "2026-10-07T22:47:10Z",
+      "body": "Still reproducible on current `main` (`4ce7c03`) with a core-only `uv sync` on macOS / Python 3.12:\n`uv run tau2 check-data` fails with `ModuleNotFoundError: No module named 'websockets'`.\n\n**Fix:** I applied the same approach as #563 locally (lazy `__getattr__` exports in `tau2/voice/audio_native/openai/__init__.py`), and `tau2 check-data` and `tau2 run --help` work again without the voice extra. +1 for merging #563.\n\n**Workaround** for anyone hitting this before #563 lands: install the voice extra, which pulls in `websockets`. On macOS the voice extra also needs its system dependencies:\n\n```bash\nbrew install portaudio ffmpeg\nuv sync --extra voice\n```\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-21T19:25:26Z",
+  "github_updated_at": "2026-10-07T22:47:10Z",
+  "github_author": "reza-phys",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "Issue #552 reports that the tau-bench 1.0.1 text runner imported LiveConfig through the OpenAI voice package, whose initializer loaded the provider and its optional websockets dependency. In the current public release, v2.0.0, merged PR #642 moves LiveConfig into tau2.data_model.live_config. Both the shared run configuration and the audio-native agent import it from the data-model package, and the adapter factory imports the OpenAI implementations only when the corresponding voice provider is selected. The release includes a regression test that blocks websockets and other voice-only imports while exercising package and CLI startup and text run configuration. The reported eager WebSocket import path is absent from the released text harness.",
+  "reviewed_at": "2026-12-11T11:48:38Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/552",
+    "https://github.com/sierra-research/tau2-bench/issues/552#issuecomment-6048414860",
+    "https://github.com/sierra-research/tau2-bench/pull/563",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/pull/642",
+    "https://github.com/sierra-research/tau2-bench/blob/b7ea9074c1cba482b30687fecdb5c8425fd6f619/src/tau2/data_model/simulation.py#L62",
+    "https://github.com/sierra-research/tau2-bench/blob/b7ea9074c1cba482b30687fecdb5c8425fd6f619/src/tau2/voice/audio_native/openai/__init__.py#L5-L32",
+    "https://github.com/sierra-research/tau2-bench/blob/b7ea9074c1cba482b30687fecdb5c8425fd6f619/src/tau2/voice/audio_native/openai/provider.py#L12",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/simulation.py#L38-L43",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/run_config.py#L48",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/live_config.py#L1-L24",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/agent/discrete_time_audio_native_agent.py#L66-L83",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/adapter.py#L462-L479",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/tests/test_core_without_voice_extras.py"
+  ]
+}

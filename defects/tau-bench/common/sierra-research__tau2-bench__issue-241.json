@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "tau-bench__sierra-research__tau2-bench__issue-241",
+  "benchmark_name": "tau-bench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "Full-duplex shutdown discards buffered agent audio from recordings",
+  "summary": "In τ-bench v2.0.0 voice-v2 runs, the audio-native adapter carries audio beyond the current tick into a buffer. If the run ends before another tick, agent shutdown clears that buffer before the trajectory is exported, clipping the final assistant audio in both.wav.",
+  "canonical_source_url": "https://github.com/sierra-research/tau2-bench/issues/241",
+  "evidence_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/241",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/running-the-benchmark.md#L101-L115",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/orchestrator.py#L274-L298",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/full_duplex_orchestrator.py#L559-L587",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/agent/discrete_time_audio_native_agent.py#L790-L820",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/gemini/discrete_time_adapter.py#L245-L266",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/adapter.py#L183-L193",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/adapter.py#L261-L275",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/tick_result.py#L411-L468",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/synthesis/conversation_builder.py#L508-L576",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/synthesis/conversation_builder.py#L612-L652",
+    "https://github.com/sierra-research/tau2-bench/pull/363",
+    "https://github.com/sierra-research/tau2-bench/commit/3896670f178cccfd3d195a026661bc811561bb22",
+    "https://github.com/sierra-research/tau2-bench/blob/3896670f178cccfd3d195a026661bc811561bb22/tests/test_streaming/test_streaming_integration.py#L142-L205"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-04-16T14:01:05Z",
+  "last_reviewed_at": "2026-12-11T11:32:00Z",
+  "decision_note": "The v2.0.0 voice-v2 runner supports Gemini Live. Its shared full-duplex shutdown path disconnects the agent before collecting the recorded ticks, and Gemini disconnect clears the shared adapter's overflow buffer. The tick-based WAV exporter subsequently uses only audio present in those ticks. A provider-free component reproduction using the pinned upstream functions confirmed the reported loss. Harbor preflight was inapplicable because the reproduction ran in Python without Harbor. No benchmark task was sampled because the fixture tests shared shutdown behavior. The same synthetic final tick buffered b'TAIL'; v2.0.0 cleared it and supplied only b'head' to the exporter's assistant track. The open PR #363 finalizer preserved b'headTAIL' with the same fixture. To reproduce, clone https://github.com/sierra-research/tau2-bench.git, enter the clone, fetch the PR ref with `git fetch origin refs/pull/363/head`, then run:\n\npython3 -c 'from __future__ import annotations\nimport ast\nimport base64\nimport logging\nimport subprocess\nimport time\nfrom copy import deepcopy\nfrom types import MethodType, SimpleNamespace as NS\n\nrelease = \"989d3285ae669e49503324bdb9981bf14fccedeb\"\npatch = \"3896670f178cccfd3d195a026661bc811561bb22\"\nscope = dict(globals(), logger=logging.getLogger(\"audio-drain\"),\n             get_now=lambda: 0, get_cost=lambda _: (0, 0),\n             compute_responsiveness_info=lambda _: None, SimulationRun=NS,\n             AudioData=NS, audio_bytes_to_string=base64.b64encode)\n\ndef load(revision, path, *names):\n    source = subprocess.check_output([\"git\", \"show\", f\"{revision}:src/tau2/{path}.py\"], text=True)\n    tree = ast.parse(source)\n    for name in names:\n        matches = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name]\n        exec(compile(ast.Module([matches[0]], type_ignores=[]), path, \"exec\"), scope)\n\ndef bind(obj, *names):\n    for name in names:\n        setattr(obj, name, MethodType(scope[name], obj))\n\nload(release, \"voice/audio_native/tick_result\", \"buffer_excess_audio\")\nload(release, \"voice/audio_native/adapter\", \"clear_buffers\")\nload(release, \"voice/audio_native/gemini/discrete_time_adapter\", \"disconnect\")\nload(release, \"agent/discrete_time_audio_native_agent\", \"stop\", \"cleanup\")\nload(release, \"voice/synthesis/conversation_builder\", \"get_audio_datas_from_ticks\")\nload(release, \"orchestrator/orchestrator\", \"run\")\n\ndef chunk(data):\n    item = NS(audio_content=base64.b64encode(data), audio_format=NS(), contains_speech=True)\n    item.get_audio_bytes = lambda: base64.b64decode(item.audio_content)\n    return item\n\ndef probe(revision, fixed):\n    result = NS(was_truncated=False, agent_audio_chunks=[(b\"headTAIL\", \"item\")])\n    tail = scope[\"buffer_excess_audio\"](result, 4)\n    assert tail == [(b\"TAIL\", \"item\")]\n    adapter = NS(_buffered_agent_audio=tail, _connected=True,\n                 _bg_loop=NS(is_running=False, stop=lambda: None),\n                 _utterance_transcripts={}, _pending_tool_results=[],\n                 _tool_call_info={}, _audio_converter=NS(reset=lambda: None))\n    bind(adapter, \"clear_buffers\", \"disconnect\")\n    agent = NS(adapter=adapter, _adapter=adapter, _owns_adapter=True,\n               _agent_input_tap=None, _agent_output_tap=None)\n    bind(agent, \"stop\", \"cleanup\")\n    tick = NS(agent_chunk=chunk(result.agent_audio_chunks[0][0]), user_chunk=chunk(b\"user\"))\n    run = NS(agent=agent, user=NS(stop=lambda *args, **kwargs: None),\n             agent_state=None, user_state=None, pending_agent_tool_results=None,\n             pending_user_tool_results=None, ticks=[tick], done=False,\n             get_trajectory=lambda: [tick], get_messages=lambda: [],\n             start_time=0, simulation_id=\"fixture\", task=NS(id=\"fixture\"),\n             termination_reason=NS(value=\"user_stop\"), seed=None, mode=NS(value=\"full_duplex\"),\n             initialize=lambda: None, _check_termination=lambda: None)\n    run.step = lambda: setattr(run, \"done\", True)\n    load(revision, \"orchestrator/full_duplex_orchestrator\", \"_finalize\")\n    bind(run, \"_finalize\", \"run\")\n    if fixed:\n        load(revision, \"orchestrator/full_duplex_orchestrator\", \"_drain_buffered_agent_audio\")\n        bind(run, \"_drain_buffered_agent_audio\")\n    exported = scope[\"get_audio_datas_from_ticks\"](run.run().ticks, 200)\n    assistant = b\"\".join(part.data for part in exported[\"assistant\"])\n    assert adapter._buffered_agent_audio == []\n    assert assistant == (b\"headTAIL\" if fixed else b\"head\")\n    print(revision, repr(assistant))\n\nprobe(release, False)\nprobe(patch, True)\n'",
+  "reported_by": {
+    "login": "ksasq",
+    "association": "NONE",
+    "source_url": "https://github.com/sierra-research/tau2-bench/issues/241",
+    "reported_at": "2026-04-16T14:01:05Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "JaeCoding",
+      "source_url": "https://github.com/sierra-research/tau2-bench/pull/363",
+      "reported_at": "2026-06-18T16:04:29Z"
+    }
+  ]
+}

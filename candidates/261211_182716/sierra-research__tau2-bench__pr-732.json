@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/732",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 732,
+  "title": "fix(metrics): Do not flag an exactly 3 s mean reply latency as late",
+  "body": "Fixes #727.\n\nCall-level Interaction flags nonresponse when the mean reply latency is over 3 s. Latencies are differences of float tick times, so a mean of exactly 3 s can come out a few ulps above it: at 0.2 s ticks, a caller ending at tick 2 and an agent starting at tick 17 gives `17 * 0.2 - 2 * 0.2 == 3.0000000000000004`, and the call is flagged.\n\n## Change\n\n- `call_quality._nonresponse` compares the mean latency with `RESPONSE_LATENCY_SECONDS + LATENCY_TOLERANCE_SECONDS`, where the new `LATENCY_TOLERANCE_SECONDS = 1e-9` is far below any tick. Means above 3 s are still flagged; the other flags and `InteractionMeasurements` are unchanged.\n- CHANGELOG entry under Unreleased.\n\nScoring two synthetic calls through `measure_interaction` and `interaction_flags`:\n\n```\n                 mean latency          nonresponse (main -> this PR)\nexactly 3.0 s    3.0000000000000004    1 -> 0\n3.2 s            3.2                   1 -> 1\n```\n\n## Tests\n\n- New `test_exactly_three_second_reply_is_not_late` in `tests/test_call_quality.py`: a 15-tick gap measured through `measure_interaction` has a mean just above 3.0 and is no longer flagged; a 16-tick (3.2 s) gap still is. It fails on main.\n- `pytest -n 4` over the `make test` selection: 2914 passed, 29 skipped. Voice and streaming tier (`make test-voice` selection, `-m \"not full_duplex_integration\"`): 551 passed, 3 skipped. `ruff check .` and `ruff format --check .` are clean.",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/732#issuecomment-6561896655",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-11-01T18:13:21Z",
+      "updated_at": "2026-11-01T18:13:25Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nNarrow scoring-boundary fix in deterministic call-quality metrics; only affects borderline 3 s latency cases and loosens false positives, not security or data paths.\n\n**Overview**\nFixes a **float rounding false positive** in call-level Interaction **nonresponse**: a mean reply latency that is logically 3.0 s (15 ticks at 0.2 s) could measure as slightly above 3 s and incorrectly fail.\n\n**`_nonresponse`** in `call_quality` now treats latencies as late only when they exceed `3.0 + 1e-9` s. The tolerance is far below one tick; means genuinely above 3 s still flag. Other nonresponse rules (missed responses, yield failures) and the rest of Interaction scoring are unchanged.\n\nAdds **`test_exactly_three_second_reply_is_not_late`** and an **Unreleased CHANGELOG** note. Re-preparing packages is not required for this change (unlike fingerprint-breaking judge updates).\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 86519a7c80b33712c37f526ad775e4b39ab69acf. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/CHANGELOG.md b/CHANGELOG.md\nindex 37224ef87..15d9ac045 100644\n--- a/CHANGELOG.md\n+++ b/CHANGELOG.md\n@@ -87,6 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n   errors still block, as does a measure whose applicable calls are all\n   excluded. `VerdictFingerprint` gains `input_error_units`, so voice-v2\n   packages prepared before this change must be re-prepared.\n+- Call-level Interaction no longer flags nonresponse for a mean reply latency\n+  of exactly 3 s. Latencies are differences of float tick times, so an exact\n+  15-tick mean at 0.2 s ticks came out as 3.0000000000000004 and counted as\n+  over 3 s. The comparison now allows 1e-9 s, far below any tick; means above\n+  3 s are still flagged.\n \n ## [2.0.0] - 2026-10-19\n \ndiff --git a/src/tau2/metrics/call_quality.py b/src/tau2/metrics/call_quality.py\nindex 31a847c1f..16798e067 100644\n--- a/src/tau2/metrics/call_quality.py\n+++ b/src/tau2/metrics/call_quality.py\n@@ -49,6 +49,11 @@\n     \"tool_misuse\",\n )\n RESPONSE_LATENCY_SECONDS = 3.0\n+# Reply latencies are differences of float tick times, so a mean of exactly\n+# 3 s can come out a few ulps above it (17 * 0.2 - 2 * 0.2 is\n+# 3.0000000000000004). Means within this tolerance, far below any tick, are\n+# not over the threshold.\n+LATENCY_TOLERANCE_SECONDS = 1e-9\n MONOLOGUE_SECONDS = 45.0\n # Flags fire only above these event counts.\n INTERRUPTION_EVENTS = 3\n@@ -76,7 +81,10 @@ def _nonresponse(measured: InteractionMeasurements) -> int | None:\n         latency = measured.response_latency_mean\n         checks.append(\n             measured.responses != measured.response_total\n-            or (latency is not None and latency > RESPONSE_LATENCY_SECONDS)\n+            or (\n+                latency is not None\n+                and latency > RESPONSE_LATENCY_SECONDS + LATENCY_TOLERANCE_SECONDS\n+            )\n         )\n     if measured.yield_total:\n         checks.append(measured.yields != measured.yield_total)\ndiff --git a/tests/test_call_quality.py b/tests/test_call_quality.py\nindex 218887231..d835d510c 100644\n--- a/tests/test_call_quality.py\n+++ b/tests/test_call_quality.py\n@@ -414,6 +414,17 @@ def test_measurements_come_from_the_tick_timeline():\n     assert held.max_agent_floor_hold_seconds == pytest.approx(29 * 0.2)\n \n \n+def test_exactly_three_second_reply_is_not_late():\n+    \"\"\"A 15-tick (3.0 s) gap is not over the threshold despite float tick times.\"\"\"\n+    flags = call_quality.interaction_flags\n+    on_time = measure_interaction(_timeline([(0, 1)], [(17, 21)], 30))\n+    assert on_time.response_latency_mean > call_quality.RESPONSE_LATENCY_SECONDS\n+    assert flags(on_time, None)[\"nonresponse\"] == 0\n+    late = measure_interaction(_timeline([(0, 1)], [(18, 22)], 30))\n+    assert late.response_latency_mean == pytest.approx(3.2)\n+    assert flags(late, None)[\"nonresponse\"] == 1\n+\n+\n def test_scored_call_and_cell_totals():\n     sim = _timeline([(0, 30)], [(5, 8), (12, 14), (18, 20), (24, 26)], 60)\n     verdicts = _live(False, False) | {\"tool_use\": _tool_use(violation=True)}\n",
+  "github_state": "closed",
+  "github_created_at": "2026-11-01T18:13:08Z",
+  "github_updated_at": "2026-11-07T17:13:58Z",
+  "github_author": "shu-chen-dot-ca",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-11-07T16:33:29Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #732 adds a tolerance and a regression test for the voice-v2 call-level Interaction scorer. The strict comparison can flag an exact 15-tick (3-second) mean reply latency as nonresponse because float tick subtraction produces 3.0000000000000004 seconds. The latest public release, v2.0.0, reports mean response latency in its voice interaction metrics. Commit e3605895 introduced the affected call-level nonresponse rule in voice-v2 submission packages after that release.",
+  "reviewed_at": "2026-12-11T12:02:27Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/732",
+    "https://github.com/sierra-research/tau2-bench/issues/727",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/voice_interaction_metrics.py#L1999-L2017",
+    "https://github.com/sierra-research/tau2-bench/commit/e3605895e53934647f3e91f3bf56a5ccddf8b6af",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/metrics/call_quality.py#L72-L83",
+    "https://github.com/sierra-research/tau2-bench/blob/86519a7c80b33712c37f526ad775e4b39ab69acf/src/tau2/metrics/call_quality.py",
+    "https://github.com/sierra-research/tau2-bench/blob/86519a7c80b33712c37f526ad775e4b39ab69acf/tests/test_call_quality.py#L417-L425"
+  ]
+}

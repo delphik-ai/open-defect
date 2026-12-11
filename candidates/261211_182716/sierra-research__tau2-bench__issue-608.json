@@ -1,0 +1,72 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/608",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 608,
+  "title": "Replay grading mis-scores tools that report an error after or before committing",
+  "body": "## Problem\n\nThe DB check rebuilds an agent's final database by replaying its trajectory on a fresh environment (`EnvironmentEvaluator.calculate_reward` calls set_state), and nothing records the live environment's final hash. That is exact only while each tool commits exactly when it reports success.\n\nReproduced on current main ([4ce7c03](https://github.com/sierra-research/tau2-bench/commit/4ce7c0397c1eb65c9bbe59aeacfe1ca44a1cd699)) in retail, with one cancel_pending_order call on pending order #W5918442:\n\n| What happened live | Live database | Strict replay (live runs) | Lenient replay (evaluate-trajs) |\n| --- | --- | --- | --- |\n| The call committed, then the agent got \"Error: timeout\" | cancelled | raises ValueError, so the episode cannot be graded | matches the live database |\n| The call did not commit, and the agent got \"Error: timeout\" | unchanged | raises ValueError | applies the cancellation, crediting a state the agent did not produce |\n\nAn agent that handles a timeout well, by reading the order back before retrying, cannot be scored correctly today.\n\n<details>\n<summary>Reproduction script and output</summary>\n\nRun after `uv sync --extra dev` and pip install websockets:\n\n```python\n\"\"\"Does tau2's replay-based final-state grading survive tool faults? Two faults on one retail write call.\"\"\"\nimport json\nfrom tau2.registry import registry\nfrom tau2.data_model.message import AssistantMessage, ToolCall, ToolMessage\n\nmake = registry.get_env_constructor(\"retail\")\nenv0 = make()\norders = env0.tools.db.orders\noid = next(k for k, o in orders.items() if o.status == \"pending\")\ntc = ToolCall(id=\"c1\", name=\"cancel_pending_order\", arguments={\"order_id\": oid, \"reason\": \"no longer needed\"}, requestor=\"assistant\")\ncall_msg = AssistantMessage(role=\"assistant\", content=None, tool_calls=[tc])\ntimeout = ToolMessage(id=\"c1\", role=\"tool\", content=\"Error: timeout\", requestor=\"assistant\", error=True)\n\ndef replay(history, strict):\n    env = make()\n    try:\n        env.set_state(initialization_data=None, initialization_actions=None, message_history=history, strict=strict)\n    except ValueError as e:\n        return \"ValueError: \" + str(e).splitlines()[0][:80], None\n    return \"ok\", env.get_db_hash()\n\nout = {\"order_id\": oid, \"untouched_hash\": make().get_db_hash()}\n# Fault 1: timeout AFTER commit. Live env commits; the agent is told \"timeout\".\nlive = make(); live.get_response(tc); out[\"after_commit_live_hash\"] = live.get_db_hash()\nfor strict in (True, False):\n    r, h = replay([call_msg, timeout], strict)\n    out[f\"after_commit_replay_strict={strict}\"] = {\"result\": r, \"hash_equals_live\": h == out[\"after_commit_live_hash\"] if h else None}\n# Fault 2: timeout BEFORE commit. Live env never runs the call; the agent is told \"timeout\".\nout[\"before_commit_live_hash\"] = make().get_db_hash()\nfor strict in (True, False):\n    r, h = replay([call_msg, timeout], strict)\n    out[f\"before_commit_replay_strict={strict}\"] = {\"result\": r, \"hash_equals_live\": h == out[\"before_commit_live_hash\"] if h else None}\nprint(json.dumps(out, indent=2))\n```\n\nOutput on current main (4ce7c03):\n\n```json\n{\n  \"order_id\": \"#W5918442\",\n  \"untouched_hash\": \"b25c9cb211f5efcaee5dd646054a73c4a9f43f4f5acc32c10713cd9f9ac20e9c\",\n  \"after_commit_live_hash\": \"d10d0dcb1a28bc86b1cb44fe6d0012654ceb2fd2d28d1a1e528909d8393b9ec3\",\n  \"after_commit_replay_strict=True\": {\n    \"result\": \"ValueError: Tool call:\",\n    \"hash_equals_live\": null\n  },\n  \"after_commit_replay_strict=False\": {\n    \"result\": \"ok\",\n    \"hash_equals_live\": true\n  },\n  \"before_commit_live_hash\": \"b25c9cb211f5efcaee5dd646054a73c4a9f43f4f5acc32c10713cd9f9ac20e9c\",\n  \"before_commit_replay_strict=True\": {\n    \"result\": \"ValueError: Tool call:\",\n    \"hash_equals_live\": null\n  },\n  \"before_commit_replay_strict=False\": {\n    \"result\": \"ok\",\n    \"hash_equals_live\": false\n  }\n}\n```\n\n</details>\n\n## Proposed solution\n\nRecord live_db_hash and live_user_db_hash on SimulationRun when the half-duplex and full-duplex orchestrators finish, and grade the DB check against them. Replay stays as a consistency check, reported as replay_divergence in RewardInfo.info instead of raising or deciding the reward, and runs saved without these fields grade as before.\n\n## Impact\n\nThe orchestrators, SimulationRun and the environment evaluators change while set_state does not, so this composes with https://github.com/sierra-research/tau2-bench/pull/573, which counts replay mismatches when re-grading; env assertions still read the replayed state, and replay_divergence says when that state differs.\n\n## Timeline and dependencies\n\nThe fix and its tests are ready, add no dependency, and the pull request follows.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/608#issuecomment-6994082688",
+      "user": "ankitgoelcmu",
+      "author_association": "NONE",
+      "created_at": "2026-11-18T22:56:56Z",
+      "updated_at": "2026-11-19T18:21:30Z",
+      "body": "Thanks for writing this up. I ran into the same problem when injecting tool faults into τ²-bench, and solved it on the plug-in side, without changing τ²'s code. Sharing in case it is useful for the PR or for anyone who needs faults before it lands.\n\n**Approach.** A wrapper around the environment's tool calls records, for each faulted call, whether the write committed. During replay it uses that record:\n\n- a call that failed **before** committing is skipped, so the replayed database stays unchanged;\n- a write that **committed but lost its reply** is applied, and the reply recorded during the live run is returned;\n- with the optional idempotency-key condition, a repeated write is deduplicated by the same rule in replay, so it changes nothing the second time.\n\n**Validation.** On scripted reference actions (25 airline and 25 retail tasks), with transient errors, lost responses and stale reads at a 40% fault rate, uniform and bursty, the replayed final state matches the live final state exactly for every fault kind. Tested at commit 033bf08. The tests run with no API calls.\n\nThis complements your proposal: grading against a recorded live hash fixes the evaluator for any source of divergence, while the plug-in shows how to keep replay exact when the faults are injected on purpose. Happy to contribute these test cases to your PR if they help.\n\n- Install: `pip install tau2-faults` (https://github.com/ankitgoelcmu/tau2-faults, with the replay tests and a free quickstart)\n- Paper with results on four models: https://doi.org/10.20944/preprints202611.2064.v1\n- Experiments and redacted traces: https://github.com/ankitgoelcmu/faultline-agent\n\n"
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/608#issuecomment-7094630941",
+      "user": "astrogilda",
+      "author_association": "NONE",
+      "created_at": "2026-11-23T07:43:17Z",
+      "updated_at": "2026-11-23T07:43:17Z",
+      "body": "@ankitgoelcmu thanks for the replay test. Your commit-status record per faulted call and our pull request that grades the database check against the live environment (https://github.com/sierra-research/tau2-bench/pull/609) answer the same question from two sides, so they should agree on your 50 tasks.\n\nIf you run your tasks against that pull request and its result differs from your replay, I would welcome it as a case for our fault-injection pull request at https://github.com/sierra-research/tau2-bench/pull/610.\n"
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/608#issuecomment-7248077195",
+      "user": "ankitgoelcmu",
+      "author_association": "NONE",
+      "created_at": "2026-11-29T00:23:16Z",
+      "updated_at": "2026-11-29T00:23:16Z",
+      "body": "@astrogilda thanks, I ran the comparison. The two approaches agree everywhere.\n\n**Setup.** PR #609 merged locally onto current `main` (768f3d8), with the merge conflicts resolved (below). The same scripted episodes as the plug-in's replay tests: reference actions for 25 airline and 25 retail tasks, baseline and idempotent conditions, uniform and bursty faults at a 40% fault rate (half of faulted writes lose their reply, 30% stale reads), 3 seeds each. That is 600 episodes, 422 with at least one injected fault. No API calls.\n\nFor each episode I graded three ways:\n\n| Grading | DB reward vs plug-in replay | Total reward vs plug-in replay | `replay_divergence` |\n|---|---|---|---|\n| A. Plug-in replay, no live hash | — | — | — |\n| B. #609 live hash + plug-in replay | same in 600/600 | same in 600/600 | 0 of 600 |\n| C. #609 live hash + plain tau2 replay | same in 600/600 | same in 600/600 | 134 of 600 |\n\nSo the live hash and the plug-in's recorded replay give the same reward on every episode, and with the plug-in the replay never diverges from the live state. With plain replay, #609 flags 134 episodes as divergent and still grades them correctly from the live database. I found no case where the two disagree, so nothing to add to #610 from this run.\n\n**Two things I hit while testing #609 against current `main`:**\n\n1. The branch no longer merges cleanly. `evaluator_env.py` conflicts with #642, which now builds both environments with `deepcopy(env_kwargs)`; I kept the deepcopy and passed `env_kwargs=deepcopy(env_kwargs)` into `replay_predicted_environment`. `src/tau2/evaluator/AGENTS.md` also conflicts.\n2. After that merge, 3 of the 8 tests in `tests/test_live_db_grading.py` fail with `TypeError: evaluate_simulation() missing 1 required keyword-only argument: 'communicate_scoring'` (also from #642). All 8 pass on the branch as it is.\n\nHappy to share the comparison script if it is useful as a regression check for #609.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-12T13:48:11Z",
+  "github_updated_at": "2026-11-29T00:23:16Z",
+  "github_author": "astrogilda",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__pr-467",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The shared τ-bench database grader can abort on a recorded write timeout in strict replay or credit a write that never committed in lenient replay. The Retail cancellation in this report illustrates the replay-based grading defect tracked by PR #467.",
+  "decision_note": "The v2.0.0 release includes Retail and grades the database hash reconstructed by the shared evaluator. Environment.set_state re-executes the Retail cancellation before comparing the resulting response with the recorded timeout. Strict replay raises on that mismatch whether or not the live write committed. Lenient replay continues with the replayed cancellation, so it can award credit when the live order remained pending. The released evaluator and the reviewed main commit both compare the replayed hash against the reference hash. This is the same root cause demonstrated by PR #467's replay-versus-live grading tests. Open PR #609 captures final live hashes and uses them for the database check on runs that record them. Its regression tests cover timeouts on both sides of the write, and the PR discussion reports 134 replay divergences among 600 scripted Airline and Retail episodes whose rewards matched commit-aware replay when graded using live hashes.",
+  "reviewed_at": "2026-12-11T11:55:44Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/608",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/README.md#L45-L51",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/retail/tools.py#L190-L235",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/environment.py#L372-L417",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L85-L131",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/scripts/evaluate_trajectories.py#L231-L246",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/evaluator/evaluator_env.py#L85-L124",
+    "https://github.com/sierra-research/tau2-bench/pull/467",
+    "https://github.com/sierra-research/tau2-bench/blob/b9b3d2a06bc40ba41d40026869826788302b3796/tests/test_evaluator_provenance.py#L87-L117",
+    "https://github.com/sierra-research/tau2-bench/pull/609",
+    "https://github.com/sierra-research/tau2-bench/blob/0c3d6838a5507d8db4d79aa14df7e1c9116dac90/src/tau2/evaluator/evaluator_env.py#L41-L110",
+    "https://github.com/sierra-research/tau2-bench/blob/0c3d6838a5507d8db4d79aa14df7e1c9116dac90/tests/test_live_db_grading.py#L58-L95",
+    "https://github.com/sierra-research/tau2-bench/pull/609#issuecomment-7499690113"
+  ]
+}

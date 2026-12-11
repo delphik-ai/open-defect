@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/516",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 516,
+  "title": "fix: validate and coerce tool kwargs via Pydantic schema in Tool and ToolKitBase",
+  "body": "Tool arguments can arrive as floats (e.g. `2.0`) due to serialisation and wire-format artifacts (e.g. JSON or Protobuf numeric deserialisation across API boundaries). Without runtime coercion, these floats persist into database records, causing state hash mismatches against golden databases and reward loss.\r\n\r\nValidate and coerce incoming kwargs against the tool's Pydantic schema prior to invocation in both `Tool._call` and `ToolKitBase.use_tool`.",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/516#issuecomment-5600925710",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-09-09T11:14:50Z",
+      "updated_at": "2026-09-25T15:13:25Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Medium Risk**\nEvery tool call path now runs Pydantic validation, which fixes coercion but can reject previously accepted malformed arguments during replay and evaluation.\n\n**Overview**\nTool invocations now **validate and coerce keyword arguments** against each tool’s Pydantic parameter model before the underlying function runs, so wire-format quirks (e.g. `5.0` for an `int` param) normalize instead of leaking into environment state.\n\n`Tool._call` runs `params.model_validate(kwargs).model_dump()` and then merges predefined kwargs; **`ToolKitBase.use_tool`** routes through `as_tool(...)(**kwargs)` so direct toolkit calls get the same path as `Tool` instances from `get_tools()`.\n\nA regression test asserts float-to-int coercion for both `tool1(...)` and `use_tool(\"tool1\", ...)`.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 2de383af042ab2a8c685bd69096416a506117c17. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/environment/tool.py b/src/tau2/environment/tool.py\nindex cf55463cba..e603cdedd5 100644\n--- a/src/tau2/environment/tool.py\n+++ b/src/tau2/environment/tool.py\n@@ -178,8 +178,9 @@ def __str__(self) -> str:\n \n     @override\n     def _call(self, *args: Any, **kwargs: Any) -> Any:\n-        kwargs.update(self._predefined)  # use predefined kwargs\n-        return self._func(*args, **kwargs)\n+        validated_kwargs = self.params.model_validate(kwargs).model_dump()\n+        validated_kwargs.update(self._predefined)  # use predefined kwargs\n+        return self._func(*args, **validated_kwargs)\n \n \n def as_tool(func: Callable, **kwargs: Any) -> Tool:\ndiff --git a/src/tau2/environment/toolkit.py b/src/tau2/environment/toolkit.py\nindex b6ccc92f4b..3964b528c4 100644\n--- a/src/tau2/environment/toolkit.py\n+++ b/src/tau2/environment/toolkit.py\n@@ -139,7 +139,7 @@ def use_tool(self, tool_name: str, **kwargs) -> str:\n         \"\"\"Use a tool.\"\"\"\n         if tool_name not in self.tools:\n             raise ValueError(f\"Tool '{tool_name}' not found.\")\n-        return self.tools[tool_name](**kwargs)\n+        return as_tool(self.tools[tool_name])(**kwargs)\n \n     def get_tools(self, include: Optional[list[str]] = None) -> Dict[str, Tool]:\n         \"\"\"Get the non-discoverable tools available in the ToolKit.\ndiff --git a/tests/test_environment.py b/tests/test_environment.py\nindex 9bad51db07..040278cb3a 100644\n--- a/tests/test_environment.py\n+++ b/tests/test_environment.py\n@@ -659,3 +659,19 @@ def test_environment_set_state_strict_flag(\n             arguments={\"user_id\": \"user_1\", \"expected_number\": 2},\n         )\n     )\n+\n+\n+def test_tool_call_coerces_float_to_int(mock_toolkit_class):\n+    toolkit = mock_toolkit_class()\n+    tools = toolkit.get_tools()\n+    tool1 = tools[\"tool1\"]\n+    res = tool1(param1=5.0)\n+    assert res == \"5\"\n+    assert toolkit.val == 5\n+    assert isinstance(toolkit.val, int)\n+\n+    # Test that toolkit.use_tool also coerces float to int\n+    res2 = toolkit.use_tool(\"tool1\", param1=3.0)\n+    assert res2 == \"8\"\n+    assert toolkit.val == 8\n+    assert isinstance(toolkit.val, int)\n",
+  "github_state": "open",
+  "github_created_at": "2026-09-09T11:14:40Z",
+  "github_updated_at": "2026-09-25T15:13:25Z",
+  "github_author": "gdmdoulaty",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "tau-bench",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__pr-516",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Integral float tool arguments cause false database score failures",
+  "summary": "The τ-bench v2.0.0 tool dispatcher passes integral floats through to tools that declare integer parameters. When a tool stores these values directly, the database hash can differ from the gold hash for the same numeric state, causing the evaluator to assign zero DB reward.",
+  "decision_note": "The v2.0.0 public release uses shared tool dispatch and DB grading for its frozen benchmark runs. Both the wrapper and the toolkit pass keyword arguments through without validating them against the tool schema. The Airline baggage-update tool assigns the arguments directly to existing reservation fields. The DB hash serializes those values as JSON, so numerically equal values such as 2 and 2.0 can yield different hashes. The evaluator gives zero DB reward when the replayed hash differs from the gold hash.\n\nThe container preflight loaded the released Airline base tasks, database fixture, and evaluator. The replay covered tasks 12, 17, 21, 22, and 33, the five Airline base tasks whose reference actions update baggage. Keeping every other action and argument identical, the replay changed only the baggage counts from integers to integral floats. All five unpatched replays stored floats, produced different DB hashes, and scored 0.0 in the environment evaluator. All five integer controls scored 1.0. Applying the PR's two dispatch-file changes to the same release made each float-input replay store integers, match its control hash, and score 1.0. This reproduces the reported reward loss through the shared dispatch and grading path. The fix PR remains open, and the default branch still passes arguments through unchanged.\n\nReproduction command\n\ndocker run --rm -i --platform linux/amd64 --cpus 2 --memory 4096m python:3.12-bookworm bash -se <<'REPRO'\nset -eu\nexport PIP_DISABLE_PIP_VERSION_CHECK=1 LITELLM_LOCAL_MODEL_COST_MAP=True PYTHONWARNINGS=ignore\nmkdir /testbed\ncd /testbed\ncurl -fsSL https://codeload.github.com/sierra-research/tau2-bench/tar.gz/989d3285ae669e49503324bdb9981bf14fccedeb | tar -xz --strip-components=1\npython -m pip install -q .\nexport PYTHONPATH=/testbed/src TAU2_DATA_DIR=/testbed/data\ncat > /testbed/replay.py <<'PY'\nimport sys\nfrom tau2.data_model.message import AssistantMessage, ToolCall\nfrom tau2.domains.airline.environment import get_environment, get_tasks\nfrom tau2.evaluator.evaluator_env import EnvironmentEvaluator\n\nfixed = sys.argv[1] == \"patched\"\nids = {\"12\", \"17\", \"21\", \"22\", \"33\"}\ntasks = [task for task in get_tasks() if task.id in ids]\nassert {task.id for task in tasks} == ids\nprint(\"Preflight passed: Airline base tasks, fixtures, and evaluator imported.\")\nfor task in tasks:\n    state = task.initial_state\n    history = list(state.message_history or []) if state else []\n    for convert in (False, True):\n        env = get_environment()\n        env.set_state(\n            initialization_data=state.initialization_data if state else None,\n            initialization_actions=state.initialization_actions if state else None,\n            message_history=history,\n        )\n        trajectory = list(history)\n        for index, action in enumerate(task.evaluation_criteria.actions):\n            arguments = dict(action.arguments)\n            if convert and action.name == \"update_reservation_baggages\":\n                arguments[\"total_baggages\"] = float(arguments[\"total_baggages\"])\n                arguments[\"nonfree_baggages\"] = float(arguments[\"nonfree_baggages\"])\n            call = ToolCall(id=str(index), name=action.name, arguments=arguments)\n            response = env.get_response(call)\n            assert not response.error, response\n            trajectory.extend([AssistantMessage.text(\"\", tool_calls=[call]), response])\n        result = EnvironmentEvaluator.calculate_reward(get_environment, task, trajectory)\n        expected = 0.0 if convert and not fixed else 1.0\n        reservation_id = next(a.arguments[\"reservation_id\"] for a in task.evaluation_criteria.actions if a.name == \"update_reservation_baggages\")\n        baggage = env.tools.db.reservations[reservation_id].total_baggages\n        print(task.id, convert, type(baggage).__name__, env.get_db_hash(), result.db_check.db_match, result.reward)\n        assert type(baggage) is (float if expected == 0.0 else int)\n        assert result.db_check.db_match == bool(expected) and result.reward == expected\nPY\npython replay.py release\ncurl -fsSL https://github.com/sierra-research/tau2-bench/commit/2de383af042ab2a8c685bd69096416a506117c17.patch | git apply --include=src/tau2/environment/tool.py --include=src/tau2/environment/toolkit.py\npython replay.py patched\nREPRO",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/516",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/README.md#the-benchmarks",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/airline_50.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/airline/tasks.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/airline/db.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/tool.py#L179-L182",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/toolkit.py#L138-L142",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/airline/tools.py#L618-L662",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/airline/data_model.py#L241-L242",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/db.py#L28-L30",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/pydantic_utils.py#L15-L21",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/utils.py#L36-L42",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L85-L154",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/environment/toolkit.py#L138-L142",
+    "https://github.com/sierra-research/tau2-bench/commit/2de383af042ab2a8c685bd69096416a506117c17"
+  ],
+  "reviewed_at": "2026-12-11T11:48:01Z"
+}

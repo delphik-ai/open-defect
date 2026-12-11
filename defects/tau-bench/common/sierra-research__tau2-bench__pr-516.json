@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "tau-bench__sierra-research__tau2-bench__pr-516",
+  "benchmark_name": "tau-bench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "Integral float tool arguments cause false database score failures",
+  "summary": "The τ-bench v2.0.0 tool dispatcher passes integral floats through to tools that declare integer parameters. When a tool stores these values directly, the database hash can differ from the gold hash for the same numeric state, causing the evaluator to assign zero DB reward.",
+  "canonical_source_url": "https://github.com/sierra-research/tau2-bench/pull/516",
+  "evidence_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/516",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/README.md#the-benchmarks",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/airline_50.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/airline/tasks.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/airline/db.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/tool.py#L179-L182",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/toolkit.py#L138-L142",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/airline/tools.py#L618-L662",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/airline/data_model.py#L241-L242",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/db.py#L28-L30",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/pydantic_utils.py#L15-L21",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/utils.py#L36-L42",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L85-L154",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/environment/toolkit.py#L138-L142",
+    "https://github.com/sierra-research/tau2-bench/commit/2de383af042ab2a8c685bd69096416a506117c17"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-09-09T11:14:40Z",
+  "last_reviewed_at": "2026-12-11T11:48:01Z",
+  "decision_note": "The v2.0.0 public release uses shared tool dispatch and DB grading for its frozen benchmark runs. Both the wrapper and the toolkit pass keyword arguments through without validating them against the tool schema. The Airline baggage-update tool assigns the arguments directly to existing reservation fields. The DB hash serializes those values as JSON, so numerically equal values such as 2 and 2.0 can yield different hashes. The evaluator gives zero DB reward when the replayed hash differs from the gold hash.\n\nThe container preflight loaded the released Airline base tasks, database fixture, and evaluator. The replay covered tasks 12, 17, 21, 22, and 33, the five Airline base tasks whose reference actions update baggage. Keeping every other action and argument identical, the replay changed only the baggage counts from integers to integral floats. All five unpatched replays stored floats, produced different DB hashes, and scored 0.0 in the environment evaluator. All five integer controls scored 1.0. Applying the PR's two dispatch-file changes to the same release made each float-input replay store integers, match its control hash, and score 1.0. This reproduces the reported reward loss through the shared dispatch and grading path. The fix PR remains open, and the default branch still passes arguments through unchanged.\n\nReproduction command\n\ndocker run --rm -i --platform linux/amd64 --cpus 2 --memory 4096m python:3.12-bookworm bash -se <<'REPRO'\nset -eu\nexport PIP_DISABLE_PIP_VERSION_CHECK=1 LITELLM_LOCAL_MODEL_COST_MAP=True PYTHONWARNINGS=ignore\nmkdir /testbed\ncd /testbed\ncurl -fsSL https://codeload.github.com/sierra-research/tau2-bench/tar.gz/989d3285ae669e49503324bdb9981bf14fccedeb | tar -xz --strip-components=1\npython -m pip install -q .\nexport PYTHONPATH=/testbed/src TAU2_DATA_DIR=/testbed/data\ncat > /testbed/replay.py <<'PY'\nimport sys\nfrom tau2.data_model.message import AssistantMessage, ToolCall\nfrom tau2.domains.airline.environment import get_environment, get_tasks\nfrom tau2.evaluator.evaluator_env import EnvironmentEvaluator\n\nfixed = sys.argv[1] == \"patched\"\nids = {\"12\", \"17\", \"21\", \"22\", \"33\"}\ntasks = [task for task in get_tasks() if task.id in ids]\nassert {task.id for task in tasks} == ids\nprint(\"Preflight passed: Airline base tasks, fixtures, and evaluator imported.\")\nfor task in tasks:\n    state = task.initial_state\n    history = list(state.message_history or []) if state else []\n    for convert in (False, True):\n        env = get_environment()\n        env.set_state(\n            initialization_data=state.initialization_data if state else None,\n            initialization_actions=state.initialization_actions if state else None,\n            message_history=history,\n        )\n        trajectory = list(history)\n        for index, action in enumerate(task.evaluation_criteria.actions):\n            arguments = dict(action.arguments)\n            if convert and action.name == \"update_reservation_baggages\":\n                arguments[\"total_baggages\"] = float(arguments[\"total_baggages\"])\n                arguments[\"nonfree_baggages\"] = float(arguments[\"nonfree_baggages\"])\n            call = ToolCall(id=str(index), name=action.name, arguments=arguments)\n            response = env.get_response(call)\n            assert not response.error, response\n            trajectory.extend([AssistantMessage.text(\"\", tool_calls=[call]), response])\n        result = EnvironmentEvaluator.calculate_reward(get_environment, task, trajectory)\n        expected = 0.0 if convert and not fixed else 1.0\n        reservation_id = next(a.arguments[\"reservation_id\"] for a in task.evaluation_criteria.actions if a.name == \"update_reservation_baggages\")\n        baggage = env.tools.db.reservations[reservation_id].total_baggages\n        print(task.id, convert, type(baggage).__name__, env.get_db_hash(), result.db_check.db_match, result.reward)\n        assert type(baggage) is (float if expected == 0.0 else int)\n        assert result.db_check.db_match == bool(expected) and result.reward == expected\nPY\npython replay.py release\ncurl -fsSL https://github.com/sierra-research/tau2-bench/commit/2de383af042ab2a8c685bd69096416a506117c17.patch | git apply --include=src/tau2/environment/tool.py --include=src/tau2/environment/toolkit.py\npython replay.py patched\nREPRO",
+  "reported_by": {
+    "login": "gdmdoulaty",
+    "association": "NONE",
+    "source_url": "https://github.com/sierra-research/tau2-bench/pull/516",
+    "reported_at": "2026-09-09T11:14:40Z"
+  }
+}

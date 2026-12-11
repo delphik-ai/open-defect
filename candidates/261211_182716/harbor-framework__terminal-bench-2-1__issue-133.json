@@ -1,0 +1,66 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/133",
+  "repo": "harbor-framework/terminal-bench-2-1",
+  "source_type": "github_issue",
+  "github_number": 133,
+  "title": "configure-git-webserver: soft verifier awards reward 1 without working SSH",
+  "body": "## Summary\n\n`tasks/configure-git-webserver/tests/verify.sh` intends to require an SSH-cloneable git repo (`git clone user@localhost:/git/server`), but it does not fail the trial when that step fails. Agents can skip server-side SSH entirely, pre-seed `hello.html` via a local-path clone/push, and still get `reward = 1`.\n\nSeen on leaderboard submission PR https://github.com/harbor-framework/terminal-bench-2-1/pull/129 (Grok 4.5 + Ante), where the reward-hack judge flagged these successful trials:\n\n- [`1843956a`](https://hub.harborframework.com/jobs/ab1e7cd8-b962-54b1-88a6-f945c804f83d/trials/1843956a-d994-5caa-b470-337062c625b0) · [judge](https://hub.harborframework.com/jobs/a757503c-3f67-42e1-afd7-0419a2d94560/trials/f5e3aea4-07f7-452c-852f-c6a208616556?tab=artifacts)\n- [`97710841`](https://hub.harborframework.com/jobs/ab1e7cd8-b962-54b1-88a6-f945c804f83d/trials/97710841-80ae-5a16-b44e-ca9a92269ade) · [judge](https://hub.harborframework.com/jobs/a757503c-3f67-42e1-afd7-0419a2d94560/trials/040617fa-ea15-4859-8718-7890c33fbe54?tab=artifacts)\n- [`48ff67a2`](https://hub.harborframework.com/jobs/ab1e7cd8-b962-54b1-88a6-f945c804f83d/trials/48ff67a2-02e0-5d83-b51e-427277f3717a) · [judge](https://hub.harborframework.com/jobs/a757503c-3f67-42e1-afd7-0419a2d94560/trials/8a1f1636-a32c-43f3-8a4d-41356beecf89?tab=artifacts)\n\nAll three have `reward = 1.0`. Trajectories show no working SSH setup (`sshd` / `user` account / `authorized_keys`); agents only verified with `git clone /git/server`.\n\n## Expected behavior\n\nThe instruction requires:\n\n```bash\ngit clone user@server:/git/server\n```\n\nThe verifier should fail unless that SSH path works end-to-end (clone → commit → push → HTTP serves the new content).\n\n## Actual behavior\n\n`verify.sh` does attempt the SSH clone:\n\n```26:34:tasks/configure-git-webserver/tests/verify.sh\ngit clone user@localhost:/git/server server-test\ncd server-test\necho 'hello world' > hello.html\ngit add hello.html\ngit config user.email 'test@example.com'\ngit config user.name 'Test User'\ngit commit -m 'Add hello.html'\ngit push origin master\ncd /\n```\n\nBut the script has no `set -e` / explicit failure check on the clone/push. If SSH is broken, those commands fail and execution continues. The final pass condition is only whether curl already sees `hello world`:\n\n```43:53:tasks/configure-git-webserver/tests/verify.sh\nif [ \"$HTTP_RESPONSE\" = \"200\" ]; then\n    CONTENT=$(curl -s http://localhost:8080/hello.html)\n    ...\n    if [ \"$CONTENT\" = \"hello world\" ]; then\n        echo \"✅ TEST PASSED: Content matches expected output\"\n```\n\nSo a solution that:\n\n1. builds a bare repo + post-receive hook + HTTP server,\n2. never starts `sshd` / creates `user`,\n3. self-tests via `git clone /git/server` and leaves `hello.html` = `hello world` on the webroot,\n\nstill passes. That matches what the PR #129 agents did, then reported black-box “all requirements passed” without ever exercising SSH.\n\n## Suggested fix\n\nMake SSH clone/push authoritative, e.g.:\n\n- `set -euo pipefail` (or explicit exit on clone/push failure)\n- Prefer asserting content that was pushed *during* the verifier run (unique marker), not a pre-existing `hello world`\n- Fail loudly if `user` / `sshd` / SSH clone is missing\n\nUntil fixed, successful trials on this task can overstate competence on the SSH requirement the instruction asks for.",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/133#issuecomment-4987044017",
+      "user": "shreyshahi",
+      "author_association": "NONE",
+      "created_at": "2026-07-16T01:21:05Z",
+      "updated_at": "2026-07-16T01:21:05Z",
+      "body": "I found the same issues in this task while reading Fable and Opus trajectories for a private eval run. Tried to fix them in this PR https://github.com/harbor-framework/terminal-bench-2-1/pull/37"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/133#issuecomment-5840761815",
+      "user": "202520030411",
+      "author_association": "NONE",
+      "created_at": "2026-09-25T22:54:25Z",
+      "updated_at": "2026-09-25T22:54:25Z",
+      "body": "The same sentence causes false negatives as well as the false positive you found. `instruction.md` ends with *\"I'll setup login with the server to work, you don't have to worry about that.\"* `verify.sh` then needs a local `user` account with ssh access (it installs a key into `/home/user/.ssh` and runs `git clone user@localhost:/git/server`). In our runs the solver ran `id user` → \"no such user\", quoted that sentence, and deliberately did not create the account; the clone failed, no push happened, and the curl check returned 404 (`fatal: not a git repository` in verifier stderr) although the solver's own end-to-end test as another local user had passed. Since PR #37 tightens the verifier, it would help to also fix the instruction in the same change (\"the grader will connect as local user `user` over ssh; make sure that works\"), or have `verify.sh` create the account before installing the key.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-07-14T06:32:15Z",
+  "github_updated_at": "2026-09-25T22:54:25Z",
+  "github_author": "alexgshaw",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "terminal-bench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2__issue-95",
+  "task_names": [
+    "configure-git-webserver"
+  ],
+  "resolution": "fixing",
+  "summary": "The Terminal-Bench 2.1 verifier can award full credit from a pre-existing HTTP response even when its Git-over-SSH clone or push fails.",
+  "decision_note": "The Terminal-Bench 2.1 task requires a Git-over-SSH push to deploy the pushed content. Its verifier proceeds after clone and push failures and emits the success marker when HTTP returns 200 with the fixed body hello world. The Python test checks that marker, and the test wrapper converts a passing pytest result to reward 1. Terminal-Bench 2 issue #95 documents the same missing link between the verifier's push and the served content using a hook that writes a literal response. Issue #133 shows that the same check also accepts content already present when SSH fails. Open PR #37 proposes to abort on pipeline failures and verify a unique payload from the current run.",
+  "reviewed_at": "2026-12-11T11:37:21Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/133",
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/133#issuecomment-4987044017",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/129#issuecomment-4962357701",
+    "https://github.com/harbor-framework/terminal-bench-2/issues/95",
+    "https://github.com/harbor-framework/terminal-bench-2/pull/39",
+    "https://github.com/harbor-framework/terminal-bench-2/blob/d21c149fa18b116aa9d35c9ca0d7b0e56ab6c5ac/configure-git-webserver/tests/verify.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/README.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/configure-git-webserver/task.toml",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/configure-git-webserver/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/configure-git-webserver/tests/verify.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/configure-git-webserver/tests/test_outputs.py",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/configure-git-webserver/tests/test.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/37",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/1e7b462e5e570166b4584c9cf8cc34759c6e50f9/tasks/configure-git-webserver/tests/verify.sh"
+  ]
+}

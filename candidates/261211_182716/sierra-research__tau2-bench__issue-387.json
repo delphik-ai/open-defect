@@ -1,0 +1,71 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/387",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 387,
+  "title": "[banking_knowledge] Evaluator crashes on tasks 026/028: time-dependent tool result breaks replay-based grading",
+  "body": "# [banking_knowledge] Evaluator crashes on tasks 026/028: time-dependent tool result breaks replay-based grading\n\n## Summary\n\n`evaluate_simulation` raises an unhandled `ValueError` on `banking_knowledge`\ntasks **task_026** and **task_028**. Both tasks involve the discoverable user\ntool `submit_cash_back_dispute_0589`, whose returned status **advances with\nwall-clock time**. The evaluator replays the recorded trajectory against a\nfresh environment (`EnvEvaluator.calculate_reward` → `environment.set_state`),\nand by replay time the dispute's status has changed — the replayed\n`ToolMessage` no longer matches the recorded one, and `set_state` raises.\n\nReproduced **8/8 attempts** across both tasks (two agent configurations,\n4 sims each), 100% failure rate. All other 95 banking tasks grade cleanly in\nthe same runs.\n\n## Environment\n\n- tau2-bench @ `f1eb5ae72bdcbd4b491a196d6640f5bbed2ae480`\n- Python 3.12.13, macOS (arm64)\n- Domain: `banking_knowledge`, retrieval variant `bm25`\n- Custom agent scaffold; grading path is stock tau2\n  (`evaluate_simulation(..., EvaluationType.ALL)` on a real `SimulationRun`)\n\n## Observed behavior\n\nDuring the live simulation (timestamps from our logs):\n\n```\n# live user tool call, 2026-07-08T01:59:47\nExecuted: submit_cash_back_dispute_0589\nArguments: {\"user_id\": \"755bcb4d5d\", \"transaction_id\": \"txn_a8f1c2d3e403\"}\nDispute ID: dsp_c16631293b89\nStatus: SUBMITTED - Your dispute has been queued for review.\n```\n\nDuring evaluation of the same trajectory (~105 seconds later):\n\n```\n# replay inside EnvEvaluator.calculate_reward, 2026-07-08T02:01:32\nExecuted: submit_cash_back_dispute_0589\nArguments: {\"user_id\": \"755bcb4d5d\", \"transaction_id\": \"txn_a8f1c2d3e403\"}\nDispute ID: dsp_c16631293b89\nStatus: RESOLVED - The dispute has been reviewed and approved.\n       ^^^^^^^^ differs from the recorded ToolMessage\n```\n\nStack trace (abridged):\n\n```\nFile \".../src/tau2/evaluator/evaluator.py\", line 190, in evaluate_simulation\n    env_reward_info = EnvEvaluator.calculate_reward(\nFile \".../src/tau2/evaluator/evaluator_env.py\", line 85, in calculate_reward\n    predicted_environment.set_state(\nFile \".../src/tau2/environment/environment.py\", line 388, in set_state\n    raise ValueError(\nValueError: Tool call:\nToolCall (from user)\n  name: call_discoverable_user_tool\n  arguments: {\"discoverable_tool_name\": \"submit_cash_back_dispute_0589\", ...}\nReturned:  ... Status: RESOLVED - The dispute has been reviewed and approved.\nExpected:  ... Status: SUBMITTED - Your dispute has been queued for review.\n```\n\ntask_028 fails identically via the same tool\n(`user_id 890389b165, txn_adea68821a1d`).\n\n## Root cause\n\nThe dispute created by `submit_cash_back_dispute_0589` appears to have a\nstatus lifecycle driven by wall-clock time (SUBMITTED → RESOLVED after a\ndelay). Replay-based grading assumes environment tools are deterministic\nfunctions of (state, arguments); any time elapsed between the live call and\nthe evaluator's replay violates that assumption for this tool. Whether a\ngiven sim grades cleanly, mis-grades, or crashes therefore depends on\nevaluation latency — e.g. a fast machine grading immediately may pass where\na busy one crashes.\n\n## Impact\n\n- These two tasks are effectively ungradable in any run where evaluation\n  doesn't happen within the status-transition window.\n- The unhandled exception propagates out of `evaluate_simulation`, so in a\n  long multi-task run one affected sim aborts the entire run (this is how we\n  found it — a 388-sim overnight run died at task_026).\n- Leaderboard submissions require running **all** tasks in the domain, so\n  every banking submission either hits this or silently gets\n  timing-dependent grades on 2/97 tasks.\n\n## Suggested fix directions\n\n1. Freeze/inject the environment clock during evaluator replay so\n   time-dependent state machines reproduce the recorded results, or\n2. Make the dispute status transition event-driven (e.g. advanced by a\n   subsequent tool call) rather than wall-clock-driven, or\n3. At minimum, catch per-sim evaluation exceptions in\n   `evaluate_simulation` and surface them as a graded-failure/None reward\n   instead of aborting the caller's run.\n\n## Repro\n\n```bash\ntau2 run --domain banking_knowledge --task-ids task_026 --num-trials 1 \\\n    --agent-llm <any> --user-llm <any>\n# then evaluate the resulting SimulationRun after >~60s delay\n```\n\nHappy to provide full trajectories/logs for all 8 failing sims.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/387#issuecomment-4921968076",
+      "user": "scott-memco",
+      "author_association": "NONE",
+      "created_at": "2026-07-09T05:49:47Z",
+      "updated_at": "2026-07-09T05:49:47Z",
+      "body": "Update from a larger run (full-domain, 4 trials): the replay-nondeterminism affects more banking tasks than initially reported. Current tally of evaluation crashes by task:\n\n- task_026: 8/8 sims\n- task_028: 1/8 sims (timing-dependent — most graded cleanly this run, confirming the race-condition nature)\n- **task_040: 8/8 sims** (not in the original report)\n- **task_041: 5/8 sims so far** (run in progress)\n\nSo at least 4 of 97 banking tasks (~4% of the domain) grade non-deterministically depending on evaluation latency. task_028's 1-of-8 rate is a good illustration that this can also silently *mis-grade* rather than crash, depending on timing. Happy to share trajectories for all affected sims."
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/387#issuecomment-4951111253",
+      "user": "samarth70",
+      "author_association": "NONE",
+      "created_at": "2026-07-12T12:06:18Z",
+      "updated_at": "2026-07-12T12:06:18Z",
+      "body": "I'd like to take this. I've put up a PR implementing the option-3 safety net you suggested: `evaluate_simulation` now catches an unexpected evaluator exception and returns `reward=0.0` with the error recorded in `info` (mirroring the existing 'terminated prematurely' RewardInfo path) plus a warning log, so a single non-deterministic-replay failure can't abort a whole batch run. Genuine configuration errors are raised as a dedicated `EvaluationCriteriaError` and re-raised through the guard so they still surface loudly rather than being silently graded 0. Includes offline regression tests (no LLM/retrieval deps). This is complementary to making the specific banking_knowledge dispute tool deterministic (options 1/2) — happy to follow up on that separately if useful."
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/387#issuecomment-5107745062",
+      "user": "benshi34",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-07-28T17:50:49Z",
+      "updated_at": "2026-07-28T17:50:49Z",
+      "body": "Hmm this doesn't make sense given that the submit_cash_back_dispute tool is deterministic. The submitted vs resolved result is controlled entirely by a static per-task flag in the task's initial state, and thus the domain's clock is frozen by design. Since you mention the live simulation ran under a custom agent scaffold, the most likely explanation is that your scaffold constructs the environment without applying the task's initial_state / initialization_data."
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/387#issuecomment-5113765160",
+      "user": "scott-memco",
+      "author_association": "NONE",
+      "created_at": "2026-07-29T05:52:51Z",
+      "updated_at": "2026-07-29T05:52:51Z",
+      "body": "You were exactly right — thank you, and apologies for the misdiagnosis. Our scaffold constructed the environment without applying `task.initial_state` (we passed the task to the env constructor for retrieval config and wrongly assumed initialization happened there; tau2's own Orchestrator.initialize applies `set_state` and we never replicated that step). With `initialization_data`/`initialization_actions`/`message_history` applied at sim start, task_026 and friends grade cleanly — the 'time-dependence' we reported was live-env-vs-replay-env world mismatch, and the partial failure rates were just conversation-path dependence (crashes only when the affected tool got called).\n\nAlso worth saying: your evaluator raising on the replay mismatch is what caught our bug — a silent evaluator would have let us mis-grade 53/97 tasks indefinitely. If anything comes out of this issue, maybe a docs note for custom-scaffold authors that environment setup must include `task.initial_state` (or a constructor path that applies it) — we can't be the last team to make this mistake. Feel free to close; nothing wrong on your side."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-07-08T13:29:00Z",
+  "github_updated_at": "2026-07-29T05:52:51Z",
+  "github_author": "scott-memco",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-07-28T17:50:49Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The reporter traced the grading failures to a custom scaffold that skipped task.initial_state and reported successful grading after applying it. In both the reported revision and tau-bench v2.0.0, submit_cash_back_dispute_0589 selects the returned status from the task's auto_resolve_disputes flag. The banking_knowledge dataset sets that flag for task_026 and task_028. The stock text orchestrator and evaluator both load the task's initialization data and actions. The replay error exposed a state mismatch introduced by the custom scaffold.",
+  "reviewed_at": "2026-12-11T11:34:32Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/387",
+    "https://github.com/sierra-research/tau2-bench/issues/387#issuecomment-5107745062",
+    "https://github.com/sierra-research/tau2-bench/issues/387#issuecomment-5113765160",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/f1eb5ae72bdcbd4b491a196d6640f5bbed2ae480/src/tau2/domains/banking_knowledge/tools.py#L4106-L4161",
+    "https://github.com/sierra-research/tau2-bench/blob/f1eb5ae72bdcbd4b491a196d6640f5bbed2ae480/data/tau2/domains/banking_knowledge/tasks.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/tasks.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/banking_knowledge/tools.py#L4185-L4242",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/orchestrator.py#L500-L540",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/orchestrator.py#L307-L325",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L61-L94"
+  ]
+}

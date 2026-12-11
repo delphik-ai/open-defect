@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/534",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 534,
+  "title": "test: cover dummy-user construction in solo mode",
+  "body": "## Summary\n\nAdd regression coverage for constructing `DummyUser` through the runner and initializing a solo text orchestrator. The production fix is already present on `main` through #642; this PR now changes only the new `tests/test_runner/test_build_user.py`, which is included by the existing CI test selection.\n\n## Changes Made\n\n- Verify that the dummy-user builder ignores simulator-only model arguments and persona configuration.\n- Preserve the requirement that dummy users are used only in solo mode.\n- Verify that ordinary user simulators retain model, tool, instruction, and persona configuration.\n- Exercise solo orchestrator initialization with a mocked agent response, without calling a live model.\n\n## Testing\n\n- Focused `tests/test_runner/test_build_user.py` plus unchanged `tests/test_user.py`: 6 passed; the live-provider test was skipped by the repository's default gate.\n- Regression control: removing the existing dummy-user early return in memory makes the two dummy-builder/solo-initialization tests fail with `DummyUser.__init__()` receiving an unexpected `tools` argument. The regular-user and solo-mode-guard controls still pass. No source file was modified for this control.\n- `make check-all`: passed; 636 files left unchanged by formatting.\n- Full core-suite validation is not included in this local preparation yet.\n\n## Documentation\n\nNo runtime behavior, scoring, benchmark data, dependencies, or public API changes.\n\nAI assistance disclosure: this contribution and refresh were prepared with Codex assistance.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/534#issuecomment-5629680037",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-09-11T04:54:50Z",
+      "updated_at": "2026-10-22T17:18:40Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nLocalized builder fix that restores the no-arg DummyUser contract; ordinary user simulators are unchanged and coverage is test-only regressions.\n\n**Overview**\nFixes solo runs that use **`dummy_user`** by changing **`build_user()`** so it instantiates **`DummyUser()`** with no simulator kwargs once the existing solo-mode check passes, instead of forwarding tools, instructions, LLM settings, and persona (which **`DummyUser.__init__`** does not accept).\n\nAdds **`tests/test_runner/test_build_user.py`** regressions: dummy user defaults and solo-only guard, unchanged forwarding for **`user_simulator`**, and **`build_text_orchestrator`** initialization for **`llm_agent_solo`** with a mocked first agent message (no user LLM calls).\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 7da4bfaa129f1c135a36c49103acd1de11686d52. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/tests/test_runner/test_build_user.py b/tests/test_runner/test_build_user.py\nnew file mode 100644\nindex 000000000..793b91bc1\n--- /dev/null\n+++ b/tests/test_runner/test_build_user.py\n@@ -0,0 +1,81 @@\n+import pytest\n+\n+from tau2.data_model.message import AssistantMessage, ToolCall\n+from tau2.data_model.persona import PersonaConfig, Verbosity\n+from tau2.data_model.simulation import TextRunConfig\n+from tau2.runner.build import build_text_orchestrator, build_user\n+from tau2.user.user_simulator import DummyUser\n+\n+\n+def test_build_dummy_user(get_environment, base_task):\n+    user = build_user(\n+        \"dummy_user\",\n+        get_environment(solo_mode=True),\n+        base_task,\n+        llm=\"unused-user-model\",\n+        llm_args={\"temperature\": 0.7},\n+        persona_config=PersonaConfig(verbosity=Verbosity.MINIMAL),\n+        solo_mode=True,\n+    )\n+    assert isinstance(user, DummyUser)\n+    assert user.llm == \"dummy\"\n+    assert user.llm_args == {}\n+    assert user.get_init_state().messages == []\n+\n+\n+def test_build_dummy_user_requires_solo_mode(get_environment, base_task):\n+    with pytest.raises(AssertionError, match=\"only be used with solo agent\"):\n+        build_user(\"dummy_user\", get_environment(), base_task)\n+\n+\n+def test_build_regular_user_preserves_configuration(\n+    get_environment, task_with_user_tools\n+):\n+    environment = get_environment()\n+    persona = PersonaConfig(verbosity=Verbosity.MINIMAL)\n+    user = build_user(\n+        \"user_simulator\",\n+        environment,\n+        task_with_user_tools,\n+        llm=\"test-user-model\",\n+        llm_args={\"temperature\": 0.7},\n+        persona_config=persona,\n+    )\n+    assert user.llm == \"test-user-model\"\n+    assert user.llm_args == {\"temperature\": 0.7}\n+    assert user.instructions == str(task_with_user_tools.user_scenario)\n+    assert user.persona_config == persona\n+    assert [tool.name for tool in user.tools] == [\n+        tool.name\n+        for tool in environment.get_user_tools(include=task_with_user_tools.user_tools)\n+    ]\n+\n+\n+def test_solo_runner_initializes_without_user_generation(base_task, monkeypatch):\n+    first_message = AssistantMessage(\n+        role=\"assistant\",\n+        tool_calls=[\n+            ToolCall(\n+                id=\"create-task\",\n+                name=\"create_task\",\n+                arguments={\"user_id\": \"user_1\", \"title\": \"Important Meeting\"},\n+                requestor=\"assistant\",\n+            )\n+        ],\n+    )\n+    monkeypatch.setattr(\"tau2.agent.llm_agent.generate\", lambda **kwargs: first_message)\n+    config = TextRunConfig(\n+        domain=\"mock\",\n+        agent=\"llm_agent_solo\",\n+        user=\"dummy_user\",\n+        llm_agent=\"test-agent-model\",\n+        llm_user=\"unused-user-model\",\n+    )\n+    orchestrator = build_text_orchestrator(config, base_task)\n+    orchestrator.initialize()\n+    assert orchestrator.solo_mode\n+    assert isinstance(orchestrator.user, DummyUser)\n+    assert orchestrator.step_count == 0\n+    assert not orchestrator.done\n+    assert orchestrator.user_state.messages == []\n+    assert orchestrator.message.tool_calls[0].name == \"create_task\"\n",
+  "github_state": "open",
+  "github_created_at": "2026-09-11T04:54:40Z",
+  "github_updated_at": "2026-10-22T17:18:40Z",
+  "github_author": "justavibedev",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #534 adds regression tests for the tau-bench solo text runner. In v1.0.1, build_user forwarded simulator keyword arguments to DummyUser, whose constructor accepts no arguments, causing the startup TypeError reported in issue #486. Merged PR #642 added a guarded early return that calls the registered dummy user constructor with no arguments. The latest public release, v2.0.0, still documents the telecom solo command and includes that early return, which is also present on main.",
+  "reviewed_at": "2026-12-11T11:46:56Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/534",
+    "https://github.com/sierra-research/tau2-bench/blob/7da4bfaa129f1c135a36c49103acd1de11686d52/tests/test_runner/test_build_user.py",
+    "https://github.com/sierra-research/tau2-bench/issues/486",
+    "https://github.com/sierra-research/tau2-bench/blob/fc0055dc4e0a316c3f83133267fbd6faaa770992/src/tau2/runner/build.py#L157-L177",
+    "https://github.com/sierra-research/tau2-bench/blob/fc0055dc4e0a316c3f83133267fbd6faaa770992/src/tau2/user/user_simulator.py#L269-L273",
+    "https://github.com/sierra-research/tau2-bench/pull/642",
+    "https://github.com/sierra-research/tau2-bench/commit/989d3285ae669e49503324bdb9981bf14fccedeb",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/getting-started.md#L227",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/build.py#L209-L226",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/user/user_simulator.py#L228-L232",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/runner/build.py#L209-L226"
+  ]
+}

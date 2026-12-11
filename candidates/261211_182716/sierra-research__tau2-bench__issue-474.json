@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/474",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 474,
+  "title": "NL-assertions judge / env-interface models are hardcoded: silent fallback cost us 40 retail tasks",
+  "body": "### Problem\n\n`DEFAULT_LLM_NL_ASSERTIONS` and `DEFAULT_LLM_ENV_INTERFACE` in `src/tau2/config.py` are the only LLM settings with **no override mechanism at all**. The file header promises \"LLM DEFAULTS (overridable via CLI)\", and agent/user models have `--agent-llm`/`--user-llm` — but the judge does not. When we tried to override it, the missing config surface combined with an import-order trap to silently fall back to `gpt-4.1-2025-04-14` with a placeholder OpenAI key, crashing evaluation **after** 40 retail task conversations had already completed and **before trajectories were saved** — the full batch had to be rerun.",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/474#issuecomment-5774408352",
+      "user": "hagverdiyevr",
+      "author_association": "NONE",
+      "created_at": "2026-09-22T09:47:40Z",
+      "updated_at": "2026-09-26T22:19:45Z",
+      "body": "> **Edit (27 Sep 2026).** Four phrases below went further than the evidence and are struck through with corrections: an unmeasured comparison to leaderboard gaps, \"undisclosed\" (the judge is in the source; what's missing is any record of it in the results), the number of undated model names, and the claim that both linked issues block swapping the judge.\n\nThis still reproduces on **v1.0.1** (`fc0055dc`, Python 3.12.9), and I have a measurement that puts a number on the impact — posting in case it is useful for deciding whether to reopen.\n\n## The gap is still there\n\n`tau2 run --help` offers `--agent-llm` / `--agent-llm-args` and `--user-llm` / `--user-llm-args`. There is **no judge equivalent**, and `config.py` exposes no environment-variable path:\n\n```python\nDEFAULT_LLM_NL_ASSERTIONS = \"gpt-4.1-2025-04-14\"\nDEFAULT_LLM_NL_ASSERTIONS_TEMPERATURE = 0.0\nDEFAULT_LLM_ENV_INTERFACE = \"gpt-4.1-2025-04-14\"\n```\n\n## The import-order trap you hit, pinned down\n\nWorth recording precisely, because it is easy to think you have overridden the judge when you have not. Patching `tau2.config` is a **silent no-op** — the evaluator binds the name at import, so the config module's attribute is no longer consulted:\n\n```python\nfrom unittest import mock\nimport tau2.config as cfg\nfrom tau2.evaluator import evaluator_nl_assertions as ENA\n\nwith mock.patch.object(cfg, \"DEFAULT_LLM_NL_ASSERTIONS\", \"SHOULD/not-apply\"):\n    print(ENA.DEFAULT_LLM_NL_ASSERTIONS)   # gpt-4.1-2025-04-14  <- patch had no effect\n```\n\nThe effective target is `tau2.evaluator.evaluator_nl_assertions.DEFAULT_LLM_NL_ASSERTIONS`. No error either way, which is what makes it expensive — as you found, you discover it after the run.\n\n## What the override is worth: 9.1 points\n\nI re-graded 320 saved retail trajectories under four judges, sending each the **identical captured prompt** — only the grading model differs, so this isolates the judge:\n\n| Judge | Mean NL-assertion reward |\n|---|---:|\n| `gpt-4.1-mini` | **0.647** |\n| `gpt-4.1-2025-04-14` *(the hardcoded default)* | 0.609 |\n| `gemini/gemini-3.1-flash-lite` | 0.597 |\n| `gemini/gemini-3.8-flash` | **0.556** |\n\n**A 9.1-point spread from grader choice alone**, on identical trajectories ~~— wider than the gap between many models on the leaderboard~~. So the hardcoded judge is not only an ergonomic problem; it is a fixed, ~~undisclosed~~ **unrecorded** term in every judge-gated retail score (the saved results don't say which judge graded them), pinned to one vendor's April-2025 snapshot.\n\nTo be clear about what this does *not* show: I ran a difference-in-differences to test whether the default judge favours agents from its own family, and found no detectable effect (+0.006, 95% CI [−0.088, +0.106], realized MDE 0.137 — an underpowered null, not a clean bill of health). The 9.1 points is **leniency**, which applies to all agents, not bias toward any.\n\n## Suggestion\n\n`--nl-assertions-llm` / `--nl-assertions-llm-args` mirroring the agent and user flags, plus recording the judge model and its **resolved snapshot** in the saved results. The second half matters independently: ~~two of the four models above are aliases~~ three of the four names above carry no date — only `gpt-4.1-2025-04-14` is a dated snapshot —, and `gpt-4.1-mini` resolved to `gpt-4.1-mini-2025-04-14` on every call — which is knowable only if it is written down at run time.\n\nTwo related things I filed separately, ~~since they are what actually *blocks* swapping the judge today rather than just making it awkward~~ — the first actually blocks swapping to any model that fences its JSON; the second doesn't block a swap, but makes one silently riskier: the judge path parses with raw `json.loads` and never calls the repo's own `extract_json_from_llm_response` (so `gemini-3.8-flash` crashes on 448/448 responses), and `all([])` scores an empty judge response as a full pass.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-08-14T21:34:16Z",
+  "github_updated_at": "2026-09-26T22:19:45Z",
+  "github_author": "Lin-Jiong-HDU",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-09-15T01:56:02Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "Issue #474 reports a τ-bench 1.x retail run that attempted to substitute the NL-assertion judge while using a placeholder OpenAI key. The released v2.0.0 text-v1 preset includes retail, documents a valid OpenAI key as a benchmark prerequisite, and grades NL assertions with the published gpt-5.4-mini-2026-03-17 snapshot. The evaluator still binds the judge at import, and open PR #479 adds a judge override for alternate-model runs. The reported failure was triggered by credentials that could not call the pinned judge. The separate environment-interface model is used by the interactive developer CLI, and its constructor accepts a model argument.",
+  "reviewed_at": "2026-12-11T11:43:26Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/474",
+    "https://github.com/sierra-research/tau2-bench/issues/474#issuecomment-5774408352",
+    "https://github.com/sierra-research/tau2-bench/pull/479",
+    "https://github.com/sierra-research/tau2-bench/pull/479#issuecomment-5929477412",
+    "https://github.com/sierra-research/tau2-bench/commit/c43e147a20b428e6f9b35794e8a1903224c71b13",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/running-the-benchmark.md#L37-L69",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/config.py#L45-L50",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_nl_assertions.py#L1-L4",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_nl_assertions.py#L117-L122",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/utils/interface_agent.py#L22-L46",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/utils/interface_agent.py#L99-L113"
+  ]
+}

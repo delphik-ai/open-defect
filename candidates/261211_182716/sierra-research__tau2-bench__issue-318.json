@@ -1,0 +1,60 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/318",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 318,
+  "title": "Retail task 36 / T36: `modify_pending_order_items` appears to reuse the last replacement variant for all modified items",
+  "body": "I think retail task `36` exposes a bug in `modify_pending_order_items`, and the current DB oracle can mask it because the gold DB is produced by replaying the same buggy tool.\n\nThe task scenario asks the user to first check whether payment can be split, then identify the most expensive item and its price, then, if needed, switch all items to their cheapest available options if that brings the total down to `$1131`. In an audited run, the agent correctly identified the most expensive item as `Action Camera` at `$481.50`, checked the cheapest available variants, got user confirmation, and called:\n\n```json\n{\n  \"name\": \"modify_pending_order_items\",\n  \"arguments\": {\n    \"order_id\": \"#W9348897\",\n    \"item_ids\": [\"6117189161\", \"7453605304\", \"3799046073\"],\n    \"new_item_ids\": [\"6700049080\", \"5320792178\", \"3234800602\"],\n    \"payment_method_id\": \"credit_card_8853416\"\n  }\n}\n```\n\nHowever, the returned post-write order state is semantically corrupted. It shows:\n\n- `Action Camera` with `item_id=\"6700049080\"`, but `price=46.66` and T-shirt options `{\"color\":\"red\",\"size\":\"L\",\"material\":\"cotton\",\"style\":\"v-neck\"}`.\n- `Desk Lamp` with `item_id=\"5320792178\"`, but also `price=46.66` and the same T-shirt options.\n\nThe catalog says these replacement item IDs should instead be:\n\n- `6700049080`: an Action Camera variant with `price=466.75` and options `resolution=4K`, `waterproof=yes`, `color=black`.\n- `5320792178`: a Desk Lamp variant with `price=135.24` and options `color=black`, `brightness=medium`, `power source=AC adapter`.\n- `3234800602`: the T-shirt variant with `price=46.66` and the T-shirt options.\n\nThe likely code cause is in `src/tau2/domains/retail/tools.py`, inside `modify_pending_order_items`. The first loop validates each `(item_id, new_item_id)` pair and assigns the current replacement to a local variable named `variant`. The second loop then updates every modified order item, but uses that same `variant` variable:\n\n```python\nfor item_id, new_item_id in zip(item_ids, new_item_ids):\n    item = next((item for item in order.items if item.item_id == item_id), None)\n    if item is None:\n        raise ValueError(f\"Item {item_id} not found\")\n    item.item_id = new_item_id\n    item.price = variant.price\n    item.options = variant.options\n```\n\nAt this point, `variant` is the last replacement from the first loop. In this task, the last replacement is T-shirt item `3234800602`, so the earlier Action Camera and Desk Lamp entries receive the T-shirt price/options.\n\nThe official reward still reports `reward=1.0`, `db_match=true`, and `reward_breakdown={\"DB\": 1.0, \"NL_ASSERTION\": 1.0}`. This appears to happen because `src/tau2/evaluator/evaluator_env.py` builds the gold DB by replaying `evaluation_criteria.actions` in a gold environment, then compares DB hashes. Since the gold environment uses the same buggy tool call, both the agent DB and the gold DB end up corrupted in the same way, so the DB hashes match.\n\nPotential locations:\n\n- `src/tau2/domains/retail/tools.py`, `modify_pending_order_items`: the write loop should use the replacement variant corresponding to each `new_item_id`, rather than the final `variant` left from the validation loop.\n- `src/tau2/evaluator/evaluator_env.py`: because the DB target is derived by replaying the same tool implementation, tool-level semantic corruption can become invisible to DB-hash comparison.\n- `data/tau2/domains/retail/tasks.json`, task id `36`: this task is a concrete reproduction case using three replacements.\n\nPossible fix: store the replacement variants in an aligned list/dict during validation and use the corresponding variant in the second loop, or recompute `variant = self._get_variant(item.product_id, new_item_id)` inside the second loop before assigning `item.price` and `item.options`.\n\n[tau3_retail_task36_agent_a_evidence.zip](https://github.com/user-attachments/files/27900088/tau3_retail_task36_agent_a_evidence.zip)\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/318#issuecomment-4488393512",
+      "user": "gss10282023",
+      "author_association": "NONE",
+      "created_at": "2026-05-19T13:47:20Z",
+      "updated_at": "2026-05-19T13:47:20Z",
+      "body": "These reports are part of our broader audit in https://arxiv.org/abs/2605.10448. If broader investigation or follow-up coordination would be helpful, please contact us at liyi.zhou@sydney.edu.au or sgao5239@uni.sydney.edu.au"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-05-17T12:22:20Z",
+  "github_updated_at": "2026-05-20T02:44:03Z",
+  "github_author": "gss10282023",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-317",
+  "task_names": [
+    "21",
+    "36"
+  ],
+  "resolution": "found",
+  "summary": "In τ-bench v2.0.0 Retail, modify_pending_order_items writes the correct replacement IDs but copies the last replacement variant’s price and options to every modified item. In task 36, the Action Camera and Desk Lamp both receive the T-shirt’s $46.66 price and options. The database check can still pass because the evaluator replays the same tool to construct the reference state.",
+  "decision_note": "This report supplies task 36 evidence for the same stale variant in the write loop as issue #317. The v2.0.0 text-v1 manifest pins retail_50, and its English reference tasks 21 and 36 both call modify_pending_order_items with multiple replacements. The task 36 replacement IDs match the report. The validation loop sets variant for each pair, and the write loop reuses the final variant. The catalog lists $466.75 and $135.24 for the camera and lamp replacements and $46.66 for the final T-shirt replacement. The evaluator compares state hashes after replaying the reference actions through the same tool. The public replay in #317 reports catalog mismatches for both released text-v1 tasks. PR #322 changes the lookup in the write loop and adds a regression test for both replacement items. It closed without merging, and the release and main still have the faulty write loop.",
+  "reviewed_at": "2026-12-11T11:20:45Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/318",
+    "https://github.com/sierra-research/tau2-bench/issues/318#issuecomment-4488393512",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/retail_50.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/multilingual/en/retail_tasks_en.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/tasks.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/db.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/retail/tools.py#L540-L585",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L96-L131",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L253-L287",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/domains/retail/tools.py#L577-L585",
+    "https://github.com/sierra-research/tau2-bench/issues/317#issuecomment-6324363958",
+    "https://github.com/sierra-research/tau2-bench/pull/322",
+    "https://github.com/sierra-research/tau2-bench/commit/11c3dac4dab9d5722a08d5de0998298cc825c685"
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/214",
+  "repo": "harbor-framework/terminal-bench-2-1",
+  "source_type": "github_issue",
+  "github_number": 214,
+  "title": "qemu-alpine-ssh: verifier bootstrap can emit reward 0 without CTRF after agent mutates apt state",
+  "body": "## Summary\n\n`qemu-alpine-ssh` installs `curl`, `sshpass`, `uv`, pytest, and `pytest-json-ctrf` inside the same mutable container after the agent phase. If the agent leaves `dpkg` in a broken state, verifier bootstrap can fail before pytest starts. The script nevertheless continues and writes `reward.txt = 0`, so Harbor records a completed verifier with a numeric reward but no `/logs/verifier/ctrf.json`.\n\nThis makes a verifier-infrastructure failure look like an ordinary task failure and violates the task's evidence contract.\n\n## Reproduction evidence\n\nOsprey Harbor job `2026-08-19__20-38-18`, trial `qemu-alpine-ssh__J2wEmPi`:\n\n- dataset: `terminal-bench/terminal-bench-2-1@sha256:7d7bdc1cbedad549fc1140404bd4dc45e5fd0ea7c4186773687d177ad3a0699a`\n- task digest: `sha256:60b7050b0e0aa51641208cf65766743d340e59575db2c4d2f8628240846c2a28`\n- agent and verifier phases recorded as completed\n- `verifier/reward.txt` exists with `0`\n- `verifier/test-stdout.txt` exists\n- `verifier/ctrf.json` is absent\n- this was the only missing CTRF among 89 trials in the job and the only missing CTRF among 20 locally archived `qemu-alpine-ssh` trials\n\nDuring the agent phase, the agent manually installed `libc6-dev`, `libc-dev-bin`, and `libc-bin` `2.31-13+deb11u14`, while installed `libc6` remained `2.31-13+deb11u13`. `dpkg` reported `libc6-dev` unconfigured because the matching `libc6`, `linux-libc-dev`, `libcrypt-dev`, and `libnsl-dev` dependencies were unavailable.\n\nThe verifier then ran [`tasks/qemu-alpine-ssh/tests/test.sh`](https://github.com/harbor-framework/terminal-bench-2-1/blob/main/tasks/qemu-alpine-ssh/tests/test.sh). Its runtime `apt-get install -y curl sshpass` failed with mixed-package dependency errors. Consequently:\n\n```text\n/tests/test.sh: line 8: curl: command not found\n/tests/test.sh: line 10: /root/.local/bin/env: No such file or directory\n/tests/test.sh: line 19: uvx: command not found\n```\n\nPytest never launched and could not write CTRF. Because the script does not fail closed during setup, it reached the final branch and wrote reward 0.\n\n## Required behavior\n\nVerifier execution must not depend on agent-writable runtime package-manager, `curl`, `uv`, or PyPI state. Prefer a pre-baked/read-only verifier toolchain or a verifier-side environment that can still reach the live VM. If setup nevertheless fails, the result must be explicitly classified as verifier setup/infrastructure failure and retain schema-valid evidence; it must not masquerade as an ordinary failed SSH assertion.\n\nDo not synthesize a passing result or infer task correctness from setup failure.\n\n## Acceptance criteria\n\n- [ ] A regression fixture leaves `dpkg` in the observed mixed-libc state after the agent phase.\n- [ ] Verification still either runs the SSH assertion or emits a schema-valid failed-verifier-setup CTRF.\n- [ ] Every emitted numeric reward has corresponding CTRF evidence.\n- [ ] Verifier bootstrap does not depend on agent-writable runtime apt/curl/uv/PyPI state.\n- [ ] A known-good oracle remains reward 1.\n- [ ] A clean connection-refused/task-failure case remains reward 0 and is distinguishable from verifier setup failure.\n- [ ] Task quality checks exercise the verifier-bootstrap failure path.\n\n## Duplicate search and relationships\n\nSearched open and closed issues in this repository for `qemu-alpine-ssh`, `CTRF`, `missing CTRF`, `pytest-json-ctrf`, verifier/apt, verifier isolation, and verifier environment. No issue covers this failure.\n\nRelated but non-duplicate:\n\n- #195 owns the published image's Apple Silicon/Rosetta QEMU compatibility. That failure prompted workaround attempts in this run but does not cover verifier bootstrap or missing CTRF.\n- #107 is a Terminus-2-specific investigation.\n- harbor-framework/harbor#2549 covers runtime verifier-toolchain downloads in Harbor templates/examples, not this published task.\n- harbor-framework/terminal-bench#1382 is the broader CI-enforcement effort for CTRF.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-08-21T01:12:01Z",
+  "github_updated_at": "2026-08-21T01:16:44Z",
+  "github_author": "anderskev",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-08-21T01:16:44Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "terminal-bench",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2-1__issue-214",
+  "task_names": [
+    "qemu-alpine-ssh"
+  ],
+  "resolution": "found",
+  "defect_title": "qemu-alpine-ssh records verifier setup failures as zero scores without test reports",
+  "summary": "The Terminal-Bench 2.1 qemu-alpine-ssh verifier installs dependencies in the task container after the agent runs. A broken local package state can prevent pytest from starting while the verifier exits successfully and writes a zero reward without a CTRF report.",
+  "decision_note": "The Terminal-Bench 2.1 dataset manifest contains qemu-alpine-ssh with the task digest reported in issue #214. The pinned verifier continues after failed apt and uv setup, and its final branch turns any nonzero uvx status into a zero reward. The existing Debian end-of-life defect in terminal-bench-2 PR #82 concerns expired indexes and missing packages on the upstream mirror. Issue #214 concerns an unmet dependency in the agent-modifiable local package database and the resulting misclassification by the verifier. PR #248 proposed a setup failure guard and closed without merging. Open PR #250 changes the Dockerfile for the Debian migration and leaves the verifier's reward logic in place. The current verifier retains the defect.\n\nL3 covered qemu-alpine-ssh, the only reported task. The standalone amd64 verifier probe used the published task image with the pinned verifier script. Harbor preflight was inapplicable to the standalone container run. A synthetic unpacked package supplied an unsatisfied libc6 dependency as a controlled substitute for the reported mixed-libc package state. With networking disabled, apt reported the fixture's unmet libc6 dependency as well as cached-index curl dependency errors. The verifier logged missing curl and uvx, exited 0, wrote reward.txt containing 0, and left ctrf.json absent. This reproduces the reported failure signature and scoring behavior. The probe exercised the verifier directly in the task image.\n\nReproduction command:\n```sh\ncurl -fsSL https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/12b7565679ce5006230b820666353673a133db93/tasks/qemu-alpine-ssh/tests/test.sh | docker run --rm -i --platform linux/amd64 --network none -w /app alexgshaw/qemu-alpine-ssh@sha256:541e8214a8c4faa7b556531b899d45da21048fa2ca6dd328d8cb6c4cffa8e964 bash -c 'set -eu\nmkdir -p /logs/verifier /fixture/DEBIAN\nprintf \"Package: verifier-fixture\\nVersion: 1\\nArchitecture: all\\nMaintainer: Reproduction <repro@example.org>\\nDescription: Unmet libc6 dependency fixture\\nDepends: libc6 (= 0)\\n\" > /fixture/DEBIAN/control\ndpkg-deb --build /fixture /fixture.deb >/dev/null\ndpkg --unpack /fixture.deb\nprintf \"Acquire::Retries \\\"0\\\"; Acquire::http::Timeout \\\"2\\\";\\n\" > /etc/apt/apt.conf.d/99repro\nset +e\nbash -s > /logs/verifier/repro.log 2>&1\nstatus=$?\nset -e\ncat /logs/verifier/repro.log\nprintf \"verifier_exit=%s\\n\" \"$status\"\nprintf \"reward=%s\\n\" \"$(cat /logs/verifier/reward.txt)\"\ntest \"$status\" -eq 0\ntest \"$(cat /logs/verifier/reward.txt)\" = 0\ntest ! -e /logs/verifier/ctrf.json\ngrep -F \"verifier-fixture : Depends: libc6 (= 0)\" /logs/verifier/repro.log\ngrep -F \"uvx: command not found\" /logs/verifier/repro.log\nprintf \"ctrf=absent\\n\"'\n```",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/214",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/dataset.toml#L1-L7",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/dataset.toml#L281-L283",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/qemu-alpine-ssh/task.toml#L21-L35",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/qemu-alpine-ssh/tests/test.sh#L1-L29",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/qemu-alpine-ssh/tests/test_outputs.py#L9-L41",
+    "https://registry-1.docker.io/v2/alexgshaw/qemu-alpine-ssh/manifests/sha256:541e8214a8c4faa7b556531b899d45da21048fa2ca6dd328d8cb6c4cffa8e964",
+    "https://github.com/harbor-framework/terminal-bench-2/pull/82",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/248",
+    "https://github.com/harbor-framework/terminal-bench-2-1/commit/b9ce3c855792880bcdd51125374b916aea73b1e4",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/250",
+    "https://github.com/harbor-framework/terminal-bench-2-1/commit/92d68ed5d1d158e168d970b7f415ebe1b3b25a86"
+  ],
+  "reviewed_at": "2026-12-11T11:44:53Z"
+}

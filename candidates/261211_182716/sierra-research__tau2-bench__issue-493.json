@@ -1,0 +1,58 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/493",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 493,
+  "title": "pass^1 can report 100% from a single successful simulation after infrastructure errors are excluded",
+  "body": "## Summary\n\nIn the current `compute_metrics()` implementation, simulations terminated with\n`INFRASTRUCTURE_ERROR` are excluded before `avg_reward` and `pass^k` are\ncalculated.\n\nThis can produce a 100% `pass^1` score when only one simulation completed\nsuccessfully and all other configured simulations ended with infrastructure\nerrors.\n\nReviewed on `main` commit:\n\n`a2c024725189473d2d7cea3a5cfdbcc67478e41f`\n\n## Relevant code path\n\nIn `src/tau2/metrics/agent_metrics.py`, `get_metrics_df()` removes all\ninfrastructure-error simulations:\n\n```python\ninfra_count = (\n    df.termination_reason == TerminationReason.INFRASTRUCTURE_ERROR\n).sum()\n\nif infra_count > 0:\n    logger.warning(\n        f\"Excluding {infra_count} infrastructure error simulation(s) from metrics.\"\n    )\n    df = df[\n        df.termination_reason\n        != TerminationReason.INFRASTRUCTURE_ERROR\n    ]\n```\n\n`get_tasks_pass_hat_k()` then groups only the remaining simulations by\n`task_id`:\n\n```python\nres = df.groupby(\"task_id\")[\"success\"].apply(\n    lambda df: pass_hat_k(len(df), df.sum(), k)\n)\n```\n\nFinally, `compute_metrics()` averages the per-task values:\n\n```python\npass_hat_ks[k] = df_pass_hat_k[column].mean()\n```\n\nTasks for which every trial ended with `INFRASTRUCTURE_ERROR` no longer appear\nin the grouped DataFrame and therefore do not participate in the final task\naverage.\n\n## Banking-specific example: context-window overflow\n\nOne way this behavior can affect the Banking Knowledge domain is through\ncontext-window overflow during retrieval-heavy trajectories.\n\nFor example, an agent may repeatedly search the banking knowledge base and\nretrieve redundant or overlapping policy content. The retrieved tool results\nremain in the conversation history used to construct subsequent model\nrequests. As the trajectory continues, the accumulated policy text, user and\nassistant messages, tool calls, and tool responses can cause a later request to\nexceed the evaluated model's context-window limit.\n\nIf the accumulated message history exceeds the evaluated model's context-window\nlimit and the provider client raises an exception, the current LLM generation\nlayer logs and re-raises that exception. If the exception continues to escape\nafter all whole-simulation retry attempts are exhausted, `run_with_retry()`\ncreates a placeholder result with:\n\n```text\ntermination_reason = INFRASTRUCTURE_ERROR\nreward_info = None\n```\n\nAlthough `TerminationReason.CONTEXT_WINDOW_EXCEEDED` exists in the data model,\nthe current text-mode path contains no handler that maps a context-window\nexception to that termination reason. A provider exception that continues to\nescape after all retries is therefore represented as an infrastructure error.\n\nAs a result, when a retrieval-heavy Banking sample is represented as an\n`INFRASTRUCTURE_ERROR` through this exception path, it is removed by\n`get_metrics_df()` before `pass^1` is calculated. If this happens for every\nrepeat of a difficult task, the entire task disappears from the task-level\ndenominator rather than contributing a failed result.\n\n## Minimal example\n\nConsider a result configured with two tasks and two trials per task, for a total\nof four simulation slots:\n\n- the first trial for `task_001` completes with `reward=1`\n- the second trial for `task_001` terminates with `INFRASTRUCTURE_ERROR`\n- both trials for `task_002` terminate with `INFRASTRUCTURE_ERROR`\n\nThe result therefore contains:\n\n```text\nTotal simulation slots:         4\nSuccessful simulations:         1\nInfrastructure errors:          3\nNon-infrastructure simulations: 1\n```\n\nAfter infrastructure errors are filtered, the metrics DataFrame contains only\none row:\n\n```text\ntask_id: task_001\nreward:  1.0\nsuccess: True\n```\n\nFor that task:\n\n```python\npass_hat_k(\n    num_trials=1,\n    success_count=1,\n    k=1,\n)\n```\n\nreturns:\n\n```text\n1.0\n```\n\n`task_002` is absent from the grouped DataFrame because it has no remaining\nnon-infrastructure simulations.\n\nThe resulting metrics are therefore:\n\n```text\ninfra_error_count = 3\ntotal_simulations = 1\ntotal_tasks = 1\navg_reward = 1.0\npass_hat_ks[1] = 1.0\n```\n\nWhen converted to the leaderboard submission format, this corresponds to:\n\n```text\npass_1 = 100.0\n```\n\n## Observed implication\n\nThe reported `pass^1` is calculated over the subset of tasks and trials that\nremain after infrastructure errors are removed, rather than over the complete\nconfigured evaluation matrix.\n\nInfrastructure errors do not only reduce the number of trials used for an\nindividual task. If every trial for a task is an infrastructure error, that task\nis removed from the final task-level denominator entirely.\n\nAs a result, the displayed or submitted `pass^1` can be 100% even when only one\nconfigured simulation slot completed successfully.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/493#issuecomment-6324369077",
+      "user": "SamuelZ12",
+      "author_association": "NONE",
+      "created_at": "2026-10-21T19:13:31Z",
+      "updated_at": "2026-10-21T19:13:31Z",
+      "body": "A related data point for the 2.0 scoring path, which postdates this issue and is not touched by #498 (that PR changes only the legacy `agent_metrics.py`).\n\nSince #650, `src/tau2/metrics/benchmark.py` intentionally excludes `ERROR` trials from a cell's denominator. This is documented, and `test_infrastructure_errors_leave_the_denominator` pins the behavior. The only guard is `scored > 0` ([benchmark.py#L499](https://github.com/sierra-research/tau2-bench/blob/7233d6a7a7c9b0e0ba551da2105d0b60661aefe5/src/tau2/metrics/benchmark.py#L499)), so the case from this issue still occurs at the cell level. On 7233d6a (current main), a 50-task cell with 1 scored trial (reward 1) and 49 infrastructure-errored trials is complete with score 1.0. `describe_reward_gaps` returns nothing for it, because it returns early for complete summaries ([#L51-L52](https://github.com/sierra-research/tau2-bench/blob/7233d6a7a7c9b0e0ba551da2105d0b60661aefe5/src/tau2/metrics/benchmark.py#L51-L52)). The exclusion is visible only in `error_trials` and in the notice that `tau2 submit prepare` prints.\n\n```python\nfrom loguru import logger\n\nlogger.remove()\n\nfrom tau2.data_model.benchmark import BenchmarkFrame, CellFrame, TaskTrial, TrialStatus\nfrom tau2.metrics.benchmark import describe_reward_gaps, summarize\n\nids = [str(i) for i in range(50)]\ncell = CellFrame(language=\"en\", domain=\"airline\", canonical_task_ids=ids, binding_revision=\"r\")\nframe = BenchmarkFrame(benchmark_version=\"voice-v2\", revision=\"x\", mode=\"voice\",\n                       trials=[0], cells=[cell])\ntrials = [\n    TaskTrial(language=\"en\", domain=\"airline\", canonical_task_id=t, trial=0,\n              condition_fingerprint=\"a\" * 64, binding_revision=\"r\",\n              status=TrialStatus.SCORED if t == \"0\" else TrialStatus.ERROR,\n              reward=1.0 if t == \"0\" else None)\n    for t in ids\n]\ns = summarize(frame, trials)\nprint(f\"complete={s.complete} score={s.score} error_trials={s.error_trials} \"\n      f\"gaps={describe_reward_gaps(s)}\")\n```\n\n```\ncomplete=True score=1.0 error_trials=49 gaps=[]\n```\n\n#650 left a cap on the errored share as an open question (\"for example more than 10%\"). Is a minimum scored count or fraction per cell wanted? If so, the same threshold could also apply to the legacy `compute_metrics` path, so that both paths handle a mostly-errored run the same way.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-08-28T08:56:47Z",
+  "github_updated_at": "2026-10-21T19:13:31Z",
+  "github_author": "Felix-Feng",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-493",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Run summaries omit tasks with only infrastructure errors from pass^k",
+  "summary": "The shared run summary in τ-bench v2.0.0 removes infrastructure-error trials before grouping results by task. Tasks with no surviving trials disappear from the task average, so the console can show pass^1 = 1.0 for a two-task, four-trial run with one success and three infrastructure errors.",
+  "decision_note": "The v2.0.0 benchmark presets call run_domains, which prints compute_metrics for each language/domain run. The release locks pandas 2.3.3. In that environment the infrastructure-error filter runs before the task groupby, and compute_metrics averages only the task groups that survive. Open PR #498 changes the task index to retain all-error tasks and adds a regression test using the report's two-task fixture. The affected output is the per-run Pass^1 table. The tagged v2.0.0 submission scorer requires every expected trial to be scored before it publishes a cell score. Merged post-release PR #650 changes that separate submission rule and leaves the run-summary calculation in place.",
+  "reviewed_at": "2026-12-11T11:45:04Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/493",
+    "https://github.com/sierra-research/tau2-bench/issues/493#issuecomment-6324369077",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/presets.py#L544-L570",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/batch.py#L1324-L1332",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/display.py#L936-L965",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/uv.lock#L1960-L1962",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/agent_metrics.py#L129-L191",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/agent_metrics.py#L238-L249",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/benchmark.py#L464-L494",
+    "https://github.com/sierra-research/tau2-bench/pull/498",
+    "https://github.com/sierra-research/tau2-bench/commit/ba4fa194e5e429fe90990072bec5ce0fdb6b0322",
+    "https://github.com/sierra-research/tau2-bench/blob/ba4fa194e5e429fe90990072bec5ce0fdb6b0322/tests/test_agent_metrics.py",
+    "https://github.com/sierra-research/tau2-bench/pull/650",
+    "https://github.com/sierra-research/tau2-bench/commit/cebefdd719a814231445502fe97315c8562e8e0d"
+  ]
+}

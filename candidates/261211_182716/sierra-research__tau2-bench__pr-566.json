@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/566",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 566,
+  "title": "fix(banking_knowledge): load knowledge base documents in sorted order",
+  "body": "Fixes #565.\n\n`KnowledgeBase.load` iterated `Path.glob(\"*.json\")` without sorting, so the document order followed the filesystem's directory order. That made three things machine-dependent: retrieval tie-breaking, the order of the `full_kb` prompt, and which documents `test_self_retrieval_by_content` checks.\n\nThis change sorts the paths, so every machine loads the same order. It also adds `tests/test_domains/test_banking_knowledge/test_knowledge_base_load.py`, which feeds a reversed directory listing and expects the documents to load in sorted order.\n\n**Testing**\n\n- **On `main` with this change:** `pytest tests/test_domains/test_banking_knowledge` gave 492 passed and 72 skipped, all skips being API-key-gated tests.\n  - One test was deselected: `test_all_variants_table_matches_registry` fails on `main` without this change too, because `alltools-qwen` is missing from `_ALL_VARIANTS`.\n  - To import `tau2` on `main` I had to install the locked `websockets==15.0.1`, because `tau2.data_model.simulation` imports it even without the `voice` extra.\n- **Regression check:** the new test passes with the fix and fails without it (`'doc_c' != 'doc_a'`).\n- **Live embeddings:** on v1.0.1 with this change and live `text-embedding-3-large` embeddings, `TestOpenAIEmbeddingPipelineRigorous` passed 7 of 7, including `test_self_retrieval_by_content`. Without the change, that test fails on ext4.\n- **Lint:** `ruff check` and `ruff format --check` are clean.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/566#issuecomment-5833406800",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-09-25T13:42:44Z",
+      "updated_at": "2026-09-25T13:42:52Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nSmall, localized change to load ordering with no auth or data-model semantics changes beyond deterministic iteration.\n\n**Overview**\n**`KnowledgeBase.load`** now walks JSON files in **sorted filename order** instead of whatever order `Path.glob` returns, so document insertion order is the same on every machine.\n\nThat stabilizes anything that depends on load order (e.g. dict key iteration for prompts, retrieval tie-breaking, and ordering-sensitive tests). A new test patches `Path.glob` to return a reversed listing and asserts keys load as `doc_a`, `doc_b`, `doc_c`.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 7e491928e87600487dcbb0bbd1204b4f6dac9c53. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/domains/banking_knowledge/data_model.py b/src/tau2/domains/banking_knowledge/data_model.py\nindex d4498d1eb5..70868c7817 100644\n--- a/src/tau2/domains/banking_knowledge/data_model.py\n+++ b/src/tau2/domains/banking_knowledge/data_model.py\n@@ -43,7 +43,7 @@ def load(cls, documents_dir: str) -> \"KnowledgeBase\":\n         doc_path = Path(documents_dir)\n \n         if doc_path.exists():\n-            for file_path in doc_path.glob(\"*.json\"):\n+            for file_path in sorted(doc_path.glob(\"*.json\")):\n                 with open(file_path, \"r\") as f:\n                     doc_data = json.load(f)\n                     doc = Document(**doc_data)\ndiff --git a/tests/test_domains/test_banking_knowledge/test_knowledge_base_load.py b/tests/test_domains/test_banking_knowledge/test_knowledge_base_load.py\nnew file mode 100644\nindex 0000000000..04a3500581\n--- /dev/null\n+++ b/tests/test_domains/test_banking_knowledge/test_knowledge_base_load.py\n@@ -0,0 +1,18 @@\n+import json\n+from pathlib import Path\n+\n+from tau2.domains.banking_knowledge.data_model import KnowledgeBase\n+\n+\n+def test_load_orders_documents_by_filename(tmp_path, monkeypatch):\n+    \"\"\"The loaded order must not depend on how the filesystem lists files.\"\"\"\n+    for doc_id in (\"doc_c\", \"doc_a\", \"doc_b\"):\n+        (tmp_path / f\"{doc_id}.json\").write_text(\n+            json.dumps({\"id\": doc_id, \"title\": doc_id, \"content\": doc_id})\n+        )\n+    listed = sorted(tmp_path.glob(\"*.json\"), reverse=True)\n+    monkeypatch.setattr(Path, \"glob\", lambda self, pattern: iter(listed))\n+\n+    knowledge_base = KnowledgeBase.load(str(tmp_path))\n+\n+    assert list(knowledge_base.documents) == [\"doc_a\", \"doc_b\", \"doc_c\"]\n",
+  "github_state": "open",
+  "github_created_at": "2026-09-25T13:42:29Z",
+  "github_updated_at": "2026-09-25T13:42:52Z",
+  "github_author": "Bhartendu-Kumar",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__pr-566",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The banking_knowledge domain loads documents in filesystem order, so identical data can produce different full knowledge-base prompts and different BM25 results when scores tie.",
+  "decision_note": "The v2.0.0 release includes banking_knowledge and its shared environment calls KnowledgeBase.load. The loader inserts JSON documents in the order returned by Path.glob. The full_kb formatter uses that order, and the BM25 index and score-only stable sort use it to resolve ties, including at the top-k cutoff. Issue #565 reports both effects. Open PR #566 sorts filenames before loading and adds a regression test that simulates a reversed directory listing.",
+  "reviewed_at": "2026-12-11T11:49:12Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/566",
+    "https://github.com/sierra-research/tau2-bench/issues/565",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/README.md#L28-L34",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/banking_knowledge/environment.py#L31-L33",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/banking_knowledge/data_model.py#L42-L60",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/banking_knowledge/retrieval.py#L131-L149",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/banking_knowledge/retrieval.py#L198-L228",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/knowledge/document_preprocessors/bm25_indexer.py#L27-L45",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/knowledge/retrievers/bm25_retriever.py#L36-L47",
+    "https://github.com/sierra-research/tau2-bench/commit/7e491928e87600487dcbb0bbd1204b4f6dac9c53",
+    "https://github.com/sierra-research/tau2-bench/blob/7e491928e87600487dcbb0bbd1204b4f6dac9c53/tests/test_domains/test_banking_knowledge/test_knowledge_base_load.py"
+  ],
+  "defect_title": "Banking knowledge-base document order varies by filesystem"
+}

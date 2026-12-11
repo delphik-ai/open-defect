@@ -1,0 +1,66 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/508",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 508,
+  "title": "fix: detect llm_agent_solo_gt as solo mode when re-grading trajectories (#502)",
+  "body": "## What\n\nAddresses the solo-mode detection part (finding 1) of #502.\n\n`evaluate-trajs` decides solo mode with `is_solo_mode()` (`src/tau2/scripts/evaluate_trajectories.py`), which matched only `agent_implementation == \"llm_agent_solo\"`. The four repository telecom files recorded with the ground-truth solo variant `llm_agent_solo_gt` (paired with `dummy_user`) fell through to `solo_mode=False`, so `telecom.get_environment(solo_mode=False)` never called `set_solo_mode(True)` and the user-side `TelecomUserTools` were absent from the replay environment. Under the lenient replay that `compute_simulation_rewards` uses, every replayed user-side tool call then returned `Error: Tool '...' not found` and was swallowed, so DB state was never mutated and the scores collapsed. The four files re-grade from their recorded `0.7478, 0.7215, 0.9035, 0.9890` down to about `0.1601, 0.0965, 0.1754, 0.1732`.\n\n## Fix\n\nRecognize both solo implementations in `is_solo_mode` through a `SOLO_AGENT_IMPLEMENTATIONS` tuple. `llm_agent_solo_gt` is the ground-truth solo variant used to record several result files; it runs with a dummy user just like `llm_agent_solo`, so its trajectories must be replayed in solo mode.\n\n## Tests\n\nAdds a `TestIsSoloMode` class in `tests/test_evaluate_trajectories.py`: `llm_agent_solo` and `llm_agent_solo_gt` with `dummy_user` are solo, a regular agent is not, and a solo agent paired with a real user is not. `_make_info` gains an `agent_implementation` argument (default unchanged). Full file: 18 tests pass; `ruff check` and `ruff format --check` are clean on the changed files.\n\n## Scope\n\nThis PR covers only the solo-mode detection in finding 1. The other items in #502 (a CLI flag to restore strict re-grading, the `--fresh-tasks` criteria drift, and the unparseable leaderboard files) are separate and can follow.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/508#issuecomment-5565328590",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-09-07T05:08:33Z",
+      "updated_at": "2026-09-07T05:08:38Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nNarrow change to solo-mode detection during trajectory re-grading; fixes incorrect scores without altering live simulation or security paths.\n\n**Overview**\nTrajectory re-grading (`evaluate-trajs`) now treats **`llm_agent_solo_gt`** the same as **`llm_agent_solo`** when paired with **`dummy_user`**, via a shared **`SOLO_AGENT_IMPLEMENTATIONS`** list in **`is_solo_mode`**.\n\nPreviously only **`llm_agent_solo`** triggered solo replay, so ground-truth solo result files replayed without user-side tools and scores collapsed on re-grade (#502). Tests cover solo detection for both solo agents, non-solo runs, and solo agent with a real user.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 3faa8c73a284cc77f275892d122625cc96c08b5e. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/508#issuecomment-5845870882",
+      "user": "YangzeLiu",
+      "author_association": "NONE",
+      "created_at": "2026-09-26T11:25:37Z",
+      "updated_at": "2026-09-26T11:25:37Z",
+      "body": "Thanks @Abelo9996 for #508. I read the diff: adding llm_agent_solo_gt to is_solo_mode() matches the mechanism described in finding 1, and the regression test covers it. The other findings in this issue are not affected by that change and remain open."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/scripts/evaluate_trajectories.py b/src/tau2/scripts/evaluate_trajectories.py\nindex a354080eea..21f72ae2fc 100644\n--- a/src/tau2/scripts/evaluate_trajectories.py\n+++ b/src/tau2/scripts/evaluate_trajectories.py\n@@ -16,12 +16,21 @@\n from tau2.utils.display import ConsoleDisplay\n from tau2.utils.io_utils import expand_paths\n \n+# Agent implementations that run without a real user (paired with dummy_user). Their trajectories must be\n+# replayed with the environment in solo mode so the user-side tools are present. \"llm_agent_solo_gt\" is the\n+# ground-truth variant used to record some result files; omitting it dropped those tools on replay and\n+# silently collapsed the re-graded scores (see #502).\n+SOLO_AGENT_IMPLEMENTATIONS = (\"llm_agent_solo\", \"llm_agent_solo_gt\")\n+\n \n def is_solo_mode(results: Results) -> bool:\n     \"\"\"Checks if the solo mode is the same for all the tasks.\"\"\"\n     agent_implementation = results.info.agent_info.implementation\n     user_implementation = results.info.user_info.implementation\n-    if agent_implementation == \"llm_agent_solo\" and user_implementation == \"dummy_user\":\n+    if (\n+        agent_implementation in SOLO_AGENT_IMPLEMENTATIONS\n+        and user_implementation == \"dummy_user\"\n+    ):\n         return True\n     return False\n \ndiff --git a/tests/test_evaluate_trajectories.py b/tests/test_evaluate_trajectories.py\nindex 6d5e765bbb..d2b2092e70 100644\n--- a/tests/test_evaluate_trajectories.py\n+++ b/tests/test_evaluate_trajectories.py\n@@ -24,6 +24,7 @@\n from tau2.scripts.evaluate_trajectories import (\n     compute_simulation_rewards,\n     get_communication_mode,\n+    is_solo_mode,\n )\n \n # ---- Fixtures ----\n@@ -32,6 +33,7 @@\n def _make_info(\n     user_implementation: str = \"user_simulator\",\n     audio_native_config: AudioNativeConfig = None,\n+    agent_implementation: str = \"llm_agent\",\n ) -> Info:\n     return Info(\n         git_commit=\"abc123\",\n@@ -39,7 +41,7 @@ def _make_info(\n         max_steps=100,\n         max_errors=10,\n         user_info=UserInfo(implementation=user_implementation),\n-        agent_info={\"implementation\": \"llm_agent\"},\n+        agent_info={\"implementation\": agent_implementation},\n         environment_info=EnvironmentInfo(domain_name=\"mock\", policy=\"test policy\"),\n         audio_native_config=audio_native_config,\n     )\n@@ -80,6 +82,35 @@ def _make_full_duplex_sim(task_id: str, ticks: list[Tick] = None) -> SimulationR\n     )\n \n \n+# ---- Solo mode detection ----\n+\n+\n+class TestIsSoloMode:\n+    def _results(self, agent_implementation: str, user_implementation: str) -> Results:\n+        return Results(\n+            info=_make_info(\n+                user_implementation=user_implementation,\n+                agent_implementation=agent_implementation,\n+            ),\n+            tasks=[_make_task(\"t0\")],\n+            simulations=[],\n+        )\n+\n+    def test_llm_agent_solo_is_solo(self):\n+        assert is_solo_mode(self._results(\"llm_agent_solo\", \"dummy_user\")) is True\n+\n+    def test_llm_agent_solo_gt_is_solo(self):\n+        # Ground-truth solo files also run with a dummy user and must be detected as solo, so replay keeps\n+        # the user-side tools. Regression for #502, where these files silently re-graded from 0.72 to 0.10.\n+        assert is_solo_mode(self._results(\"llm_agent_solo_gt\", \"dummy_user\")) is True\n+\n+    def test_regular_agent_is_not_solo(self):\n+        assert is_solo_mode(self._results(\"llm_agent\", \"user_simulator\")) is False\n+\n+    def test_solo_agent_with_real_user_is_not_solo(self):\n+        assert is_solo_mode(self._results(\"llm_agent_solo\", \"user_simulator\")) is False\n+\n+\n # ---- Mode detection ----\n \n \n",
+  "github_state": "open",
+  "github_created_at": "2026-09-07T05:08:22Z",
+  "github_updated_at": "2026-09-26T11:25:37Z",
+  "github_author": "Abelo9996",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "tau-bench",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-502",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "PR #508 proposes a fix for the solo-mode misclassification reported in issue #502. It keeps user-side tool effects in replay by recognizing llm_agent_solo_gt recordings paired with dummy_user.",
+  "decision_note": "The latest public release, τ-bench v2.0.0, ships four solo telecom and telecom-workflow result files whose metadata pairs llm_agent_solo_gt with dummy_user. The saved trajectories include assistant calls to the mutating user-side tool toggle_roaming. The released is_solo_mode predicate accepts only llm_agent_solo, so it passes solo_mode=False to the replay environment. Assistant calls then fall back to the assistant toolkit and lenient replay proceeds without the recorded state changes. This matches the solo-mode defect reported in finding 1 of issue #502. Open PR #508 adds llm_agent_solo_gt to the predicate and includes a regression test for that exact metadata pair.",
+  "reviewed_at": "2026-12-11T11:46:47Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/508",
+    "https://github.com/sierra-research/tau2-bench/issues/502",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/scripts/evaluate_trajectories.py#L25-L31",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/scripts/evaluate_trajectories.py#L211-L245",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L85-L94",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/telecom/environment.py#L142-L158",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/environment.py#L158-L183",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/environment.py#L372-L418",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/telecom/user_tools.py#L518-L532",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/results/final/gpt-4.1-2025-04-14_telecom_no-user-op_gpt-4.1-2025-04-14_4trials.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/results/final/gpt-4.1-2025-04-14_telecom-workflow_no-user-op_gpt-4.1-2025-04-14_4trials.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/results/final/o4-mini-2025-04-16_telecom_no-user-op_gpt-4.1-2025-04-14_4trials.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/results/final/o4-mini-2025-04-16_telecom-workflow_no-user-op_gpt-4.1-2025-04-14_4trials.json",
+    "https://github.com/sierra-research/tau2-bench/blob/3faa8c73a284cc77f275892d122625cc96c08b5e/src/tau2/scripts/evaluate_trajectories.py#L19-L35",
+    "https://github.com/sierra-research/tau2-bench/blob/3faa8c73a284cc77f275892d122625cc96c08b5e/tests/test_evaluate_trajectories.py#L88-L113"
+  ]
+}

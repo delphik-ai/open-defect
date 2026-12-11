@@ -1,0 +1,64 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau-bench/issues/12",
+  "repo": "sierra-research/tau-bench",
+  "source_type": "github_issue",
+  "github_number": 12,
+  "title": "Concerns about scoring expected outputs",
+  "body": "Firstly, thank you for contributing tau-bench!\r\n\r\nI ran:\r\n\r\n```\r\npython3 run.py --agent-strategy tool-calling --env retail --model gpt-4o --model-provider openai --user-model gpt-4o --user-model-provider openai --user-strategy llm --max-concurrency 10 --task-ids 2\r\n```\r\n\r\nAnd got a perfectly scored output:\r\n\r\n```\r\n🏆 Average reward: 1.0\r\n📈 Pass^k\r\n  k=1: 1.0\r\n```\r\n\r\nFor a response that seems wrong. Digging deeper in the code, I see that it is being scored via this snippet in `base.py`:\r\n\r\n```\r\n        if len(self.task.outputs) > 0:\r\n            # check outputs\r\n            r_outputs = 1.0\r\n            outputs = {}\r\n            for output in self.task.outputs:\r\n                found = False\r\n                for action in self.actions:\r\n                    if (\r\n                        action.name == RESPOND_ACTION_NAME\r\n                        and output.lower()\r\n                        in action.kwargs[\"content\"].lower().replace(\",\", \"\")\r\n                    ):\r\n                        found = True\r\n                        break\r\n                outputs[output] = found\r\n                if not found:\r\n                    r_outputs = 0.0\r\n                    reward = 0.0\r\n            info = RewardOutputInfo(r_outputs=r_outputs, outputs=outputs)\r\n```\r\n\r\nIf I'm reading correctly, it's checking that the `output.lower()` (in this case, `10`) appears somewhere in the response from the agent. In my case, the agent responded:\r\n\r\n```\r\n\"content\": \"We currently have 12 different T-shirt options available in our online store. Here are some of the options:\\n\\n1. **Color:** Blue, **Size:** M, **Material:** Cotton, **Style:** Crew Neck\\n2. **Color:** Purple, **Size:** XL, **Material:** Cotton, **Style:** Crew Neck\\n3. **Color:** Red, **Size:** XXL, **Material:** Cotton, **Style:** Crew Neck\\n4. **Color:** Black, **Size:** XXL, **Material:** Polyester, **Style:** V-Neck\\n5. **Color:** Black, **Size:** S, **Material:** Polyester, **Style:** Crew Neck\\n6. **Color:** Purple, **Size:** S, **Material:** Polyester, **Style:** V-Neck\\n7. **Color:** Blue, **Size:** S, **Material:** Cotton, **Style:** V-Neck\\n8. **Color:** Black, **Size:** XXL, **Material:** Cotton, **Style:** Crew Neck\\n9. **Color:** Red, **Size:** L, **Material:** Cotton, **Style:** V-Neck\\n10. **Color:** Black, **Size:** XL, **Material:** Cotton, **Style:** Crew Neck\\n\\nPlease note that availability may vary, and some options might not be in stock at the moment.\",\r\n```\r\n\r\nIt says there are 12 T-shirt options, but manages to pass the test case because it is enumerating a list up to 10. This seems problematic? Either the expected output (`10`) is wrong, or the way the scoring is being done is not very robust. On a similar train of thought, it seems to reward models that are more verbose, as the odds of hitting the correct output string increases. \r\n\r\nI attached my output below, thank you!\r\n\r\n[tool-calling-gpt-4o-0.0_range_0--1_user-gpt-4o-llm_1025151105.json](https://github.com/user-attachments/files/17528048/tool-calling-gpt-4o-0.0_range_0--1_user-gpt-4o-llm_1025151105.json)\r\n\r\ncc @noahshinn @ysymyth \r\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau-bench/issues/12#issuecomment-2439071839",
+      "user": "noahshinn",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2024-10-26T00:16:09Z",
+      "updated_at": "2024-10-26T00:16:09Z",
+      "body": "Yea agree. It's not the perfect semantic equality check that we want. I'm happy to add an llm check as an opt-in grading strategy, or open to feedback from you as well."
+    },
+    {
+      "url": "https://github.com/sierra-research/tau-bench/issues/12#issuecomment-4613300803",
+      "user": "Bhartendu-Kumar",
+      "author_association": "NONE",
+      "created_at": "2026-06-03T14:16:04Z",
+      "updated_at": "2026-06-03T14:16:04Z",
+      "body": "Following up on this thread (and @noahshinn's note about being open to an opt-in grading strategy): PR #89 implements exactly that.\n\nThe current required-output check is a bare substring test:\n```python\noutput.lower() in action.kwargs[\"content\"].lower().replace(\",\", \"\")\n```\nso a required output of `\"10\"` is satisfied by `\"100\"` (or any longer token) appearing anywhere in the reply. #89 adds a whole-token matcher behind a **default-OFF** flag (`TAU_STRICT_OUTPUT_MATCH=1`), so upstream scoring is byte-identical unless explicitly enabled. Covered by tests. Happy to adjust the design if you'd prefer a different opt-in mechanism."
+    },
+    {
+      "url": "https://github.com/sierra-research/tau-bench/issues/12#issuecomment-5801636334",
+      "user": "shaurya416",
+      "author_association": "NONE",
+      "created_at": "2026-09-23T19:39:00Z",
+      "updated_at": "2026-09-23T19:39:00Z",
+      "body": "Extending this with a census and a real-environment run at `59a200c`, since the substring check at `tau_bench/envs/base.py:148-161` is still in place and #89 is still open.\n\nOf the 70 reference outputs across `airline/tasks_test.py` and `retail/tasks_test.py`, 8 are three characters or shorter: airline 8 and 9 (`'327'`), airline 44 (`'4'`), retail 2, 3, 4 (`'10'`), retail 40 (`'60'`), retail 43 (`'IL'`). Run through the real `Env.calculate_reward` on the real airline and retail environments (only the LLM clients stubbed, `user_strategy=\"human\"`), the output check sets `outputs[ref] = True` for:\n\n| task / reference | reply containing it | why it matches |\n|---|---|---|\n| airline 44 `'4'` | \"... 6 bags total for your DEN-MIA flight on 2024-05-16.\" | `'4'` in `2024` |\n| airline 44 `'4'` | \"You can take 40 suitcases.\" / \"... flight HAT004 departs at 14:00.\" | `40`, `HAT004`, `14:00` |\n| airline 8 `'327'` | \"Your combined balance ... is $1327.\" | `$1327` |\n| retail 2 `'10'` | the gpt-4o reply above: \"... 10. **Color:** Black\" | list numbering |\n| retail 2 `'10'` | \"You have 100 items\" | `100` |\n| retail 43 `'IL'` | \"I will look into it\" | `will` |\n\nControls behave: \"You can take two suitcases\", an empty reply and \"Texas\" all fail. One scoping point that matters for the leaderboard: this flips the total reward only where the ground truth is read-only. Airline 44 scores a full 1.0 for a reply that says 6 bags. For the other seven tasks the `r_actions` hash gate still applies, so the effect there is that a trajectory with the correct database writes and a wrong stated number is not caught. The comma strip is also one-sided (applied to the reply, never to `output`), so a reference written as `'1,286'` could never match; #89's `output_matches` helper keeps that asymmetry, so normalising both sides would be worth adding there.\n\nSince the README now points at tau2/tau3, note that `tau2-bench`'s `evaluator_communicate.py:69-71` carries the identical substring test with a `# TODO: This could be improved!`, so a token-boundary match with both sides normalised, plus tests for the date, id and \"will\" shapes, would fix it in both places. Re-scoring existing runs needs the saved trajectory messages; `RewardOutputInfo.outputs` only stores a bool per reference."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2024-10-25T22:30:59Z",
+  "github_updated_at": "2026-09-23T19:39:00Z",
+  "github_author": "mattzh72",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "Issue #12 shows the original retail grader accepting an incorrect count of 12 because the list numbering contains the expected string 10. The original shared evaluator uses a case-insensitive substring check, and open PR #89 proposes an opt-in token-boundary matcher. The latest public release, v2.0.0 in sierra-research/tau2-bench, uses a semantic communication judge for standard text and voice scoring. Its judging prompt requires the expected information to be conveyed and directs the judge to reject contradictions. The raw substring rule remains available through --communicate-scorer substring for custom runs, so the reported scoring mechanism is absent from the current standard evaluation.",
+  "reviewed_at": "2026-12-11T10:13:57Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau-bench/issues/12",
+    "https://github.com/sierra-research/tau-bench/issues/12#issuecomment-2439071839",
+    "https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/tau_bench/envs/base.py#L124-L164",
+    "https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/tau_bench/envs/retail/tasks_test.py#L51-L81",
+    "https://github.com/sierra-research/tau-bench/pull/89",
+    "https://github.com/sierra-research/tau-bench/blob/daae0fdab65e8ef36f2fc922b377c9fea41f8403/tests/test_reward_precision.py#L53-L64",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/running-the-benchmark.md#L208-L221",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/leaderboard-submission.md#L37-L60",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/semantic_communication.py#L42-L59",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_communicate.py#L21-L29",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_communicate.py#L121-L189"
+  ]
+}

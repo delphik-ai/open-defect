@@ -1,0 +1,69 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/issues/684",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_issue",
+  "github_number": 684,
+  "title": "PASS_TO_PASS tests skipped on single-CPU hosts ('Need 2 or more cores') are graded as failures (pylint-6528, pylint-7277)",
+  "body": "### Describe the bug\n\nOn single-CPU evaluation hosts, some PASS_TO_PASS tests are **skipped** by the repository's own test suite, and the grader treats a skipped PASS_TO_PASS test as failed. Correct patches are then scored as unresolved.\n\nAffected instances found so far:\n\n- `pylint-dev__pylint-7277`: `tests/test_self.py::TestRunTC::test_jobs_score`\n- `pylint-dev__pylint-6528`: e.g. `tests/lint/unittest_lint.py::test_custom_should_analyze_file` and three others\n\nBoth instances skip these tests with pytest's reason `Need 2 or more cores for test to be meaningful`. With fewer than two cores the test is skipped, so it never appears as `PASSED`, and `test_passed` requires `PASSED` or `XFAIL`.\n\n### Evidence from leaderboard logs\n\nIn published `test_output.txt` files (e.g. `20250522_tools_claude-4-opus`), the target fail-to-pass test passes and the only \"failing\" tests are these skipped ones, so the log contains `SKIPPED [...] Need 2 or more cores for test to be meaningful`. In a sample of 18 leaderboard submissions I found 8 such cases, 6 of them confirmed false negatives (the other 2 also had genuine failures). On `pylint-7277`, every strong-system failure I inspected (8 of 8) had a patch matching the reference fix and failed only on the skipped `test_jobs_score`.\n\n### Expected behaviour / possible fixes\n\n- run these instances with at least 2 CPUs (e.g. a per-instance resource hint), or\n- drop tests that are conditionally skipped on CPU count from PASS_TO_PASS for these instances, or\n- grade a PASS_TO_PASS test whose only status is `SKIPPED` with a CPU-count reason as not failed.\n\nThe first option avoids changing grading semantics.\n\n### Environment\n\nObserved in published leaderboard logs from several submissions (2025); I have not checked whether the current default evaluation configuration still assigns one CPU.\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/684#issuecomment-6206964654",
+      "user": "jurayh",
+      "author_association": "NONE",
+      "created_at": "2026-10-16T02:53:18Z",
+      "updated_at": "2026-10-16T02:53:18Z",
+      "body": "Adding a data point from current main (02e7a74), since the fix location is not quite where the issue points. The grading predicates already handle this case: test_maintained counts a SKIPPED PASS_TO_PASS test as maintained (PR #598, tests/test_grading_skipped.py). The skip never reaches them. The harness runs pytest -rA, and in that output a skip is reported only as SKIPPED [1] tests/test_self.py:234: Need 2 or more cores for test to be meaningful, with a path and line instead of a test id. parse_log_pytest drops that line as a summary artifact (_is_skip_summary, PR #664), so the test is absent from the status map, and an absent PASS_TO_PASS test grades as failed.\n\nReproduced end to end offline: a log in that format with the F2P test and the other P2P tests PASSED grades test_jobs_score as a PASS_TO_PASS failure and the instance as RESOLVED_NO. The same status map with test_jobs_score recorded as SKIPPED grades RESOLVED_FULL.\n\nSo the fix has to either get per test skip ids into the log, through a -v or junit style output change in the eval command, or take these tests out of PASS_TO_PASS for the two instances, your option 2. Happy to build either one if a maintainer points at the preferred route."
+    },
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/684#issuecomment-6347122263",
+      "user": "decision-council",
+      "author_association": "NONE",
+      "created_at": "2026-10-22T17:34:11Z",
+      "updated_at": "2026-10-22T17:34:11Z",
+      "body": "One thing I checked with pytest 9.1.1: for a skipped test the `-rA` summary line is `SKIPPED [1] test_s.py:2: <reason>` with or without `-v`, so adding `-v` does not put a node id in the summary. With `-v` the id shows up only in the progress line (`test_s.py::test_jobs SKIPPED (reason...) [ 50%]`), which does not start with a status word, so the parser described above would not pick it up either. A `--junitxml` report carries the classname and name of skipped cases, which may be the lower-risk route if the eval command is changed. Dropping the two tests from PASS_TO_PASS is still the smaller change."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-14T22:04:32Z",
+  "github_updated_at": "2026-10-22T17:34:11Z",
+  "github_author": "vishal-patronus",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "swebench-verified",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "swebench-verified__swe-bench__swe-bench__issue-684",
+  "task_names": [
+    "pylint-dev__pylint-6528",
+    "pylint-dev__pylint-7277"
+  ],
+  "resolution": "fixing",
+  "defect_title": "Pylint CPU skips lose test IDs and falsely fail SWE-bench Verified tasks",
+  "summary": "On a single CPU, pytest's short summary reports Pylint's CPU-dependent skips by file and line. The harness drops these summaries, leaving the skipped PASS_TO_PASS tests absent from its status map and grading reference patches as unresolved on two Verified tasks.",
+  "decision_note": "The official SWE-bench Verified test split contains both affected instances and runs them with pytest -rA and parse_log_pylint. In v5.0.1 and current main, this parser discards the count-only skip summaries. The grader accepts SKIPPED for PASS_TO_PASS when the node ID is present and marks missing IDs as failures. The earlier #598 change prevents fake count tokens from becoming test IDs and fixes grading for recorded skips. This defect comes from the missing node IDs in the captured Pylint output. Open PR #734 adds verbose output and recovers skip node IDs from its progress lines.\n\nThe L3 verdict uses the public reproduction in PR #734. Its reference-patch runs cover both named instances. At one vCPU all FAIL_TO_PASS tests passed, four PASS_TO_PASS tests skipped for pylint-dev__pylint-6528, and one skipped for pylint-dev__pylint-7277. Both scored RESOLVED_NO with the original harness and RESOLVED_FULL with the proposed change. Both scored RESOLVED_FULL with either harness at two vCPUs. The PR also reports the same grading result after pinning tomlkit==0.11.6 to isolate unrelated unscored failures. These outcomes match the reported false negatives. The direct-image retry hit a Modal image build error for each task. The public Docker command below reproduces the original one-CPU pytest output for both tasks. PR #734 documents the grading comparison.\n\nfor id in 6528 7277; do curl -fsSLG 'https://datasets-server.huggingface.co/filter' --data-urlencode 'dataset=SWE-bench/SWE-bench_Verified' --data-urlencode 'config=default' --data-urlencode 'split=test' --data-urlencode \"where=\\\"instance_id\\\"='pylint-dev__pylint-$id'\" --data-urlencode 'length=1' | jq -er '.rows[0].row | \"cd /testbed\\ngit apply - <<\\u0027REFERENCE_PATCH\\u0027 || exit 1\\n\" + .patch + \"\\nREFERENCE_PATCH\\n\" + .eval_script' | docker run --rm -i --platform linux/amd64 --cpus 1 --workdir /testbed --entrypoint /opt/miniconda3/bin/python \"swebench/sweb.eval.x86_64.pylint-dev_1776_pylint-$id:latest\" -c 'import os\naffinity = os.sched_getaffinity(0)\nprint(\"CPU affinity before:\", sorted(affinity), flush=True)\nif len(affinity) != 1:\n    os.sched_setaffinity(0, {min(affinity)})\nprint(\"CPU affinity for pytest:\", sorted(os.sched_getaffinity(0)), flush=True)\nos.execl(\"/bin/bash\", \"bash\", \"-s\")'; done",
+  "checked_urls": [
+    "https://github.com/swe-bench/swe-bench/issues/684",
+    "https://github.com/SWE-bench/SWE-bench/issues/684#issuecomment-6206964654",
+    "https://github.com/swe-bench/experiments/blob/40f164d5b8f1d249bf95a6df8b74b577fd8e519d/evaluation/verified/20250522_tools_claude-4-opus/README.md",
+    "https://huggingface.co/datasets/SWE-bench/SWE-bench_Verified/blob/78f471bf655a3137b2e8a75af1501690ec009ec3/data/test-00000-of-00001.parquet",
+    "https://github.com/pylint-dev/pylint/blob/273a8b25620467c1e5686aa8d2a1dbb8c02c78d0/tests/conftest.py#L120-L128",
+    "https://github.com/pylint-dev/pylint/blob/684a1d6aa0a6791e20078bc524f97c8906332390/tests/conftest.py#L118-L126",
+    "https://github.com/swe-bench/swe-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/harness/log_parsers/python.py#L45-L79",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/log_parsers/python.py#L283-L285",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/grading.py#L85-L109",
+    "https://github.com/swe-bench/swe-bench/commit/a5ecda6640d13f89848a3dceaa08585431d258db",
+    "https://github.com/swe-bench/swe-bench/pull/734",
+    "https://github.com/swe-bench/swe-bench/commit/31583e0ebed46fced9da170108414de42c44633e"
+  ],
+  "reviewed_at": "2026-12-11T11:59:31Z"
+}

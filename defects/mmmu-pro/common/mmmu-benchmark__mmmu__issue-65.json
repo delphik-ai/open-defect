@@ -1,0 +1,30 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mmmu-pro__mmmu-benchmark__mmmu__issue-65",
+  "benchmark_name": "mmmu-pro",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "MMMU-Pro GPT runner cannot save Vision results with decoded images",
+  "summary": "The official MMMU-Pro GPT runner keeps the Vision split's decoded `image` field when it prepares result rows for JSONL output. The writer excludes only keys starting with `image_`, so the bare `image` key reaches `json.dump` and raises `TypeError`, interrupting the save after inference.",
+  "canonical_source_url": "https://github.com/MMMU-Benchmark/MMMU/issues/65",
+  "evidence_urls": [
+    "https://github.com/MMMU-Benchmark/MMMU/issues/65",
+    "https://github.com/MMMU-Benchmark/MMMU/issues/65#issuecomment-2611493907",
+    "https://github.com/MMMU-Benchmark/MMMU/issues/65#issuecomment-2611510313",
+    "https://github.com/MMMU-Benchmark/MMMU/blob/5ab8ec09b3f00c591c5d1a504f0ae3e1fc7a7a4e/mmmu-pro/infer/infer_gpt.py#L177-L186",
+    "https://github.com/MMMU-Benchmark/MMMU/blob/b26bdefc7e5e007962fde8f93b2bb53c99c8d13d/mmmu-pro/README.md#L13-L37",
+    "https://github.com/MMMU-Benchmark/MMMU/blob/b26bdefc7e5e007962fde8f93b2bb53c99c8d13d/mmmu-pro/infer/infer_gpt.py#L162-L202",
+    "https://github.com/MMMU-Benchmark/MMMU/commit/be8b9788f187b38b79365a11de33cb00afca1a10"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2025-01-24T01:40:20Z",
+  "last_reviewed_at": "2026-12-11T10:17:51Z",
+  "decision_note": "The reported script and the current documented GPT runner both target the MMMU/MMMU_Pro test split. The Vision configuration uses the bare `image` column, and the current runner passes the original row to a shared writer that filters only the `image_` prefix. This is a runner-wide output failure for the Vision setting. The report was closed after the reporter applied a local workaround. The audited upstream revision still has the same filter. Harbor preflight was inapplicable because the reproduction called the upstream writer directly in Python with a stand-in model response and in-memory output. The five rows with the lowest SHA-256 hashes of the defect ID followed by the row ID across all 1,730 Vision test rows were test_Finance_5, test_Pharmacy_410, test_Economics_262, test_Architecture_and_Engineering_312, and test_Accounting_30. All five failed at `json.dump` with the reported serialization error. The Finance, Architecture and Engineering, and Accounting rows produced the exact `PngImageFile` error. The Pharmacy and Economics rows produced the equivalent `JpegImageFile` error. Changing only the prefix to `image`, as in the reporter's workaround, produced valid JSON for all five. The command runs in an MMMU repository checkout with the pinned revision available, using Python 3, Pillow, and curl.\n\ngit show b26bdefc7e5e007962fde8f93b2bb53c99c8d13d:mmmu-pro/infer/infer_gpt.py | python3 -B -c 'import ast\nimport hashlib\nimport io\nimport json\nimport subprocess\nimport sys\nfrom concurrent.futures import ThreadPoolExecutor\nfrom urllib.parse import urlencode\nfrom PIL import Image\n\ndef get(url):\n    return subprocess.check_output([\"curl\", \"-fsSL\", \"--retry\", \"2\", \"--max-time\", \"25\", url])\n\nroot = \"https://datasets-server.huggingface.co/rows?\"\ndef batch(offset):\n    query = urlencode(dict(dataset=\"MMMU/MMMU_Pro\", config=\"vision\", split=\"test\", offset=offset, length=100))\n    return json.loads(get(root + query))\n\nsource = ast.parse(sys.stdin.read())\nrunner = next(node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == \"run_and_save\")\nwriter = next(node for node in runner.body if isinstance(node, ast.FunctionDef) and node.name == \"save_results_to_file\")\n\ndef serialize(node, row):\n    output = io.StringIO()\n    class KeepOpen:\n        def __enter__(self):\n            return output\n        def __exit__(self, *args):\n            return False\n    env = {\"json\": json, \"open\": lambda *args, **kwargs: KeepOpen()}\n    exec(compile(ast.Module(body=[node], type_ignores=[]), \"infer_gpt.py\", \"exec\"), env)\n    env[node.name]([(\"test response\", row.copy())], \"unused\")\n    return json.loads(output.getvalue())\n\nwith ThreadPoolExecutor(max_workers=8) as pool:\n    pages = list(pool.map(batch, range(0, 1730, 100)))\nrows = [entry[\"row\"] for page in pages for entry in page[\"rows\"]]\nassert len(rows) == len({row[\"id\"] for row in rows}) == 1730\nseed = \"mmmu-pro__mmmu-benchmark__mmmu__issue-65\"\nsample = sorted(rows, key=lambda row: hashlib.sha256((seed + row[\"id\"]).encode()).digest())[:5]\n\nfor row in sample:\n    row[\"image\"] = Image.open(io.BytesIO(get(row[\"image\"][\"src\"])))\n    try:\n        serialize(writer, row)\n    except TypeError as exc:\n        assert str(exc) == f\"Object of type {type(row['\\''image'\\'']).__name__} is not JSON serializable\"\n        print(row[\"id\"], str(exc), flush=True)\n    else:\n        raise AssertionError(f\"Expected a serialization error for {row['\\''id'\\'']}\")\n\nprefix = next(node for node in ast.walk(writer) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == \"startswith\")\nassert prefix.args[0].value == \"image_\"\nprefix.args[0].value = \"image\"\nfor row in sample:\n    result = serialize(writer, row)\n    assert result[\"id\"] == row[\"id\"] and result[\"response\"] == \"test response\" and \"image\" not in result\n    print(row[\"id\"], \"workaround produced valid JSON\")\n'",
+  "reported_by": {
+    "login": "lucasmgomez",
+    "association": "NONE",
+    "source_url": "https://github.com/MMMU-Benchmark/MMMU/issues/65",
+    "reported_at": "2025-01-24T01:40:20Z"
+  }
+}

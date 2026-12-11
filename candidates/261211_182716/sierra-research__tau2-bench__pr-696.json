@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/696",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 696,
+  "title": "fix(submit): Accept saved voice cells that used the submitter's own caller voices",
+  "body": "The submission guide asks voice submitters to use their own caller voices (`TAU2_VOICE_ID_<LANG>_<PERSONA>`, see `docs/voice-personas.md`). A voice-v2 run made that way cannot be packaged: `tau2 submit prepare` and `tau2 submit validate` reject every cell with\n\n```\nSaved language/task/persona context differs from authoritative artifacts\n```\n\n## Why\n\nEach saved cell records every task's language context, including the caller persona and its TTS voice. `read_task_trials` resolves the released context for each task and compares it with the saved one exactly. A voice override changes only `persona.voice.voice_id`, so every task of an own-voice run differs from the released binding on that one field.\n\nSetting the same `TAU2_VOICE_ID_*` variables when validating does not help either. A run spread over several worker accounts can use a different copy of a voice per account, so one variable per persona cannot reproduce every saved ID, and a maintainer validating the package would not have them anyway.\n\n## Change\n\n`read_task_trials` now compares the saved and released contexts through `without_delivery_details()`, which blanks the voice ID. Trajectory evaluation (`evaluate_trajectories.py`) already does this, with the note that voice-ID overrides change delivery, not the graded task or persona. Any other difference in the task, persona or language context is still rejected.\n\n## Tests\n\n- `test_saved_context_keeps_the_submitters_own_caller_voice`: a saved cell whose persona has a different voice ID is read normally.\n- `test_saved_context_cannot_replace_reviewed_persona` now changes the persona's caller background instead of its voice ID, and that is still rejected.\n- `pytest tests/test_benchmark/test_preset.py`: 61 passed. `ruff check` and `ruff format --check` are clean.\n- On a complete 18-cell voice-v2 run that used its own caller voices, `read_task_trials` previously rejected every cell. With this change it reads all 900 trials, with the same rewards as the run's own summary.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/696#issuecomment-6449918105",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-10-27T18:10:12Z",
+      "updated_at": "2026-10-27T18:10:21Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nNarrows benchmark read validation for submission packaging only; behavior matches existing trajectory evaluation and still rejects non-voice persona or task drift.\n\n**Overview**\n**Voice submit validation** no longer rejects saved cells solely because the caller persona used a submitter-specific TTS `voice_id` (`TAU2_VOICE_ID_*`), matching the submission guide and how trajectory re-evaluation already treats those overrides.\n\n`read_task_trials` (used by `tau2 submit prepare` / `validate`) now compares saved vs authoritative language context via `without_delivery_details()`, which blanks the voice ID while leaving task, persona, and other language context unchanged. Any other mismatch still fails with the same error.\n\nTests add coverage for an allowed custom voice ID and adjust the “reviewed persona” rejection case to tamper with `persona.locale` instead of `voice_id`.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit c8b1b3923931f733a3163c65e1deee3c0237d6b2. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/CHANGELOG.md b/CHANGELOG.md\nindex 70d5ce51b..bd522159d 100644\n--- a/CHANGELOG.md\n+++ b/CHANGELOG.md\n@@ -37,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n   collide. voice-v2 and text-v1 names are unchanged.\n \n ### Changed\n+- `tau2 submit prepare` and `tau2 submit validate` accept saved voice cells whose\n+  callers used the submitter's own voices (`TAU2_VOICE_ID_*`), as the submission\n+  guide asks. The saved persona is compared with the released one without its TTS\n+  voice ID, as trajectory evaluation already does; any other difference in the\n+  task, persona or language context is still rejected.\n - Speech fidelity v7 replaces v6 for every language. It keeps the v6 model,\n   prompt and rubric, constrains the judge's reply to the findings schema and\n   lowers its output cap from 32,768 to 8,192 tokens. A clip on which the judge\ndiff --git a/src/tau2/metrics/benchmark.py b/src/tau2/metrics/benchmark.py\nindex 6654008f2..210f0181c 100644\n--- a/src/tau2/metrics/benchmark.py\n+++ b/src/tau2/metrics/benchmark.py\n@@ -307,7 +307,7 @@ def read_task_trials(path: Path, frame: BenchmarkFrame) -> list[TaskTrial]:\n         raise ValueError(\n             \"Saved task selection differs from authoritative benchmark artifacts\"\n         )\n-    from tau2.multilingual.runtime import resolve_task\n+    from tau2.multilingual.runtime import resolve_task, without_delivery_details\n \n     for task_id, context in contexts.items():\n         source_task = source_tasks[task_id]\n@@ -316,7 +316,11 @@ def read_task_trials(path: Path, frame: BenchmarkFrame) -> list[TaskTrial]:\n                 \"Saved task content differs from authoritative frozen task\"\n             )\n         expected_context = resolve_task(authoritative, source_task, config.seed or 0)\n-        if context != expected_context:\n+        # Submitters use their own caller voices (TAU2_VOICE_ID_*), which change\n+        # delivery, not the graded task or persona.\n+        if without_delivery_details(context) != without_delivery_details(\n+            expected_context\n+        ):\n             raise ValueError(\n                 \"Saved language/task/persona context differs from authoritative artifacts\"\n             )\ndiff --git a/tests/test_benchmark/test_preset.py b/tests/test_benchmark/test_preset.py\nindex 1bdf73325..4598e6935 100644\n--- a/tests/test_benchmark/test_preset.py\n+++ b/tests/test_benchmark/test_preset.py\n@@ -555,7 +555,7 @@ def test_saved_context_cannot_replace_reviewed_persona(\n     path, result = saved_benchmark_cell\n     result.info.language_tasks[\n         result.tasks[0].id\n-    ].persona.voice.voice_id = \"unreviewed-voice\"\n+    ].persona.locale = \"an unreviewed caller background\"\n     result.simulations[0].language_context = result.info.language_tasks[\n         result.tasks[0].id\n     ]\n@@ -564,6 +564,23 @@ def test_saved_context_cannot_replace_reviewed_persona(\n         read_task_trials(path, published_frame)\n \n \n+def test_saved_context_keeps_the_submitters_own_caller_voice(\n+    published_frame, saved_benchmark_cell\n+):\n+    \"\"\"Own caller voices (TAU2_VOICE_ID_*) change delivery, not the persona.\"\"\"\n+    from tau2.metrics.benchmark import read_task_trials\n+\n+    path, result = saved_benchmark_cell\n+    result.info.language_tasks[\n+        result.tasks[0].id\n+    ].persona.voice.voice_id = \"submitters-own-voice\"\n+    result.simulations[0].language_context = result.info.language_tasks[\n+        result.tasks[0].id\n+    ]\n+    result.save(path, format=\"dir\")\n+    assert read_task_trials(path, published_frame)[0].reward == 1\n+\n+\n def test_saved_validation_requires_pinned_assets_but_allows_relocation(\n     published_frame, saved_benchmark_cell, tmp_path, monkeypatch\n ):\n",
+  "github_state": "closed",
+  "github_created_at": "2026-10-27T18:01:39Z",
+  "github_updated_at": "2026-10-28T05:31:17Z",
+  "github_author": "ksukrit",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-10-28T05:31:17Z",
+  "github_merged_at": "2026-10-28T05:31:17Z",
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__pr-696",
+  "task_names": [],
+  "resolution": "fixed",
+  "defect_title": "Voice-v2 submission validation rejects runs with custom caller voice IDs",
+  "summary": "In τ-bench v2.0.0 voice-v2, submission preparation and validation reject saved results when a caller uses a submitter-provided TTS voice ID. The shared trial reader compares the entire saved language and persona context against the released binding, so a voice ID difference alone blocks otherwise valid results from being packaged.",
+  "decision_note": "The v2.0.0 release identifies voice-v2 as the released multilingual voice frame, and its submission guide directs submitters to use their own caller voices. The tagged read_task_trials function compares saved and authoritative task contexts directly, so a TAU2_VOICE_ID_* override can trigger the context mismatch error before trial rewards are read. PR #694 reports this failure across all 18 cells of its voice-v2 submission. PR #696 merged after the v2.0.0 tag and normalizes only the TTS voice ID before comparison. Its regression tests accept a changed voice ID and still reject a changed persona locale. The failure is in the shared submission reader and applies across tasks.",
+  "reviewed_at": "2026-12-11T12:01:02Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/696",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/leaderboard-submission.md#L34-L35",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/leaderboard-submission.md#L71-L97",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/voice-personas.md#L77-L89",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/benchmark.py#L281-L295",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/benchmark.py#L346-L358",
+    "https://github.com/sierra-research/tau2-bench/pull/694",
+    "https://github.com/sierra-research/tau2-bench/commit/b8e6cb496424e3ae68326522be57fe15a3328a0f",
+    "https://github.com/sierra-research/tau2-bench/commit/c8b1b3923931f733a3163c65e1deee3c0237d6b2",
+    "https://github.com/sierra-research/tau2-bench/blob/c8b1b3923931f733a3163c65e1deee3c0237d6b2/src/tau2/multilingual/runtime.py#L664-L677",
+    "https://github.com/sierra-research/tau2-bench/blob/c8b1b3923931f733a3163c65e1deee3c0237d6b2/tests/test_benchmark/test_preset.py#L550-L582"
+  ]
+}

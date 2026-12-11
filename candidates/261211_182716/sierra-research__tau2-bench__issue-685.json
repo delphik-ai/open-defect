@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/685",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 685,
+  "title": "retail: cancel_pending_order after modify_pending_order_payment refunds the original payment three times",
+  "body": "On `main` (0c69df4), changing a pending order's payment method and then cancelling it refunds the original payment three times. Both calls are allowed by the retail policy.\n\n**Why:**\n- `modify_pending_order_payment` appends two rows, a payment on the new method and a refund to the old one, and leaves `order.status == \"pending\"`.\n- `cancel_pending_order` then creates a refund for **every** row in `payment_history`, including that refund row. It never checks `transaction_type`.\n\n**Repro** (default retail db):\n\n```python\nfrom tau2.domains.retail.environment import get_environment\nenv = get_environment()\nenv.make_tool_call(\"modify_pending_order_payment\", order_id=\"#W1080318\", payment_method_id=\"gift_card_3749819\")\nenv.make_tool_call(\"cancel_pending_order\", order_id=\"#W1080318\", reason=\"no longer needed\")\nprint(env.tools.db.orders[\"#W1080318\"].payment_history)\n```\n\n**Result:**\n\n```\npayment  53.43  credit_card_3577130\npayment  53.43  gift_card_3749819\nrefund   53.43  credit_card_3577130   <- from the payment change\nrefund   53.43  credit_card_3577130   <- cancel: refund of the original payment\nrefund   53.43  gift_card_3749819     <- cancel: refund of the new payment\nrefund   53.43  credit_card_3577130   <- cancel: \"refund\" of the refund row\n```\n\nThat is $106.86 charged and $213.72 refunded. The credit card gets $160.29 back on a $53.43 charge.\n\n**Impact:**\n- The gold environment uses the same code, so the DB-hash reward stays consistent.\n- But any task, evaluation or downstream accounting that reads `payment_history` sees $106.86 of refunds that never should exist.\n- An agent trained here learns nothing wrong from the reward, but the system of record is wrong.\n\n**Possible fix:**\n- In `cancel_pending_order`, refund only the net amount still held on each method: payments minus refunds, per `payment_method_id`.\n- Or skip rows with `transaction_type == \"refund\"`.\n\nFound with an automated policy and replay audit of the shipped trajectories. Happy to open a PR.",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/685#issuecomment-7103455670",
+      "user": "ZHANGV25",
+      "author_association": "NONE",
+      "created_at": "2026-11-23T14:05:02Z",
+      "updated_at": "2026-11-23T14:05:02Z",
+      "body": "I can reproduce this on main. #W1080318 is charged $106.86 and refunded $213.72.\n\nIt gets worse when a gift card paid for the order and the payment is then moved to a card. The cancel credits the gift card twice more, so on #W6779827 the gift card ends at $12,287.35 when it should be $4,128.45.\n\nSkipping the refund rows wouldn't be enough. The original method would still be refunded twice, once by the payment change and once by the cancel. I have a fix locally that nets payments minus refunds per payment method in `cancel_pending_order` and only refunds what's left on each one. Single-payment orders get the same refund row as before. I also replayed the reference actions for all 114 retail tasks and the final DB hashes don't change, so no task targets move.\n\nThe part I'm not sure about is the frozen benchmark. Any change to `retail/tools.py` changes `runtime_rules_digest`, so the en/retail bindings in `data/tau2/benchmarks/` and the five retail localization manifests fail until they're re-pinned. Should the PR include the re-pin, or would you rather handle that on your side?\n\n@Hkweb3 you mentioned opening a PR for this. Are you still planning to? If not I can take it.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-26T11:46:34Z",
+  "github_updated_at": "2026-11-23T14:05:02Z",
+  "github_author": "Hkweb3",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-685",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Retail order cancellation over-refunds the original payment method after a payment change",
+  "summary": "In the shared τ-bench v2.0.0 Retail simulator, changing a pending order's payment method already refunds the original method. Cancelling the order then issues another refund for each ledger row, including the earlier refund. The original method receives three refunds in total and the simulator can over-credit a gift card.",
+  "decision_note": "The v2.0.0 text-v1 and voice-v2 manifests include English Retail, and the released Retail environment uses RetailTools. The policy allows a pending order to be cancelled after a confirmed payment change. Source review shows that the change records the replacement charge and original refund while leaving the order pending. Cancellation then refunds every row regardless of transaction type and immediately credits gift cards. For the released fixture in #685, the ledger therefore records $106.86 in charges and $213.72 in refunds. Draft PR #795 nets charges and prior refunds per method and adds regression tests for both directions of a gift-card switch. The PR reports unchanged reference database hashes for the 19 Retail tasks that cancel an order or modify a payment, placing the defect in shared simulation behavior. The draft fix is open.",
+  "reviewed_at": "2026-12-11T12:00:16Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/685",
+    "https://github.com/sierra-research/tau2-bench/issues/685#issuecomment-7103455670",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/voice.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/policy.md#L86-L106",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/db.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/retail/environment.py#L18-L38",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/retail/tools.py#L191-L237",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/retail/tools.py#L590-L667",
+    "https://github.com/sierra-research/tau2-bench/pull/795",
+    "https://github.com/sierra-research/tau2-bench/commit/8cad37238991fb8ef9d401e14990dd924ffce322",
+    "https://github.com/sierra-research/tau2-bench/blob/8cad37238991fb8ef9d401e14990dd924ffce322/tests/test_domains/test_retail/test_tools_retail.py#L158-L208"
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mmmu-pro__mmmu-benchmark__mmmu__issue-70",
+  "benchmark_name": "mmmu-pro",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "MMMU-Pro’s Gemini runner drops all but the first referenced image",
+  "summary": "In MMMU-Pro’s Standard (10 options) setting, the Gemini runner selects images in placeholder order but forwards only the first image to generate_content. Prompts with multiple distinct image references reach Gemini without the remaining question or answer-choice images.",
+  "canonical_source_url": "https://github.com/MMMU-Benchmark/MMMU/issues/70",
+  "evidence_urls": [
+    "https://github.com/MMMU-Benchmark/MMMU/issues/70",
+    "https://github.com/MMMU-Benchmark/MMMU/issues/70#issuecomment-2706363888",
+    "https://github.com/MMMU-Benchmark/MMMU/issues/70#issuecomment-2707602860",
+    "https://github.com/MMMU-Benchmark/MMMU/issues/70#issuecomment-2709021223",
+    "https://github.com/MMMU-Benchmark/MMMU/commit/be8b9788f187b38b79365a11de33cb00afca1a10",
+    "https://github.com/MMMU-Benchmark/MMMU/blob/b26bdefc7e5e007962fde8f93b2bb53c99c8d13d/mmmu-pro/README.md#L58-L69",
+    "https://github.com/MMMU-Benchmark/MMMU/blob/b26bdefc7e5e007962fde8f93b2bb53c99c8d13d/mmmu-pro/infer/infer_gemini.py#L56-L138"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2025-03-07T10:46:53Z",
+  "last_reviewed_at": "2026-12-11T10:29:28Z",
+  "decision_note": "Issue #70 concerns the official MMMU-Pro Standard (10 options) runner for the MMMU/MMMU_Pro test split. Commit be8b9788f187b38b79365a11de33cb00afca1a10 fixed numeric-order image selection by building the visual list in placeholder order. The dataset changelog separately records the removal of stale option labels embedded in images. The issue also asks whether every placeholder has corresponding image content in the Gemini request. The current request function sends only the prompt and the first selected image, so the later placeholders lack their corresponding images. The defect is in the shared request function and remains open in the audited source despite the issue closure.\n\nHarbor preflight was inapplicable because the reproduction ran the official Python request-building path directly and captured the arguments to generate_content with a stand-in model. No live Gemini call was made. The current public split had 136 of 1,730 rows with more than one distinct image reference. Using the five lowest SHA-256 hashes of the defect ID followed by the row ID among those 136 rows, the reproduction tested test_Computer_Science_309, validation_Psychology_30, test_Biology_302, validation_Chemistry_26, and test_Chemistry_314. It also tested the thread examples test_Pharmacy_198, validation_Chemistry_12, and validation_Math_19. In all eight rows, the visual selector returned every referenced image in the correct order, but the request forwarded only the first. This reproduces the missing image-to-placeholder correspondence at the request boundary.\n\npython3 -B - <<'PY'\nimport ast, hashlib, json, re\nfrom concurrent.futures import ThreadPoolExecutor\nfrom types import SimpleNamespace\nfrom urllib.parse import urlencode\nfrom urllib.request import urlopen\n\ndef get(url):\n    for attempt in range(3):\n        try:\n            with urlopen(url, timeout=25) as response:\n                return response.read()\n        except OSError:\n            if attempt == 2:\n                raise\n\nrevision = \"b26bdefc7e5e007962fde8f93b2bb53c99c8d13d\"\nsetting = \"standard (10 options)\"\nsource = get(f\"https://raw.githubusercontent.com/MMMU-Benchmark/MMMU/{revision}/mmmu-pro/infer/infer_gemini.py\")\nfunctions = [node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)]\ncaptured = []\ndef capture(parts, **kwargs):\n    captured.append(parts)\n    return SimpleNamespace(text=\"stub response\")\n\nenv = dict(re=re, ast=ast, SETTING=setting, prompt_config={\"standard\": \"Answer with the option letter from the given choices directly.\"},\n           genai=SimpleNamespace(types=SimpleNamespace(GenerationConfig=dict)), safety_settings=[])\nexec(compile(ast.Module(body=functions, type_ignores=[]), \"infer_gemini.py\", \"exec\"), env)\n\ndef batch(offset):\n    query = urlencode(dict(dataset=\"MMMU/MMMU_Pro\", config=setting, split=\"test\", offset=offset, length=100))\n    return json.loads(get(\"https://datasets-server.huggingface.co/rows?\" + query))[\"rows\"]\n\nwith ThreadPoolExecutor(max_workers=8) as pool:\n    rows = [entry[\"row\"] for page in pool.map(batch, range(0, 1730, 100)) for entry in page]\nassert len(rows) == len({row[\"id\"] for row in rows}) == 1730\norders = {row[\"id\"]: env[\"mmmu_doc_to_text\"](row)[1] for row in rows}\naffected = [row for row in rows if len(set(orders[row[\"id\"]])) > 1]\nseed = \"mmmu-pro__mmmu-benchmark__mmmu__issue-70\"\nsample = sorted(affected, key=lambda row: hashlib.sha256((seed + row[\"id\"]).encode()).digest())[:5]\nnamed = {\"test_Pharmacy_198\", \"validation_Chemistry_12\", \"validation_Math_19\"}\nprint(\"Multiple distinct images:\", len(affected), \"of\", len(rows))\nprint(\"Missing reported IDs:\", sorted(named - orders.keys()))\nfor row in sample + [row for row in rows if row[\"id\"] in named]:\n    prompt, order = env[\"mmmu_doc_to_text\"](row)\n    assert len(set(order)) > 1 and all(row[f\"image_{idx}\"] for idx in order)\n    doc = dict(row, **{f\"image_{idx}\": f\"image_{idx}\" for idx in order})\n    assert env[\"origin_mmmu_doc_to_visual\"](doc, order) == [f\"image_{idx}\" for idx in order]\n    result, _ = env[\"process_prompt\"](doc, SimpleNamespace(generate_content=capture))\n    parts = captured.pop()\n    assert result == \"stub response\" and parts == [prompt, f\"image_{order[0]}\"]\n    print(row[\"id\"], order, \"forwarded:\", parts[1:])\nPY",
+  "reported_by": {
+    "login": "wvangansbeke",
+    "association": "NONE",
+    "source_url": "https://github.com/MMMU-Benchmark/MMMU/issues/70",
+    "reported_at": "2025-03-07T10:46:53Z"
+  }
+}

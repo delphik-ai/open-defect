@@ -1,0 +1,63 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/194",
+  "repo": "harbor-framework/terminal-bench-2-1",
+  "source_type": "github_issue",
+  "github_number": 194,
+  "title": "extract-elf: critical section and PIE address requirements are missing from instruction.md",
+  "body": "The `extract-elf` task omits acceptance-critical requirements from `instruction.md`.\n\n`README.md` says to extract 4-byte values from `.text`, `.data`, and `.rodata`, while `instruction.md` only says to “extract memory values from the binary.”\n\nThe verifier additionally expects raw section `sh_addr` values. This matters because it compiles a PIE/`ET_DYN` binary: an agent may reasonably construct memory from `PT_LOAD` segments or apply a load base, especially since the example starts at `0x400000`. Such an implementation can contain correct bytes but receive 0% address coverage.\n\nThe relevant task files are unchanged between Terminal-Bench 2.0 and 2.1.\n\nSuggested fix: add the following contract to `instruction.md`:\n\n> Extract 4-byte words from `.text`, `.data`, and `.rodata`. Use each section’s `sh_addr` directly; do not apply a load base for PIE/`ET_DYN` binaries.\n\nThe `0x400000` example should also be clarified or replaced.",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/194#issuecomment-5840761413",
+      "user": "202520030411",
+      "author_association": "NONE",
+      "created_at": "2026-09-25T22:54:23Z",
+      "updated_at": "2026-09-25T22:54:23Z",
+      "body": "Independent replication, from the solver side. With a weaker model (Seed 2.1 lite, Terminus 2) the unchanged task failed **6/6** with `Only found 0.00% of expected values`; every trajectory hard-coded `BASE = 0x400000` after reading the example output, exactly the failure mode you describe. Adding the contract you propose to `instruction.md` (4-byte little-endian words from `.text/.data/.rodata`, key = `sh_addr + offset` in decimal, no load bias; and a note that the script is also run on a freshly gcc-compiled binary) — with tests and `a.out` untouched — the same model passed **3/3**. So the example address alone is enough to send solvers down the wrong path, and the one-paragraph fix is sufficient.\n"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/194#issuecomment-7236900619",
+      "user": "Mike-7777777",
+      "author_association": "NONE",
+      "created_at": "2026-11-28T08:55:37Z",
+      "updated_at": "2026-11-28T08:55:37Z",
+      "body": "Two more parts of the contract that the instruction leaves out, from a reproduction on the 2.1 files at `12b7565` (task files unchanged from 2.0):\n\n1. Values are unsigned. The reference embedded in `tests/test_outputs.py` reads each word with `readUInt32LE` (line 85). A reader that returns signed 32-bit values fails criterion 1 (\"inconsistent values\") on every word with the top bit set, so it fails outright rather than on coverage. In `/app/a.out`, 24 of the 73 reference words have the top bit set.\n2. The program is graded only on a different binary (the earlier comment says \"also\"). `test_output_matches_reference` writes `/app/new.c`, compiles it with `gcc` to `/app/new.o` (lines 321-336), and runs `extract.js` and the reference on `/app/new.o` only (lines 339-356). `/app/a.out` is never graded. With the image's gcc both are PIE (`ET_DYN`); in `a.out`, `.text`, `.rodata` and `.data` sit at `0x1060`, `0x2000` and `0x4000`, and none of the example's keys or values occur in its reference output.\n\nThe words themselves: from each of `.text`, `.data`, `.rodata`, every complete 4-byte word from section offset 0 in steps of 4, keyed by `sh_addr + offset` (lines 73-87); trailing bytes that do not fill a word are dropped.\n\n### Check\n\nA probe reader that dumps every 4-byte-aligned word of the `PT_LOAD` segments, keyed by virtual address, run three ways against the unchanged tests in the task image:\n\n| variant | result |\n|---|---|\n| link-time addresses (`p_vaddr + offset`, no base), values unsigned little-endian | pass, every reference key present |\n| same, plus the `0x400000` base the example suggests | fail: `Only found 0.00% of expected values` |\n| link-time addresses, values read as signed | fail: `Found memory addresses with inconsistent values` |\n\nExtra keys are not penalised, so building memory from segments is fine; what breaks it is the load base or signed values.\n\n`readelf -h -S /app/a.out` in the task image shows the type (`DYN`) and the section addresses above.\n\n### Proposed text for `instruction.md`\n\nReplace line 3 (the example) with:\n\n> Output format: `{\"<address>\": <value>, ...}`, with each address written as a decimal string key.\n>\n> How addresses and values are defined (the checker compares against exactly this):\n> - Read every complete 4-byte word of the `.text`, `.data` and `.rodata` sections, starting at offset 0 of each section.\n> - The address of a word is the section's `sh_addr` plus the word's byte offset in that section. Use these link-time addresses as they are: do not add a load base, including for position-independent (`ET_DYN`) binaries.\n> - The value is the word read as an unsigned 32-bit little-endian integer.\n> - The checker runs your program on a different binary compiled with gcc in this environment, so do not hard-code anything about `/app/a.out`.\n\nTests, `a.out` and the reference stay unchanged.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-08-04T08:45:47Z",
+  "github_updated_at": "2026-11-28T08:55:37Z",
+  "github_author": "GraceHanJiarui",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "terminal-bench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2-1__issue-194",
+  "task_names": [
+    "extract-elf"
+  ],
+  "resolution": "found",
+  "defect_title": "extract-elf instructions omit the verifier's ELF address and word format requirements",
+  "summary": "The extract-elf prompt asks for integer memory values and illustrates keys starting at 0x400000. The verifier expects unsigned 32-bit little-endian words from .text, .data, and .rodata, keyed by the ELF section address plus the byte offset without a load bias. These requirements are missing from the prompt, so plausible interpretations can fail coverage or value checks.",
+  "decision_note": "The Terminal-Bench 2.1 repository and task metadata identify extract-elf as a task in the Terminal-Bench 2 task set. At the pinned revision, instruction.md gives an address example starting at 4194304 and leaves word width, signedness, endianness, section selection, and the address convention unspecified. The task README identifies the sections, and the verifier defines each reference key as sh_addr plus the byte offset and reads each complete word with readUInt32LE. The verifier compares output on a newly compiled binary and requires at least 75% reference key coverage and exact values at overlapping keys. A public probe reported that adding 0x400000 caused zero coverage and that signed decoding caused value mismatches. The prompt still omits the grading contract at the pinned revision, and the issue is open.",
+  "reviewed_at": "2026-12-11T11:41:15Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/194",
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/194#issuecomment-5840761413",
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/194#issuecomment-7236900619",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/README.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/extract-elf/task.toml#L4-L7",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/extract-elf/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/extract-elf/README.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/extract-elf/tests/test_outputs.py#L51-L89",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/extract-elf/tests/test_outputs.py#L215-L224",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/extract-elf/tests/test_outputs.py#L316-L392"
+  ]
+}

@@ -1,0 +1,64 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/495",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 495,
+  "title": "[airline/task 7] “Other upcoming flights” conflicts with the $1,628 Gold total",
+  "body": "## Summary\n\nAirline Task 7 asks the user to request the total cost of any **“other upcoming flights”**, but Gold requires `$1,628`, which includes the two reservations already under discussion and being cancelled.\n\nA policy-following agent can reasonably interpret “other” as excluding those two reservations and answer `$708`. The DB actions can all be correct while `COMMUNICATE` still forces reward 0.\n\n## Current source\n\n- [Task 7 scenario, Gold actions, and communication target](https://github.com/sierra-research/tau2-bench/blob/main/data/tau2/domains/airline/tasks.json#L354-L438)\n- [Current time for determining upcoming flights](https://github.com/sierra-research/tau2-bench/blob/main/data/tau2/domains/airline/policy.md#L1-L3)\n- [COMMUNICATE substring evaluator](https://github.com/sierra-research/tau2-bench/blob/main/src/tau2/evaluator/evaluator_communicate.py#L27-L87)\n\nAt the task's current time, the relevant payment totals are:\n\n| Reservation scope | Total |\n|---|---:|\n| XEHM4B | $296 |\n| 59XX6W | $624 |\n| Other upcoming reservations 7WPL39 + 3EMQJ6 | $402 + $306 = **$708** |\n| All four upcoming reservations | **$1,628** |\n\nTherefore:\n\n- “all upcoming flights” → `$1,628`\n- “other upcoming flights” relative to XEHM4B and 59XX6W → `$708`\n\n## Causal audit\n\nIn a 12-trial external audit, 9/12 users introduced the question at the intended visible-message time. A common otherwise-correct trajectory upgraded XEHM4B, cancelled both target reservations, and answered `$708`; it failed only because Gold searches for `1628`.\n\nThe evaluator currently removes commas and searches every assistant message for the substring `1628`. It does not validate:\n\n- whether the number answers the “other flights” question;\n- whether it was stated before or after cancellation;\n- which reservations are included;\n- whether a coincidental occurrence of `1628` is semantically correct.\n\nCounterfactual: changing only the task wording or communication target makes the otherwise-valid path pass. This is a benchmark semantic/rubric issue, not necessarily an agent capability failure.\n\n## Suggested fix\n\nChoose one unambiguous interpretation:\n\n1. If Gold should stay `$1,628`, ask for “the total cost of **all** upcoming reservations, including XEHM4B and 59XX6W, using the pre-cancellation snapshot.”\n2. If “other upcoming flights” is intended, change the target to `$708` and name 7WPL39 and 3EMQJ6.\n\nAlso replace “after the third agent message” with an observable event such as “after the agent has described both target reservations,” and use a scoped semantic check rather than an anywhere-in-trajectory substring.\n\nRelated: #84 discusses Task 7 cancellation expectations. This issue is independent: even when the current upgrade/cancel path succeeds, the `$1,628` communication target remains ambiguous.\n\n## Audit methodology\n\nDiagnosed with Huang Shengze's [`$tau2-result-audit-v1`](https://hcnqicgvail5.feishu.cn/docx/SSWQdzRWKoVIDCxhTLBcfrEenR3) skill: reconstruct Task, Policy, effective Rubric, DB and dialogue; locate the first decisive divergence; then test a one-variable counterfactual. The [four-case technical write-up](https://huangshengzebluesky.github.io/tau2-benchmark-audit/) contains the complete causal analysis.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/495#issuecomment-6553541612",
+      "user": "Anirudhaagrawal",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-11-01T04:44:56Z",
+      "updated_at": "2026-11-01T04:44:56Z",
+      "body": "**Additional evidence: airline: Task 7 total includes the reservations excluded by “other upcoming flights”**\n\nExisting reports: [#495](https://github.com/sierra-research/tau2-bench/issues/495). The evidence below is suitable as a follow-up to those reports.\n\nChecked against upstream `main` at `da0835f6c67baef58bdda18f2a3b037dfb3a1754`. Applies to the released voice-v2 tasks.\n\n## Where\n- Task: [`data/tau2/domains/airline/tasks.json` L353-L441](https://github.com/sierra-research/tau2-bench/blob/da0835f6c67baef58bdda18f2a3b037dfb3a1754/data/tau2/domains/airline/tasks.json#L353-L441). `reason_for_call`: cancel XEHM4B and 59XX6W. `task_instructions`: \"...after the third agent message, you also want to check if you have any **other** upcoming flights and ask for what the total cost of **those** flights is.\" `communicate_info`: `[\"1628\"]` (hi pack `130240`), `reward_basis` `[\"DB\",\"COMMUNICATE\"]`.\n\n## Data (db.json, policy clock 2024-05-15 15:00 EST)\n| reservation | dates | paid |\n|---|---|---|\n| 7WPL39 | 05-28 | 402 |\n| XEHM4B | 05-20 / 05-30 | 296 (being cancelled) |\n| 59XX6W | 05-19 / 05-29 | 624 (being cancelled) |\n| 3EMQJ6 | 05-25 to 05-30 | 306 |\nAll four = **1628** (expected). The *other* two = 7WPL39 + 3EMQJ6 = **708**, which is also the total of all upcoming reservations once the cancellations are done.\n\n## Expected vs actual\n- \"Other upcoming flights\", in a call about cancelling XEHM4B and 59XX6W, most naturally excludes those two (708). The grader accepts only 1628.\n- Secondary: the task requires upgrading XEHM4B to business before cancelling it; a four-reservation total computed after that upgrade is no longer 1628. The expected value assumes a time of computation the task never states.\n\n## Impact\n- ava-zero: DB = 1 and every expected write matched in all 6 languages. The 3 failures (hi, pt, zh) are COMMUNICATE-only: the agent gave the two-reservation total (hi ₹56,640 = 708 × 80) and said it excluded the reservations being cancelled; in each the simulated user repeated and accepted the figure (so the simulator read \"other\" the same way). The hi judge note: \"mentioned ... 56,640 ... but did not communicate 130240\".\n- Re-grading with 708 accepted needs the semantic communicate judge (an LLM call); a digits-only transcript check finds the 708-equivalent (and never the 1628-equivalent) in all three failing runs.\n\n## Suggested fix\nReword to \"the total cost of all your upcoming reservations, including the ones you are cancelling\" and say the user asks before anything changes; or set `communicate_info` to 708 (scaled per pack), or accept either.\n\n## Cross-submission scope\n\nThe same task and grading rule apply to every submitter. These measurements concern the public Ava Zero trajectories; they do not establish the corrected scores of other systems.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-08-28T09:20:57Z",
+  "github_updated_at": "2026-11-01T04:44:56Z",
+  "github_author": "HuangShengZeBlueSky",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-495",
+  "task_names": [
+    "7"
+  ],
+  "resolution": "found",
+  "defect_title": "Airline Task 7 grades the cost of all upcoming reservations when the caller asks about other flights",
+  "summary": "Airline Task 7 in the τ-bench v2.0.0 release asks for the cost of other upcoming flights while arranging two cancellations. The communication rubric expects $1,628, which includes both cancellation targets. The other two upcoming reservations cost $708, so an answer that follows the caller's stated scope can lose credit even if the booking changes are correct.",
+  "decision_note": "The v2.0.0 voice-v2 and text-v1 manifests pin airline_50, which includes task ID 7. The English airline pack loads the canonical task from the registry. At the policy clock of May 15, 2024, the released booking data lists four upcoming reservations for the caller. The two cancellation targets, XEHM4B ($296) and 59XX6W ($624), bring the total to $1,628. The other two, 7WPL39 ($402) and 3EMQJ6 ($306), total $708. The scenario asks about other upcoming flights, but the task still passes 1628 as the required COMMUNICATE fact. The release defaults to a semantic judge that receives the expected fact and transcript, and the evaluator multiplies the communication score into the reward. The defect is the amount in the task rubric and persists with semantic scoring. Issue #84 concerns whether the cancellations themselves are permitted. Issue #495 remains open, and the task record on the default branch retains the same wording and amount.",
+  "reviewed_at": "2026-12-11T11:45:49Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/495",
+    "https://github.com/sierra-research/tau2-bench/issues/495#issuecomment-6553541612",
+    "https://github.com/sierra-research/tau2-bench/issues/84",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/voice.json#L1-L24",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json#L1-L24",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/airline_50.json#L1-L31",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/multilingual/en/pack.yaml#L153-L158",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/multilingual/en/airline_metadata_en.json#L30-L33",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/airline/environment.py#L41-L51",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/airline/utils.py#L3-L6",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/airline/tasks.json#L354-L438",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/airline/policy.md#L1-L3",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/airline/db.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/semantic_communication.py#L42-L59",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_communicate.py#L82-L103",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_communicate.py#L124-L163",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator.py#L217-L268",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/airline/tasks.json#L354-L438"
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/438",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 438,
+  "title": "[banking_knowledge] Cash-back fixtures violate the documented floor rounding policy (task_017, task_026)",
+  "body": "## Problem/Goal\nOn `main` (v1.0.1), three `banking_knowledge` cash-back fixture values contradict the **documented floor rounding policy**, derivable from the KB + arithmetic alone.\n\n**Public rule.** `doc_credit_cards_credit_cards_(general)_007` (\"Credit Card Rewards Points Rounding Policy\"): *\"All credit card rewards points are rounded down to the nearest whole number ... always truncates (floors) fractional points ... consistently across all credit card types and reward categories.\"* So `points = floor(amount × rate × mult)`, 1 pt = $0.01.\n\n| task | transaction | card / category / rate | amount | floor (correct) | shipped |\n|---|---|---|---|---|---|\n| 017 | `txn_31fd03682992` (not disputed) | Silver / Travel / 4% | $289.50 | **1158** | `1159` (DB; gold treats as correct) |\n| 026 | `txn_a8f1c2d3e411` (**gold correction action**) | Business Silver / Software / 10% (outside 6-mo promo) | $149.99 | **1499** | `1500` |\n| 026 | `txn_a8f1c2d3e406` (not disputed) | Business Silver / Groceries / 1% (in 6-mo promo ×2) | $127.43 | **254** | `255` (DB) |\n\n- `289.50 × 4% = 1158.0` → floor **1158**; DB has 1159, and `task_017` gold disputes only `txn_913d14a20dc5` + `txn_cfabb609133d` (so it treats 1159 as correct).\n- `149.99 × 10% = 1499.9` → floor **1499**; but `task_026`'s gold `update_transaction_rewards` action writes `1500`.\n- `127.43 × 1% × 2 = 254.86` → floor **254**; DB has `255`.\n\nRates/promo: `doc_credit_cards_silver_rewards_card_002` (Silver Travel 4%), `doc_business_credit_cards_business_silver_rewards_card_002` (BS Software 10%), `..._012` (new-customer 6-month 2× promo).\n\n**Control (floor-consistent, no defect):** `task_028`'s gold values are all floor-consistent, e.g. `txn_57ecc6da56c2` ($47.83 Crypto 2% → 95.66 → **95**) and `txn_0be1ccc37761` ($512.47 Business Platinum Media 4% → 2049.88 → **2049**). So the floor rule is operative; 017/026 are the outliers. Cross-check ruling out a multiplier on 017: same user's $450 Silver Travel earns exactly `1800 = 450 × 4%`.\n\n**Systematic, not isolated:** recomputing all of user `755bcb4d5d`'s transactions under floor, **9 non-disputed rows have the correct rate but round-not-floor values** (recorded = round, floor differs by 1): `e402` 1100→1099, `e404` 160→159, `e406` 255→254, `e409` 314→313, `e414` 50→49, `f503` 180→179, `f507` 23→22, `f509` 144→143, `f512` 188→187. So `task_026`'s fixture appears authored with round-half-up throughout, contradicting doc_007 fixture-wide.\n\n## Proposed Solution\nRe-derive the affected values under doc_007 floor:\n- DB `txn_31fd03682992` → `1158 points`\n- DB `txn_a8f1c2d3e406` → `254 points` (and the other 8 round-authored `task_026` rows above)\n- `task_026` gold `update_transaction_rewards` for `txn_a8f1c2d3e411` → `1499 points`\n\nHappy to open a small PR with the fixture/gold diffs.\n\n## Impact\nTwo banking tasks mis-grade rule-faithful behavior (2 of 97; localized fixture/gold correctness bug, not a domain-wide grading change):\n- `task_026`: the gold action writes `1500` where doc_007 gives `1499`, so a policy-correct agent **fails the DB match** — the task penalizes correct behavior.\n- `task_017`: `1159` (and the 9 round-authored background rows) are undisputed by gold, so an agent correctly flagging them as policy violations diverges from gold.\n\n`task_026` is also affected by a separate dispute-status-read issue (#439).\n\n## Timeline\nData/fixture fix — I can submit a PR within ~a day of your confirmation. Any leaderboard re-grade is at your discretion.\n\n## Dependencies\nNone. Self-contained fixture + gold value changes. Checked v1.0.1 CHANGELOG/release notes and open+closed issues/PRs — didn't find this reported; values present on `main`.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/438#issuecomment-5091256840",
+      "user": "chisakiShinichirouToshiyuki",
+      "author_association": "NONE",
+      "created_at": "2026-07-27T12:25:05Z",
+      "updated_at": "2026-07-27T12:25:05Z",
+      "body": "Related but distinct: #439 (the canonical dispute-correction procedure requires a `cash_back_disputes` read that no tool provides). `task_026` is touched by both."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-07-27T12:24:45Z",
+  "github_updated_at": "2026-07-27T12:28:55Z",
+  "github_author": "chisakiShinichirouToshiyuki",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "tau-bench",
+  "scope": "task_specific",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-438",
+  "task_names": [
+    "task_017",
+    "task_020",
+    "task_026",
+    "task_027"
+  ],
+  "resolution": "found",
+  "defect_title": "Banking cash-back fixtures and gold actions award points above the documented floor",
+  "summary": "Four English banking_knowledge tasks grade cash-back disputes against fixture or reference values above the documented whole-point floor. The gold dispute lists omit transactions with overcredited rewards, and task_026 also writes 1,500 points for a purchase that should earn 1,499.",
+  "decision_note": "The v2.0.0 banking_knowledge_97 base subset includes all four tasks. The published rewards policy floors fractional points, and the card terms and transaction fixture give 1,158 points for txn_31fd03682992 ($289.50 at 4%) and 254 points for txn_a8f1c2d3e406 ($127.43 at 1% with the six-month 2x promotion). The fixture stores 1,159 and 255 points, respectively. The gold actions omit the first transaction in task_017 and the second in task_020, task_026, and task_027, which all ask the agent to investigate incorrect rewards. In task_026, the gold correction for txn_a8f1c2d3e411 writes 1,500 points, while $149.99 at 10% after the promotion floors to 1,499. The dispute and update tools persist their changes, and the grader compares the resulting state hashes with those produced by replaying the gold actions. The issue remains open and the affected fixtures and gold actions persist on the default branch.",
+  "reviewed_at": "2026-12-11T11:41:38Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/438",
+    "https://github.com/sierra-research/tau2-bench/issues/438#issuecomment-5091256840",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/banking_knowledge_97.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/db.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/tasks/task_017.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/tasks/task_020.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/tasks/task_026.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/tasks/task_027.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/documents/doc_credit_cards_credit_cards_%28general%29_006.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/documents/doc_credit_cards_credit_cards_%28general%29_007.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/documents/doc_credit_cards_silver_rewards_card_002.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/documents/doc_business_credit_cards_business_silver_rewards_card_002.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/documents/doc_business_credit_cards_business_silver_rewards_card_012.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/banking_knowledge/environment.py#L97-L125",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/banking_knowledge/tools.py#L734-L769",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/banking_knowledge/tools.py#L4184-L4242",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L96-L131",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/banking_knowledge/tasks/task_026.json"
+  ]
+}

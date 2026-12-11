@@ -1,0 +1,61 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/issues/674",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_issue",
+  "github_number": 674,
+  "title": "django__django-16145: test_honor_umask fails with the gold patch when the image commits `chmod -R 777 /testbed`",
+  "body": "**Observed.** In an image built from the SWE-bench generated Dockerfile (`spec_build`; the line is `chmod -R 777 /testbed`, line 95 in our build), `admin_scripts.tests.StartProject.test_honor_umask` fails with the gold patch and with no patch at all. The task's FAIL_TO_PASS passes; this PASS_TO_PASS test is the only failure, so the task is \"not resolved\" even for the gold patch.\n\n**Cause.** The image commits the chmod as HEAD, so every tracked file is mode 100755 (HEAD~1 keeps the upstream 100644). `test_honor_umask` copies the project template under umask 077 and expects mode 0o600; with the template at 755 it gets 0o700 (448 != 384).\n\n**Check.** In a throwaway container with the template modes restored from HEAD~1, the test goes FAIL → OK; the gold patch then resolves and a no-op patch does not.\n\n**Suggestion.** Do not commit the chmod into the base commit (or run it before the base commit is taken), or drop mode-dependent tests from PASS_TO_PASS. Any task whose tests depend on file modes is affected.\n\nCaveat: observed in a locally built arm64 image on 2026-10-03; please confirm whether the official x86 image shows it.\n\nPosted by Ted Inoue. The measurement comes from his automated SWE-bench evaluation setup, with Claude's assistance; logs available on request.\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/674#issuecomment-5968597986",
+      "user": "tedinoue",
+      "author_association": "NONE",
+      "created_at": "2026-10-03T11:11:03Z",
+      "updated_at": "2026-10-03T11:11:03Z",
+      "body": "**Correction to this report.** After checking `SWE-bench/swe-bench-tasks`, I believe the `chmod -R 777` ordering described above comes from our own locally built arm64 images, not from upstream. On main (swe-bench-tasks `dockerfile_gen/utils.py`, commit c3fd2c76, 2026-08-14, \"Move chmod after git reset so restored files stay writable\"), the chmod runs after `git reset --hard` and nothing is committed after it, so HEAD keeps the upstream modes. In our arm64 build the chmod was the last repo step before the base commit was recorded, which put every file at mode 100755 in HEAD and broke `test_honor_umask` for the gold patch. We have not tested whether upstream's x86 image shows the failure. Sorry for the noise if it does not; please close this if so.\n\nPosted by Ted Inoue, with Claude's assistance.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-03T10:27:24Z",
+  "github_updated_at": "2026-10-03T11:11:03Z",
+  "github_author": "tedinoue",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "swebench-verified",
+  "scope": "task_specific",
+  "linked_defect_id": "swebench-verified__swe-bench__swe-bench__issue-674",
+  "task_names": [
+    "django__django-16145"
+  ],
+  "resolution": "fixing",
+  "defect_title": "Rebuilding the Django 16145 task image makes the settings template executable and fails gold evaluation",
+  "summary": "The current SWE-bench Verified Dockerfile for django__django-16145 commits the effects of chmod -R 777 to the task repository. The resulting executable settings template causes test_honor_umask to fail even with the gold patch. The published x86 image audited here retains the original mode and passes gold evaluation.",
+  "decision_note": "The current SWE-bench Verified test row identifies django__django-16145, its image, and test_honor_umask as PASS_TO_PASS. Its eval script and gold patch match the pinned task files byte for byte. The reporter's correction describes the clone helper, while the generated task Dockerfile subsequently runs git commit --allow-empty -am SWE-bench. Container preflight succeeded on the dataset's published linux/amd64 image and showed mode 100644 in HEAD and 0644 on disk for the settings template. The full official eval script passed all 209 tests with gold, and only test_zero_ip_addr failed without a patch. The focused reproduction below replayed the relevant Dockerfile steps in that environment and ran the two decisive tests with the official eval script. The replay committed the template as 100755, with mode 0777 on disk. test_honor_umask failed with and without gold, reporting 448 != 384 (0700 instead of 0600). With gold, test_zero_ip_addr passed. Restoring the template to 0644 made both tests pass with gold and left only test_zero_ip_addr failing without a patch. This reproduces the reported failure for a rebuild of the current recipe. Open upstream PR #23 replaces chmod -R 777 with chmod -R a+rwX in this Dockerfile.\n\ndocker run --rm --platform linux/amd64 --workdir /testbed --entrypoint /bin/bash swebench/sweb.eval.x86_64.django_1776_django-16145@sha256:c2a9c9bd764f59d267b435b1aaab00f540b334e8e4956f113543636e42a53a33 -c 'set -euo pipefail\ntask=https://raw.githubusercontent.com/SWE-bench/swe-bench-tasks/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-16145\nbase=93d4c9ea1de24eb391cb2b3561b6703fd46374df\ntemplate=django/conf/project_template/project_name/settings.py-tpl\neval_script=$(curl -fsSL \"$task/eval.sh\")\ngold=$(curl -fsSL \"$task/gold.patch\")\neval_script=${eval_script/--parallel 1 admin_scripts.tests/--parallel 1 admin_scripts.tests.StartProject.test_honor_umask admin_scripts.tests.ManageRunserver.test_zero_ip_addr}\ngit config --global --add safe.directory /testbed\nmodes() {\n  git ls-tree HEAD -- \"$template\"\n  stat -c \"%a %n\" \"$template\"\n}\ncheck() {\n  printf \"\\n=== %s ===\\n\" \"$1\"\n  bash -c \"$eval_script\" 2>&1 | grep -E \"test_zero_ip_addr|test_honor_umask|448 != 384|^Ran [0-9]+ tests|^FAILED|^OK\"\n}\nmodes\ngit apply <<< \"$gold\"\ncheck published_gold\ngit reset --hard \"$base\"\nchmod -R 777 /testbed\n/opt/miniconda3/envs/testbed/bin/python -m pip install --no-deps --no-build-isolation -e . >/dev/null\ngit -c user.email=setup@swebench.com -c user.name=SWE-bench commit --allow-empty -am SWE-bench >/dev/null\nmodes\ncheck rebuilt_noop\ngit apply <<< \"$gold\"\ncheck rebuilt_gold\nchmod 644 \"$template\"\nstat -c \"%a %n\" \"$template\"\ncheck restored_gold\ngit apply -R <<< \"$gold\"\ncheck restored_noop'",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/issues/674",
+    "https://github.com/SWE-bench/SWE-bench/issues/674#issuecomment-5968597986",
+    "https://datasets-server.huggingface.co/filter?dataset=SWE-bench%2FSWE-bench_Verified&config=default&split=test&where=%22instance_id%22%20%3D%20%27django__django-16145%27&length=1",
+    "https://github.com/SWE-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-16145/task.yaml",
+    "https://github.com/SWE-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-16145/Dockerfile#L136-L158",
+    "https://github.com/SWE-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-16145/eval.sh",
+    "https://github.com/SWE-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-16145/gold.patch",
+    "https://github.com/SWE-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-16145/tests.json",
+    "https://github.com/django/django/blob/93d4c9ea1de24eb391cb2b3561b6703fd46374df/tests/admin_scripts/tests.py#L2784-L2801",
+    "https://registry-1.docker.io/v2/swebench/sweb.eval.x86_64.django_1776_django-16145/manifests/sha256:c2a9c9bd764f59d267b435b1aaab00f540b334e8e4956f113543636e42a53a33",
+    "https://github.com/SWE-bench/swe-bench-tasks/commit/c3fd2c769571438cfcbb2cad02ba6a55262bd95e",
+    "https://github.com/SWE-bench/swe-bench-tasks/pull/23",
+    "https://github.com/SWE-bench/swe-bench-tasks/blob/d8fdf92b4612746b66695a696d8e741e0edcc369/tasks/django__django-16145/Dockerfile#L147-L158"
+  ],
+  "reviewed_at": "2026-12-11T11:59:18Z"
+}

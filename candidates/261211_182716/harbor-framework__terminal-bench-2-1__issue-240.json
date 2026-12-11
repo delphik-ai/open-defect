@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/240",
+  "repo": "harbor-framework/terminal-bench-2-1",
+  "source_type": "github_issue",
+  "github_number": 240,
+  "title": "build-cython-ext: verifier runs the upstream pyknotid test suite unpinned, and one upstream test now fails even for the reference solution (task is currently unpassable)",
+  "body": "**Task:** `build-cython-ext` (terminal-bench 2.1).\n\n## Summary\n\n`tests/test_outputs.py::test_pyknotid_repository_tests` clones `SPOCKnots/pyknotid` at tag `0.5.3` **at verification time** and runs its whole test suite (minus `test_random_curves.py` and `test_catalogue.py`) against whatever dependency versions are installed. The only pinned dependency is `numpy==2.3.0` (checked by `test_numpy_version`); everything the upstream tests import (sympy, networkx, scipy, …) floats. As of 2026-09-23, running the task's own reference solution in the shipped image (`alexgshaw/build-cython-ext:20251031`) yields:\n\n- 10/11 verifier tests pass (imports, all three Cython extensions, the README snippet);\n- `test_pyknotid_repository_tests` fails: inner run **17 passed, 1 failed** — `tests/test_spacecurve.py::test_reconstructed_space_curve`.\n\nSo the reference solution scores 0, and no solver can do better than the reference on this check.\n\n## Details\n\n- The verifier asserts only on the inner pytest's return code (`assert result.returncode == 0`), so the failing upstream test's traceback is not surfaced in the verifier log; the summary line is truncated inside pytest's assertion message. That makes the failure look like a solver error when it is an environment drift.\n- Reproduction (reference solution applied, then the same command the verifier runs, with `-v`):\n\n```\n$ docker run --rm -v <task>/solution:/solution:ro alexgshaw/build-cython-ext:20251031 bash\n# cd /app && bash /solution/solve.sh          # exit 0; installs pyknotid-0.5.3 plus unpinned deps:\n#   ... networkx-3.7 planarity-1.0.0 sympy-1.14.0 ... (numpy stays 2.3.0, cython 3.1.3)\n# git clone --depth 1 --branch 0.5.3 https://github.com/SPOCKnots/pyknotid.git /tmp/up\n# cd /app/pyknotid && python -m pytest /tmp/up/tests --ignore .../test_random_curves.py --ignore .../test_catalogue.py\n1 failed, 17 passed\n\nFAILED tests/test_spacecurve.py::test_reconstructed_space_curve\n    k2 = k.reconstructed_space_curve()\npyknotid/spacecurves/spacecurve.py:756: in reconstructed_space_curve\n    return SpaceCurve(r.space_curve())\npyknotid/representations/representation.py:495: in space_curve\n    g, lines, ... = self._construct_planar_graph()\npyknotid/representations/representation.py:338: in _construct_planar_graph\n    pg = planarity.PGraph(g); pg.embed_drawplanar(); g = planarity.networkx_graph(pg)\n    for node, data in g.nodes(data=True):\n        y = data['pos']\nE   KeyError: 'pos'\n```\n\nThe failure is in the `planarity`/`networkx` code path (`planarity.networkx_graph` no longer populates the `pos` node attribute that pyknotid 0.5.3 reads), i.e. drift in dependencies the task never pins and that have nothing to do with the numpy-2.x compatibility or the Cython extensions the task is about.\n\n- The instruction itself already acknowledges that parts of the upstream suite are dead/unstable (it excludes two files). The remaining tests are equally exposed to upstream and dependency drift because nothing is vendored or pinned.\n\n## Suggested fix\n\nAny of:\n\n1. Vendor the upstream tests into `/tests` at a fixed commit and pin the dependencies the inner run needs (the task already pins numpy; pin the rest the same way), or\n2. Exclude `test_reconstructed_space_curve` like the two files already excluded (cheapest; keeps the check meaningful for the Cython extensions, which the other verifier tests already cover directly), or\n3. Have the verifier print the inner pytest output on failure so that drift of this kind is visible in the leaderboard logs.\n\nSince the reference solution is also the oracle used to validate the task, re-running the oracle in CI would have caught this; that is the \"oracle agent\" check the Terminal-Bench 3.0 process now does.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-25T22:54:12Z",
+  "github_updated_at": "2026-09-25T22:54:12Z",
+  "github_author": "202520030411",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "terminal-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2__issue-75",
+  "task_names": [
+    "build-cython-ext"
+  ],
+  "resolution": "fixing",
+  "summary": "The Terminal-Bench 2.1 report reproduces the existing build-cython-ext oracle failure. The reference solution installs pyknotid with an unpinned planarity dependency, and planarity 1.0.0 omits the pos node attribute that the upstream space-curve test requires.",
+  "decision_note": "The Terminal-Bench 2.1 README identifies the benchmark revision, and the audited build-cython-ext task tree is byte-for-byte identical to the Terminal-Bench 2.0 baseline. The task config selects alexgshaw/build-cython-ext:20251031. The reference solution installs pyknotid without pinning planarity, and the verifier runs the upstream 0.5.3 suite and requires a zero pytest exit code. The L3 audit used public reproduction evidence for the single affected task, build-cython-ext. No new Harbor run was launched, so preflight did not apply. PR #73 documents the baseline reproduction with Harbor 0.20.0. From the Terminal-Bench 2.0 checkout, run `harbor run -p build-cython-ext -a oracle -n 1 -o ./results/main-cython --job-name main-cython` and inspect the verifier reward. The baseline oracle scored 0 with 10 verifier tests passed and one failed. The direct inner-suite run had 17 passes and one failure, and test_reconstructed_space_curve raised KeyError for pos after planarity 1.0.0 emitted renamed graph node attributes. Issue #240 reports the same traceback and test counts on the identical 2.1 task. PR #73 reports that pinning planarity==0.6 restored all 11 verifier passes and reward 1. That intervention isolates the dependency drift tracked by issue #75. PR #73 remains open, and the audited 2.1 solution still lacks the pin.",
+  "reviewed_at": "2026-12-11T11:49:31Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/240",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/README.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/build-cython-ext/task.toml",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/build-cython-ext/solution/solve.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/build-cython-ext/tests/test.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/build-cython-ext/tests/test_outputs.py",
+    "https://github.com/harbor-framework/terminal-bench-2/blob/2fd12b88aafdd04a52c298e3940bcb189f9766d6/build-cython-ext/task.toml",
+    "https://github.com/harbor-framework/terminal-bench-2/blob/2fd12b88aafdd04a52c298e3940bcb189f9766d6/build-cython-ext/solution/solve.sh",
+    "https://github.com/harbor-framework/terminal-bench-2/blob/2fd12b88aafdd04a52c298e3940bcb189f9766d6/build-cython-ext/tests/test.sh",
+    "https://github.com/harbor-framework/terminal-bench-2/blob/2fd12b88aafdd04a52c298e3940bcb189f9766d6/build-cython-ext/tests/test_outputs.py",
+    "https://github.com/harbor-framework/terminal-bench-2/issues/75",
+    "https://github.com/harbor-framework/terminal-bench-2/pull/71",
+    "https://github.com/harbor-framework/terminal-bench-2/pull/73",
+    "https://github.com/harbor-framework/terminal-bench-2/commit/1f276133844296e68a1cfeb4715834fd13141d59"
+  ]
+}

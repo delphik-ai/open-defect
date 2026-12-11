@@ -1,0 +1,38 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "swebench-verified__swe-bench__swe-bench__pr-568",
+  "benchmark_name": "swebench-verified",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "Docker cleanup failures are logged at INFO and disappear at WARNING or ERROR",
+  "summary": "The SWE-bench Verified evaluator passes its per-instance logger to Docker container cleanup. The shared Docker logging helper emits container cleanup and image removal failures at INFO, so WARNING and ERROR thresholds hide the failure diagnostics.",
+  "canonical_source_url": "https://github.com/SWE-bench/SWE-bench/pull/568",
+  "evidence_urls": [
+    "https://github.com/SWE-bench/SWE-bench/pull/568",
+    "https://github.com/SWE-bench/SWE-bench/commit/b5a5b956abfa6b95e6ab142c6dfdb51b96c9966b",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/cli/_datasets.py#L5-L19",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/cli/evaluate.py#L64-L76",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/harness/run_evaluation.py#L275-L278",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/harness/run_evaluation.py#L425-L428",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/logger.py#L37-L46",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/utils.py#L6-L22",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/harness/docker_utils.py#L48-L106",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/image_builder/docker_utils.py#L11-L30",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/utils.py#L6-L22",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/docker_utils.py#L48-L106",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/image_builder/docker_utils.py#L11-L30",
+    "https://github.com/SWE-bench/SWE-bench/pull/206",
+    "https://github.com/SWE-bench/SWE-bench/pull/634"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-04-20T05:21:58Z",
+  "last_reviewed_at": "2026-12-11T11:02:33Z",
+  "decision_note": "The v5.0.1 CLI resolves the verified alias to SWE-bench/SWE-bench_Verified and passes it to the evaluator, which calls cleanup_container with the per-instance logger. Both Docker helpers route failures through _get_log_objects, which binds its error callback to logger.info. PR #568 closed without merging, and the binding persists in v5.0.1 and the audited default-branch commit. L3 equivalent reproduction uses the pinned upstream Python functions, a real Python logger, and injected Docker failures. The probe ran as a standalone Python check, so Harbor preflight was inapplicable. No task instances were sampled because the defect is in a shared cleanup path. Both revisions recorded all four failure messages at INFO and suppressed all four at WARNING and ERROR. Changing the error callback to logger.error in memory restored all four messages at ERROR, matching the report.\n\nRun from a checkout of the public SWE-bench repository that contains both commits:\n\npython3 - <<'PY'\nimport ast\nimport logging\nimport subprocess\nimport traceback\nfrom types import SimpleNamespace as NS\nfrom unittest.mock import Mock\n\ndef load(ref, path, name, scope, corrected=False):\n    source = subprocess.check_output([\"git\", \"show\", f\"{ref}:{path}\"], text=True)\n    if corrected:\n        source = source.replace(\"log_error = logger.info\", \"log_error = logger.error\")\n    tree = ast.parse(source)\n    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)\n    exec(compile(ast.Module(body=[function], type_ignores=[]), path, \"exec\"), scope)\n    return scope[name]\n\ndef probe(ref, level, corrected):\n    messages = []\n    handler = logging.Handler()\n    handler.emit = lambda record: messages.append((record.levelname, record.getMessage().split(\":\")[0]))\n    logger = logging.Logger(\"cleanup-audit\", level)\n    logger.addHandler(handler)\n    get_logs = load(ref, \"swebench/utils.py\", \"_get_log_objects\", {}, corrected)\n    failed_commands = NS(run=Mock(return_value=NS(returncode=1, stderr=\"simulated failure\")),\n                         CalledProcessError=subprocess.CalledProcessError,\n                         TimeoutExpired=subprocess.TimeoutExpired)\n    image_not_found = type(\"ImageNotFound\", (Exception,), {})\n    cleanup = load(ref, \"swebench/harness/docker_utils.py\", \"cleanup_container\",\n                   dict(_get_log_objects=get_logs, subprocess=failed_commands, traceback=traceback))\n    remove = load(ref, \"swebench/image_builder/docker_utils.py\", \"remove_image\",\n                  dict(_get_log_objects=get_logs, docker=NS(errors=NS(ImageNotFound=image_not_found)), traceback=traceback))\n    cleanup(None, NS(id=\"test-id\", name=\"test-container\"), logger)\n    remove(NS(images=NS(remove=Mock(side_effect=RuntimeError(\"simulated failure\")))), \"test-image\", logger)\n    return [entry for entry in messages if entry[1].startswith(\"Failed to \")]\n\nfor ref in (\"87ab1f6ced28f75ba73ca899dc759b019310944a\", \"02e7a74ffd0b707aab73d203fe87bdc7c76afc8e\"):\n    for level, corrected, expected in ((logging.INFO, False, [\"INFO\"] * 4),\n                                      (logging.WARNING, False, []),\n                                      (logging.ERROR, False, []),\n                                      (logging.ERROR, True, [\"ERROR\"] * 4)):\n        result = probe(ref, level, corrected)\n        print(ref[:7], logging.getLevelName(level), corrected, result)\n        assert [levelname for levelname, _ in result] == expected\nPY",
+  "reported_by": {
+    "login": "chessing234",
+    "association": "NONE",
+    "source_url": "https://github.com/SWE-bench/SWE-bench/pull/568",
+    "reported_at": "2026-04-20T05:21:58Z"
+  }
+}

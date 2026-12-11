@@ -1,0 +1,30 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/pull/729",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_pr",
+  "github_number": 729,
+  "title": "Auto-assign: prefer 2nd-pool members already on the PR",
+  "body": "## Summary\n\nWhen a maintainer manually pre-assigns a 2nd-pass-pool member as reviewer or assignee on a PR, the load-balance selection should honor that rather than overriding it. Previously the algorithm only excluded the 1st-pass approver — anyone else (including a pre-assigned pool member) competed for the slot purely on open-review count. This caused the workflow to silently add a *second* reviewer alongside the pre-assigned one whenever the latter's load happened to be higher.\n\n## Behavior change\n\nNew ordering inside the \"Assign 2nd-pass reviewer\" step:\n\n1. Exclude the 1st-pass approver from eligibility (unchanged).\n2. **If any eligible pool member is already on the PR (reviewer or assignee), pick them.** Tie-break by load + hash if more than one matches.\n3. Otherwise fall back to the original load-balanced pick (unchanged).\n\nThe downstream `add-reviewer` / `add-assignee` / `add-label` calls are idempotent — when the pre-assigned person is selected, they're no-ops on the reviewer and assignee, and the `waiting on reviewer` label is added as usual.\n\n## Validation\n\nRan the algorithm locally (read-only `gh` calls, no mutations) against PR #653, where `ibercovich` is currently pre-assigned as reviewer + assignee:\n\n- **Current logic** picks based on open-review count alone (today `ibercovich`=6, `josancamon19`=7 → picks `ibercovich` by coincidence).\n- **Proposed fix** picks `ibercovich` because pre-assigned — load doesn't enter the decision.\n\nSynthetic stress test where the pre-assigned member is overloaded (`ibercovich`=12, `josancamon19`=3):\n\n- Current logic picks `josancamon19` → would add a second reviewer to the PR.\n- Proposed fix picks `ibercovich` → respects the manual pre-assignment.\n\n## Edge cases preserved\n\n- Empty pool / pool after excluding the approver → `EMPTY` (unchanged)\n- Multiple pool members already on the PR → least-loaded pre-assigned wins (deterministic via hash tie-break)\n- Pool member is the 1st-pass approver → still excluded (won't be re-picked as 2nd-pass)\n\n## Test plan\n\n- [ ] Next real `1st review ✅` event on a PR where a pool member is pre-assigned: verify only the pre-assigned reviewer is on the PR after the workflow runs\n- [ ] Next event with no pre-assignment: verify load-balance pick unchanged",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/.github/workflows/review-labels.yml b/.github/workflows/review-labels.yml\nindex cedf98dfbf..d357438cac 100644\n--- a/.github/workflows/review-labels.yml\n+++ b/.github/workflows/review-labels.yml\n@@ -153,6 +153,21 @@ jobs:\n               print(\"EMPTY\")\n               sys.exit(0)\n \n+          # Find pool members already on this PR (reviewer or assignee).\n+          # Manual pre-assignment beats load balance — if a maintainer added a\n+          # pool member ahead of time, honor that and don't pile a second one on.\n+          pr_view = subprocess.run(\n+              [\"gh\", \"pr\", \"view\", pr_number, \"--repo\", repo,\n+               \"--json\", \"reviewRequests,assignees\"],\n+              capture_output=True, text=True)\n+          already_on_pr = set()\n+          if pr_view.stdout.strip():\n+              data = json.loads(pr_view.stdout)\n+              already_on_pr = (\n+                  {r[\"login\"] for r in data.get(\"reviewRequests\", [])}\n+                  | {a[\"login\"] for a in data.get(\"assignees\", [])}\n+              )\n+\n           result = subprocess.run(\n               [\"gh\", \"pr\", \"list\", \"--repo\", repo, \"--label\", \"new task\",\n                \"--json\", \"number,reviewRequests\", \"--limit\", \"200\"],\n@@ -166,6 +181,12 @@ jobs:\n                   if login in counts:\n                       counts[login] += 1\n \n+          # Prefer pre-assigned pool members; tie-break by load + hash.\n+          preferred = [r for r in eligible if r in already_on_pr]\n+          if preferred:\n+              print(min(preferred, key=lambda r: (counts.get(r, 0), hash(r))))\n+              sys.exit(0)\n+\n           best = min(counts.items(), key=lambda x: (x[1], hash(x[0])))\n           print(best[0])\n           PYEOF\n",
+  "github_state": "closed",
+  "github_created_at": "2026-05-19T01:47:09Z",
+  "github_updated_at": "2026-05-19T01:47:50Z",
+  "github_author": "ibercovich",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2026-05-19T01:47:49Z",
+  "github_merged_at": "2026-05-19T01:47:49Z",
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "PR #729 changes the GitHub review workflow for task submissions. The workflow now prefers an eligible second-pass reviewer already assigned to the pull request before falling back to review load. The change affects reviewer routing only. It leaves the Terminal-Bench 3/4 task set, evaluation harness, and scoring unchanged.",
+  "reviewed_at": "2026-12-11T11:19:35Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/pull/729",
+    "https://github.com/harbor-framework/terminal-bench/commit/16be4357efab2825388733bc72abb8d20701f800",
+    "https://github.com/harbor-framework/terminal-bench/blob/16be4357efab2825388733bc72abb8d20701f800/.github/workflows/review-labels.yml#L153-L208"
+  ]
+}

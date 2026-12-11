@@ -1,0 +1,69 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/678",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 678,
+  "title": "metrics: reward analysis crashes on unscored runner results",
+  "body": "On `main` (`cc1df47baa1544a34bb8c8e5c4ca72ad223b96a2`), `result_reward_analysis()` raises `AttributeError` when it receives an infrastructure-error placeholder with `reward_info=None`. The runner's `make_infra_failure_sim()` produces this record. One such record also prevents analysis of the scored simulations in the same batch.\n\nFrom a checkout with the core dependencies and mock-domain data installed, save this as `repro.py` and run `LITELLM_LOCAL_MODEL_COST_MAP=True uv run python repro.py`. No model calls are made:\n\n```python\nfrom tau2.data_model.simulation import Info, Results\nfrom tau2.metrics.break_down_metrics import result_reward_analysis\nfrom tau2.runner.controller import make_infra_failure_sim\n\ninfo = Info(\n    git_commit=\"repro\", num_trials=1, max_steps=10, max_errors=2,\n    agent_info={\"implementation\": \"fixture\"},\n    user_info={\"implementation\": \"fixture\"},\n    environment_info={\"domain_name\": \"mock\", \"policy\": \"fixture\"},\n)\nfailed = make_infra_failure_sim(\"fixture-task\", trial=0, seed=0, error=\"Worker exit\")\nassert failed.reward_info is None\nresults = Results(info=info, tasks=[], simulations=[failed])\nprint(result_reward_analysis(results))\n```\n\nActual: `AttributeError: 'NoneType' object has no attribute 'reward_breakdown'`, at `break_down_metrics.py:34`.\n\nSuggested behavior: skip records without a reward and warn with the skipped/total count, as the neighboring `result_reward_actions_analysis()` already does. Preserve scored rows; all-unscored input can return an empty DataFrame.\n\nA narrow local patch passed 103 focused tests, including real runner placeholders and JSON/directory Results round-trips (the same regression bytes go from 14 failures/4 passes to 18 passes). `make check-all` passed. Full-core validation remains unresolved in this checkout: missing extension fixtures and an interrupted long run remain gaps; no full-core pass is claimed.\n\nPRs #575 and #580 address component keys inside an existing `RewardInfo`; this case has no `RewardInfo` object at all.\n\nInvestigated and locally tested with OpenAI Codex assistance.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/678#issuecomment-6421867560",
+      "user": "Parth-Jadhav-2004",
+      "author_association": "NONE",
+      "created_at": "2026-10-26T16:49:51Z",
+      "updated_at": "2026-10-26T16:49:51Z",
+      "body": "Mind if I take this? The fix looks small: `result_reward_analysis()` in `metrics/break_down_metrics.py` hands every simulation's `reward_info` straight to `analyze_reward`, while `result_reward_actions_analysis()` right below already skips `reward_info is None` and logs a \"Skipped x/y simulations\" warning. I'd mirror that pattern so the infra-failure placeholders from `make_infra_failure_sim()` get skipped, scored rows are kept, and an all-unscored batch returns an empty DataFrame. Tests would basically be your repro: a mixed batch (one placeholder + scored sims) that keeps the scored rows and warns, plus an all-placeholder batch that returns empty without raising."
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/678#issuecomment-6435149106",
+      "user": "March-7",
+      "author_association": "NONE",
+      "created_at": "2026-10-27T06:13:20Z",
+      "updated_at": "2026-10-27T06:13:20Z",
+      "body": "Thanks @Parth-Jadhav-2004. I'm happy to support your implementation with complementary regression validation, if that split works for you and the maintainers.\n\nBeyond the mixed/all-unscored batches you mentioned, my existing local tests cover JSON and directory `Results` round-trips, retaining scored zero-reward rows, and emitting one aggregate skipped/total warning when multiple records lack `reward_info`. They also check empty input and missing rewards with a non-infrastructure termination reason.\n\nThese checks were run against `cc1df47` and my unsubmitted local patch; full-core validation remains incomplete. I can share the cases and check your branch once linked. Could you link your branch/PR when ready and let us know which additional cases would be useful?"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-23T12:12:39Z",
+  "github_updated_at": "2026-10-27T06:13:20Z",
+  "github_author": "March-7",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-678",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "Reward breakdown analysis aborts on unscored infrastructure-error trials",
+  "summary": "In τ-bench v2.0.0, a worker failure can leave an unscored placeholder in the batch results. The shared reward breakdown analyzer dereferences its missing reward object and raises AttributeError, so the batch analysis returns no rows even when other trials have scores.",
+  "decision_note": "The v2.0.0 text-v1 manifest includes the Airline subset. The released parallel runner writes an infrastructure-error placeholder into Results when a worker loses a unit, and SimulationRun defaults reward_info to None. The shared reward breakdown loop passes that value to analyze_reward, which dereferences reward_breakdown. The same metrics code remains in the checked default-branch commit. PRs #575 and #580 guard missing keys within a reward breakdown and leave the dereference in place. Issue #678 is open, and the reviewed threads contain no fix PR for the null reward object.\n\nThe direct linux/amd64 container installed the core dependencies from the lockfile. The scored-only control returned one row for text-v1 Airline task 0. Adding a second trial produced by make_infra_failure_sim aborted the whole batch at break_down_metrics.py line 34 with `AttributeError: 'NoneType' object has no attribute 'reward_breakdown'` and exit code 1, matching the reported crash. The fixture uses saved-result objects and makes no model calls.\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.12-bookworm bash -s <<'REPRO'\nset -eu\ngit clone --quiet --depth 1 --branch v2.0.0 https://github.com/sierra-research/tau2-bench.git tau2-bench\ncd tau2-bench\ntest \"$(git rev-parse HEAD)\" = 989d3285ae669e49503324bdb9981bf14fccedeb\npython -m pip -q install uv==0.11.24\nuv sync --frozen --no-dev --quiet\nLITELLM_LOCAL_MODEL_COST_MAP=True uv run --no-sync python - <<'PY'\nimport json\nfrom pathlib import Path\nfrom tau2.data_model.simulation import Info, Results, RewardInfo, TerminationReason\nfrom tau2.metrics.break_down_metrics import result_reward_analysis\nfrom tau2.runner.controller import make_infra_failure_sim\n\nsubset = json.loads(Path(\"data/tau2/task_subsets/airline_50.json\").read_text())\nassert \"0\" in subset[\"task_ids\"]\ninfo = Info(\n    git_commit=\"989d3285ae669e49503324bdb9981bf14fccedeb\",\n    num_trials=2, max_steps=10, max_errors=2,\n    agent_info={\"implementation\": \"fixture\"},\n    user_info={\"implementation\": \"fixture\"},\n    environment_info={\"domain_name\": \"airline\", \"policy\": \"fixture\"},\n)\nfailed = make_infra_failure_sim(\"0\", trial=1, seed=1, error=\"Worker exit\")\nassert failed.reward_info is None\nscored = failed.model_copy(update={\n    \"trial\": 0,\n    \"termination_reason\": TerminationReason.USER_STOP,\n    \"reward_info\": RewardInfo(reward=1.0),\n})\ncontrol = Results(info=info, tasks=[], simulations=[scored])\nassert result_reward_analysis(control)[\"task_id\"].tolist() == [\"0\"]\nprint(\"Scored-only control returns one row for Airline task 0\", flush=True)\nmixed = Results(info=info, tasks=[], simulations=[scored, failed])\nprint(result_reward_analysis(mixed))\nPY\nREPRO\n```",
+  "reviewed_at": "2026-12-11T12:00:19Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/678",
+    "https://github.com/sierra-research/tau2-bench/issues/678#issuecomment-6421867560",
+    "https://github.com/sierra-research/tau2-bench/issues/678#issuecomment-6435149106",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/airline_50.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/batch.py#L1065-L1085",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/controller.py#L58-L77",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/controller.py#L247-L267",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/simulation.py#L1128-L1130",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/break_down_metrics.py#L28-L34",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/break_down_metrics.py#L111-L126",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/metrics/break_down_metrics.py",
+    "https://github.com/sierra-research/tau2-bench/pull/575",
+    "https://github.com/sierra-research/tau2-bench/blob/95e0a026a64e0504c76673bebad8aac60102c821/src/tau2/metrics/break_down_metrics.py",
+    "https://github.com/sierra-research/tau2-bench/pull/580",
+    "https://github.com/sierra-research/tau2-bench/blob/c60c8c12c5289bf8667e05b571cb6a3996e386fa/src/tau2/metrics/break_down_metrics.py",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/uv.lock"
+  ]
+}

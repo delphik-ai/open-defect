@@ -1,0 +1,57 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau-bench/pull/88",
+  "repo": "sierra-research/tau-bench",
+  "source_type": "github_pr",
+  "github_number": 88,
+  "title": "Fix user-sim cost accumulation; clarify --seed semantics",
+  "body": "## Summary\nTwo small, non-behavioral fixes (no effect on rewards, trajectories, or task outcomes).\n\n### 1. `fix(user-sim)`: accumulate user-sim cost instead of overwriting\n`generate_next_message` did `self.total_cost = <this turn's cost>`, so `get_total_cost()` / `EnvRunResult.info.user_cost` reported only the **last** turn's cost. In `VerifyUserSimulationEnv` it also discarded the cost of every verification retry. Changed to `+=` across all three user-sim subclasses, initialized `total_cost` in `VerifyUserSimulationEnv` (previously unset — would raise under `+=`), and guarded a `None` `response_cost` with `or 0`.\n\n### 2. `docs(run)`: clarify `--seed`\n`--seed` only shuffles task order; it is never forwarded to LLM completion calls, so it does not make generations deterministic. Updated the argparse help text to prevent the common misconception.\n\nTwo separate commits.\n\n## Related issues\n- Relates to #57 (High Variance in final accuracy) — the `--seed` help-text fix documents that the seed only shuffles task order and is **not** forwarded to LLM calls, addressing a common source of the determinism confusion raised there.\n- Extends #64 (handle none response cost, merged) — same lines in `tau_bench/envs/user.py`; keeps its `or 0` none-guard and additionally fixes the per-turn cost overwrite.",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau-bench/pull/88#issuecomment-4590136730",
+      "user": "Bhartendu-Kumar",
+      "author_association": "NONE",
+      "created_at": "2026-06-01T06:37:47Z",
+      "updated_at": "2026-06-01T06:37:47Z",
+      "body": "### PR series — review/merge order\n\nThis is one of four related PRs. Suggested order:\n\n| PR | Branch | Depends on | Notes |\n| --- | --- | --- | --- |\n| #86 | `feat/timing-telemetry` | — | Timing core + schema + live instrumentation + tests. **Merge first.** |\n| #87 | `feat/timing-replay-graft` | **#86** | Replay-graft driver; stacked on #86 (currently includes its commits). Rebase onto `main` once #86 merges. |\n| #88 | `fix/cost-and-docs` | — | Independent (off `main`): user-sim cost accumulation + `--seed` doc. |\n| #89 | `fix/reward-precision` | — | Independent (off `main`): opt-in strict output match + data-preserve, default OFF. |\n\n#86 → #87 are a stack; #88 and #89 are independent and can merge in any order."
+    },
+    {
+      "url": "https://github.com/sierra-research/tau-bench/pull/88#issuecomment-4613275689",
+      "user": "Bhartendu-Kumar",
+      "author_association": "NONE",
+      "created_at": "2026-06-03T14:13:31Z",
+      "updated_at": "2026-06-03T14:13:31Z",
+      "body": "For reviewers: this is the smallest and lowest-risk PR in the series — a good place to start.\n\nIt directly extends #64 (\"handle none response cost\", merged by @noahshinn) in the same lines of `tau_bench/envs/user.py`:\n\n- **Bug:** `self.total_cost = res._hidden_params[\"response_cost\"]` overwrites on every turn, so the user-simulator cost only ever reported the **last** turn instead of the conversation total.\n- **Fix:** `self.total_cost += ... or 0` to accumulate (keeping the `or 0` none-guard from #64), and initialize `self.total_cost = 0.0` in `VerifyUserSimulationEnv.__init__` (it was previously uninitialized, which would raise under `+=`).\n- Plus a one-line `--seed` help string clarifying it shuffles task order only and is not threaded into LLM calls (relevant to the determinism questions in #57).\n\n9 lines changed, no new dependencies, no behavioral change beyond correct cost totals. The diff is reviewable at a glance. Thanks!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/run.py b/run.py\nindex f035ef23c..8c3abfc25 100644\n--- a/run.py\n+++ b/run.py\n@@ -65,7 +65,7 @@ def parse_args() -> RunConfig:\n         default=1,\n         help=\"Number of tasks to run in parallel\",\n     )\n-    parser.add_argument(\"--seed\", type=int, default=10)\n+    parser.add_argument(\"--seed\", type=int, default=10, help=\"Seed for task-order shuffling only; it is NOT passed to the LLM completion calls, so it does not make agent/user generations deterministic\")\n     parser.add_argument(\"--shuffle\", type=int, default=0)\n     parser.add_argument(\"--user-strategy\", type=str, default=\"llm\", choices=[item.value for item in UserStrategy])\n     parser.add_argument(\"--few-shot-displays-path\", type=str, help=\"Path to a jsonlines file containing few shot displays\")\ndiff --git a/tau_bench/envs/user.py b/tau_bench/envs/user.py\nindex eb9ee841e..42c0aeba9 100644\n--- a/tau_bench/envs/user.py\n+++ b/tau_bench/envs/user.py\n@@ -49,7 +49,9 @@ def generate_next_message(self, messages: List[Dict[str, Any]]) -> str:\n         )\n         message = res.choices[0].message\n         self.messages.append(message.model_dump())\n-        self.total_cost = res._hidden_params[\"response_cost\"]\n+        # Accumulate across turns; assigning here under-reported the user-sim\n+        # cost as only the most recent turn.\n+        self.total_cost += res._hidden_params[\"response_cost\"] or 0\n         return message.content\n \n     def build_system_prompt(self, instruction: Optional[str]) -> str:\n@@ -120,7 +122,8 @@ def generate_next_message(self, messages: List[Dict[str, Any]]) -> str:\n         )\n         message = res.choices[0].message\n         self.messages.append(message.model_dump())\n-        self.total_cost = res._hidden_params[\"response_cost\"]\n+        # Accumulate across turns; see LLMUserSimulationEnv note.\n+        self.total_cost += res._hidden_params[\"response_cost\"] or 0\n         return self.parse_response(message.content)\n \n     def reset(self, instruction: Optional[str] = None) -> str:\n@@ -158,6 +161,7 @@ def __init__(self, model: str, provider: str, max_attempts: int = 3) -> None:\n         self.model = model\n         self.provider = provider\n         self.max_attempts = max_attempts\n+        self.total_cost = 0.0\n         self.reset()\n \n     def generate_next_message(self, messages: List[Dict[str, Any]]) -> str:\n@@ -168,7 +172,8 @@ def generate_next_message(self, messages: List[Dict[str, Any]]) -> str:\n                 model=self.model, custom_llm_provider=self.provider, messages=messages\n             )\n             cur_message = res.choices[0].message\n-            self.total_cost = res._hidden_params[\"response_cost\"]\n+            # Accumulate across verification retries and turns.\n+            self.total_cost += res._hidden_params[\"response_cost\"] or 0\n             if verify(self.model, self.provider, cur_message, messages):\n                 self.messages.append(cur_message.model_dump())\n                 return cur_message.content\n",
+  "github_state": "open",
+  "github_created_at": "2026-05-31T17:53:36Z",
+  "github_updated_at": "2026-06-03T14:15:44Z",
+  "github_author": "Bhartendu-Kumar",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The original τ-bench user simulator overwrites its running cost on each generation, and its environment reports that value as the total at the end of the run. Open PR #88 proposes accumulation and separately clarifies the legacy seed option. The original README directs users to the successor repository. In the current v2.0.0 text-v1 release, the simulator stores the cost on each user message, and the orchestrator sums user message costs across the final trajectory. If a user message lacks cost data, the total is reported as unknown. The last-turn overwrite is absent from the released benchmark.",
+  "reviewed_at": "2026-12-11T11:28:43Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau-bench/pull/88",
+    "https://github.com/sierra-research/tau-bench/commit/c0ae19e4af02e5c3a6a1fa44818bd45714c35d2e",
+    "https://github.com/sierra-research/tau-bench/commit/c84f2921fe9c207247f115e267eedb09bce391bc",
+    "https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/README.md#L1-L5",
+    "https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/tau_bench/envs/user.py#L37-L85",
+    "https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/tau_bench/envs/user.py#L117-L124",
+    "https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/tau_bench/envs/user.py#L156-L177",
+    "https://github.com/sierra-research/tau-bench/blob/59a200c6d575d595120f1cb70fea53cef0632f6b/tau_bench/envs/base.py#L114-L119",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/README.md#L39-L50",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/user/user_simulator.py#L193-L211",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/llm_utils.py#L740-L766",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/orchestrator.py#L808-L834"
+  ]
+}

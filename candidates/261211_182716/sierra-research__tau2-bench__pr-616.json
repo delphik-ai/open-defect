@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/616",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 616,
+  "title": "fix(benchmark): count text-matrix simulations stored inline in results.json",
+  "body": "`export_submission` passed each cell **directory** to `read_task_trials`. `Results._detect_format` treats any directory as the per-simulation (voice) layout, so text cells, whose simulations are stored inline in `results.json`, contributed **zero** trials. Every `--benchmark text` slice or full run summarized as 0 scored / all missing, so `tau2 submit prepare` could never accept a text-v1 run. Voice cells were unaffected.\n\nFound during a release-readiness smoke: `tau2 run --benchmark text --domain retail --num-tasks 1` ran 6 calls (4 pass) but reported `scored_trials: 0, missing_trials: 900`. With this fix the same saved root reports requested scope complete, score 0.667, official 6 scored / 894 missing.\n\n## Test plan\n- [x] New `test_text_matrix_counts_inline_simulations` (fails without the fix: `0 == 2`)\n- [x] `tests/test_benchmark/test_matrix_workflows.py`: 7 passed\n- [x] Re-read the real smoke slice: 6 scored, requested scope complete\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/616#issuecomment-6182415340",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-10-15T01:40:02Z",
+      "updated_at": "2026-10-15T01:40:10Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Medium Risk**\nChanges benchmark submission aggregation used for scoring and submit flows; scope is narrow but affects whether text benchmark runs are accepted as complete.\n\n**Overview**\n**`export_submission`** now resolves each matrix cell to **`results.json`** (not the parent directory) before existence checks, trial loading, and source hashing. Passing a directory made **`Results`** treat the cell as the voice per-simulation layout, so text runs with inline simulations in JSON contributed **no trials** and text benchmarks showed **0 scored / all missing** (blocking **`tau2 submit prepare`**).\n\nVoice cells are unchanged: **`read_task_trials`** still works when given the file path. A regression test builds a small text matrix with **`format=\"json\"`** and asserts **`load_saved_benchmark`** reports the expected scored and missing trial counts.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 48eed59d8091a4c53f265fd8d3847ccf6b12795b. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/metrics/benchmark.py b/src/tau2/metrics/benchmark.py\nindex 174f36085..ab98ed6e7 100644\n--- a/src/tau2/metrics/benchmark.py\n+++ b/src/tau2/metrics/benchmark.py\n@@ -315,13 +315,14 @@ def export_submission(\n     trials = []\n     sources = {}\n     for cell in frame.cells:\n-        path = root / f\"{cell.language}-{cell.domain}\"\n-        if not (path / \"results.json\").exists():\n+        # The results file, not its directory: a directory always reads as the\n+        # per-simulation (voice) layout, which would drop text cells' inline runs.\n+        path = root / f\"{cell.language}-{cell.domain}\" / \"results.json\"\n+        if not path.exists():\n             continue\n         trials.extend(read_task_trials(path, frame))\n-        metadata, _ = Results._resolve_paths(path)\n         sources[f\"{cell.language}/{cell.domain}\"] = hashlib.sha256(\n-            metadata.read_bytes()\n+            path.read_bytes()\n         ).hexdigest()\n     selection = None\n     plan_path = root / \"benchmark-plan.json\"\ndiff --git a/tests/test_benchmark/test_matrix_workflows.py b/tests/test_benchmark/test_matrix_workflows.py\nindex d4aee9f48..7b4ea05dd 100644\n--- a/tests/test_benchmark/test_matrix_workflows.py\n+++ b/tests/test_benchmark/test_matrix_workflows.py\n@@ -10,6 +10,7 @@\n     RewardInfo,\n     SimulationRun,\n     TerminationReason,\n+    TextRunConfig,\n     VoiceRunConfig,\n )\n from tau2.multilingual.runtime import load_language\n@@ -51,6 +52,46 @@ def saved_matrix(tmp_path):\n     return root\n \n \n+def test_text_matrix_counts_inline_simulations(tmp_path):\n+    \"\"\"Text cells keep simulations inside results.json; all must be counted.\"\"\"\n+    from tau2.metrics.benchmark import load_saved_benchmark\n+\n+    root = tmp_path / \"text-matrix\"\n+    root.mkdir()\n+    frame = load_frame(\"text\")\n+    (root / \"benchmark-frame.json\").write_text(frame.model_dump_json())\n+    plan = resolve_configs(\n+        frame,\n+        TextRunConfig(workers=0),\n+        root,\n+        languages=[\"en\", \"pt\"],\n+        domains=[\"retail\"],\n+    )\n+    for config in plan.configs:\n+        loaded = load_language(config.language, config.domain, mode=\"text\")\n+        info = get_info(config)\n+        tasks = [task for task in loaded.tasks if task.id in config.task_ids]\n+        task = tasks[0]\n+        simulation = SimulationRun(\n+            id=\"text-call\",\n+            task_id=task.id,\n+            trial=0,\n+            start_time=\"start\",\n+            end_time=\"end\",\n+            duration=1,\n+            termination_reason=TerminationReason.USER_STOP,\n+            reward_info=RewardInfo(reward=1),\n+            language_context=info.language_tasks[task.id],\n+        )\n+        Results(info=info, tasks=tasks, simulations=[simulation]).save(\n+            root / f\"{config.language}-retail\" / \"results.json\", format=\"json\"\n+        )\n+\n+    summary = load_saved_benchmark(root).submission.summary\n+    assert summary.scored_trials == 2\n+    assert summary.missing_trials == 898\n+\n+\n def test_matrix_discovery_validates_membership_and_ignores_unreleased_dirs(\n     saved_matrix,\n ):\n",
+  "github_state": "closed",
+  "github_created_at": "2026-10-15T01:39:52Z",
+  "github_updated_at": "2026-10-15T02:15:31Z",
+  "github_author": "soham-sierra",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-10-15T02:15:31Z",
+  "github_merged_at": "2026-10-15T02:15:30Z",
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #616 addresses the shared text-v1 submission exporter. Before the fix, export_submission passed cell directories to the trial reader, which selected per-simulation storage and skipped simulations stored inline in results.json. The latest public release, v2.0.0, includes the text-v1 manifest and the merged fix. Its exporter passes the results.json file to the trial reader, and the released regression test asserts that two inline simulations count as two scored trials.",
+  "reviewed_at": "2026-12-11T11:55:54Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/616",
+    "https://github.com/sierra-research/tau2-bench/commit/48eed59d8091a4c53f265fd8d3847ccf6b12795b",
+    "https://github.com/sierra-research/tau2-bench/blob/64f97f1f95d1b61d696cf42e687d728e3e6aca08/src/tau2/data_model/simulation.py#L1214",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json#L2",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/benchmark.py#L346",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/tests/test_benchmark/test_matrix_workflows.py#L55"
+  ]
+}

@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/pull/155",
+  "repo": "harbor-framework/terminal-bench-2-1",
+  "source_type": "github_pr",
+  "github_number": 155,
+  "title": "Static analysis: match import-path agents in both job-config layouts",
+  "body": "## Problem\n\nAgents launched via `--agent-import-path` never carry the runtime agent name in the job config, so the **Valid source_filter** check fails for them with \"no matching agent in job config\". Two layouts exist in the wild:\n\n- **newer harbor**: `name=null`, `import_path` set — covered by #121 (credit @razzant)\n- **harbor <= 0.18**: the `module:Class` import path is stored in `name` itself, `import_path=null` — e.g. #99 (see [this comment on #121](https://github.com/harbor-framework/terminal-bench-2-1/pull/121#issuecomment) for the data point)\n\n## Fix\n\nMatch either layout on the remaining keys (`model_name` + `reasoning_effort`). The `\":\" in name` test is structural: only import paths have the `module:Class` form, agent names are slugs. Trial identity stays pinned by the `agent_name` + `agent_version` join in `submission_trials()`, so this does not loosen what a submission can claim.\n\n## Scope\n\nOne function (`matching_agent`), +21/-2 lines. Supersedes/extends #121 — happy to rebase onto it instead if you prefer merging that one first.\n\nUnblocks the currently gated submissions #99, #119, #120, #126, #127.\n\n## Verification\n\nSmoke-tested `matching_agent` against all three layouts (classic name match, `name=null`+`import_path`, import-path-in-`name`) plus negative cases (wrong model, foreign agent slug, wrong reasoning effort) — 6/6 pass; the three rejection paths confirm matching stays strict.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-2-1/pull/155#issuecomment-5061129221",
+      "user": "Bernhard-Reiter",
+      "author_association": "NONE",
+      "created_at": "2026-07-23T16:58:07Z",
+      "updated_at": "2026-07-23T16:58:07Z",
+      "body": "Verified this fix end-to-end against a real submission, in case it helps prioritise.\n\nI ran `leaderboard.ci.static_analysis` locally on our submission JSON (PR #99), once on `main` and once with this patch applied — same file, same Hub jobs, only the patch differs:\n\n**On `main`:**\n\n```\n❌ Static Analysis [1 checks failed]\n| Valid source_filter | no matching agent in job config |\n→ 9 other checks passed\n→ \"This is not a valid submission.\"\n```\n\nByte-identical to the comment CI leaves on #99.\n\n**With this patch:**\n\n```\n✅ Static Analysis [PASS]\n→ 10 checks passed, exit 0\n```\n\n…and the summary renders as expected (447 trials, 75.62% ± 1.50%).\n\nThe failing case is the `harbor <= 0.18` layout described in the patch: our job was launched with `--agent-import-path`, so the job config stores the `module:Class` path in `name`, while the trials report the runtime agent name (`claude-code`, version `2.1.201`, confirmed via `harbor hub job show`). Those two can never be equal, so the config-side match fails while every trial-side check passes — which is exactly the split the patch addresses.\n\nWorth noting this isn't fixable from the submission side: `source_filter.agent` feeds both the config match *and* the trial join (`agent_name` + `agent_version`). Setting it to the import path would satisfy the config lookup but break \"Valid trial count\".\n\nHappy to adjust the patch if you'd prefer a different approach — e.g. matching strictly on `import_path is not None` and dropping the `\":\" in name` heuristic, if the pre-0.19 layout is out of scope.\n"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/leaderboard/src/leaderboard/ci/static_analysis.py b/leaderboard/src/leaderboard/ci/static_analysis.py\nindex 28867788..54e9e90c 100644\n--- a/leaderboard/src/leaderboard/ci/static_analysis.py\n+++ b/leaderboard/src/leaderboard/ci/static_analysis.py\n@@ -103,10 +103,29 @@ def matching_agent(config: dict, sf: dict) -> dict | None:\n \n     The config carries no agent version, so match on agent + model +\n     reasoning effort (the version is checked trial-side, via the\n-    source_filter join).\"\"\"\n+    source_filter join).\n+\n+    Agents launched via --agent-import-path never carry the runtime agent\n+    name in the job config: newer harbor versions store name=null plus an\n+    import_path, while harbor <= 0.18 stores the module:Class import path\n+    in name itself (with import_path=null). In both layouts the name that\n+    trials report comes from the agent class at runtime, so it can never\n+    equal the config entry -- match such entries on the remaining keys.\n+    Trial identity is still pinned by the agent_name + agent_version join\n+    in submission_trials().\"\"\"\n     for a in config.get(\"agents\", []):\n+        name = a.get(\"name\")\n+        name_ok = (\n+            name == sf[\"agent\"]\n+            # --agent-import-path, newer harbor: name is null, import_path set\n+            or (name is None and a.get(\"import_path\") is not None)\n+            # --agent-import-path, harbor <= 0.18: the module:Class import\n+            # path is stored in name itself (only import paths contain \":\",\n+            # agent names are slugs)\n+            or \":\" in (name or \"\")\n+        )\n         if (\n-            a.get(\"name\") == sf[\"agent\"]\n+            name_ok\n             and a.get(\"model_name\") == sf[\"model_name\"]\n             and (a.get(\"kwargs\") or {}).get(\"reasoning_effort\") == sf[\"reasoning_effort\"]\n         ):\n",
+  "github_state": "open",
+  "github_created_at": "2026-07-17T16:50:21Z",
+  "github_updated_at": "2026-07-23T16:58:07Z",
+  "github_author": "Bernhard-Reiter",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "terminal-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2-1__pr-99",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "Terminal-Bench 2.1 leaderboard validation rejects submissions from agents loaded by import path when the job configuration stores a null name or a module:Class path and the uploaded trials report the runtime agent name.",
+  "decision_note": "The leaderboard trial filter targets the official Terminal-Bench 2.1 dataset and matches source_filter.agent against the trial's runtime agent name. The default-branch validator requires the same value to equal the job configuration's agent name, which can be null or contain the import path. This is the same mismatch documented in submission PR #99. PR #155 changes the shared configuration matcher to accept both import-path layouts. Its public replay report records PR #99 failing only the source-filter check on the default branch and passing all ten checks with the patch. PR #155 remains open.",
+  "reviewed_at": "2026-12-11T11:39:03Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/155",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/155#issuecomment-5061129221",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/99",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/leaderboard/src/leaderboard/core/hub.py#L26-L27",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/leaderboard/src/leaderboard/core/hub.py#L84-L98",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/leaderboard/src/leaderboard/ci/static_analysis.py#L101-L114",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/leaderboard/src/leaderboard/ci/static_analysis.py#L210-L221",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/2debd08d6fb5766f34611dd256f64633d5fd4840/leaderboard/src/leaderboard/ci/static_analysis.py#L101-L133"
+  ]
+}

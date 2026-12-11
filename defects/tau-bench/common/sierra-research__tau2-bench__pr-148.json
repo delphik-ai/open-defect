@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "tau-bench__sierra-research__tau2-bench__pr-148",
+  "benchmark_name": "tau-bench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "Random draft bill IDs make Telecom state replay nondeterministic",
+  "summary": "In the shared Telecom environment, refueling a line for a customer without a draft bill creates a random bill ID. Replaying the same tool call from the same initial state and scenario date produces the same tool result but different database hashes.",
+  "canonical_source_url": "https://github.com/sierra-research/tau2-bench/pull/148",
+  "evidence_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/148",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/README.md#the-benchmarks",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/telecom/tools.py#L474-L535",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/telecom/tools.py#L666-L727",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L82-L131",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator.py#L238-L256",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/toolkit.py#L242-L244",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/utils.py#L36-L42",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/telecom/db.toml",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/telecom_50.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/multilingual/en/telecom_tasks_en.json",
+    "https://github.com/sierra-research/tau2-bench/commit/0dece71b622c8f2a55eec16be47c48f7861cfd59",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/domains/telecom/tools.py#L509"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-01-23T08:02:21Z",
+  "last_reviewed_at": "2026-12-11T10:46:59Z",
+  "decision_note": "The public v2.0.0 release uses this shared Telecom toolkit in text-v1 and voice-v2. The environment evaluator replays tool calls and compares hashes of the full serialized database, including both the new bill ID and the customer's reference to it. The released English text tasks that prescribe refuel_data use environment-assertion scoring, so the measured impact is on replay state and its database check. Offline preflight passed for the pinned tools, fixture, hash function, and text-v1 sample [mobile_data_issue]airplane_mode_on|data_mode_off[PERSONA:None]. Using that task's initial agent data and the released base fixture, three isolated replays of refuel_data('C1002', 'L1004', 1.0) with a fixed clock gave identical tool results and three distinct bill IDs and database hashes on both v2.0.0 and the PR parent. The PR head gave one ID (BC1002_202504) and one hash across all three replays. The existing-draft control, C1001/L1002, reused B1003 on every revision. This reproduces the reported replay divergence in the shared tool path. PR #148 remains open, and the default branch still generates random draft bill IDs.\n\nTo repeat the isolated replay, run `git fetch origin refs/pull/148/head` in a clone of the public repository, then run the following command with Python 3.11 or later. It executes the pinned tool methods with lightweight records and the upstream hash function.\n\npython3 - <<'PY'\nimport ast\nimport hashlib\nimport json\nimport subprocess\nimport tomllib\nimport uuid\nfrom datetime import date, timedelta\nfrom types import SimpleNamespace as Record\nfrom typing import Any, Dict, Optional\n\nrelease = \"989d3285ae669e49503324bdb9981bf14fccedeb\"\nparent = \"337326e62d8e0ca74c353b004a9c5d748e0ba914\"\npatch = \"0dece71b622c8f2a55eec16be47c48f7861cfd59\"\n\ndef show(revision, path):\n    return subprocess.check_output([\"git\", \"show\", f\"{revision}:{path}\"], text=True)\n\ndef extract(tree, names):\n    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]\n    assert {node.name for node in functions} == set(names)\n    for function in functions:\n        function.decorator_list = []\n    exec(compile(ast.Module(body=functions, type_ignores=[]), \"<upstream>\", \"exec\"), globals())\n\ndef make_bill(**fields):\n    return Record(**fields, line_items=[])\n\nBill = make_bill\nBillStatus = Record(DRAFT=\"Draft\")\nLineItem = Record\nCustomer = Record\nDevice = Record\nLine = Record\nPlan = Record\nlogger = Record(info=lambda message: None)\nget_today = lambda: date(2025, 3, 1)\n\ntask = json.loads(show(release, \"data/tau2/multilingual/en/telecom_tasks_en.json\"))[0]\nfixture = tomllib.loads(show(release, \"data/tau2/domains/telecom/db.toml\"))\nfixture.update(task[\"initial_state\"][\"initialization_data\"][\"agent_data\"])\nextract(ast.parse(show(release, \"src/tau2/utils/utils.py\")), {\"get_dict_hash\"})\nprint(\"Preflight passed for\", task[\"id\"])\n\ndef run(customer, line):\n    db = json.loads(json.dumps(fixture, default=str), object_hook=lambda fields: Record(**fields))\n    toolkit = Record(db=db, regional_settings=None, _get_today=get_today)\n    for name in methods - {\"refuel_data\"}:\n        setattr(toolkit, name, globals()[name].__get__(toolkit))\n    result = refuel_data(toolkit, customer, line, 1.0)\n    bill_id = toolkit.get_customer_by_id(customer).bill_ids[-1]\n    hash_input = json.loads(json.dumps(db, default=lambda value: vars(value) if isinstance(value, Record) else str(value)))\n    return result, bill_id, get_dict_hash(hash_input)\n\nmethods = {\"refuel_data\", \"get_customer_by_id\", \"_get_target_line\", \"_get_line_by_id\", \"_get_plan_by_id\", \"_get_bill_by_id\", \"_apply_one_time_charge\"}\nfor revision in (release, parent, patch):\n    source = ast.parse(show(revision, \"src/tau2/domains/telecom/tools.py\"))\n    extract(next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == \"TelecomTools\"), methods)\n    for customer, line, equal in ((\"C1001\", \"L1002\", True), (\"C1002\", \"L1004\", revision == patch)):\n        runs = [run(customer, line) for _ in range(3)]\n        assert len({str(result) for result, _, _ in runs}) == 1\n        expected_count = 1 if equal else 3\n        assert len({bill_id for _, bill_id, _ in runs}) == len({digest for _, _, digest in runs}) == expected_count\n        print(revision[:7], customer, [bill_id for _, bill_id, _ in runs], \"distinct hashes:\", expected_count)\nPY",
+  "reported_by": {
+    "login": "CormickKneey",
+    "association": "NONE",
+    "source_url": "https://github.com/sierra-research/tau2-bench/pull/148",
+    "reported_at": "2026-01-23T08:02:21Z"
+  }
+}

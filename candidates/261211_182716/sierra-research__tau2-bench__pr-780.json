@@ -1,0 +1,54 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/780",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 780,
+  "title": "fix: skip unresolved yields in truncated recordings",
+  "body": "## Summary\n\nFixes #728. An interruption counts as a no-yield failure only when the entire configured window was observed and the agent kept speaking. If the recording ends sooner, an observed stop still counts as a yield. An unresolved interruption is omitted from the yield rate denominator.\n\nThis change applies to caller interruptions. It can be applied independently of the selectivity-window fix in #779.\n\n## Testing\n\n- Added five deterministic tick cases covering two incomplete windows, a stop on the last recorded tick, a complete window with no stop, and a stop after the cutoff.\n- Upstream baseline failed two of the five cases. With the patch, all 41 tests in the voice interaction metrics and call-quality suites passed on CPU with Python 3.12.\n- Ruff lint and format checks and `git diff --check` passed. The full core and provider-level voice suites were not run.\n\n## Documentation\n\nThe yield event section of `docs/interaction-metrics.md` describes how incomplete windows are scored.\n\nOpenAI Codex assisted with implementation and test execution.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/780#issuecomment-7097866500",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-11-23T10:23:01Z",
+      "updated_at": "2026-11-23T10:23:16Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Medium Risk**\nChanges yield-rate denominators and event counts for truncated voice trajectories, which affects leaderboard interaction metrics recomputation but is limited to user-interrupt scoring logic with new unit coverage.\n\n**Overview**\nFixes how **yield** and **no-yield** events are scored when a simulation recording ends before the full 2.0s no-yield window is observable.\n\n**`extract_interruption_events`** now skips emitting a **no_yield** for user→agent interruptions when the agent never stopped and the configured window would extend past the last tick; partial recordings no longer inflate **R_Y** denominators with false failures. If the agent stops within the ticks that *were* recorded, behavior is unchanged (**yield** with latency).\n\n**`docs/interaction-metrics.md`** documents this rule. **Tests** add five parametrized tick scenarios (truncated window, stop on last tick, full window, etc.).\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 7c991aaabec1ab35e97836b78c5549f1d8802959. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/docs/interaction-metrics.md b/docs/interaction-metrics.md\nindex ddae85fc65..0470835969 100644\n--- a/docs/interaction-metrics.md\n+++ b/docs/interaction-metrics.md\n@@ -89,6 +89,10 @@ interruption, not a backchannel/tic/non-directed event):\n   The time to stop is the yield latency.\n - **no_yield** — the agent kept talking through the window.\n \n+If the recording ends before the window closes and no stop was observed, the\n+interruption is omitted from the yield metrics. An observed stop still counts\n+as a yield.\n+\n ### Agent interruptions (I_A)\n \n Every agent segment that starts while the user is speaking counts as one\ndiff --git a/src/tau2/metrics/voice_interaction_metrics.py b/src/tau2/metrics/voice_interaction_metrics.py\nindex afed095214..ae13c2d739 100644\n--- a/src/tau2/metrics/voice_interaction_metrics.py\n+++ b/src/tau2/metrics/voice_interaction_metrics.py\n@@ -1278,7 +1278,8 @@ def extract_interruption_events(\n         agent_yielded = False\n \n         # Look ahead up to yield_window_ticks to find when agent stopped\n-        for i in range(start_tick, min(start_tick + yield_window_ticks, len(ticks))):\n+        window_end_tick = start_tick + yield_window_ticks\n+        for i in range(start_tick, min(window_end_tick, len(ticks))):\n             agent_speaking = (\n                 ticks[i].agent_chunk.contains_speech if ticks[i].agent_chunk else False\n             )\n@@ -1287,6 +1288,15 @@ def extract_interruption_events(\n                 yield_tick = i\n                 break\n \n+        # An unresolved interruption needs a complete window before it can count\n+        # as a failure. A stop observed in a partial window still counts.\n+        if (\n+            event_type == \"user_interrupts_agent\"\n+            and not agent_yielded\n+            and window_end_tick > len(ticks)\n+        ):\n+            continue\n+\n         yield_time_sec = (\n             (yield_tick - start_tick) * tick_duration_sec if yield_tick else 0.0\n         )\ndiff --git a/tests/test_voice/test_interaction_metrics/test_voice_interaction_metrics.py b/tests/test_voice/test_interaction_metrics/test_voice_interaction_metrics.py\nindex eb023e8022..e2746a634a 100644\n--- a/tests/test_voice/test_interaction_metrics/test_voice_interaction_metrics.py\n+++ b/tests/test_voice/test_interaction_metrics/test_voice_interaction_metrics.py\n@@ -159,6 +159,44 @@ def test_no_yield_when_agent_keeps_talking(self):\n         assert len(by_type[\"no_yield\"]) == 1\n         assert \"yield\" not in by_type\n \n+    @pytest.mark.parametrize(\n+        (\"recorded_ticks\", \"stop_tick_offset\", \"expected\"),\n+        [\n+            pytest.param(4, None, None, id=\"short-window-no-stop\"),\n+            pytest.param(9, None, None, id=\"one-tick-short-no-stop\"),\n+            pytest.param(4, 3, \"yield\", id=\"stop-on-last-recorded-tick\"),\n+            pytest.param(10, None, \"no_yield\", id=\"full-window-no-stop\"),\n+            pytest.param(11, 10, \"no_yield\", id=\"stop-after-window\"),\n+        ],\n+    )\n+    def test_yield_window_at_recording_end(\n+        self, recorded_ticks, stop_tick_offset, expected\n+    ):\n+        onset = 26\n+        ticks = build_ticks(\n+            [{\"agent_speech\": True}] * onset\n+            + [\n+                {\n+                    \"agent_speech\": stop_tick_offset is None\n+                    or offset < stop_tick_offset,\n+                    \"user_speech\": True,\n+                    \"action\": \"keep_talking\" if offset == 0 else None,\n+                }\n+                for offset in range(recorded_ticks)\n+            ]\n+        )\n+\n+        events = [\n+            event\n+            for event in extract_voice_quality_events_from_simulation(ticks)\n+            if event.event_type in {\"yield\", \"no_yield\"}\n+        ]\n+        assert [event.event_type for event in events] == (\n+            [] if expected is None else [expected]\n+        )\n+        if expected == \"yield\":\n+            assert events[0].latency_sec == pytest.approx(stop_tick_offset * TICK)\n+\n \n class TestSelectivityEvents:\n     def test_backchannel_correct_when_agent_continues(self):\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-23T10:22:48Z",
+  "github_updated_at": "2026-11-23T10:23:16Z",
+  "github_author": "doublestrips",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-728",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "Open PR #780 addresses the voice-v2 yield-rate defect reported in #728 by excluding unresolved caller interruptions when a recording ends before the full two-second observation window. An agent stop observed before the recording ends still counts as a yield.",
+  "decision_note": "The Ava Zero submission manifest identifies the reported runs as voice-v2, which the v2.0.0 benchmark guide lists as the released 900-call voice benchmark. The shared evaluator in v2.0.0 and on the audited default branch stops scanning at the last recorded tick, labels a caller interruption with no observed agent stop as no_yield, and adds that event to the yield-rate denominator. This is the root cause reported in issue #728. The open PR adds a guard for an unresolved caller interruption with an incomplete window and regression cases covering two truncated windows, an observed stop on the final tick, and complete-window controls.",
+  "reviewed_at": "2026-12-11T12:23:29Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/780",
+    "https://github.com/sierra-research/tau2-bench/issues/728",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/running-the-benchmark.md#L12-L22",
+    "https://github.com/sierra-research/tau2-bench/blob/da0835f6c67baef58bdda18f2a3b037dfb3a1754/web/leaderboard/public/submissions/ava-zero_avartha_2026-10-27/benchmark-submission.json#L1-L8",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/interaction-metrics.md#L83-L90",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/voice_interaction_metrics.py#L1266-L1307",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/voice_interaction_metrics.py#L1745-L1773",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/voice_interaction_metrics.py#L2019-L2024",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/metrics/voice_interaction_metrics.py#L1266-L1307",
+    "https://github.com/sierra-research/tau2-bench/blob/7c991aaabec1ab35e97836b78c5549f1d8802959/src/tau2/metrics/voice_interaction_metrics.py#L1275-L1298",
+    "https://github.com/sierra-research/tau2-bench/blob/7c991aaabec1ab35e97836b78c5549f1d8802959/tests/test_voice/test_interaction_metrics/test_voice_interaction_metrics.py#L162-L198"
+  ]
+}

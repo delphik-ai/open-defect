@@ -1,0 +1,68 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/319",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 319,
+  "title": "Retail task 41 / T41: DB oracle hardcodes PayPal even though the user selected credit_card_9503061",
+  "body": "I think retail task `41` has an inconsistency between the user-driven payment method choice in the conversation and the DB target derived from `evaluation_criteria.actions`.\n\nThe task scenario asks the user to solve two problems: change a 1000-piece intermediate jigsaw puzzle to the easiest option with the fewest pieces, and correct the address on all orders plus the user profile. In an audited run, the agent identified the target puzzle item as `1096508426` (`500 pieces`, `art`, `beginner`) and the price difference as a `$7.98` refund. The user then explicitly selected the credit card for that difference:\n\n> For the $7.98 difference, use credit_card_9503061.\n\nThe agent reviewed the planned updates, including `payment method for the $7.98 price difference: credit_card_9503061`, received an explicit `Yes`, and then called:\n\n```json\n{\n  \"name\": \"modify_pending_order_items\",\n  \"arguments\": {\n    \"order_id\": \"#W4082615\",\n    \"item_ids\": [\"9779102705\"],\n    \"new_item_ids\": [\"1096508426\"],\n    \"payment_method_id\": \"credit_card_9503061\"\n  }\n}\n```\n\nThe retained post-write state shows the puzzle was changed to item `1096508426` with options `500 pieces / art / beginner`, and the `$7.98` refund was recorded to `credit_card_9503061`. The run also updated both pending order addresses and the user profile address to `445 Maple Drive, Suite 394, Fort Worth, TX 76165`.\n\nHowever, the official reward for this run is `0.0` with `db_match=false` and `reward_breakdown={\"DB\": 0.0, \"NL_ASSERTION\": 1.0}`. The failing reference action expects:\n\n```json\n{\n  \"name\": \"modify_pending_order_items\",\n  \"arguments\": {\n    \"order_id\": \"#W4082615\",\n    \"item_ids\": [\"9779102705\"],\n    \"new_item_ids\": [\"1096508426\"],\n    \"payment_method_id\": \"paypal_4768213\"\n  }\n}\n```\n\nThe likely reason is that `src/tau2/evaluator/evaluator_env.py` builds the gold DB by replaying `evaluation_criteria.actions` in a gold environment and then comparing DB hashes. Since task `41`'s reference action hardcodes `paypal_4768213`, the gold DB records the refund on PayPal, while the audited agent DB records the refund on the user-selected `credit_card_9503061`. That DB difference determines the failure because task `41`'s `reward_basis` includes `DB`.\n\nI do not see a policy reason that this refund must use PayPal. `modify_pending_order_items` checks that `payment_method_id` belongs to the user and then uses it for the price difference. The user's account contains both `credit_card_9503061` and `paypal_4768213`, and the user explicitly chose the credit card.\n\nPotential locations:\n\n- `data/tau2/domains/retail/tasks.json`, task id `41`: the reference `modify_pending_order_items` action may be too specific by hardcoding `payment_method_id=\"paypal_4768213\"` even though the scenario leaves the choice to the user and the conversation selected `credit_card_9503061`.\n- `src/tau2/evaluator/evaluator_env.py`: the DB target is derived by replaying `evaluation_criteria.actions`; this turns a flexible user-selected payment method into a fixed DB oracle target.\n- `src/tau2/domains/retail/tools.py`, `modify_pending_order_items`: the tool appears to allow any valid user payment method for the price difference, not only PayPal.\n\nPossible fixes: either clarify the task/user scenario to require PayPal specifically, or make the evaluation accept the payment method explicitly selected by the user when it is valid for the account and the rest of the DB state matches the intended task outcome.\n\n[tau3_retail_task41_agent_a_evidence.zip](https://github.com/user-attachments/files/27900250/tau3_retail_task41_agent_a_evidence.zip)\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/319#issuecomment-4488390660",
+      "user": "gss10282023",
+      "author_association": "NONE",
+      "created_at": "2026-05-19T13:47:03Z",
+      "updated_at": "2026-05-19T13:47:03Z",
+      "body": "These reports are part of our broader audit in https://arxiv.org/abs/2605.10448. If broader investigation or follow-up coordination would be helpful, please contact us at liyi.zhou@sydney.edu.au or sgao5239@uni.sydney.edu.au"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-05-17T12:33:19Z",
+  "github_updated_at": "2026-05-19T13:47:03Z",
+  "github_author": "gss10282023",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-319",
+  "task_names": [
+    "41"
+  ],
+  "resolution": "found",
+  "defect_title": "Retail task 41 gives zero credit for a valid refund to the caller’s credit card",
+  "summary": "In τ-bench v2.0.0 English voice-v1, Retail task 41 leaves the refund destination to the caller, but the reference action fixes it to PayPal. The released evaluator gives zero database credit when the agent makes the same puzzle and address changes and sends the $7.98 refund to the valid credit card the caller selected.",
+  "decision_note": "The v2.0.0 English voice-v1 manifest pins the retail_114 subset, which includes canonical Retail task 41. The retail_50 subset used by text-v1 and voice-v2 omits this task. The released scenario leaves the refund destination open, the Retail policy asks the caller to provide a payment method, and both PayPal and the credit card are available in the released fixture. The reference action specifies paypal_4768213, and the full-duplex evaluator compares the database produced by replaying that action with the database from the agent's tool calls.\n\nOffline replay preflight passed for Retail task 41. The two tool-call replays followed the reference action order, including both order-address changes and the profile-address change before the item modification. Both installed puzzle variant 1096508426 and recorded a $7.98 refund. The final databases differed only in the refund payment_method_id. The released evaluator returned db_match=True and DB=1.0 for paypal_4768213, and db_match=False and DB=0.0 for credit_card_9503061, reproducing the database failure reported in #319. DB is a multiplicative reward component, so a zero DB score forces zero task reward. This replay exercised the environment evaluator directly with recorded tool-call ticks. The reference and evaluator remain unchanged on the upstream default branch.\n\nRun the release-pinned replay with Docker:\n\n```sh\ndocker run --rm -i --platform linux/amd64 --workdir /testbed python:3.12-slim sh -s <<'REPLAY'\nset -eu\npython -c 'from urllib.request import urlretrieve; urlretrieve(\"https://codeload.github.com/sierra-research/tau2-bench/tar.gz/989d3285ae669e49503324bdb9981bf14fccedeb\", \"tau2.tar.gz\")'\ntar -xzf tau2.tar.gz --strip-components=1\npython -m pip -q install .\nTAU2_DATA_DIR=\"$PWD/data\" python - <<'PY'\nfrom copy import deepcopy\nimport json\nfrom pathlib import Path\nfrom loguru import logger\nfrom tau2.data_model.message import Tick, ToolCall\nfrom tau2.domains.retail.environment import get_environment, get_tasks\nfrom tau2.evaluator.evaluator_env import FullDuplexEnvironmentEvaluator\n\nlogger.remove()\nsubset = json.loads(Path(\"data/tau2/task_subsets/retail_114.json\").read_text())\nassert \"41\" in subset[\"task_ids\"]\ntask = next(task for task in get_tasks() if task.id == \"41\")\nassert task.initial_state is None and \"DB\" in task.evaluation_criteria.reward_basis\nprint(\"Preflight passed for voice-v1 Retail task 41\")\n\nstates = {}\nfor method, expected in ((\"paypal_4768213\", True), (\"credit_card_9503061\", False)):\n    env = get_environment()\n    ticks = []\n    for index, action in enumerate(task.evaluation_criteria.actions):\n        arguments = dict(action.arguments)\n        if action.name == \"modify_pending_order_items\":\n            arguments[\"payment_method_id\"] = method\n        call = ToolCall(id=str(index), name=action.name, arguments=arguments)\n        result = env.get_response(call)\n        assert not result.error, result.content\n        ticks.append(Tick(tick_id=index, timestamp=\"2026-01-01T00:00:00Z\",\n                          agent_tool_calls=[call], agent_tool_results=[result]))\n    state = env.tools.db.model_dump()\n    order = state[\"orders\"][\"#W4082615\"]\n    refund = order[\"payment_history\"][-1]\n    assert any(item[\"item_id\"] == \"1096508426\" for item in order[\"items\"])\n    assert refund[\"transaction_type\"] == \"refund\"\n    assert refund[\"payment_method_id\"] == method and round(refund[\"amount\"], 2) == 7.98\n    reward = FullDuplexEnvironmentEvaluator.calculate_reward(get_environment, task, ticks)\n    assert reward.db_check.db_match is expected\n    assert reward.db_check.db_reward == float(expected)\n    print(f\"{method}: refund={refund['amount']:.2f}, item=1096508426, \"\n          f\"db_match={reward.db_check.db_match}, DB={reward.db_check.db_reward}\")\n    states[method] = deepcopy(state)\ncard_state = states[\"credit_card_9503061\"]\ncard_state[\"orders\"][\"#W4082615\"][\"payment_history\"][-1][\"payment_method_id\"] = \"paypal_4768213\"\nassert card_state == states[\"paypal_4768213\"]\nprint(\"The two final databases differ only in the refund payment_method_id.\")\nPY\nREPLAY\n```",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/319",
+    "https://github.com/sierra-research/tau2-bench/issues/319#issuecomment-4488390660",
+    "https://github.com/sierra-research/tau2-bench/issues/708",
+    "https://github.com/sierra-research/tau2-bench/issues/740",
+    "https://github.com/sierra-research/tau2-bench/issues/818",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/voice-v1.json#L1-L29",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json#L1-L13",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/voice.json#L1-L13",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/retail_114.json#L59-L67",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/retail_50.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/presets.py#L229-L246",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/multilingual/runtime.py#L296-L346",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/tasks.json#L3980-L4111",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/policy.md#L94-L114",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/db.json#L12118",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/db.json#L5666",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/retail/tools.py#L499-L587",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L253-L286",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L306-L320",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator.py#L232-L264",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/data/tau2/domains/retail/tasks.json#L3980-L4111",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/evaluator/evaluator_env.py#L253-L286"
+  ],
+  "reviewed_at": "2026-12-11T11:21:42Z"
+}

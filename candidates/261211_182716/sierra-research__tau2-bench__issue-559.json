@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/559",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 559,
+  "title": "ToolCall has no provider_specific_fields: Gemini thought signatures survive only because LiteLLM packs them into the id (observed 4,572-char ids), so a transport change breaks multi-turn tool calling silently",
+  "body": "> **Correction (27 Sep 2026).** Two things below go further than the evidence.\n>\n> 1. **The sample size is mislabelled.** The table says \"320 trajectories per arm\"; it came from **one** 40-trajectory run per arm. Over all four runs (160 trajectories per arm) the result holds and is stronger:\n>\n>    | Agent model | tool calls | ids carrying `__thought__` | max `id` length |\n>    |---|---:|---:|---:|\n>    | `gemini/gemini-3.1-flash-lite` | 1,280 | **1,104** | **4,572** |\n>    | `gpt-4.1-nano-2025-04-14` | 1,351 | 0 | 29 |\n>\n> 2. **The failure mode is not tested.** What I verified is that signatures currently survive tau2's path (8 of 8 multi-turn tool calls). I have **not** tested what happens when one is lost. \"Degrades with no error\" is the failure BerriAI/litellm#25322 describes, but it could equally surface as an API error. The sentences asserting it as fact are struck through below.\n>\n> The central point stands: `ToolCall` has no field for the signature, so it survives only because it rides inside `id`.\n\n### Problem\n\n`ToolCall` (`src/tau2/data_model/message.py:61`) has no field for provider-specific metadata:\n\n```python\nclass ToolCall(BaseModel):\n    id: str = Field(default=\"\", ...)\n    name: str = Field(...)\n    arguments: dict = Field(...)\n    requestor: ToolRequestor = Field(\"assistant\", ...)\n```\n\nGemini models return **thought signatures** that must be echoed back on subsequent turns for multi-turn tool calling to work correctly. There is nowhere in this model to put them.\n\nThey currently survive anyway — but only because LiteLLM packs the signature **into the `id` string**, and tau2 happens to round-trip `id` verbatim.\n\n### Evidence\n\nTool-call `id` lengths from saved retail runs ~~(320 trajectories per arm)~~ *(one 40-trajectory run per arm — full-arm figures at the top)*, v1.0.1 (`fc0055dc`):\n\n| Agent model | tool calls | max `id` length | sample |\n|---|---:|---:|---|\n| `gemini/gemini-3.1-flash-lite` | 320 | **4,572** | `call_f5b31b5130bc44fb8a4619b116fd__thought__EuIDCt8DAWkUfRN3uZOVxKszco…` |\n| `gpt-4.1-nano-2025-04-14` | 335 | 29 | `call_G5Ph4aZ5DP2sLiqzp5zAgDVd` |\n\nThe Gemini `id` is carrying a base64 thought signature after a `__thought__` delimiter. A field documented as \"the unique identifier for the tool call\" is being used as a transport channel for provider state, by coincidence rather than design.\n\n### Why it matters\n\nThis works today, so it is not an active bug. It is a ~~**silent**~~ failure waiting on a dependency change *(whether it would be silent is untested — see the correction at the top)*:\n\n- ~~If LiteLLM changes how it transports signatures (a dedicated field, a different delimiter, truncation of overlong ids), Gemini multi-turn tool calling degrades **with no error** — the model simply loses its reasoning continuity mid-conversation.~~ **Corrected:** if LiteLLM changes how it transports signatures (a dedicated field, a different delimiter, truncation of overlong ids), the signature is lost. What follows is untested here — the silent degradation BerriAI/litellm#25322 describes, or an API error.\n- Anything that normalises, truncates, hashes or regenerates `id` breaks it the same way. A 4.5 KB \"identifier\" is a plausible target for exactly that kind of cleanup.\n- ~~Because the failure is quality degradation rather than an exception, it would most likely surface as an unexplained drop in Gemini scores.~~ **Corrected:** if the failure is silent degradation, it would surface as an unexplained drop in Gemini scores; if it is an error, it would at least be visible.\n\nRelated upstream: `BerriAI/litellm#25322`.\n\n### Suggested fix\n\nAdd an explicit passthrough so the dependency is declared rather than accidental:\n\n```python\nclass ToolCall(BaseModel):\n    id: str = ...\n    name: str = ...\n    arguments: dict = ...\n    requestor: ToolRequestor = ...\n    provider_specific_fields: dict | None = Field(\n        default=None,\n        description=\"Opaque provider metadata (e.g. Gemini thought signatures) \"\n                    \"that must be echoed back on subsequent turns.\",\n    )\n```\n\nand populate/forward it where LiteLLM exposes it. Even if the id-packing continues to work, having the field makes the requirement visible and gives a place to migrate to.\n\nA cheaper interim step would be a test asserting that a Gemini tool-call `id` round-trips unmodified, so that a future change to id handling fails loudly instead of silently.\n\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-22T07:01:29Z",
+  "github_updated_at": "2026-09-26T21:05:38Z",
+  "github_author": "hagverdiyevr",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The report describes a compatibility risk in the shared text harness. Its correction reports successful Gemini thought-signature round trips in eight of eight multi-turn tool calls on v1.0.1. In the latest public release, v2.0.0 (text-v1), ToolCall still lacks a dedicated provider metadata field. The released text harness copies the full tool-call ID from the LiteLLM response into the next request. The locked LiteLLM 1.81.11 package embeds the Gemini thought signature in that ID and extracts it when rebuilding the next request. Signature loss would require a change to that transport or modification of the ID. The report identifies no current benchmark malfunction.",
+  "reviewed_at": "2026-12-11T11:49:18Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/559",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/README.md#L41-L49",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/agent/llm_agent.py#L128-L144",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/message.py#L61-L72",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/llm_utils.py#L234-L263",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/llm_utils.py#L699-L722",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/uv.lock#L1373-L1394",
+    "https://github.com/BerriAI/litellm/blob/231aedeeff7e319bf32dc53d4e16897ae3b0e50c/litellm/llms/vertex_ai/gemini/vertex_and_google_ai_studio_gemini.py#L1402-L1435",
+    "https://github.com/BerriAI/litellm/blob/231aedeeff7e319bf32dc53d4e16897ae3b0e50c/litellm/llms/gemini/chat/transformation.py#L145-L151",
+    "https://github.com/BerriAI/litellm/blob/231aedeeff7e319bf32dc53d4e16897ae3b0e50c/litellm/llms/vertex_ai/gemini/transformation.py#L460-L474",
+    "https://github.com/BerriAI/litellm/blob/231aedeeff7e319bf32dc53d4e16897ae3b0e50c/litellm/litellm_core_utils/prompt_templates/factory.py#L1257-L1326",
+    "https://github.com/BerriAI/litellm/blob/231aedeeff7e319bf32dc53d4e16897ae3b0e50c/litellm/litellm_core_utils/prompt_templates/factory.py#L1398-L1407"
+  ]
+}

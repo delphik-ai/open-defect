@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/pull/694",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_pr",
+  "github_number": 694,
+  "title": "fix(harness): ignore nested empty pytest runs in infra_failure classifier",
+  "body": "#### Reference Issues/PRs\nFixes #683\n\n#### What does this implement/fix? Explain your changes.\n- Updates `swebench/harness/infra_failure.py` (classify_text) so a `no_tests_collected` match (collected 0 items / \no tests ran) is ignored when a subsequent final pytest summary line reports at least one executed test outcome (passed, \failed, skipped, xfailed, or xpassed).\n- Prevents false \no_tests_collected / \u0007mbiguous_failure_ids advisories on instances such as pytest-dev__pytest-10051 whose test suites invoke nested pytester.runpytest() subprocesses that intentionally collect 0 items inside a completed outer pytest run.\n- Preserves \no_tests_collected classification when the outer suite collects 0 items, errors during collection, deselects all tests, or runs an empty suite after an earlier passing suite.\n- Adds 7 regression tests in \tests/test_infra_failure.py.\n\n#### Any other comments?\nVerified locally with pytest tests/test_infra_failure.py and \ruff check / \ruff format --check.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/swebench/harness/infra_failure.py b/swebench/harness/infra_failure.py\nindex 33675b541..5446f4831 100644\n--- a/swebench/harness/infra_failure.py\n+++ b/swebench/harness/infra_failure.py\n@@ -66,13 +66,33 @@\n )\n \n \n+# Nested pytest runs can report zero collected tests inside a completed outer run.\n+# Only disregard the signature when a later summary reports executed tests.\n+_PYTEST_SUMMARY = re.compile(\n+    r\"^=+ (?P<result>[^\\n]+) in \\d+(?:\\.\\d+)?s(?: \\([^\\n]*\\))? =+\\s*$\",\n+    re.MULTILINE,\n+)\n+_PYTEST_EXECUTED = re.compile(r\"\\b[1-9]\\d* (?:passed|failed|skipped|xfailed|xpassed)\\b\")\n+\n+\n+def _pytest_ran_after(text: str, offset: int) -> bool:\n+    summaries = list(_PYTEST_SUMMARY.finditer(text, offset))\n+    return bool(summaries and _PYTEST_EXECUTED.search(summaries[-1][\"result\"]))\n+\n+\n def classify_text(text: str) -> tuple[str, str] | None:\n     \"\"\"Return (reason, tier) for the first matching signature, else None.\"\"\"\n     if not text:\n         return None\n     for reason, tier, pattern in _COMPILED:\n-        if pattern.search(text):\n-            return reason, tier\n+        matches = list(pattern.finditer(text))\n+        if not matches:\n+            continue\n+        if reason == \"no_tests_collected\" and _pytest_ran_after(\n+            text, matches[-1].end()\n+        ):\n+            continue\n+        return reason, tier\n     return None\n \n \ndiff --git a/tests/test_infra_failure.py b/tests/test_infra_failure.py\nindex e254dcb89..6d5b1cc6b 100644\n--- a/tests/test_infra_failure.py\n+++ b/tests/test_infra_failure.py\n@@ -127,3 +127,64 @@ def test_genuine_failure_is_not_flagged(monkeypatch, tmp_path):\n     assert report[\"unresolved_ids\"] == [instance_id]\n     assert report[\"infra_failure_ids\"] == []\n     assert report[\"ambiguous_failure_ids\"] == []\n+\n+\n+def test_nested_empty_pytest_run_does_not_override_outer_results():\n+    text = (\n+        \"collected 16 items\\n\"\n+        \"collected 0 items\\n\"\n+        \"================ no tests ran in 0.01s ================\\n\"\n+        \"FAILED testing/logging/test_fixture.py::test_clear_for_call_stage\\n\"\n+        \"================ 1 failed, 15 passed in 0.46s ================\\n\"\n+    )\n+    assert classify_text(text) is None\n+\n+\n+def test_genuine_empty_pytest_run_stays_ambiguous():\n+    text = (\n+        \"collected 0 items\\n================ no tests ran in 0.01s ================\\n\"\n+    )\n+    assert classify_text(text) == (\"no_tests_collected\", TIER_AMBIGUOUS)\n+\n+\n+def test_collection_error_is_not_hidden_by_an_earlier_nested_success():\n+    text = (\n+        \"================ 1 passed in 0.01s ================\\n\"\n+        \"collected 0 items / 1 error\\n\"\n+        \"================ 1 error in 0.02s ================\\n\"\n+    )\n+    assert classify_text(text) == (\"no_tests_collected\", TIER_AMBIGUOUS)\n+\n+\n+def test_later_empty_suite_is_not_hidden_by_an_earlier_success():\n+    text = (\n+        \"================ 2 passed in 0.01s ================\\n\"\n+        \"collected 0 items\\n\"\n+        \"================ no tests ran in 0.02s ================\\n\"\n+    )\n+    assert classify_text(text) == (\"no_tests_collected\", TIER_AMBIGUOUS)\n+\n+\n+def test_all_deselected_is_still_no_tests_collected():\n+    text = (\n+        \"collected 0 items\\n================ 16 deselected in 0.01s ================\\n\"\n+    )\n+    assert classify_text(text) == (\"no_tests_collected\", TIER_AMBIGUOUS)\n+\n+\n+def test_other_failure_signatures_keep_their_priority():\n+    text = (\n+        \"ModuleNotFoundError: No module named appdirs\\n\"\n+        \"collected 0 items\\n\"\n+        \"================ 1 failed, 15 passed in 0.46s ================\\n\"\n+    )\n+    assert classify_text(text) == (\"missing_module\", TIER_AMBIGUOUS)\n+\n+\n+def test_timeout_is_not_hidden_by_a_nested_empty_run():\n+    text = (\n+        \"collected 0 items\\n\"\n+        \"================ 1 failed, 15 passed in 0.46s ================\\n\"\n+        \"Timeout error: 1800 seconds exceeded\\n\"\n+    )\n+    assert classify_text(text) == (\"tests_timed_out\", TIER_AMBIGUOUS)\n",
+  "github_state": "open",
+  "github_created_at": "2026-10-20T12:53:30Z",
+  "github_updated_at": "2026-10-20T12:53:30Z",
+  "github_author": "eram",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "swebench-verified",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swebench-verified__swe-bench__swe-bench__issue-683",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "PR #694 proposes a fix for the SWE-bench Verified harness advisory that reports no_tests_collected from a nested empty pytest run even when the outer suite ran tests.",
+  "decision_note": "Issue #683 identifies the SWE-bench/SWE-bench_Verified dataset and instance pytest-dev__pytest-10051. Its published log shows a nested zero-test marker followed by an outer summary of 1 failed and 15 passed. The upstream classifier returns the first matching signature from the combined logs, and shared reporting records that ambiguous diagnosis after assigning the evaluation outcome. PR #694 explicitly targets #683 and changes the same classifier to skip the zero-test signature when the last subsequent pytest summary reports test outcomes. Its regression tests cover the reported log pattern, genuine zero-test runs, and timeout detection. This is fix evidence for the existing benchmark-level advisory defect. PR #694 remains open and unmerged.",
+  "reviewed_at": "2026-12-11T11:57:28.196Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/pull/694",
+    "https://github.com/SWE-bench/SWE-bench/issues/683",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/infra_failure.py#L59-L86",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/reporting.py#L88-L108",
+    "https://github.com/SWE-bench/SWE-bench/blob/12ce186c6be5ff2179806b270303f8c7bb13dacf/swebench/harness/infra_failure.py#L69-L96",
+    "https://github.com/SWE-bench/SWE-bench/blob/12ce186c6be5ff2179806b270303f8c7bb13dacf/tests/test_infra_failure.py#L132-L190"
+  ]
+}

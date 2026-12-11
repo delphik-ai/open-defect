@@ -1,0 +1,57 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/pull/725",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_pr",
+  "github_number": 725,
+  "title": "Reject malformed saved evaluation report results",
+  "body": "#### Reference Issues/PRs\n\nNo linked issue.\n\n#### What does this implement/fix? Explain your changes.\n\n`make_run_report` handles malformed JSON and missing keys, but other malformed reports can abort aggregation or contribute an invalid verdict. For example, `{\"x__x-1\":{\"resolved\":\"false\"}}` is counted as resolved because the string is truthy; JSON `null` or a list raises an uncaught `TypeError`.\n\nRequire a boolean `resolved` field and classify structurally invalid reports as errors. Valid boolean results, completed-instance accounting, resolution criteria, and denominators stay unchanged.\n\nThe regression combines a malformed report with a valid neighboring report, checking that aggregation preserves the latter. Additional controls cover both boolean verdicts and existing missing-key handling.\n\n#### Any other comments?\n\nSynthetic fixtures only; no benchmark evaluation or claims about existing leaderboard scores.\n\nOn CPython 3.14, main `02e7a74` with the expanded reporting suite has 18 failures and 9 passes. With the fix, all 27 pass; the focused reporting, infrastructure-classification, grading, and utility suites pass 58 tests. Ruff 0.9.6 lint/format and `git diff --check` pass.\n\nLocal tests import the real production modules through a runner that skips the eager `swebench.harness` initializer, avoiding installation of the unused Modal backend. Full CI, normal package initialization, Python 3.10, Docker, and benchmark execution were not tested locally.\n\nI used AI assistance to develop and test the patch.\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/pull/725#issuecomment-7027891159",
+      "user": "chessing234",
+      "author_association": "NONE",
+      "created_at": "2026-11-20T01:52:58Z",
+      "updated_at": "2026-11-20T01:52:58Z",
+      "body": "checks are green and this is mergeable. @klieret"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/swebench/harness/reporting.py b/swebench/harness/reporting.py\nindex 87aab4513..87502fb44 100644\n--- a/swebench/harness/reporting.py\n+++ b/swebench/harness/reporting.py\n@@ -73,13 +73,17 @@ def make_run_report(\n                     continue\n \n                 report = json.loads(content)\n-                if report[instance_id][\"resolved\"]:\n+                resolved = report[instance_id][\"resolved\"]\n+                if not isinstance(resolved, bool):\n+                    error_ids.add(instance_id)\n+                    continue\n+                if resolved:\n                     # Record if the instance was resolved\n                     resolved_ids.add(instance_id)\n                 else:\n                     unresolved_ids.add(instance_id)\n-            except (json.JSONDecodeError, KeyError):\n-                # If the report file is not valid JSON or missing keys, treat as error\n+            except (json.JSONDecodeError, KeyError, TypeError):\n+                # Malformed JSON, missing keys, or invalid report structure is an error.\n                 error_ids.add(instance_id)\n         else:\n             # Otherwise, the instance was not run successfully\ndiff --git a/tests/test_reporting.py b/tests/test_reporting.py\nindex bb1660558..728cd0e97 100644\n--- a/tests/test_reporting.py\n+++ b/tests/test_reporting.py\n@@ -4,6 +4,8 @@\n run report appeared wherever the command happened to be invoked from (#498).\n \"\"\"\n \n+import json\n+\n import pytest\n \n from swebench.harness import reporting\n@@ -66,3 +68,76 @@ def test_default_does_not_write_into_the_cwd(log_dir, tmp_path, monkeypatch):\n     predictions, full_dataset = _fixture()\n     make_run_report(predictions, full_dataset, \"run-d\")\n     assert list(cwd.iterdir()) == []\n+\n+\n+@pytest.mark.parametrize(\n+    \"report\",\n+    [\n+        pytest.param(None, id=\"null-report\"),\n+        pytest.param([], id=\"list-report\"),\n+        pytest.param(\"report\", id=\"string-report\"),\n+        pytest.param(1, id=\"number-report\"),\n+        pytest.param(True, id=\"boolean-report\"),\n+        pytest.param({}, id=\"missing-instance\"),\n+        pytest.param({\"x__x-1\": None}, id=\"null-instance\"),\n+        pytest.param({\"x__x-1\": []}, id=\"list-instance\"),\n+        pytest.param({\"x__x-1\": \"result\"}, id=\"string-instance\"),\n+        pytest.param({\"x__x-1\": 1}, id=\"number-instance\"),\n+        pytest.param({\"x__x-1\": {}}, id=\"missing-resolved\"),\n+        *[\n+            pytest.param({\"x__x-1\": {\"resolved\": value}}, id=f\"resolved-{name}\")\n+            for name, value in [\n+                (\"null\", None),\n+                (\"string-false\", \"false\"),\n+                (\"empty-string\", \"\"),\n+                (\"zero\", 0),\n+                (\"one\", 1),\n+                (\"empty-list\", []),\n+                (\"list\", [False]),\n+                (\"empty-object\", {}),\n+                (\"object\", {\"value\": False}),\n+            ]\n+        ],\n+    ],\n+)\n+def test_invalid_report_is_an_error_without_losing_other_results(log_dir, report):\n+    predictions, full_dataset = _fixture()\n+    other_id = \"x__x-2\"\n+    predictions[other_id] = {**predictions[\"x__x-1\"], \"instance_id\": other_id}\n+    full_dataset.append({\"instance_id\": other_id})\n+    for iid, payload in [\n+        (\"x__x-1\", report),\n+        (other_id, {other_id: {\"resolved\": True}}),\n+    ]:\n+        path = log_dir / \"run-a\" / \"gold\" / iid / reporting.LOG_REPORT\n+        path.parent.mkdir(parents=True)\n+        path.write_text(json.dumps(payload), encoding=\"utf-8\")\n+\n+    out = make_run_report(predictions, full_dataset, \"run-a\")\n+    summary = json.loads(out.read_text(encoding=\"utf-8\"))\n+    assert summary[\"error_ids\"] == [\"x__x-1\"]\n+    assert summary[\"resolved_ids\"] == [other_id]\n+    assert summary[\"unresolved_ids\"] == []\n+    assert summary[\"completed_ids\"] == [\"x__x-1\", other_id]\n+    assert summary[\"error_instances\"] == 1\n+    assert summary[\"resolved_instances\"] == 1\n+    assert summary[\"unresolved_instances\"] == 0\n+\n+\n+@pytest.mark.parametrize(\"resolved\", [True, False])\n+def test_boolean_report_result_is_preserved(log_dir, resolved):\n+    predictions, full_dataset = _fixture()\n+    iid = \"x__x-1\"\n+    path = log_dir / \"run-a\" / \"gold\" / iid / reporting.LOG_REPORT\n+    path.parent.mkdir(parents=True)\n+    path.write_text(\n+        json.dumps({iid: {\"resolved\": resolved, \"patch_successfully_applied\": True}}),\n+        encoding=\"utf-8\",\n+    )\n+\n+    out = make_run_report(predictions, full_dataset, \"run-a\")\n+    summary = json.loads(out.read_text(encoding=\"utf-8\"))\n+    assert summary[\"resolved_ids\"] == ([iid] if resolved else [])\n+    assert summary[\"unresolved_ids\"] == ([] if resolved else [iid])\n+    assert summary[\"error_ids\"] == []\n+    assert summary[\"completed_ids\"] == [iid]\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-19T14:41:58Z",
+  "github_updated_at": "2026-11-20T01:52:58Z",
+  "github_author": "chessing234",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "swebench-verified",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swebench-verified__swe-bench__swe-bench__pr-725",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Run aggregation accepts non-boolean verdicts and crashes on structurally invalid saved reports",
+  "summary": "The shared evaluator used by SWE-bench Verified can count a saved string verdict of \"false\" as resolved. A saved report containing valid JSON with an incompatible structure, such as null or an array, can abort the entire run summary.",
+  "decision_note": "The official CLI maps verified to SWE-bench/SWE-bench_Verified and defaults to its test split. That evaluation path calls make_run_report, so the shared report reader applies to Verified runs. In v5.0.1 and current main, the reader decodes JSON, indexes the expected fields, and uses Python truthiness for the verdict. A string value of \"false\" enters the resolved branch, while a top-level null or array raises TypeError outside the caught exceptions and stops aggregation before results.json is written. The merged fix in PR #456 addressed empty files and JSON decoding failures. PR #725 adds boolean validation and handles invalid decoded structures, with regression cases that retain a valid neighboring result. The fix PR is open. The fixtures are synthetic and establish the failure modes under malformed input.",
+  "reviewed_at": "2026-12-11T12:22:23Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/pull/725",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/cli/_datasets.py#L5-L20",
+    "https://github.com/swe-bench/swe-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/cli/evaluate.py#L17-L77",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/cli/evaluate.py#L46-L77",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/run_evaluation.py#L735-L788",
+    "https://github.com/swe-bench/swe-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/harness/reporting.py#L67-L84",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/reporting.py#L66-L83",
+    "https://github.com/swe-bench/swe-bench/blob/f824f1b4a831fb4fc5ae46fd33b0114da2880cd1/swebench/harness/reporting.py#L66-L87",
+    "https://github.com/swe-bench/swe-bench/blob/f824f1b4a831fb4fc5ae46fd33b0114da2880cd1/tests/test_reporting.py#L73-L143",
+    "https://github.com/SWE-bench/SWE-bench/pull/456",
+    "https://github.com/swe-bench/swe-bench/commit/e8262ee0c6306162763618fc9bb31058fad3e48f"
+  ]
+}

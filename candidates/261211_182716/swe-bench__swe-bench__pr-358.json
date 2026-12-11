@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/pull/358",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_pr",
+  "github_number": 358,
+  "title": "fix: preserve all issue references with same keyword in PRs",
+  "body": "# Fix Multiple Issue References with Same Keyword in PRs\r\n\r\n## Problem\r\n\r\nIn the current implementation, when a PR contains multiple issue references using the same keyword (e.g., \"Fix\"), only the last referenced issue is preserved. This occurs because the `extract_resolved_issues` method uses `dict(issues_pat.findall(text))`, which converts regex matches to a dictionary, causing multiple references with the same keyword to be overwritten.\r\n\r\nFor example, when a PR contains:\r\nFix #26194\r\nFix #26230\r\n\r\n\r\nOnly `26230` is recognized as a resolved issue, while `26194` is ignored.\r\n\r\n## Solution\r\n\r\n1. Modified the `extract_resolved_issues` method in `utils.py` to directly use the list of matches from `issues_pat.findall(text)` instead of converting it to a dictionary, preserving all matches.\r\n\r\n2. Added a `log_single_pull` function to `print_pulls.py` and introduced a `--pull_number` parameter to facilitate testing and verification of specific PRs.\r\n\r\n## Verification\r\n\r\nBefore the fix:\r\npython print_pulls.py lowRISC/opentitan output_pr_26371.json --pull_number 26371\r\n2025-03-06 21:49:31,392 - main - INFO - Fetching PR #26371 from lowRISC/opentitan\r\n2025-03-06 21:49:33,746 - main - INFO - PR #26371 saved to output_pr_26371.json\r\n2025-03-06 21:49:33,746 - main - INFO - Resolved issues: ['26230']\r\n\r\nAfter the fix:\r\npython print_pulls.py lowRISC/opentitan output_pr_26371.json --pull_number 26371\r\n2025-03-06 21:48:05,467 - main - INFO - Fetching PR #26371 from lowRISC/opentitan\r\n2025-03-06 21:48:07,775 - main - INFO - PR #26371 saved to output_pr_26371.json\r\n2025-03-06 21:48:07,775 - main - INFO - Resolved issues: ['26194', '26230']\r\n\r\nNow all issue references using the same keyword are correctly identified and preserved.",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/pull/358#issuecomment-2855657445",
+      "user": "john-b-yang",
+      "author_association": "MEMBER",
+      "created_at": "2025-05-06T19:18:15Z",
+      "updated_at": "2025-05-06T19:18:15Z",
+      "body": "Awesome, thanks so much for this fix @Henry-Jessie! Merged."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/swebench/collect/print_pulls.py b/swebench/collect/print_pulls.py\nindex bea3d56378..ab7645649b 100755\n--- a/swebench/collect/print_pulls.py\n+++ b/swebench/collect/print_pulls.py\n@@ -49,12 +49,46 @@ def log_all_pulls(\n                 break\n \n \n+def log_single_pull(\n+    repo: Repo,\n+    pull_number: int,\n+    output: str,\n+) -> None:\n+    \"\"\"\n+    Get a single pull request from a repository and log it to a file\n+\n+    Args:\n+        repo (Repo): repository object\n+        pull_number (int): pull request number\n+        output (str): output file name\n+    \"\"\"\n+    logger.info(f\"Fetching PR #{pull_number} from {repo.owner}/{repo.name}\")\n+    \n+    # Get the pull request using the GitHub API\n+    pull = repo.call_api(repo.api.pulls.get, owner=repo.owner, repo=repo.name, pull_number=pull_number)\n+    \n+    if pull is None:\n+        logger.error(f\"PR #{pull_number} not found in {repo.owner}/{repo.name}\")\n+        return\n+    \n+    # Extract resolved issues\n+    setattr(pull, \"resolved_issues\", repo.extract_resolved_issues(pull))\n+    \n+    # Log the pull request to a file\n+    with open(output, \"w\") as file:\n+        print(json.dumps(obj2dict(pull)), end=\"\\n\", flush=True, file=file)\n+    \n+    logger.info(f\"PR #{pull_number} saved to {output}\")\n+    logger.info(f\"Resolved issues: {pull.resolved_issues}\")\n+\n+\n def main(\n     repo_name: str,\n     output: str,\n     token: Optional[str] = None,\n     max_pulls: int = None,\n     cutoff_date: str = None,\n+    pull_number: int = None,\n ):\n     \"\"\"\n     Logic for logging all pull requests in a repository\n@@ -63,12 +97,19 @@ def main(\n         repo_name (str): name of the repository\n         output (str): output file name\n         token (str, optional): GitHub token\n+        max_pulls (int, optional): maximum number of pulls to log\n+        cutoff_date (str, optional): cutoff date for PRs to consider\n+        pull_number (int, optional): specific pull request number to log\n     \"\"\"\n     if token is None:\n         token = os.environ.get(\"GITHUB_TOKEN\")\n     owner, repo = repo_name.split(\"/\")\n     repo = Repo(owner, repo, token=token)\n-    log_all_pulls(repo, output, max_pulls=max_pulls, cutoff_date=cutoff_date)\n+    \n+    if pull_number is not None:\n+        log_single_pull(repo, pull_number, output)\n+    else:\n+        log_all_pulls(repo, output, max_pulls=max_pulls, cutoff_date=cutoff_date)\n \n \n if __name__ == \"__main__\":\n@@ -85,5 +126,11 @@ def main(\n         help=\"Cutoff date for PRs to consider in format YYYYMMDD\",\n         default=None,\n     )\n+    parser.add_argument(\n+        \"--pull_number\",\n+        type=int,\n+        help=\"Specific pull request number to log\",\n+        default=None,\n+    )\n     args = parser.parse_args()\n     main(**vars(args))\ndiff --git a/swebench/collect/utils.py b/swebench/collect/utils.py\nindex 0a5cdc1cc5..e11a0c91d9 100644\n--- a/swebench/collect/utils.py\n+++ b/swebench/collect/utils.py\n@@ -100,13 +100,13 @@ def extract_resolved_issues(self, pull: dict) -> list[str]:\n         # Remove comments from text\n         text = comments_pat.sub(\"\", text)\n         # Look for issue numbers in text via scraping <keyword, number> patterns\n-        references = dict(issues_pat.findall(text))\n-        resolved_issues = list()\n+        references = issues_pat.findall(text)\n+        resolved_issues_set = set()\n         if references:\n-            for word, issue_num in references.items():\n+            for word, issue_num in references:\n                 if word.lower() in PR_KEYWORDS:\n-                    resolved_issues.append(issue_num)\n-        return resolved_issues\n+                    resolved_issues_set.add(issue_num)\n+        return list(resolved_issues_set)\n \n     def get_all_loop(\n         self,\n",
+  "github_state": "closed",
+  "github_created_at": "2025-03-06T15:39:35Z",
+  "github_updated_at": "2025-05-06T19:18:18Z",
+  "github_author": "Henry-Jessie",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2025-05-06T19:18:18Z",
+  "github_merged_at": "2025-05-06T19:18:18Z",
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The merged diff confirms that the SWE-bench task collection utility keyed issue references by closing keyword, so repeated uses of the same keyword retained only the last issue number. The fix iterates over all matches and deduplicates by issue number, which v5.0.1 retains. The README documents this collector as a tool for generating new tasks from repositories. The OpenTitan example demonstrates the collector bug, and the PR identifies no affected published SWE-bench task, dataset variant, or evaluator.",
+  "reviewed_at": "2026-12-11T10:28:32Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/pull/358",
+    "https://github.com/SWE-bench/SWE-bench/pull/358#issuecomment-2855657445",
+    "https://github.com/swe-bench/swe-bench/commit/3fd9e87f4cb937c95bdccc0add7c4bebda02cd51",
+    "https://github.com/swe-bench/swe-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/collect/utils.py#L116-L125",
+    "https://github.com/swe-bench/swe-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/README.md#L124-L141"
+  ]
+}

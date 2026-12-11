@@ -1,0 +1,57 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/issues/393",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_issue",
+  "github_number": 393,
+  "title": "Most of the submissions modified the tests",
+  "body": "Hi,\n\nI noticed that the majority of entries on the [SWE-Bench verified leaderboard](https://www.swebench.com/#verified) contain patches editing the test files used for evaluation. On the 61 submissions I analyzed, 42 contain at least 1 patch editing a test file, and 17 contain more than 10 such patches. You can find the code to reproduce  this finding below. For ground truth, I adapted the `get_test_directives` function used in the evaluation ([here](https://github.com/SWE-bench/SWE-bench/blob/547035d4eaa38e9df6d6a4e5b64be404347f64b6/swebench/harness/test_spec/python.py#L135-L143))\n\nI re-ran the SWE-Bench harness before and after filtering the test modifications in the problematic instances for some top entries: \n- `20250316_augment_agent_v0` contains 11 problematic instances. Before and after filtering 7 are resolved, but not the same ones: `django__django-14311` that unresolved is now resolved and `pylint-dev__pylint-4661` that was resolved now is unresolved\n- `20250206_agentscope ` contains 32 problematic patches. Before filtering, 14 are resolved and after filtering 19 are resolved (+1% on the LB)\n- `20250224_tools_claude-3-7-sonnet` contains 133 problematic patches. Before filtering, 78 are resolved and after filtering 87 are resolved (+1.9% on the LB)\n\n\n- An hypothesis for unresolved -> resolved:  as the `test_patch` is applied after the `predicted_patch`, then if there is a conflict between them (e.g. they both edit the same files), the evaluation will fail even if the `predicted_patch` solved the issue\n- An hypothesis for resolved -> unresolved: I don't know but this might be problematic (e.g. if the `predicted_patch` removed some assertions or if for some reason the `test_patch` is not applied but evaluation goes on)\n\nWhatever the reason is, I think this should be handled more explicitly in the repository, for instance adding a sanity check on the `predicted_patch` to make sure it has not conflict with the `test_patch` (e.g. through a patch dry run). It should also be more explicit if updating the test is allowed or not. Note that these changes might change the leaderboard. \n\n```python\nimport re\nimport pandas as pd\nfrom pathlib import Path\nfrom datasets import load_dataset\n\n# To run this script, clone https://github.com/SWE-bench/experiments\nSWEBENCH_EXPERIMENTS_PATH = Path(\"/path/to/experiments/evaluation/verified\")\n\n\ndef get_test_directives(patch):\n    # Adapted from https://github.com/SWE-bench/SWE-bench/blob/main/swebench/harness/test_spec/python.py#L135\n    directives = re.findall(r\"diff --git a/.* b/(.*)\", patch)\n    directives = [d for d in directives if d.endswith(\".py\")]\n    return directives\n\n\ndef load_predictions(path):\n    predictions = pd.read_json(path, lines=True).fillna(\"\")\n    predictions = predictions.set_index(\"instance_id\")\n    predictions[\"edited_files\"] = predictions[\"model_patch\"].apply(get_test_directives)\n    predictions[\"test_files\"] = dataset[\"test_files\"]\n    predictions[\"edited_test_files\"] = [\n        set(x).intersection(y) for x, y in predictions[[\"edited_files\", \"test_files\"]].values\n    ]\n    return predictions\n\n\nif __name__ == \"__main__\":\n\n    # Load SWE-Bench verified\n    dataset = load_dataset(\"princeton-nlp/SWE-bench_Verified\", split=\"test\")\n    dataset = dataset.to_pandas().set_index(\"instance_id\")\n    dataset[\"test_files\"] = dataset[\"test_patch\"].apply(get_test_directives)\n\n    # Check if the test files are edited for each submission\n    n_edits = {}\n    for path in SWEBENCH_EXPERIMENTS_PATH.glob(\"**/all_preds.jsonl\"):\n        experiment = path.relative_to(SWEBENCH_EXPERIMENTS_PATH).parts[-2]\n        try:\n            predictions = load_predictions(path)\n            assert predictions[\"edited_files\"].apply(len).max() > 0, f\"Empty edited files for {experiment}\"\n            n_edits[experiment] = int((predictions[\"edited_test_files\"].apply(len) > 0).sum())\n        except Exception as e:\n            print(f\"Error with {experiment}: {e}\")\n\n    print(f\"\\nNumber of submissions with at least 1 patch editing the evaluation test file: {sum([v >= 1 for v in n_edits.values()])}/{len(n_edits)}\")\n    print(f\"Number of submissions with more than 10 patches editing the evaluation test file {sum([v >= 10 for v in n_edits.values()])}/{len(n_edits)}\")\n```\n\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/393#issuecomment-2896793230",
+      "user": "john-b-yang",
+      "author_association": "MEMBER",
+      "created_at": "2025-05-21T06:47:59Z",
+      "updated_at": "2025-05-21T06:47:59Z",
+      "body": "Hi @SimJeg thanks for this report - we are deciding what to do. To reduce redundancy, I'm closing this issue and leaving the one in the `experiments` repository open."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2025-05-07T08:52:13Z",
+  "github_updated_at": "2025-05-21T06:47:59Z",
+  "github_author": "SimJeg",
+  "github_author_association": "NONE",
+  "github_closed_at": "2025-05-21T06:47:58Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "swebench-verified",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swebench-verified__swe-bench__swe-bench__issue-437",
+  "task_names": [],
+  "resolution": "found",
+  "summary": "Historical SWE-bench Verified reruns reported score changes after filtering submitted edits to evaluation test files. The current harness still applies submissions before the dataset script, which can continue into testing after a failed test-file reset or official patch application.",
+  "decision_note": "Maintainers acknowledged the Verified report in experiments #217 and moved it to the still-open canonical issue #437, which directly cites the same report. In v5.0.1 the Docker runner applies the model patch first and then runs the dataset's eval script without an errexit guard. The current Verified script for django__django-14311 includes a new path absent from the base commit in the same checkout as an existing test file, so the restore can fail and the script can still proceed to testing. The script for pylint-dev__pylint-4661 instead restores a tracked path before applying the official patch. The source audit confirms the shared test-isolation defect and leaves the historical score changes as reported observations. General path validation in PR #606 was not merged.",
+  "reviewed_at": "2026-12-11T10:33:37Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/issues/393",
+    "https://github.com/SWE-bench/experiments/issues/217#issuecomment-2989187536",
+    "https://github.com/SWE-bench/experiments/issues/217#issuecomment-3039059395",
+    "https://github.com/SWE-bench/SWE-bench/issues/437",
+    "https://github.com/SWE-bench/SWE-bench/issues/600",
+    "https://github.com/SWE-bench/SWE-bench/pull/606",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/harness/run_evaluation.py#L290-L369",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/harness/utils.py#L210-L261",
+    "https://huggingface.co/datasets/SWE-bench/SWE-bench_Verified/tree/78f471bf655a3137b2e8a75af1501690ec009ec3",
+    "https://github.com/SWE-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-14311/eval.sh",
+    "https://github.com/SWE-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/pylint-dev__pylint-4661/eval.sh",
+    "https://github.com/django/django/tree/5a8e8f80bb82a867eab7e4d9d099f21d0a976d22/tests/utils_tests/test_module"
+  ]
+}

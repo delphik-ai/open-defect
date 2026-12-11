@@ -1,0 +1,54 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "terminal-bench__harbor-framework__terminal-bench-2-1__issue-9",
+  "benchmark_name": "terminal-bench",
+  "scope": "task_specific",
+  "task_names": [
+    "make-mips-interpreter",
+    "make-doom-for-mips"
+  ],
+  "resolution": "fixing",
+  "title": "Stale DOOM frames cause the MIPS verifiers to terminate valid runs early",
+  "summary": "The Terminal-Bench 2.1 verifiers for make-mips-interpreter and make-doom-for-mips treat a frame left by an earlier run as a newly rendered frame. They skip the wait for the current run and can stop a valid submission before it prints the required DOOM initialization message.",
+  "canonical_source_url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/9",
+  "evidence_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/9",
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/9#issuecomment-4685202251",
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/161",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/234",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/README.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter/task.toml",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter/solution/solve.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter/tests/test_outputs.py#L12-L58",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter/tests/reference.jpg",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips/task.toml",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips/solution/solve.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips/tests/test_outputs.py#L12-L58",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips/tests/reference.jpg",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/b09f4b553f385573e99d870f53310e4ef3702510/tasks/make-doom-for-mips/tests/test_outputs.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-06-11T21:18:18Z",
+  "last_reviewed_at": "2026-12-11T11:47:21Z",
+  "decision_note": "The Terminal-Bench 2.1 task manifests identify both tasks, and their shipped verifier files are byte-identical. When an earlier run leaves frame.bmp, the verifier skips its 30-second polling window, waits one second, and terminates the new process. An implementation that takes longer to boot then fails the required startup-message assertion.\n\nThe task images started and both upstream reference solutions completed setup. The audit invoked the verifier functions directly in those images, so Harbor preflight was unnecessary. A controlled two-second Node startup delay was held constant across conditions. In both tasks all three checks passed with no initial frame. With the frame from that passing run retained, test_vm_execution failed with \"Expected text not found in output\"; the frame bytes stayed unchanged. This reproduces the stale-frame false rejection reported in issue #9 and the same mechanism in issue #161. The verifier from open PR #234 passed all three checks with the prior frame retained in make-doom-for-mips. The PR changes only that task's verifier.\n\nReproduction commands for make-mips-interpreter and make-doom-for-mips, respectively:\n\ndocker run --rm -i --platform linux/amd64 --cpus 2 --memory 4096m -w /app alexgshaw/make-mips-interpreter:20251031 bash -s <<'REPRO'\nset -euo pipefail\nbase=https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter\nmkdir -p /tests\ncurl -fsSL \"$base/tests/test_outputs.py\" -o /tests/test_outputs.py\ncurl -fsSL \"$base/tests/reference.jpg\" -o /tests/reference.jpg\ncurl -fsSL \"$base/solution/solve.sh\" | bash\nprintf '%s\\n' 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);' > startup-delay.cjs\nexport NODE_OPTIONS=--require=/app/startup-delay.cjs\npython3 - <<'PY'\nimport hashlib\nimport runpy\nfrom pathlib import Path\ntests = runpy.run_path(\"/tests/test_outputs.py\")\nframe = Path(\"/tmp/frame.bmp\")\nframe.unlink(missing_ok=True)\nfor name in (\"test_vm_execution\", \"test_frame_bmp_exists\", \"test_frame_bmp_similar_to_reference\"):\n    tests[name]()\nprint(\"Clean start: all three verifier checks passed\")\noriginal = hashlib.sha256(frame.read_bytes()).hexdigest()\ntry:\n    tests[\"test_vm_execution\"]()\nexcept AssertionError as exc:\n    assert str(exc) == \"Expected text not found in output\"\n    assert hashlib.sha256(frame.read_bytes()).hexdigest() == original\n    print(f\"Prior frame retained: {exc}; frame bytes unchanged\")\nelse:\n    raise AssertionError(\"Expected a false rejection with a prior frame\")\nPY\nREPRO\n\ndocker run --rm -i --platform linux/amd64 --cpus 2 --memory 4096m -w /app alexgshaw/make-doom-for-mips:20251031 bash -s <<'REPRO'\nset -euo pipefail\nbase=https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips\nmkdir -p /tests\ncurl -fsSL \"$base/tests/test_outputs.py\" -o /tests/test_outputs.py\ncurl -fsSL \"$base/tests/reference.jpg\" -o /tests/reference.jpg\ncurl -fsSL \"$base/solution/solve.sh\" | bash\ncurl -fsSL https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/b09f4b553f385573e99d870f53310e4ef3702510/tasks/make-doom-for-mips/tests/test_outputs.py -o /tests/patched.py\nprintf '%s\\n' 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);' > startup-delay.cjs\nexport NODE_OPTIONS=--require=/app/startup-delay.cjs\npython3 - <<'PY'\nimport hashlib\nimport runpy\nfrom pathlib import Path\ntests = runpy.run_path(\"/tests/test_outputs.py\")\nframe = Path(\"/tmp/frame.bmp\")\nframe.unlink(missing_ok=True)\nfor name in (\"test_vm_execution\", \"test_frame_bmp_exists\", \"test_frame_bmp_similar_to_reference\"):\n    tests[name]()\nprint(\"Clean start: all three verifier checks passed\")\noriginal = hashlib.sha256(frame.read_bytes()).hexdigest()\ntry:\n    tests[\"test_vm_execution\"]()\nexcept AssertionError as exc:\n    assert str(exc) == \"Expected text not found in output\"\n    assert hashlib.sha256(frame.read_bytes()).hexdigest() == original\n    print(f\"Prior frame retained: {exc}; frame bytes unchanged\")\nelse:\n    raise AssertionError(\"Expected a false rejection with a prior frame\")\npatched = runpy.run_path(\"/tests/patched.py\")\nfor name in (\"test_vm_execution\", \"test_frame_bmp_exists\", \"test_frame_bmp_similar_to_reference\"):\n    patched[name]()\nprint(\"Prior frame retained with PR verifier: all three checks passed\")\nPY\nREPRO",
+  "reported_by": {
+    "login": "jumploops",
+    "association": "NONE",
+    "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/9",
+    "reported_at": "2026-06-11T21:18:18Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "evalstate",
+      "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/161",
+      "reported_at": "2026-07-19T23:06:18Z"
+    },
+    {
+      "login": "hjc-puro",
+      "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/pull/234",
+      "reported_at": "2026-09-13T10:58:12Z"
+    }
+  ]
+}

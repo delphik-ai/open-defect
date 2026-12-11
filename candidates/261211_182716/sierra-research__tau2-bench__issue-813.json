@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/813",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 813,
+  "title": "Smallest adapter discards replacement response audio arriving in the barge-in tick",
+  "body": "Hullo folks,\n\nI'm doing some research for Tessl Code Review and ran it against your repo. It flagged a potential issue, and I figured it made sense to share it with you:\n\n\n### Replacement audio is discarded when it arrives in the same tick as a barge-in\n\nChecked against `main` at `4f1d4e1b18d8eb3a66bb02ec5e6a465319300549`.\n\nIn the Smallest adapter, a barge-in marks the whole tick as truncated. Audio from a **different, newly created response** can subsequently enter that tick, but the excess-audio handling discards it along with the interrupted response. The new response's tracker still counts those bytes as received, so its caption also remains unreleased.\n\nThis is separate from the empty-queue case discussed in #761: the interrupted reply has queued audio here, and no stale deltas arrive after its cancellation.\n\n### Offline reproduction\n\nI used the existing `fake_hydra` provider and the actual adapter/tick implementation. Add this beside `tests/test_voice/test_audio_native/test_smallest/test_ticks.py`:\n\n```python\n\"\"\"Offline regression probe using the repository's scripted Hydra provider.\"\"\"\nimport pytest\nfrom .test_ticks import adapter_for, texts\nfrom .fake_hydra import TICK_BYTES, audio, audio_done, barge_in, caption, created, done, run_ticks\n\n@pytest.mark.parametrize(\"same_tick\", [False, True])\ndef test_replacement_reply_audio_is_preserved(same_tick):\n    old = [created(\"old\"), caption(\"old\", \"Interrupted reply.\"), audio(\"old\", 400), barge_in(), done(\"old\", \"cancelled\")]\n    new = [created(\"new\"), caption(\"new\", \"Replacement reply.\"), audio(\"new\", 200), audio_done(\"new\"), done(\"new\")]\n    batches = [old + new, [], []] if same_tick else [old, new, []]\n    adapter, _ = adapter_for(batches, cps=0)\n    ticks = run_ticks(adapter, len(batches))\n    print({\"same_tick\": same_tick, \"audio_bytes\": [t.agent_audio_bytes for t in ticks], \"item_ids\": [t.item_ids for t in ticks], \"texts\": texts(ticks), \"truncated\": [t.truncated_audio_bytes for t in ticks]})\n    assert sum(t.agent_audio_bytes for t in ticks) == 2 * TICK_BYTES\n    assert \"Replacement reply.\" in \"\".join(texts(ticks))\n```\n\nRun:\n\n```sh\npython -m pytest tests/test_voice/test_audio_native/test_smallest/test_outreach_replacement.py -q -s\n```\n\nObserved:\n\n- Replacement events in the **next tick**: control passes; both the retained old tick and the replacement's 200 ms play, and the replacement caption is released.\n- The same replacement events in the **barge-in tick**: only 1,600 bytes play in total instead of 3,200. Subsequent ticks have no audio, no replacement item ID and no replacement caption.\n\nThe existing 15 tests in `test_ticks.py` pass. This additional test gives one pass and one failure.\n\n### Relevant code\n\n[`_on_speech` sets the tick-wide truncation flag, while `_on_audio` accepts a different response ID](https://github.com/sierra-research/tau2-bench/blob/4f1d4e1b18d8eb3a66bb02ec5e6a465319300549/src/tau2/voice/audio_native/smallest/processing.py#L73-L112).\n\nIt looks like truncation needs to retain excess audio belonging to the replacement response, with matching transcript accounting.\n\nEnvironment: macOS arm64, Python 3.13.11. This is an offline adapter regression test using scripted Hydra events, not an observation from a live Hydra session; I haven't measured how often that within-tick ordering occurs in production.\n\n\nFull transparency: I work at Tessl, and we've spotted that using Tessl Code Review - using repository-level context and specific review lenses that improve over time through feedback. That’s how this finding surfaced.\n\nWe’re just getting started and want to offer the tool free to open-source projects. If this is useful, happy to give you access.\n\nBaptiste\n\n\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/813#issuecomment-7331047493",
+      "user": "OnlineBunker",
+      "author_association": "NONE",
+      "created_at": "2026-12-02T00:52:07Z",
+      "updated_at": "2026-12-02T00:52:07Z",
+      "body": "Reproduced on current main (eb922f2) with a scripted-Hydra probe alongside tests/test_voice/test_audio_native/test_smallest/test_ticks.py.\n\nWhen the interrupted response and its replacement arrive in the same tick, the replacement's audio is dropped entirely:\n- Same batch: played_new=0, and the \"new\" item never appears in tick.item_ids.\n- Replacement arriving one tick later: plays correctly.\n\nMechanism: on barge-in, _on_speech sets result.skip_item_id = self._responses.cut(), which returns self.streaming, and _on_audio then discards audio deltas whose key matches that skip id. Since HydraResponses.key() resolves a missing response_id to the newest open reply, when created(\"new\") lands in the same batch the skip key ends up pointing at the replacement instead of the interrupted response, so its audio is silently discarded.\n\nFix direction: scope the cut/skip to the response that was actually open at speech start rather than whatever is newest when the batch is processed, and skip deltas only for that id.\n\nI'd like to implement this with a regression test parametrized over same-tick vs next-tick arrival. Could you assign the issue to me?\n\nDisclosure: I use AI assistance for reproduction and patch drafting; everything I submit is reviewed and tested by me first."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-12-01T14:51:33Z",
+  "github_updated_at": "2026-12-02T00:52:07Z",
+  "github_author": "fernandezbaptiste",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "The report describes replacement audio lost during a barge-in in the Smallest AI Hydra adapter on main. PR #761 introduced that provider for an English voice-v1 leaderboard submission after v2.0.0, the latest public release. The v2.0.0 source tree lacks the adapter, and its audio-native factory has no Smallest provider branch. The reported behavior applies to the post-release integration.",
+  "reviewed_at": "2026-12-11T12:24:52Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/813",
+    "https://github.com/sierra-research/tau2-bench/blob/4f1d4e1b18d8eb3a66bb02ec5e6a465319300549/src/tau2/voice/audio_native/smallest/processing.py#L75-L110",
+    "https://github.com/sierra-research/tau2-bench/pull/761",
+    "https://github.com/sierra-research/tau2-bench/commit/566ac87d517b8e179fd166fd8328b2a5d9a409a0",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/adapter.py#L382-L552"
+  ]
+}

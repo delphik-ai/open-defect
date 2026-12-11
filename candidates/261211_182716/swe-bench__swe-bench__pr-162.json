@@ -1,0 +1,58 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/pull/162",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_pr",
+  "github_number": 162,
+  "title": "Fix evaluation hanging issue and improve patch apply",
+  "body": "<!--\r\nThanks for contributing a pull request!\r\n-->\r\n\r\nThanks for the new containerized version of SWE-Bench! Looks really exciting and promising!\r\n\r\n#### Reference Issues/PRs\r\n<!--\r\nExample: \"Fixes #1234\", \"See also #3456\"\r\nPlease use keywords (e.g., Fixes) to create link to the issues or pull requests\r\nyou resolved, so that they will automatically be closed when your pull request\r\nis merged. See https://github.com/blog/1506-closing-issues-via-pull-requests\r\n-->\r\n\r\nMaybe fix https://github.com/princeton-nlp/SWE-bench/issues/158, https://github.com/princeton-nlp/SWE-bench/issues/157.\r\n\r\n\r\n#### What does this implement/fix? Explain your changes.\r\n<!--\r\nPlease include a brief explanation of how your solution\r\nfixes the tagged issue(s), along with what files / entities have\r\nbeen modified for this fix.\r\n-->\r\n\r\n1.  I found that when calling `future.result()`, the SWE-Bench evaluation can hang for a long time (as described in https://github.com/princeton-nlp/SWE-bench/issues/158). But if you add a `return` statement after [this line](https://github.com/princeton-nlp/SWE-bench/blob/68d80593ec19c55ff2f9dcd8e72632dcd8b2cc5e/swebench/harness/run_evaluation.py#L190-L191), the hanging will be fixed, but a lot of evaluation instances will run into \"errors\" because report file will not be written. I track the issue down to the [exception thrown inside `run_instance` function](https://github.com/princeton-nlp/SWE-bench/blob/68d80593ec19c55ff2f9dcd8e72632dcd8b2cc5e/swebench/harness/run_evaluation.py#L179-L184): when evaluation is thrown (e.g., error produced), it seems to break the `future.results()` and cause it to hang indefinitely. Since the reason why we want to throw that error is to print the error to stdout, i modify the code to directly print the error messages inside `run_instance` and get rid of the exception throwing, which hopefully would resolve the error directly.\r\n\r\n2. I added an alternative fuzzy patch apply mechanism (when the simple `git apply` failed) from OpenDevin's current evaluation implementation (https://github.com/OpenDevin/SWE-bench-docker/pull/1) so that more potential patches (e.g., failed due to simple format issues) can be applied.\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/pull/162#issuecomment-2199902542",
+      "user": "PandelisZ",
+      "author_association": "NONE",
+      "created_at": "2024-07-01T11:31:11Z",
+      "updated_at": "2024-07-01T11:31:11Z",
+      "body": "Can confirm a much smoother run-through with this patch thanks"
+    },
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/pull/162#issuecomment-2200326274",
+      "user": "closji",
+      "author_association": "MEMBER",
+      "created_at": "2024-07-01T14:31:41Z",
+      "updated_at": "2024-07-01T14:31:41Z",
+      "body": "Hey @xingyaoww ,\r\n\r\nThese changes look good to me!\r\nI updated the code to also log to the logger's file, but it should otherwise work the same.\r\n\r\nThanks for contributing!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/swebench/harness/run_evaluation.py b/swebench/harness/run_evaluation.py\nindex 87557e6631..efa8803a52 100644\n--- a/swebench/harness/run_evaluation.py\n+++ b/swebench/harness/run_evaluation.py\n@@ -119,12 +119,23 @@ def run_instance(\n             user=\"root\",\n         )\n         if val.exit_code != 0:\n-            logger.info(f\"{APPLY_PATCH_FAIL}:\\n{val.output.decode('utf-8')}\")\n-            raise EvaluationError(\n-                instance_id,\n-                f\"{APPLY_PATCH_FAIL}:\\n{val.output.decode('utf-8')}\",\n-                logger,\n+            logger.info(f\"Failed to apply patch to container, trying again...\")\n+            \n+            # try \"patch --batch --fuzz=5 -p1 -i {patch_path}\" to try again\n+            val = container.exec_run(\n+                \"patch --batch --fuzz=5 -p1 -i /tmp/patch.diff\",\n+                workdir=\"/testbed\",\n+                user=\"root\",\n             )\n+            if val.exit_code != 0:\n+                logger.info(f\"{APPLY_PATCH_FAIL}:\\n{val.output.decode('utf-8')}\")\n+                raise EvaluationError(\n+                    instance_id,\n+                    f\"{APPLY_PATCH_FAIL}:\\n{val.output.decode('utf-8')}\",\n+                    logger,\n+                )\n+            else:\n+                logger.info(f\"{APPLY_PATCH_PASS}:\\n{val.output.decode('utf-8')}\")\n         else:\n             logger.info(f\"{APPLY_PATCH_PASS}:\\n{val.output.decode('utf-8')}\")\n \n@@ -177,11 +188,17 @@ def run_instance(\n             f.write(json.dumps(report, indent=4))\n         return instance_id, report\n     except EvaluationError as e:\n-        raise EvaluationError(instance_id, str(e), logger) from e\n+        error_msg = (f\"EvaluationError {instance_id}: {e}\\n\"\n+                     f\"{traceback.format_exc()}\\n\"\n+                     f\"Check ({logger.log_file}) for more information.\")\n+        logger.info(error_msg)\n+        print(error_msg)\n     except Exception as e:\n-        logger.error(f\"Error in evaluating model for {instance_id}: {e}\")\n-        logger.info(traceback.format_exc())\n-        raise EvaluationError(instance_id, str(e), logger) from e\n+        error_msg = (f\"Error in evaluating model for {instance_id}: {e}\\n\"\n+                     f\"{traceback.format_exc()}\\n\"\n+                     f\"Check ({logger.log_file}) for more information.\")\n+        logger.info(error_msg)\n+        print(error_msg)\n     finally:\n         # Remove instance container + image, close logger\n         cleanup_container(client, container, logger)\n@@ -189,7 +206,6 @@ def run_instance(\n             remove_image(client, test_spec.instance_image_key, logger)\n         close_logger(logger)\n \n-\n def run_instances(\n         predictions: dict,\n         instances: list,\n@@ -254,9 +270,6 @@ def run_instances(\n                 try:\n                     # Update progress bar, check if instance ran successfully\n                     future.result()\n-                except EvaluationError as e:\n-                    print(f\"EvaluationError {e.instance_id}: {e}\")\n-                    continue\n                 except Exception as e:\n                     traceback.print_exc()\n                     continue\n",
+  "github_state": "closed",
+  "github_created_at": "2024-06-30T06:30:18Z",
+  "github_updated_at": "2024-07-01T14:32:40Z",
+  "github_author": "xingyaoww",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2024-07-01T14:32:39Z",
+  "github_merged_at": "2024-07-01T14:32:39Z",
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #162 changed the June 2024 Docker harness to log evaluation errors inside the worker and retry failed patch application. The linked reports concern SWE-bench Lite (#157, which persisted after this merge) and a custom dev dataset (#158). SWE-bench Verified was introduced after the merge. The v5.0.1 evaluator already handles worker errors locally and retries patch application for the current dataset aliases. The reports establish no affected current candidate variant.",
+  "reviewed_at": "2026-12-11T10:07:43Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/pull/162",
+    "https://github.com/SWE-bench/SWE-bench/issues/157#issuecomment-2202629970",
+    "https://github.com/SWE-bench/SWE-bench/issues/157#issuecomment-2204442293",
+    "https://github.com/SWE-bench/SWE-bench/issues/158",
+    "https://github.com/SWE-bench/SWE-bench/blob/68d80593ec19c55ff2f9dcd8e72632dcd8b2cc5e/swebench/harness/run_evaluation.py#L499-L504",
+    "https://github.com/SWE-bench/SWE-bench/commit/ac3225118fb2c7575aef99c67f835641de994310",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/README.md#L33-L40",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/cli/_datasets.py",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/cli/evaluate.py#L64-L69",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/harness/run_evaluation.py#L299-L320",
+    "https://github.com/SWE-bench/SWE-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/harness/run_evaluation.py#L414-L429"
+  ]
+}

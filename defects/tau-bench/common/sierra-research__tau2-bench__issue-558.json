@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "tau-bench__sierra-research__tau2-bench__issue-558",
+  "benchmark_name": "tau-bench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "τ-bench silently drops the simulation seed for Gemini text requests",
+  "summary": "The shared τ-bench text harness accepts --seed and passes per-trial seeds to LiteLLM. In v2.0.0, the pinned LiteLLM Gemini mapper silently removes the seed for gemini/gemini-3.1-flash-lite, so that request reaches the provider without a seed.",
+  "canonical_source_url": "https://github.com/sierra-research/tau2-bench/issues/558",
+  "evidence_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/558",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/cli.py#L189-L194",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/cli.py#L798-L805",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/batch.py#L873-L883",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/batch.py#L957-L968",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/orchestrator.py#L542-L545",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/agent/base/llm_config.py#L41-L48",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/agent/llm_agent.py#L137-L145",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/llm_utils.py#L69-L76",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/llm_utils.py#L675-L686",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/uv.lock#L1373-L1394",
+    "https://github.com/sierra-research/tau2-bench/pull/567",
+    "https://github.com/sierra-research/tau2-bench/blob/b3e59913a7626be175bf84bda47adc05698c8144/src/tau2/agent/base/llm_config.py#L43-L53",
+    "https://github.com/sierra-research/tau2-bench/blob/b3e59913a7626be175bf84bda47adc05698c8144/tests/test_llm_utils.py#L91-L124"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-09-22T07:00:43Z",
+  "last_reviewed_at": "2026-12-11T11:50:24Z",
+  "decision_note": "The report used v1.0.1. The latest public release, v2.0.0, still accepts --seed, derives per-trial seeds, sets them on text participants, and forwards the model arguments to LiteLLM with drop_params=True. The release locks LiteLLM 1.81.11. The provider mapping is shared across text tasks. PR #567 remains open and adds a warning when a requested seed will be dropped.\n\nThe standalone Docker probe used the released set_seed method and drop_params assignment with the pinned LiteLLM mapper. It reproduced the reported behavior before any provider call. The participant retained seed=1234, the Gemini mapper omitted it with no stderr diagnostic, and the OpenAI control retained it. With drop_params=False, the Gemini mapper raised UnsupportedParamsError for seed. The probe used no task rows (sampled task names: []). Harbor preflight was inapplicable to the standalone probe.\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.12.9-slim sh -ec 'pip -q install --disable-pip-version-check litellm==1.81.11 loguru==0.7.3 && python -' <<'PY'\nimport ast\nimport contextlib\nimport io\nfrom urllib.request import urlopen\n\nimport litellm\nfrom litellm.exceptions import UnsupportedParamsError\n\nbase = \"https://raw.githubusercontent.com/sierra-research/tau2-bench/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/\"\ndef load(path):\n    return urlopen(base + path).read().decode()\n\nmixin = {}\nexec(load(\"agent/base/llm_config.py\"), mixin)\nmodel = \"gemini/gemini-3.1-flash-lite\"\nparticipant = mixin[\"LLMConfigMixin\"](llm=model)\nmodule = ast.parse(load(\"utils/llm_utils.py\"))\ndrop = next(node for node in module.body if isinstance(node, ast.Assign) and any(ast.unparse(target) == \"litellm.drop_params\" for target in node.targets))\nassert ast.literal_eval(drop.value) is True\nexec(compile(ast.Module(body=[drop], type_ignores=[]), \"<tau2>\", \"exec\"), {\"litellm\": litellm})\n\ndef mapped(model, provider):\n    return litellm.utils.get_optional_params(model=model, custom_llm_provider=provider, **participant.llm_args)\n\nstderr = io.StringIO()\nwith contextlib.redirect_stderr(stderr):\n    participant.set_seed(1234)\n    gemini = mapped(model, \"gemini\")\nassert participant.llm_args[\"seed\"] == 1234\nassert \"seed\" not in gemini, gemini\nassert stderr.getvalue() == \"\", stderr.getvalue()\nprint(\"Gemini: seed retained by harness, omitted by mapper, no stderr diagnostic\")\nassert mapped(\"gpt-4.1-nano-2025-04-14\", \"openai\")[\"seed\"] == 1234\nprint(\"OpenAI control: seed retained by mapper\")\nlitellm.drop_params = False\ntry:\n    mapped(model, \"gemini\")\nexcept UnsupportedParamsError as exc:\n    assert \"seed\" in str(exc)\n    print(\"Gemini with drop_params=False: UnsupportedParamsError for seed\")\nelse:\n    raise AssertionError(\"Expected UnsupportedParamsError\")\nPY\n```",
+  "reported_by": {
+    "login": "hagverdiyevr",
+    "association": "NONE",
+    "source_url": "https://github.com/sierra-research/tau2-bench/issues/558",
+    "reported_at": "2026-09-22T07:00:43Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "Abelo9996",
+      "source_url": "https://github.com/sierra-research/tau2-bench/pull/567",
+      "reported_at": "2026-09-25T16:17:54Z"
+    }
+  ]
+}

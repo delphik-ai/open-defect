@@ -1,0 +1,53 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/581",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 581,
+  "title": "fix: reject NL-assertion judge replies with the wrong number of verdicts",
+  "body": "## Summary\n\n`NLAssertionsEvaluator` scores a task as fully passing when the judge returns no verdicts, or fewer verdicts than there are assertions. `all()` over an empty or short list of verdicts is `True`, so a valid JSON reply such as `{\"results\": []}` awards full credit for every NL assertion.\n\nFixes #554.\n\n## Changes made\n\n- `evaluate_nl_assertions` raises `ValueError` when the number of verdicts differs from the number of assertions. The runner already treats an exception from the judge as a failed attempt, retries it, and records `infrastructure_error` if retries run out, so the task is no longer graded from a partial verdict list.\n- Add `tests/test_evaluator_nl_assertions.py` with a mocked judge. It covers an empty `results` list, a reply without the `results` key, too few verdicts and too many verdicts, plus a control case with matching verdicts.\n\n## Testing\n\n```bash\n.venv/bin/pytest tests/test_evaluator_nl_assertions.py -q\n```\n\n- Without the source change: 4 failed, 1 passed.\n- With the source change: 5 passed.\n- `ruff check` and `ruff format --check` pass on the changed files.\n\n## Documentation\n\nNo documentation change.\n\n## Checklist\n\n- [x] Tests pass\n- [x] Code follows style guidelines\n- [x] Documentation updated (not needed)\n- [x] Breaking changes noted (none)\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/581#issuecomment-5892681604",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-09-29T14:49:45Z",
+      "updated_at": "2026-09-29T14:49:53Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nGrading-only change in NL assertion evaluation; malformed judge JSON now fails loudly instead of awarding full credit, with existing retry/infrastructure-error handling expected to absorb transient judge mistakes.\n\n**Overview**\n**Fixes false passes when the NL-assertion judge returns too few (or too many) verdicts.** `evaluate_nl_assertions` now requires `len(results)` to match the number of assertions and raises `ValueError` otherwise, so an empty `results` list or a missing `results` key can no longer yield a perfect score via `all()` over zero checks.\n\nAdds `tests/test_evaluator_nl_assertions.py` with a mocked `generate` call: parametrized cases for empty, malformed, short, and long verdict lists, plus a control where counts match and `met` flags are returned correctly. `FullDuplexNLAssertionsEvaluator` inherits the behavior because it delegates to the same method.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 90e378d647274eb3bb5c1900bee9fcdd8f485e9d. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/evaluator/evaluator_nl_assertions.py b/src/tau2/evaluator/evaluator_nl_assertions.py\nindex 1f5397c5b8..1cc35bbe72 100644\n--- a/src/tau2/evaluator/evaluator_nl_assertions.py\n+++ b/src/tau2/evaluator/evaluator_nl_assertions.py\n@@ -125,13 +125,21 @@ def evaluate_nl_assertions(\n             **DEFAULT_LLM_NL_ASSERTIONS_ARGS,\n         )\n         result_data = json.loads(assistant_message.content)\n+        results = result_data.get(\"results\", [])\n+        if len(results) != len(nl_assertions):\n+            # An empty or short verdict list would otherwise score as a full\n+            # pass, because all() over missing verdicts is True.\n+            raise ValueError(\n+                f\"NL-assertion judge returned {len(results)} verdict(s) \"\n+                f\"for {len(nl_assertions)} assertion(s)\"\n+            )\n         return [\n             NLAssertionCheck(\n                 nl_assertion=result[\"expectedOutcome\"],\n                 met=result[\"metExpectation\"],\n                 justification=result[\"reasoning\"],\n             )\n-            for result in result_data.get(\"results\", [])\n+            for result in results\n         ]\n \n \ndiff --git a/tests/test_evaluator_nl_assertions.py b/tests/test_evaluator_nl_assertions.py\nnew file mode 100644\nindex 0000000000..cda0107798\n--- /dev/null\n+++ b/tests/test_evaluator_nl_assertions.py\n@@ -0,0 +1,48 @@\n+import json\n+from unittest import mock\n+\n+import pytest\n+\n+from tau2.data_model.message import AssistantMessage, UserMessage\n+from tau2.evaluator import evaluator_nl_assertions as nl_module\n+from tau2.evaluator.evaluator_nl_assertions import NLAssertionsEvaluator\n+\n+ASSERTIONS = [\n+    \"Agent should cancel order #W1\",\n+    \"Agent should confirm the refund amount\",\n+]\n+TRAJECTORY = [UserMessage(role=\"user\", content=\"cancel my order\")]\n+\n+\n+def _verdict(assertion: str, met: bool = True) -> dict:\n+    return {\"expectedOutcome\": assertion, \"metExpectation\": met, \"reasoning\": \"r\"}\n+\n+\n+def _judge(payload: dict):\n+    reply = AssistantMessage(role=\"assistant\", content=json.dumps(payload))\n+    return mock.patch.object(nl_module, \"generate\", return_value=reply)\n+\n+\n+@pytest.mark.parametrize(\n+    \"payload\",\n+    [\n+        {\"results\": []},\n+        {\"verdicts\": \"unexpected shape\"},\n+        {\"results\": [_verdict(ASSERTIONS[0])]},\n+        {\"results\": [_verdict(a) for a in ASSERTIONS] * 2},\n+    ],\n+    ids=[\"empty\", \"missing-key\", \"too-few\", \"too-many\"],\n+)\n+def test_verdict_count_mismatch_is_not_scored(payload):\n+    with _judge(payload):\n+        with pytest.raises(ValueError, match=\"verdict\"):\n+            NLAssertionsEvaluator.evaluate_nl_assertions(TRAJECTORY, list(ASSERTIONS))\n+\n+\n+def test_matching_verdicts_are_scored():\n+    payload = {\"results\": [_verdict(ASSERTIONS[0]), _verdict(ASSERTIONS[1], False)]}\n+    with _judge(payload):\n+        checks = NLAssertionsEvaluator.evaluate_nl_assertions(\n+            TRAJECTORY, list(ASSERTIONS)\n+        )\n+    assert [c.met for c in checks] == [True, False]\n",
+  "github_state": "open",
+  "github_created_at": "2026-09-29T14:49:31Z",
+  "github_updated_at": "2026-09-29T14:49:53Z",
+  "github_author": "RaphaelFakhri",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "tau-bench",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-554",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "PR #581 proposes a verdict-count check for the shared natural-language assertion evaluator, which can award full assertion credit when the judge omits verdicts and every returned verdict passes.",
+  "decision_note": "This open PR fixes the same missing verdict-count check reported in #554. The v2.0.0 text-v1 manifest selects retail_50, which includes English retail task 19 with two natural-language assertions and NL_ASSERTION in its reward basis. The released parser accepts an empty or missing results list or a short list of passing verdicts. The all() check then awards 1.0 to the NL_ASSERTION component, which the shared grader multiplies into the task reward. The full-duplex evaluator uses the same parser. The PR adds a count check before grading and mocked regression cases for missing, empty, short, and oversized results. The count check is absent from the release and the default branch.",
+  "reviewed_at": "2026-12-11T11:50:31Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/581",
+    "https://github.com/sierra-research/tau2-bench/issues/554",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/retail_50.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/multilingual/en/retail_tasks_en.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_nl_assertions.py",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator.py#L225-L264",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/evaluator/evaluator_nl_assertions.py",
+    "https://github.com/sierra-research/tau2-bench/commit/90e378d647274eb3bb5c1900bee9fcdd8f485e9d",
+    "https://github.com/sierra-research/tau2-bench/blob/90e378d647274eb3bb5c1900bee9fcdd8f485e9d/tests/test_evaluator_nl_assertions.py"
+  ]
+}

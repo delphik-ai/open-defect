@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/pull/105",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_pr",
+  "github_number": 105,
+  "title": "Share conda environment across evals",
+  "body": "This change provides a `path_conda` to use for the eval in the testbed directory that will be reused across evaluations, and modifies the context manager's behavior so that a non-existent `path_conda` will be initialized and populated in the same way that a temporary context would be.\r\n\r\nI realize that it might make some sense to have a bit of discussion about optionalizing this behavior, but I wanted to just get something out there to talk about. :)\r\n\r\nFixes #104.\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/pull/105#issuecomment-2195607332",
+      "user": "john-b-yang",
+      "author_association": "MEMBER",
+      "created_at": "2024-06-27T20:22:57Z",
+      "updated_at": "2024-06-27T20:22:57Z",
+      "body": "Hi @waterson thanks for the suggestion + contribution and your patience!\r\n\r\nWe have just published a major release `swebench==2.0.0` today which should take care of this issue. I totally agree - the motivation behind this fix for the original code makes a lot of sense.\r\n\r\nI left a more extensive reply to @aorwall at #109. In a nutshell, with `swebench.harness.run_evaluation`, it is now possible to cache [base, env, instance] images.\r\n\r\nPut simply, if SWE-bench evaluation is run 2+ times, if the `instance` tier of images are cached, then environments don't need to be rebuilt at all.\r\n\r\nAlso, the `env` layer of images represent conda environments that multiple instances use, and this intermediate layer is what makes creating `instance` tier images a lot more efficient.\r\n\r\nThanks again for the issue - it provided the confirmation we needed to move forward with incorporating this feature, I really appreciate it a lot!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/swebench/harness/context_manager.py b/swebench/harness/context_manager.py\nindex ca80a565d8..12873af833 100644\n--- a/swebench/harness/context_manager.py\n+++ b/swebench/harness/context_manager.py\n@@ -229,16 +229,25 @@ def __enter__(self):\n         \"\"\"\n         Set up testbed (conda environments, git repositories)\n         \"\"\"\n-        # If path_conda not provided, create temporary miniconda3 installation\n+        # If path_conda not provided or does not exist, create a miniconda3 installation\n         is_osx_64 = False\n         if platform.system() == \"Darwin\" and platform.machine() == \"arm64\":\n             is_osx_64 = True\n+\n+        install_conda = False\n         if self.temp_dir_conda is not None:\n-            # Set up the paths for Miniconda\n             self.path_conda = os.path.join(self.path_conda, \"miniconda3\")\n+            self.log.write(f\"No conda path provided, creating temporary install in {self.path_conda}...\")\n             os.mkdir(self.path_conda)\n+            install_conda = True\n+        elif not os.path.exists(self.path_conda):\n+            self.log.write(f\"Conda path does not exist, creating install in {self.path_conda}...\")\n+            os.makedirs(self.path_conda)\n+            install_conda = True\n+\n+        if install_conda:\n+            # Set up the paths for Miniconda\n             miniconda_sh = os.path.join(self.path_conda, \"miniconda.sh\")\n-            self.log.write(f\"No conda path provided, creating temporary install in {self.path_conda}...\")\n \n             # Download Miniconda installer\n             if self.conda_link is not None:\ndiff --git a/swebench/harness/run_evaluation.py b/swebench/harness/run_evaluation.py\nindex 3f1475fc47..3324fa5b72 100755\n--- a/swebench/harness/run_evaluation.py\n+++ b/swebench/harness/run_evaluation.py\n@@ -89,7 +89,7 @@ def main(\n         raise ValueError(\"--log_dir must exist and point at a directory\")\n     if not os.path.exists(testbed) or not os.path.isdir(testbed):\n         raise ValueError(\"--testbed must exist and point at a directory\")\n-    \n+\n     tasks = list(get_eval_refs(swe_bench_tasks).values())\n \n     # Verify arguments are formatted correctly\n@@ -153,6 +153,7 @@ def main(\n                 args.predictions_path = file_path\n                 args.skip_existing = skip_existing\n                 args.temp_dir = testbed_model_repo_version_dir\n+                args.path_conda = os.path.join(testbed, \"conda\", repo.rsplit('__', 1)[-1], version, \"envs\", f\"{repo}__{version}\")\n                 args.timeout = timeout\n                 args.verbose = verbose\n                 args.conda_link = conda_link\n@@ -180,7 +181,7 @@ def main(\n                         repo_version_predictions = predictions_filtered\n                 else:\n                     logger.info(f\"[{model}/{repo}/{version}] # of predictions to evaluate: {len(repo_version_predictions)}\")\n-                \n+\n                 # Save predictions to file\n                 with open(file_path, \"w\") as f:\n                     json.dump(repo_version_predictions, f, indent=4)\ndiff --git a/swebench/harness/utils.py b/swebench/harness/utils.py\nindex 769dd0cc6d..279712e964 100644\n--- a/swebench/harness/utils.py\n+++ b/swebench/harness/utils.py\n@@ -30,7 +30,7 @@ def get_conda_env_names(conda_source: str, env: dict = None) -> list:\n     # Get list of conda environments\n     try:\n         conda_envs = subprocess.run(\n-            f\"{conda_source} env list\".split(\" \"), check=True, capture_output=True, text=True, env=env,\n+            f\"{conda_source} env list --json\".split(\" \"), check=True, capture_output=True, text=True, env=env,\n         )\n     except subprocess.CalledProcessError as e:\n         print(f\"Error: {e}\")\n@@ -38,20 +38,8 @@ def get_conda_env_names(conda_source: str, env: dict = None) -> list:\n         print(f\"Error stderr: {e.stderr}\")\n         raise e\n     output = conda_envs.stdout\n-    lines = output.split(\"\\n\")\n-    # Store environment names to list\n-    env_names = []\n-    for line in lines:\n-        if line.startswith(\"#\"):\n-            continue\n-        if line.strip() == \"\":\n-            continue\n-        parts = line.split()\n-        if len(parts) <= 1:\n-            continue\n-        env_name = parts[1]\n-        env_names.append(env_name)\n-    return env_names\n+    envs = json.loads(output)\n+    return [e.split(\"/\")[-1] for e in envs[\"envs\"]]\n \n \n def get_environment_yml(\n@@ -439,7 +427,7 @@ def get_lines_with_word(text, target_word):\n                 if target_word in line:\n                     hits.append(line)\n             return hits\n-        \n+\n         # Get line with Attribute/Import error\n         lines_1 = get_lines_with_word(log_before, 'attribute')\n         lines_2 = get_lines_with_word(log_before, 'import')\n",
+  "github_state": "closed",
+  "github_created_at": "2024-04-26T21:04:24Z",
+  "github_updated_at": "2024-06-27T20:22:57Z",
+  "github_author": "waterson",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2024-06-27T20:22:57Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "Issue #104 and PR #105 describe repeated temporary Conda setup in the original SWE-bench Full harness. The pre-PR README identifies the Full dataset, and the legacy context manager creates a temporary Conda directory when no persistent path is supplied. PR #105 proposed a persistent path and closed without merging after a maintainer pointed to the Docker harness in v2.0.0. That release reused existing environment images. In v5.0.1, the Full dataset's evaluator starts containers from prebuilt instance images and pulls an image only when it is missing locally. The reported temporary Conda setup path is absent from current Full evaluation.",
+  "reviewed_at": "2026-12-11T10:03:12Z",
+  "checked_urls": [
+    "https://github.com/swe-bench/swe-bench/issues/104",
+    "https://github.com/SWE-bench/SWE-bench/pull/105",
+    "https://github.com/SWE-bench/SWE-bench/pull/105#issuecomment-2195607332",
+    "https://github.com/swe-bench/swe-bench/blob/cfb20092bbbee9683176177b2f59b522e7f27/README.md#L49-L56",
+    "https://github.com/swe-bench/swe-bench/blob/cfb20092bbbee9683176177b2f59b522e7f27/swebench/harness/context_manager.py#L207-L213",
+    "https://github.com/swe-bench/swe-bench/commit/74dc76486e5e067564333c8e72049a52e88e4bd8",
+    "https://github.com/swe-bench/swe-bench/blob/3730591e9affc4005653e230ef342ab2baa01e4d/swebench/harness/docker_build.py#L235-L256",
+    "https://github.com/swe-bench/swe-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/cli/_datasets.py#L3-L10",
+    "https://github.com/swe-bench/swe-bench/blob/87ab1f6ced28f75ba73ca899dc759b019310944a/swebench/harness/run_evaluation.py#L78-L125"
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/500",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 500,
+  "title": "fix(orchestrator): make the /{env_id}/set_state endpoint callable again",
+  "body": "### Problem\n\n`POST /{env_id}/set_state` on the `EnvironmentManager` server cannot succeed — the handler\nraises `TypeError` before it touches the environment.\n\n```python\n# src/tau2/orchestrator/environment_manager.py:154\n@self.app.post(\"/{env_id}/set_state\")\nasync def set_state(env_id: str, request: SetStateRequest) -> StatusResponse:\n    self.set_environment_state(env_id, request.actions, request.message_history)\n    return StatusResponse(status=\"success\")\n```\n\n```python\n# src/tau2/orchestrator/environment_manager.py:202\ndef set_environment_state(\n    self,\n    env_id: str,\n    initialization_data: InitializationData,\n    initialization_actions: list[EnvFunctionCall],\n    message_history: list[tuple[str, Message]],\n):\n```\n\nThree arguments are supplied where four are required, so:\n`TypeError: set_environment_state() missing 1 required positional argument: 'message_history'`.\nNote that the arguments are also shifted by one — `request.actions` would land in\n`initialization_data` and `request.message_history` in `initialization_actions` — so this is not\na \"just append one more argument\" slip; the call is off by a whole parameter.\n\nThe root cause is that `SetStateRequest` has no way to express `initialization_data` at all:\n\n```python\n# src/tau2/orchestrator/environment_manager.py:27\nclass SetStateRequest(BaseModel):\n    actions: list[Action]\n    message_history: list[Message]\n```\n\neven though `InitializationData` is already imported in this module (L8) purely for the\n`set_environment_state` annotation, and the underlying environment method accepts it:\n\n```python\n# src/tau2/environment/environment.py:293\ndef set_state(\n    self,\n    initialization_data: Optional[InitializationData],\n    initialization_actions: Optional[list[EnvFunctionCall]],\n    message_history: list[Message],\n    strict: bool = True,\n):\n```\n\n### Fix\n\n* `SetStateRequest` gains `initialization_data: Optional[InitializationData] = None`.\n  It is optional with a `None` default, so **existing request bodies keep working unchanged** —\n  they simply get the `None` that the code was already (incorrectly) trying to express.\n* The handler passes all four arguments in the right order.\n* `set_environment_state`'s annotation for `initialization_data` becomes\n  `Optional[InitializationData]`, matching `Environment.set_state`, which is what actually\n  receives it.\n\n### Verification\n\nThe defect is a signature mismatch, so it needs no running server to demonstrate. I extracted\n`EnvironmentManager.set_environment_state`'s signature from `main` (`a2c0247`) via AST and bound\nboth call shapes with `inspect.Signature.bind`:\n\n```\nEnvironmentManager.set_environment_state (self, env_id, initialization_data, initialization_actions, message_history)\n   TypeError route /{env_id}/set_state  L155 (current) -> missing a required argument: 'message_history'\n   OK        this PR                    L156 (fixed)\n```\n\n`ruff format --line-length 88` reports the patched file as already formatted.\n\nIf you would rather not touch the request schema, the smaller alternative is to pass a literal\n`None` for `initialization_data` at the call site — happy to switch to that. I went with the\noptional field because the endpoint otherwise has no way to reach a capability the manager and\n`Environment.set_state` both already support.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/500#issuecomment-5497312428",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-09-01T16:45:22Z",
+      "updated_at": "2026-09-01T16:45:34Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nNarrow orchestrator API fix with backward-compatible optional field; no auth or data-path changes.\n\n**Overview**\n**Fixes `POST /{env_id}/set_state`** so it no longer raises `TypeError` from calling `set_environment_state` with the wrong arity and argument order.\n\n`SetStateRequest` adds optional **`initialization_data`** (defaults to `None`, so existing JSON bodies with only `actions` and `message_history` stay valid). The route handler now passes **`initialization_data`**, **`actions`**, and **`message_history`** in the order `set_environment_state` expects. The manager method’s **`initialization_data`** type is updated to **`Optional[InitializationData]`**, matching **`Environment.set_state`**.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 08580dddcf01481bb450504e6efc13edf88d638c. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/orchestrator/environment_manager.py b/src/tau2/orchestrator/environment_manager.py\nindex 73fd07accd..c1986b558f 100644\n--- a/src/tau2/orchestrator/environment_manager.py\n+++ b/src/tau2/orchestrator/environment_manager.py\n@@ -25,6 +25,7 @@ class EnvironmentResponse(BaseModel):\n \n \n class SetStateRequest(BaseModel):\n+    initialization_data: Optional[InitializationData] = None\n     actions: list[Action]\n     message_history: list[Message]\n \n@@ -152,7 +153,12 @@ async def start_env(request: StartEnvironmentRequest) -> EnvironmentResponse:\n \n         @self.app.post(\"/{env_id}/set_state\")\n         async def set_state(env_id: str, request: SetStateRequest) -> StatusResponse:\n-            self.set_environment_state(env_id, request.actions, request.message_history)\n+            self.set_environment_state(\n+                env_id,\n+                request.initialization_data,\n+                request.actions,\n+                request.message_history,\n+            )\n             return StatusResponse(status=\"success\")\n \n         @self.app.post(\"/{env_id}/stop_environment\")\n@@ -202,7 +208,7 @@ def start_environment(self, domain: str, env_id: Optional[str] = None):\n     def set_environment_state(\n         self,\n         env_id: str,\n-        initialization_data: InitializationData,\n+        initialization_data: Optional[InitializationData],\n         initialization_actions: list[EnvFunctionCall],\n         message_history: list[tuple[str, Message]],\n     ):\n",
+  "github_state": "open",
+  "github_created_at": "2026-09-01T16:45:10Z",
+  "github_updated_at": "2026-09-01T16:45:34Z",
+  "github_author": "Anai-Guo",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The latest public τ-bench release, v2.0.0, contains the reported argument mismatch. The standalone EnvironmentManager HTTP handler passes three arguments to a bound method that requires four, and PR #500 supplies the missing initialization_data. In v2.0.0, references to EnvironmentManager and its HTTP endpoints are confined to the server module itself. The benchmark orchestrators and environment evaluator initialize environments through direct Environment.set_state calls with all required arguments. The failure is limited to the standalone HTTP server, outside the benchmark simulation and scoring paths.",
+  "reviewed_at": "2026-12-11T11:45:29Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/500",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/environment_manager.py#L153-L156",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/environment_manager.py#L202-L215",
+    "https://github.com/sierra-research/tau2-bench/commit/08580dddcf01481bb450504e6efc13edf88d638c",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/orchestrator.py#L307-L325",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/full_duplex_orchestrator.py#L177",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L85-L103",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L243-L260"
+  ]
+}

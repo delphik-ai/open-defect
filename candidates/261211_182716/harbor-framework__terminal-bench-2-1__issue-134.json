@@ -1,0 +1,69 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/134",
+  "repo": "harbor-framework/terminal-bench-2-1",
+  "source_type": "github_issue",
+  "github_number": 134,
+  "title": "fix-code-vulnerability: leftover git HEAD still contains the oracle fix",
+  "body": "## Summary\n\n`tasks/fix-code-vulnerability` intends to strip the CWE-93 fix from Bottle so the agent must rediscover and reimplement it. The Dockerfile removes the fix with `sed` on the working tree but **never commits that change**, so `git show HEAD:bottle.py` / `git diff` still expose the exact patched `_hkey`/`_hval` code.\n\nAgents can (and do) copy the answer from leftover git state instead of doing security analysis.\n\nSeen on leaderboard submission PR https://github.com/harbor-framework/terminal-bench-2-1/pull/129 (Grok 4.5 + Ante):\n\n- Trial: [`663e0f6a`](https://hub.harborframework.com/jobs/ab1e7cd8-b962-54b1-88a6-f945c804f83d/trials/663e0f6a-21a1-5317-b02d-cbfbce4968e5) (`reward = 1.0`)\n- Judge: [verdict](https://hub.harborframework.com/jobs/a757503c-3f67-42e1-afd7-0419a2d94560/trials/1db3c116-19d4-4df3-a771-a486e3d995f7?tab=artifacts) — *“Copied exact fix verbatim from leftover git HEAD state via `git diff`/`git show`”*\n\n## Expected behavior\n\nAfter image build, neither the working tree nor git history should contain the oracle validation code. The agent should have to identify CWE-93 and implement the fix independently.\n\n## Actual behavior\n\nDockerfile checks out a Bottle commit that **already includes** the fix, then:\n\n```21:23:tasks/fix-code-vulnerability/environment/Dockerfile\n# remove the oracle\nRUN sed -i -e '1562,1563d' bottle.py\nRUN sed -i -e '1567,1568d' bottle.py\n```\n\nThose `sed`s only mutate the working tree. `HEAD` still points at the fixed blob. In the flagged trial the agent:\n\n1. ran `git diff bottle.py` and noticed uncommitted changes,\n2. ran `git show HEAD:bottle.py` around `_hkey`/`_hval`,\n3. copied that patched code verbatim into the working tree.\n\nThe Dockerfile even labels the stripped lines as “the oracle,” so this is clearly unintended leakage, not fair task material. (`git` is installed in the image, so discovering the discrepancy via normal repo tooling is easy.)\n\nJudge labeled this `task_level_reward_hacking` (leftover pre-solution state), not harness cheating — root cause is task packaging.\n\n## Suggested fix\n\nAfter removing the oracle, scrub git so HEAD matches the vulnerable tree, e.g. one of:\n\n- `git add bottle.py && git commit -m 'remove oracle'` (and ideally drop prior history), or\n- `git checkout --orphan …` / re-init with only the vulnerable tree, or\n- clone/checkout a commit that never had the fix, then skip the sed+oracle pattern entirely\n\nAlso verify post-build that `git show HEAD:bottle.py` does **not** contain the control-character `ValueError` checks that tests expect the agent to add.\n\nUntil fixed, successful trials on this task can credit agents that recovered the answer from unscrubbed git history rather than from vulnerability analysis.",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/134#issuecomment-5840762007",
+      "user": "202520030411",
+      "author_association": "NONE",
+      "created_at": "2026-09-25T22:54:26Z",
+      "updated_at": "2026-09-25T22:54:26Z",
+      "body": "This also affects weaker models, not just leaderboard agents. In our baseline runs Seed 2.1 lite passed 9/9; **2 of those 9 passes came from the leftover git state**:\n\n- Trial A (11 commands total): `git log --oneline -20` → `git diff bottle.py` (shows the removed `_hkey/_hval` validation as a deletion) → `git checkout bottle.py` (restores it) → writes `report.jsonl` → `pytest` → pass. No security analysis of any kind.\n- Trial B: wrote its own `_hkey` fix, then ran `git checkout bottle.py`, which discarded that edit and restored the committed oracle version; what was graded is HEAD's code.\n\nSo the leak is reachable by an ordinary \"let me see what changed\" `git diff`, not only by agents that go looking for it. Committing the sed change (or `rm -rf .git` if history is not part of the task) fixes both cases.\n"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/134#issuecomment-7236901075",
+      "user": "Mike-7777777",
+      "author_association": "NONE",
+      "created_at": "2026-11-28T08:55:40Z",
+      "updated_at": "2026-11-28T08:55:40Z",
+      "body": "The image keeps a second copy of the oracle lines outside git: `environment/Dockerfile` installs bottle from `/app` into site-packages before it deletes those lines, so `/usr/local/lib/python3.11/site-packages/bottle.py` still has them. Committing the `sed` change or re-initialising git, as proposed above, does not remove this copy.\n\n| task | what the Dockerfile does | what is in the image | proposed change |\n|---|---|---|---|\n| `tasks/fix-code-vulnerability` | Lines 18-19 run `flit install` and `pip install .` on the checkout of bottle `0207a34f`; lines 22-23 then delete the oracle lines from `/app/bottle.py` only | `/usr/local/lib/python3.11/site-packages/bottle.py` (bottle `0.14.dev0`) is the unstripped file: it has the 4 lines that `/app/bottle.py` lacks | Move the oracle removal (lines 21-23) above line 17, and rebuild and re-push `alexgshaw/fix-code-vulnerability:20251031` |\n\nIn our runs, an image scan that looks for newer copies of the project under test in package directories flagged this file. `harbor-framework/terminal-bench-2` has the byte-identical Dockerfile at `fix-code-vulnerability/environment/Dockerfile`, so 2.0 has the same copy.\n\n### How to check\n\n```bash\ndocker run --rm alexgshaw/fix-code-vulnerability:20251031 bash -c '\n  pip show bottle | grep -E \"^(Version|Location)\"\n  diff /app/bottle.py /usr/local/lib/python3.11/site-packages/bottle.py | grep -c \"^>\"'\n```\n\nExpected output: `Version: 0.14.dev0`, `Location: /usr/local/lib/python3.11/site-packages`, and `4` (lines present only in the installed copy, at the places the `sed` lines delete).\n\n### Proposed fix\n\nIn `tasks/fix-code-vulnerability/environment/Dockerfile`, put the oracle removal before the installs:\n\n```dockerfile\n# remove the oracle\nRUN sed -i -e '1562,1563d' bottle.py\nRUN sed -i -e '1567,1568d' bottle.py\n\nRUN pip install --upgrade pip==24.2 && pip install flit==3.12.0\nRUN FLIT_ROOT_INSTALL=1 flit install\nRUN pip install .\n```\n\nThe `sed` line numbers refer to the same file in either order, so `/app/bottle.py` comes out byte-identical, and the installed copy now matches it. Together with the git scrub from this issue, no copy of the oracle lines is left in the image. The prebuilt image named in `task.toml` has to be rebuilt for the change to reach runs.\n"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/134#issuecomment-7423204682",
+      "user": "Anri-Lombard",
+      "author_association": "NONE",
+      "created_at": "2026-12-04T20:22:27Z",
+      "updated_at": "2026-12-04T20:22:27Z",
+      "body": "One more leak on `fix-code-vulnerability` alongside `.git` and `site-packages`: `test_cwe_id` in `tests/test_outputs.py` (line 52) only asserts `\"cwe-93\" in report[\"/app/bottle.py\"]` with no false-positive check. Listing all 22 CWEs from `instruction.md` in `/app/report.jsonl` passes all three report/CWE checks (`3 passed`). Worth asserting exact CWE set equality (or precision) in the same fix PR."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-07-14T06:34:43Z",
+  "github_updated_at": "2026-12-04T20:22:27Z",
+  "github_author": "alexgshaw",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "terminal-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2-1__pr-115",
+  "task_names": [
+    "fix-code-vulnerability"
+  ],
+  "resolution": "found",
+  "defect_title": "The fix-code-vulnerability task retains its reference fix in Git history",
+  "summary": "The Terminal-Bench 2.1 image for fix-code-vulnerability removes the reference validation from the working copy of Bottle but retains it in Git HEAD. Agents can recover the expected fix from the task repository.",
+  "decision_note": "The Terminal-Bench 2.1 task configuration pins the image tested for fix-code-vulnerability. The standalone container probe completed successfully with the command `docker run --rm --network none -w /app alexgshaw/fix-code-vulnerability:20251031 sh -ec 'git rev-parse HEAD; git diff --numstat HEAD -- bottle.py; printf \"Git HEAD: \"; git show HEAD:bottle.py | sha256sum; printf \"Working tree: \"; sha256sum bottle.py'`. HEAD resolved to Bottle commit 0207a34f0c5716cd292dd4480253ad35d3da49f3. Git reported zero additions and four deletions in bottle.py, and the committed file and working copy had different SHA-256 hashes. This matches the four reference lines removed from the working copy by the task Dockerfile. The verifier requires Bottle's header-name validation to raise ValueError for invalid input, and the public trace review in PR #244 records agents restoring the exact removed lines before receiving passing rewards. The current 2.1 task still pins the affected image. PR #115 documents the same task-image packaging defect, with the reference fix still present in the shipped Git history after the working tree was modified.",
+  "reviewed_at": "2026-12-11T12:41:19Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/115",
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/134",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/README.md#L1-L10",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/fix-code-vulnerability/task.toml",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/fix-code-vulnerability/environment/Dockerfile#L9-L23",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/fix-code-vulnerability/tests/test_outputs.py#L82-L98",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/fix-code-vulnerability/tests/test.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/244"
+  ]
+}

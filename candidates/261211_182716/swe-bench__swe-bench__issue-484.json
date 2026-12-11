@@ -1,0 +1,80 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/issues/484",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_issue",
+  "github_number": 484,
+  "title": "[Dataset & Code Fix] Resolve gold patch validation failures caused by environment and dependency mismatches (Astropy & PSF Requests)",
+  "body": "\n## Summary\n\nThis issue reports test failures in SWE-bench Verified dataset due to outdated package dependencies and external service failures. The affected instances fail gold patch validation not due to incorrect patches, but due to environment compatibility issues that can be fixed by updating the `test_patch` field in the dataset.\n- **Dataset name**: `SWE-bench Verified`\n### astropy instances\n\n- **Affected instances**: \n  - `astropy__astropy-7606`, `astropy__astropy-8707`, `astropy__astropy-8872`\n\n- **Proposed solution**: Update `test_patch` in the dataset to address package version compatibility issues\n- **Fix examples**: Available at https://huggingface.co/inweriok/SWE-bench_Verified_gold_fixes\n\n### psf__requests instances\n  - `psf__requests-1724`, `psf__requests-1766`, `psf__requests-1921`, `psf__requests-2317`, and potentially other PSF instances\n\n- **Proposed solution**: Adding infrastructure fixes in the SWE-bench repo for unstable PSF Requests tests\n## Detailed Issues and Fixes\n\n### 1. astropy__astropy-7606\n\n**Issue**: Test case mismatch in dataset\n\n- Related to issue [#223](https://github.com/SWE-bench/SWE-bench/issues/267)\n- In the [HuggingFace dataset](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified/viewer/default/test?row=18), `astropy/units/tests/test_units.py::test_compose_roundtrip[]` appears in `PASS_TO_PASS` column\n- However, this test case is removed in the current SWE-bench dataset, but not removed in SWE-bench Verified. \n- **Request**: Remove this test case from SWE-bench Verified for consistency\n\n### 2. astropy__astropy-8707\n\n**Test Results**:\n```json\n{\n  \"FAIL_TO_PASS\": {\n    \"failure\": [\"astropy/io/fits/tests/test_header.py::TestHeaderFunctions::test_card_from_bytes\"]\n  },\n  \"PASS_TO_PASS\": {\n    \"failure\": [\n      \"astropy/io/fits/tests/test_header.py::TestHeaderFunctions::test_rename_keyword\",\n      \"astropy/io/fits/tests/test_header.py::TestHeaderFunctions::test_card_constructor_default_args\",\n      // ... and 5 more test methods\n    ]\n  }\n}\n```\n\n**Root Causes**:\n\n1. **Primary Issue**: pytest compatibility error\n   ```\n   pytest.PytestRemovedIn8Warning: Support for nose tests is deprecated\n   astropy/io/fits/tests/test_header.py::TestHeaderFunctions::test_card_from_bytes is using nose-specific method: `setup(self)`\n   ```\n\n2. **Secondary Issue**: NumPy 1.24+ removed deprecated type aliases (`np.int`, `np.float`, `np.bool`, etc.)\n\n**Proposed Fix for test_patch**:\n\n```diff\n# 1. Add NumPy compatibility (in test_header.py)\n+# Compatibility fix for NumPy 1.24+ (removed deprecated aliases)\n+if not hasattr(np, \"int\"):\n+    np.int = int\n+    np.float = float\n+    np.bool = bool\n+    np.str = str\n+    np.unicode = str\n+    np.object = object\n+    np.long = int\n\n# 2. Fix pytest setup methods\n- def setup(self):\n-     super().setup()\n+ def setup_method(self, method):\n+     super().setup_method(method)\n\n# 3. Also update FitsTestCase base class in tests/__init__.py\n- def setup(self):\n+ def setup_method(self, method):\n- def teardown(self):\n+ def teardown_method(self, method):\n```\n\n### 3. astropy__astropy-8872\n\n**Test Results**: All tests failed due to collection error (0 items collected)\n\n**Root Cause**: `DeprecationWarning` from `distutils.version.LooseVersion`\n\n```python\n# Line 29 in test_quantity.py\nMATPLOTLIB_LT_15 = LooseVersion(matplotlib.__version__) < LooseVersion(\"1.5\")\n# Triggers: DeprecationWarning: distutils Version classes are deprecated\n```\n\n**Proposed Fix for test_patch**:\n\n```diff\n# 1. Replace LooseVersion in test file\n- from distutils.version import LooseVersion\n- MATPLOTLIB_LT_15 = LooseVersion(matplotlib.__version__) < LooseVersion(\"1.5\")\n+ from packaging.version import Version\n+ MATPLOTLIB_LT_15 = Version(matplotlib.__version__) < Version(\"1.5\")\n\n# 2. Add NumPy compatibility (same as above)\n+if not hasattr(np, \"int\"):\n+    np.int = int\n+    # ... (same aliases as above)\n\n# 3. Fix LooseVersion in astropy/utils/introspection.py\n- from distutils.version import LooseVersion\n+ from packaging.version import Version as LooseVersion\n\n# 4. Fix matplotlib scatter plot test\n- plt.scatter(x, y)\n+ plt.scatter(x.value, y.value)\n```\n\n### 4. PSF__requests Instances\n\n**Example**: `psf__requests-1921`\n\n**Test Failures**:\n- `test_requests.py::RequestsTestCase::test_param_cookiejar_works`\n- `test_requests.py::RequestsTestCase::test_params_are_merged_case_sensitive`\n\n**Root Cause**: External service failure (httpbin.org returns 503)\n\n```python\ndef test_params_are_merged_case_sensitive(self):\n    s = requests.Session()\n    s.params['foo'] = 'bar'\n    r = s.get(httpbin('get'), params={'FOO': 'bar'})\n    assert r.json()['args'] == {'foo': 'bar', 'FOO': 'bar'}\n```\n\n**Error Output**:\n```\n503 Service Temporarily Unavailable\njson.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)\n```\n\nThe test depends on external service `http://httpbin.org/` (defined in `HTTPBIN = os.environ.get('HTTPBIN_URL', 'http://httpbin.org/')`), which intermittently returns 503 errors.\n\n**Proposed Fix**: \n- Add retry logic for external service calls\n\n## Impact\n\nThese issues cause false negatives in the evaluation:\n- Gold patches are correctly implemented but fail validation due to environment issues\n- This affects the accuracy of model performance metrics\n- The fixes ensure tests run in modern Python/NumPy/pytest environments\n\n## Recommendation\n\n1. For Astropy instance, update the test_patch field for these 3 instances from [inweriok/SWE-bench_Verified_gold_fixes](https://huggingface.co/datasets/inweriok/SWE-bench_Verified_gold_fixes)\n\n- astropy__astropy-7606, astropy__astropy-8707, astropy__astropy-8872\n\n2. For PSF_Request instance, I will submit a PR with implementing pytest retry for psf__requests-* instances",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/484#issuecomment-3413238198",
+      "user": "wentinghome",
+      "author_association": "NONE",
+      "created_at": "2025-10-16T23:35:54Z",
+      "updated_at": "2025-10-16T23:35:54Z",
+      "body": "\n❓ Question: Relationship Between SWEbench-Verified Dataset, swebench Package, and [Leaderboard Evaluation](https://www.swebench.com/)\n\nCould you please clarify how the SWE-bench Verified dataset and the SWE-bench evaluation package interact in the leaderboard submission process?\n\nSpecifically:\n\n- How are the dataset [princeton-nlp/SWE-bench_Verified](https://huggingface.co/datasets/princeton-nlp/SWE-bench_Verified) or [princeton-nlp/SWE-bench](https://huggingface.co/datasets/princeton-nlp/SWE-bench)  and the evaluation package version (from the SWE-bench repo) used when running leaderboard evaluations?\n\n- If the official dataset is updated (for example, to include fixes like the ones proposed here), will those changes automatically be reflected in future leaderboard evaluations, or does the leaderboard use a fixed snapshot of the dataset and evaluation code?\n\nThank you!\n"
+    },
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/484#issuecomment-3417662153",
+      "user": "kjain14",
+      "author_association": "NONE",
+      "created_at": "2025-10-18T01:16:02Z",
+      "updated_at": "2025-10-18T01:16:02Z",
+      "body": "\nAlso running into these issues with these specific instances, wondering if the HuggingFace dataset/gold patches can be updated?"
+    },
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/484#issuecomment-3503194270",
+      "user": "MarcCote",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-11-07T15:27:46Z",
+      "updated_at": "2025-11-07T15:27:46Z",
+      "body": "For the PSF__requests Instances, I suggest the httpbin to be hosted in the container itself. This what we do in debug-gym.\n\nHere are other changes we did to improve evaluation reliability. \n\npsf_requets:\n- https://github.com/microsoft/debug-gym/blob/main/debug_gym/gym/envs/swe_bench.py#L157-L165\n- https://github.com/microsoft/debug-gym/blob/main/debug_gym/gym/envs/swe_bench.py#L125\n\ndjango:\n- https://github.com/microsoft/debug-gym/blob/main/debug_gym/gym/envs/swe_bench.py#L118-L120\n\nastropy:\n- https://github.com/microsoft/debug-gym/blob/main/debug_gym/gym/envs/swe_bench.py#L155\n\npylint:\n- https://github.com/microsoft/debug-gym/blob/main/debug_gym/gym/envs/swe_bench.py#L167\n"
+    },
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/484#issuecomment-3608118983",
+      "user": "danielzayas",
+      "author_association": "NONE",
+      "created_at": "2025-12-03T18:01:45Z",
+      "updated_at": "2025-12-03T18:01:45Z",
+      "body": "> Primary Issue: pytest compatibility error\n\nYes +1, I was able to reproduce these failures using SWE-bench main branch version 737efd9ba02b7016feaf25660b5b14d46c0eb592, which pins `\"pytest==7.4.0\"`: \n\n```markdown\n## Steps to reproduce\n1. Ensure the SWE-bench repo is on upstream `main`, create a Python 3.13 virtualenv (Homebrew) and install dependencies via `uv pip install -e .`.\n2. Run the gold evaluation for a failing instance (example shown below), which mirrors the user’s CLI:\n  \n   cd /Users/danielzayas/Development/SWE-bench/SWE-bench\n   source .venv/bin/activate\n   python -m swebench.harness.run_evaluation \\\n     --dataset_name princeton-nlp/SWE-Bench_Verified \\\n     --predictions_path gold \\\n     --max_workers 1 \\\n     --run_id test_gold_reproduce \\\n     --instance_ids astropy__astropy-8707\n   3. Inspect `logs/run_evaluation/test_gold_reproduce/gold/<instance>/test_output.txt` and `report.json`; the run completes but the instance is reported as unresolved.\n\n## Root cause analysis\n- The reproduced log for `astropy__astropy-8707` shows PyTest raising `PytestRemovedIn8Warning` during `setup`, which PyTest ≥7.4 now treats as a hard error when nose-style `setup(self)` fixtures are used (`test_output.txt`, lines 14663–15020). Every affected test case is therefore marked `ERROR`, causing the harness to classify the instance as unresolved even though only a deprecation warning was intended.\n- The SWE-bench environment intentionally installs `pytest==7.4.0` for all `astropy/astropy` specs (`swebench/harness/constants/python.py`, lines 534–564). That version introduced the new warning-as-error behavior, so gold patches that relied on nose-style fixtures (Astropy FITS, legacy Requests tests, Django regressions, Sphinx suites, etc.) now fail uniformly.\n- The harness log parser (`parse_log_pytest_v2`) correctly interprets the emitted `ERROR` lines; the misclassification is not due to the parser but to PyTest’s changed semantics.\n```\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2025-10-16T23:32:15Z",
+  "github_updated_at": "2026-03-18T23:48:46Z",
+  "github_author": "wentinghome",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-03-18T23:48:46Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "swebench-verified",
+  "scope": "task_specific",
+  "linked_defect_id": "swebench-verified__swe-bench__swe-bench__issue-223",
+  "task_names": [
+    "astropy__astropy-7606"
+  ],
+  "resolution": "found",
+  "summary": "Issue #484 independently identifies the stale PASS_TO_PASS test ID that can mark the SWE-bench Verified astropy__astropy-7606 gold patch unresolved.",
+  "decision_note": "The report explicitly targets SWE-bench Verified and names the same nonexistent required test as issue #223: astropy/units/tests/test_units.py::test_compose_roundtrip[]. A maintainer reproduced the gold-patch failure in issue #223 and identified that exact test ID as the sole PASS_TO_PASS failure. The registered Harbor swebench-verified 1.0 task still contains the empty-bracket ID. Its verifier passes the configured PASS_TO_PASS list to the SWE-bench grader, which fails required tests missing from the parsed output. PR #535 proposed replacing the ID with test_compose_roundtrip[unit0], but that correction is absent from the registered task. The Astropy dependency failures and Requests network failures described in issue #484 have separate causes.",
+  "reviewed_at": "2026-12-11T10:42:17Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/issues/484",
+    "https://github.com/SWE-bench/SWE-bench/issues/223",
+    "https://github.com/SWE-bench/SWE-bench/issues/223#issuecomment-2434274929",
+    "https://github.com/laude-institute/harbor-datasets/blob/86723674f04e4209ac479d0fb75d9d9f44b4377e/datasets/swebench-verified/astropy__astropy-7606/tests/config.json#L12",
+    "https://github.com/laude-institute/harbor-datasets/blob/86723674f04e4209ac479d0fb75d9d9f44b4377e/datasets/swebench-verified/astropy__astropy-7606/tests/test.sh#L101-L119",
+    "https://github.com/SWE-bench/SWE-bench/blob/547035d4eaa38e9df6d6a4e5b64be404347f64b6/swebench/harness/grading.py#L27-L32",
+    "https://github.com/SWE-bench/SWE-bench/blob/547035d4eaa38e9df6d6a4e5b64be404347f64b6/swebench/harness/grading.py#L109-L139",
+    "https://github.com/SWE-bench/SWE-bench/pull/535",
+    "https://github.com/SWE-bench/SWE-bench/commit/50b9f47a7cacd7084ae900b27840a3c7b1c8ca24"
+  ]
+}

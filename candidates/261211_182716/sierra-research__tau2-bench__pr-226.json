@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/226",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 226,
+  "title": "fix: make EvaluationType.ALL reward-basis-aware for NL assertions",
+  "body": "## Summary\n\nFixes #213.\n\n- `EvaluationType.ALL` now automatically runs the NL assertions evaluator when `NL_ASSERTION` is in the task's `reward_basis`, fixing a crash for 112/114 retail tasks in the gymnasium, `evaluate-trajs`, and programmatic API entry points.\n- Aligns `run_tasks()` default from `ALL_WITH_NL_ASSERTIONS` to `ALL` (now equivalent for tasks that need NL).\n- Adds a defensive guard that raises a clear error if any `RewardType` in the task's `reward_basis` was not evaluated — catches future data-code mismatches early.\n\n## Test plan\n\n- [x] `make check-all` (ruff lint + format) passes\n- [x] `make test` passes (174 passed; 2 pre-existing flaky failures unrelated to this change)\n- [ ] Verify retail domain works in gymnasium: `env = gym.make(TAU_BENCH_ENV_ID, domain=\"retail\", task_id=\"0\", ...)`\n- [ ] Verify `tau2 evaluate-trajs` works on retail trajectories with NL assertions\n\n\nMade with [Cursor](https://cursor.com)",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/226#issuecomment-4225237342",
+      "user": "soham-sierra",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-10T16:27:36Z",
+      "updated_at": "2026-04-10T16:27:36Z",
+      "body": "LGTM!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/evaluator/evaluator.py b/src/tau2/evaluator/evaluator.py\nindex 17344a99cc..01ef18745a 100644\n--- a/src/tau2/evaluator/evaluator.py\n+++ b/src/tau2/evaluator/evaluator.py\n@@ -51,16 +51,19 @@ class EvaluationType(str, Enum):\n         Use when you only care about which tools the agent called.\n \n     ALL:\n-        Evaluate ENV, COMMUNICATE, and ACTION, but only include each in the\n-        final reward if it's part of the task's `reward_basis`. The final\n-        reward is the product of all applicable component rewards.\n+        Evaluate ENV, COMMUNICATE, ACTION, and NL_ASSERTIONS (when in the\n+        task's `reward_basis`). Only includes each component in the final\n+        reward if it's part of the task's `reward_basis`. The final reward\n+        is the product of all applicable component rewards.\n \n     NL_ASSERTIONS:\n         Evaluate only natural language assertions (WIP).\n         Use for qualitative LLM-judged evaluation criteria.\n \n     ALL_WITH_NL_ASSERTIONS:\n-        Like ALL, but also includes NL_ASSERTIONS if in the reward_basis (WIP).\n+        Like ALL, but forces the NL assertions evaluator to run even when\n+        NL_ASSERTION is not in the task's `reward_basis`. Useful for\n+        debugging or previewing NL assertion results.\n \n     ALL_IGNORE_BASIS:\n         Evaluate ENV, COMMUNICATE, and ACTION, ignoring the task's reward_basis.\n@@ -201,7 +204,8 @@ def evaluate_simulation(\n             full_trajectory=trajectory,\n         )\n         nl_reward_info = None\n-        if evaluation_type == EvaluationType.ALL_WITH_NL_ASSERTIONS:\n+        task_needs_nl = RewardType.NL_ASSERTION in task.evaluation_criteria.reward_basis\n+        if evaluation_type == EvaluationType.ALL_WITH_NL_ASSERTIONS or task_needs_nl:\n             nl_reward_info = NLEvaluator.calculate_reward(\n                 task=task,\n                 full_trajectory=trajectory,\n@@ -215,6 +219,16 @@ def evaluate_simulation(\n         comm_bases = {RewardType.COMMUNICATE}\n         task_reward_basis = set(task.evaluation_criteria.reward_basis)\n \n+        evaluated_bases = env_bases | action_bases | comm_bases\n+        if nl_reward_info is not None:\n+            evaluated_bases |= nl_bases\n+        unevaluated = task_reward_basis - evaluated_bases\n+        if unevaluated:\n+            raise ValueError(\n+                f\"Task reward_basis includes {unevaluated} but these were \"\n+                f\"not evaluated. evaluation_type={evaluation_type.value}\"\n+            )\n+\n         reward_breakdown = {}\n         if task_reward_basis & env_bases:\n             if env_reward_info.reward_breakdown is not None:\n@@ -225,10 +239,6 @@ def evaluate_simulation(\n                 reward_breakdown.update(action_reward_info.reward_breakdown)\n             reward *= action_reward_info.reward\n         if task_reward_basis & nl_bases:\n-            if evaluation_type != EvaluationType.ALL_WITH_NL_ASSERTIONS:\n-                raise ValueError(\n-                    \"NL assertions are part of the reward basis, but they are not being evaluated.\"\n-                )\n             if nl_reward_info.reward_breakdown is not None:\n                 reward_breakdown.update(nl_reward_info.reward_breakdown)\n             reward *= nl_reward_info.reward\ndiff --git a/src/tau2/runner/batch.py b/src/tau2/runner/batch.py\nindex 7cc765eb20..ac9b1c80c8 100644\n--- a/src/tau2/runner/batch.py\n+++ b/src/tau2/runner/batch.py\n@@ -458,7 +458,7 @@ def run_tasks(\n     *,\n     save_path: Optional[Path] = None,\n     save_dir: Optional[Path] = None,\n-    evaluation_type: EvaluationType = EvaluationType.ALL_WITH_NL_ASSERTIONS,\n+    evaluation_type: EvaluationType = EvaluationType.ALL,\n     console_display: bool = True,\n     results_format: str = \"json\",\n ) -> Results:\n",
+  "github_state": "closed",
+  "github_created_at": "2026-04-10T06:41:54Z",
+  "github_updated_at": "2026-04-10T16:58:39Z",
+  "github_author": "victorbarres",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-04-10T16:58:36Z",
+  "github_merged_at": "2026-04-10T16:58:36Z",
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "Issue #213 reported that EvaluationType.ALL skipped the natural-language assertion evaluator and raised ValueError when a retail task required NL_ASSERTION in its reward basis. Merged PR #226 made ALL invoke the evaluator whenever the task requires that reward component. The latest public τ-bench release, v2.0.0, contains the fix commit and retains the reward-basis check and evaluator call in the shared evaluation path.",
+  "reviewed_at": "2026-12-11T10:59:01Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/213",
+    "https://github.com/sierra-research/tau2-bench/pull/226",
+    "https://github.com/sierra-research/tau2-bench/commit/a11d95e19a049638dd3fd7c5b941a509422452dc",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator.py#L202-L250",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/gym/gym_agent.py"
+  ]
+}

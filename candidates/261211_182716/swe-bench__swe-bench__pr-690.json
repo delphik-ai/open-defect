@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/pull/690",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_pr",
+  "github_number": 690,
+  "title": "Apply the recorded-exit check to empty status maps",
+  "body": "Fixes #686. A Jasmine suite-level failure (an afterAll error) records no per-test failure, so parse_log_marked returns an empty status map. The recorded-exit check in get_logs_eval only fired for non-empty maps, so a run whose test command exited 1 graded as resolved under fail_only.\n\nThis drops the non-empty condition from that check. A non-zero recorded exit with no recorded failure now returns not found, whether the map is empty or not. Clean runs are unaffected: the empty-map path is only reached with positive evidence the suite ran, and clean runs record exit 0 or no code.\n\nTests: two regression tests in tests/test_grading_marker_fallback.py, a suite-error log with exit 1 is not found, and a clean Jasmine run with exit 0 still is. Verified against real jasmine@3.5.0 output before and after: the suite-error run resolved before and does not now, and the clean run still resolves.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/swebench/harness/grading.py b/swebench/harness/grading.py\nindex 39174d64a..dbeb96aca 100644\n--- a/swebench/harness/grading.py\n+++ b/swebench/harness/grading.py\n@@ -162,15 +162,14 @@ def get_logs_eval(test_spec: TestSpec, log_fp: str) -> tuple[dict[str, str], boo\n         # A patch can print its own \"PASSED\" lines (e.g. from a conftest.py hook),\n         # so cross-check the log against the test command's exit status, recorded\n         # by the eval script. Exiting non-zero while reporting no failure at all\n-        # means the log is not describing the run that actually happened.\n+        # means the log is not describing the run that actually happened. An empty\n+        # status map is no exception: a suite-level error (e.g. a Jasmine afterAll\n+        # failure) records no per-test failure but still exits non-zero, and under\n+        # EvalType.FAIL_ONLY an empty map would otherwise grade as a pass.\n         exit_code = parse_test_exit_code(content)\n-        if (\n-            exit_code not in (None, 0)\n-            and status_map\n-            and not any(\n-                status in (TestStatus.FAILED.value, TestStatus.ERROR.value)\n-                for status in status_map.values()\n-            )\n+        if exit_code not in (None, 0) and not any(\n+            status in (TestStatus.FAILED.value, TestStatus.ERROR.value)\n+            for status in status_map.values()\n         ):\n             return {}, False\n         return status_map, True\ndiff --git a/tests/test_grading_marker_fallback.py b/tests/test_grading_marker_fallback.py\nindex 776c9aaf0..88ba5fad5 100644\n--- a/tests/test_grading_marker_fallback.py\n+++ b/tests/test_grading_marker_fallback.py\n@@ -7,7 +7,11 @@\n results outside them).\n \"\"\"\n \n-from swebench.harness.constants import END_TEST_OUTPUT, START_TEST_OUTPUT\n+from swebench.harness.constants import (\n+    END_TEST_OUTPUT,\n+    START_TEST_OUTPUT,\n+    TEST_EXIT_CODE,\n+)\n from swebench.harness.grading import get_logs_eval\n from swebench.types import TestSpec\n \n@@ -107,6 +111,41 @@ def test_a_suite_that_never_started_is_still_rejected(tmp_path):\n     assert not found\n \n \n+def test_jasmine_suite_error_with_nonzero_exit_is_not_found(tmp_path):\n+    \"\"\"A suite-level failure records no per-test failure but exits non-zero.\n+\n+    Jasmine prints an afterAll failure as an unnumbered \"Suite error:\" block, so\n+    parse_log_marked returns an empty map even though the runner reports\n+    \"1 spec, 1 failure\" and exits 1. The recorded exit code is the only signal\n+    that something failed; without it the empty map grades resolved under\n+    fail_only (#686).\n+    \"\"\"\n+    log = tmp_path / \"test_output.txt\"\n+    log.write_text(\n+        f\"{START_TEST_OUTPUT}\\nStarted\\n.\\n\\n\\n\"\n+        \"Suite error: evaluation reproduction\\n\"\n+        \"  Message:\\n    Error: suite teardown failed\\n\\n\"\n+        f\"1 spec, 1 failure\\n{END_TEST_OUTPUT}\\n{TEST_EXIT_CODE}: 1\\n\"\n+    )\n+    sm, found = get_logs_eval(\n+        _spec(log_parser=\"parse_log_marked\", eval_type=\"fail_only\"), str(log)\n+    )\n+    assert (sm, found) == ({}, False)\n+\n+\n+def test_clean_jasmine_run_with_zero_exit_is_still_found(tmp_path):\n+    \"\"\"The empty-map rejection above must not swallow clean Jasmine runs.\"\"\"\n+    log = tmp_path / \"test_output.txt\"\n+    log.write_text(\n+        f\"{START_TEST_OUTPUT}\\nStarted\\n.\\n\\n1 spec, 0 failures\\n\"\n+        f\"{END_TEST_OUTPUT}\\n{TEST_EXIT_CODE}: 0\\n\"\n+    )\n+    sm, found = get_logs_eval(\n+        _spec(log_parser=\"parse_log_marked\", eval_type=\"fail_only\"), str(log)\n+    )\n+    assert (sm, found) == ({}, True)\n+\n+\n def test_a_zero_count_summary_is_not_evidence_the_suite_ran(tmp_path):\n     \"\"\"karma prints \"Executed 0 of 0\" when it loses the browser before any test.\n \n",
+  "github_state": "open",
+  "github_created_at": "2026-10-17T03:06:23Z",
+  "github_updated_at": "2026-10-17T03:06:23Z",
+  "github_author": "jurayh",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #690 addresses the Jasmine afterAll failure reported in #686 with a synthetic SWE-bench Multimodal TestSpec using parse_log_marked and fail_only. The current harness still skips the recorded nonzero exit check when the parser returns an empty status map after a suite summary. The open PR removes that condition and adds a suite-error regression test and a clean-run control. The official dataset has 14 parse_log_marked rows in dev and zero in the current Multimodal v2 test split, which also has zero markedjs/marked rows. The reported Marked/Jasmine failure path is outside the current test split. Its occurrence with another test-split parser is unestablished.",
+  "reviewed_at": "2026-12-11T11:57:47Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/pull/690",
+    "https://github.com/SWE-bench/SWE-bench/issues/686",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/README.md#L34",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/grading.py#L147-L176",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/grading.py#L221-L232",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/log_parsers/javascript.py#L522-L531",
+    "https://github.com/SWE-bench/SWE-bench/blob/4fd869c44e5623c6fe918370cdee5f96e2a748ac/swebench/harness/grading.py#L162-L175",
+    "https://github.com/SWE-bench/SWE-bench/blob/4fd869c44e5623c6fe918370cdee5f96e2a748ac/tests/test_grading_marker_fallback.py#L114-L147",
+    "https://datasets-server.huggingface.co/filter?dataset=SWE-bench%2FSWE-bench_Multimodal&config=default&split=dev&where=%22log_parser%22%3D%27parse_log_marked%27&length=100",
+    "https://datasets-server.huggingface.co/filter?dataset=SWE-bench%2FSWE-bench_Multimodal&config=default&split=test&where=%22log_parser%22%3D%27parse_log_marked%27&length=100",
+    "https://datasets-server.huggingface.co/filter?dataset=SWE-bench%2FSWE-bench_Multimodal&config=default&split=test&where=%22repo%22%3D%27markedjs%2Fmarked%27&length=1"
+  ]
+}

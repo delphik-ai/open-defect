@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/307",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 307,
+  "title": "Retail: DB oracle can conflict with satisfied action criteria and fail a feasible completion (T10)",
+  "body": "Draft ID: `T3R-3`\n\n> I am filing this based on the frozen artifacts reported in \"Can Agent Benchmarks Support Their Scores?\" If the current τ³ base split already fixed this task, please treat this as a request for a regression test or close as fixed with the relevant commit.\n\n**Category**\n\nPaper-backed internal criteria disagreement. Needs current-version verification.\n\n**Case from paper**\n\n- T10 / GPT-5.4\n\n**Paper evidence summary**\n\nThe paper reports that T10 asked for returning all feasible items and transferring to a human if the cross-refund request was impossible. The trace showed return calls for both orders followed by a successful transfer. Released action checks were satisfied, but `db_match=false` drove `reward=0`.\n\n**Expected behavior**\n\nIf the task text and expected action criteria define “do the feasible returns, then transfer” as the intended completion, the DB oracle should not require an impossible or contradictory final DB condition.\n\n**Actual behavior reported**\n\nThe scalar reward failed a run that the task/action evidence supported, because the DB component disagreed with the task scenario and action criteria.\n\n**Suggested fix**\n\n- Reconcile the source of truth among task text, action criteria, DB oracle, and reward aggregation.\n- Add tests for the feasible-return-plus-transfer path.\n- Expose reward component diagnostics that identify which source defines success when components disagree.\n\n---\n\nThis report is based on a source-code check plus the case-level audit in \"Can Agent Benchmarks Support Their Scores? Evidence-Supported Bounds for Interactive-Agent Evaluation.\" I am not asking maintainers to accept the paper's scoring layer as a replacement evaluator; the request is to verify whether the native task/evaluator/reward behavior matches the benchmark's own task claim. If the current version has already fixed this, a pointer to the relevant commit or a regression test would be very helpful.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/307#issuecomment-4414532390",
+      "user": "gss10282023",
+      "author_association": "NONE",
+      "created_at": "2026-05-10T05:33:43Z",
+      "updated_at": "2026-05-10T05:33:43Z",
+      "body": "Closing at the reporter's request."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-05-10T05:30:31Z",
+  "github_updated_at": "2026-05-10T05:33:43Z",
+  "github_author": "gss10282023",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-05-10T05:33:43Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-307",
+  "task_names": [
+    "10"
+  ],
+  "resolution": "found",
+  "defect_title": "Retail task 10's DB oracle rejects valid returns for both orders",
+  "summary": "Retail base task 10 requires returning both orders, but its reference actions omit both return calls. Completing both returns with their permitted original payment methods and transferring to a human matches every listed action and still earns zero because the reference database keeps the orders in delivered status.",
+  "decision_note": "The v2.0.0 Retail base split includes task 10. The public trace attached to issue #316 shows user confirmation for refunds to the original payment methods, two successful return requests, and a successful human transfer. The release task builds its reference database by replaying four reads and a transfer, leaving both orders delivered. The native evaluator compares database hashes and multiplies the DB component into the final reward. Container setup succeeded using the pinned release and frozen dependencies. A deterministic tool replay on Retail base task 10 matched the report. The listed actions alone matched 5 of 5 action checks and scored 1.0 with db_match=true. Adding both valid return calls before the successful transfer changed both order statuses to 'return requested', still matched 5 of 5 action checks, and scored 0.0 with db_match=false.\n\nReproduction command:\ndocker run --rm -i --platform linux/amd64 python:3.12-bookworm bash -lc 'git init -q tau2-bench && cd tau2-bench && git fetch -q --depth=1 https://github.com/sierra-research/tau2-bench.git 989d3285ae669e49503324bdb9981bf14fccedeb && git checkout -q --detach FETCH_HEAD && python -m pip -q install uv && uv sync --frozen --no-dev --quiet && uv run --no-sync python -' <<'PY'\nimport json\n\nfrom tau2.data_model.message import AssistantMessage, ToolCall\nfrom tau2.data_model.semantic_communication import CommunicateScoring\nfrom tau2.data_model.simulation import SimulationRun\nfrom tau2.domains.retail.environment import get_environment, get_tasks\nfrom tau2.evaluator.evaluator import EvaluationType, evaluate_simulation\n\ntask = next(task for task in get_tasks(\"base\") if task.id == \"10\")\ngold = [(action.name, action.arguments) for action in task.evaluation_criteria.actions]\nreturns = [\n    (\"return_delivered_order_items\", dict(order_id=\"#W5490111\", item_ids=[\"4579334072\", \"1421289881\", \"6117189161\", \"4947717507\"], payment_method_id=\"credit_card_3124723\")),\n    (\"return_delivered_order_items\", dict(order_id=\"#W7387996\", item_ids=[\"5796612084\"], payment_method_id=\"paypal_9497703\")),\n]\n\ndef grade(calls):\n    env = get_environment()\n    messages = []\n    statuses = []\n    for i, (name, arguments) in enumerate(calls):\n        call = ToolCall(id=str(i), name=name, arguments=arguments)\n        result = env.get_response(call)\n        assert not result.error, result.content\n        if name == \"return_delivered_order_items\":\n            statuses.append(json.loads(result.content)[\"status\"])\n        if name == \"transfer_to_human_agents\":\n            assert result.content == \"Transfer successful\", result.content\n        messages += [AssistantMessage.text(\"\", tool_calls=[call]), result]\n    simulation = SimulationRun(id=\"retail-10\", task_id=task.id, start_time=\"\", end_time=\"\", duration=0, termination_reason=\"user_stop\", messages=messages)\n    info = evaluate_simulation(simulation, task, EvaluationType.ALL, False, \"retail\", communicate_scoring=CommunicateScoring())\n    result = (statuses, sum(check.action_match for check in info.action_checks), info.db_check.db_match, info.reward)\n    print(result)\n    return result\n\nassert grade(gold) == ([], 5, True, 1.0)\nassert grade(gold[:-1] + returns + gold[-1:]) == ([\"return requested\", \"return requested\"], 5, False, 0.0)\nPY",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/307",
+    "https://github.com/sierra-research/tau2-bench/issues/307#issuecomment-4414532390",
+    "https://github.com/sierra-research/tau2-bench/issues/316",
+    "https://github.com/sierra-research/tau2-bench/issues/316#issuecomment-4518185003",
+    "https://github.com/user-attachments/files/27898071/task_10_agent_a_task_log_excerpt.txt",
+    "https://github.com/user-attachments/files/27898074/task_10_agent_a_reward_info.json",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/split_tasks.json#L120-L129",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/tasks.json#L1031-L1098",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/db.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/retail/policy.md#L116-L126",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/retail/tools.py#L709-L759",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L104-L154",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator.py#L232-L260"
+  ],
+  "reviewed_at": "2026-12-11T11:19:55.213Z"
+}

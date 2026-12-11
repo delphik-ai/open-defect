@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/517",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 517,
+  "title": "`###OUT-OF-SCOPE###` terminations are recorded as `USER_STOP`, bypassing the \"premature termination = 0 reward\" rule",
+  "body": "The user simulator is instructed to emit `###OUT-OF-SCOPE###` when the scenario does not give it enough information to continue. Such a run is an aborted simulation, not a completed one — but it is recorded with the same `termination_reason` as a normal successful end, so the evaluator scores it normally.\n\n**Where it happens (all on `main` @ `672227c`):**\n\n1. `src/tau2/user/user_simulator.py:183-196` — `UserSimulator.is_stop()` returns `True` for `STOP`, `TRANSFER` **and** `OUT_OF_SCOPE` alike:\n   ```python\n   or OUT_OF_SCOPE in message.content\n   ```\n2. `src/tau2/orchestrator/orchestrator.py:582-584` — any user-side stop is then mapped to a single reason:\n   ```python\n   self.done = UserSimulator.is_stop(last_message)\n   if self.done:\n       self.termination_reason = TerminationReason.USER_STOP\n   ```\n3. `src/tau2/data_model/simulation.py:1234-1244` — `TerminationReason` has ten members and **no** `OUT_OF_SCOPE`.\n4. `src/tau2/evaluator/AGENTS.md:56` states the intended rule:\n   > **Premature termination = 0 reward**: If `simulation.termination_reason` is not `AGENT_STOP` or `USER_STOP`, the simulation gets reward 0 before any evaluators run.\n\nBecause step 2 writes `USER_STOP`, step 4 never fires for an out-of-scope abort. `MAX_STEPS`, `TOO_MANY_ERRORS` and the error reasons are all caught correctly — the gap is specific to the user-side token path.\n\n**Impact.** The effect is small but silent and one-directional: an out-of-scope abort can collect partial (or full) credit from whatever assertions happen to already hold. In our own runs on `telecom` it affected 2 of 1522 trajectories (0.13%), so it does not change headline numbers — but it cannot be detected from `results.json` without re-reading message content, since the recorded `termination_reason` is indistinguishable from a normal end. Anyone comparing `pass@k` across configurations that differ in how often the simulator gives up would be comparing partly incomparable denominators.\n\n**Possible fixes**, in increasing order of disruption:\n\n1. Add `OUT_OF_SCOPE = \"out_of_scope\"` to `TerminationReason` and set it in `orchestrator.py` when the stop token is the out-of-scope one — this makes the existing rule in `AGENTS.md:56` apply with no change to the rule itself.\n2. Keep the enum as-is but record the matched token on the simulation, so downstream analysis can separate the cases.\n3. If the current behaviour is intentional (i.e. out-of-scope runs *should* be graded normally), it would help to say so in `AGENTS.md`, since rule 5 currently reads as if it covers them.\n\nHappy to send a PR for option 1 if that is the direction you'd prefer.",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/517#issuecomment-5754718524",
+      "user": "linhongyu510",
+      "author_association": "NONE",
+      "created_at": "2026-09-21T02:44:39Z",
+      "updated_at": "2026-09-21T02:44:39Z",
+      "body": "Opened #548 for option 1.\n\nI verified the three sites in the report against current `main` (`b7ea907`) and found two more that record a user-side stop, which option 1 needs to cover as well:\n\n- `orchestrator.py` `initialize()` — the site in the report, hit when resuming from a message history\n- `orchestrator.py` `step()` — **the path a live run takes**; fixing only the first leaves every live run unfixed\n- `full_duplex_orchestrator.py` `_process_participant` — the same conflation, via a `termination_reason` chosen by role before the chunk is inspected\n\nRather than add a fourth copy of the token checks, the tokens now sit in one table with a `classify_user_stop()` helper, and the three `is_stop()` implementations delegate to it — `is_stop` and the recording sites drifting apart is what produced this in the first place. `###OUT-OF-SCOPE###` is matched first, so a message carrying both it and `###STOP###` is treated as the abort.\n\nOne consequence worth flagging, since it is not in the issue's option 1: splitting the reason out of `USER_STOP` makes these runs vanish from reporting, because `compute_metrics` counts reasons with an `if/elif` chain and `view_simulations` renders unmapped reasons as `?`. That swaps your silent gap for a different one, so the PR adds a `termination_out_of_scope` counter plus the table row and viewer entries, with tests pinning both.\n\nOn impact — grading the same aborted trajectory under both recordings, on a task whose env assertion a fresh environment already satisfies:\n\n```\nUSER_STOP    (main today) -> reward=1.0\nOUT_OF_SCOPE (this fix)   -> reward=0.0  note='Simulation terminated prematurely. Termination reason: out_of_scope'\n```\n\nSo the full-credit end of the range you described is reachable, not just partial credit. `###STOP###` and `###TRANSFER###` keep recording `USER_STOP` and are still graded, so no existing reward moves; I left `###TRANSFER###` alone deliberately, since reclassifying it would move rewards and is a separate call for the maintainers."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-09T14:28:53Z",
+  "github_updated_at": "2026-09-21T02:44:39Z",
+  "github_author": "LolerPanda",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-517",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "τ-bench can award credit when the user simulator aborts",
+  "summary": "τ-bench v2.0.0 records the user simulator's `###OUT-OF-SCOPE###` abort as `USER_STOP` in the shared orchestration code. The evaluator treats that reason as a normal ending, so an aborted run can earn credit for criteria it already satisfies.",
+  "decision_note": "The v2.0.0 benchmark documentation includes telecom in the released text-v1 matrix. The release's user guidelines direct the simulator to emit `###OUT-OF-SCOPE###` when the scenario gives it too little information to continue. The stop predicate accepts that token, and the half-duplex live and resumed paths and the full-duplex user path record `USER_STOP`. The evaluator exempts `USER_STOP` from the premature-termination zero-reward rule. The defect is in shared harness code. Open PR #548 changes all three recording sites and includes regression tests for the stop reason and zero reward. Its description reports a reward of 1.0 for an aborted trajectory under `USER_STOP` and 0.0 for the same trajectory under the proposed `OUT_OF_SCOPE` reason.",
+  "reviewed_at": "2026-12-11T11:46:30Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/517",
+    "https://github.com/sierra-research/tau2-bench/issues/517#issuecomment-5754718524",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/running-the-benchmark.md#L14-L24",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/user/guidelines.py#L109",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/user/user_simulator.py#L141-L155",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/orchestrator.py#L598-L601",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/orchestrator.py#L856-L864",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/full_duplex_orchestrator.py#L435-L468",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator.py#L123-L139",
+    "https://github.com/sierra-research/tau2-bench/pull/548",
+    "https://github.com/sierra-research/tau2-bench/commit/570991b339a052fdb7a5eb4ac7b627f6b81e10fe",
+    "https://github.com/sierra-research/tau2-bench/blob/570991b339a052fdb7a5eb4ac7b627f6b81e10fe/tests/test_termination_out_of_scope.py#L138-L294"
+  ]
+}

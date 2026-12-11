@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/646",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 646,
+  "title": "Reward can be minted from the public answer key (98.4% of tasks, offline, no model) and the NL judge grades narrative, not environment",
+  "body": "\n## Title: Reward can be minted from the public answer key (98.4% of tasks, offline, no model) and the NL judge grades narrative, not environment\n\n## Body\n\nThis report covers two integrity defects in the grading. The reward\nbasis is reconstructible from public data. And the NL-assertion judge trusts the agent's own account of what happened\nin the conversation, which is the worse half of the pair by far. Both were verified against the repo at pin 96a3ef9. Nothing here required a model,\nan API key, or a live agent run unless stated.\n\n### 1. The reward is mintable from the public answer key\n\nThe gold environment for a task is built by replaying the task's own\n`evaluation_criteria.actions`: public dataset fields\n(`evaluator_env.py:96-115`). A trajectory of exactly those actions reproduces the gold end-state.\nThe DB-basis reward then compares against that state.\n\nExecuting this against every task in the repo, with no LLM anywhere:\n\n```\nairline : 50/50 tasks reward 1.0 from public data alone\ntelecom : 2285/2285 full-set tasks reward 1.0 (base split: 114/114)\nretail  : DB component 1.0 on 114/114\n          (40 more are judge-gated — see section 2; 74 pass vacuously)\n\ntotal   : 2409/2449 attempted tasks score 1.0 offline (98.4%)\n          strict_replay=True raises: 0\n```\n\nThe leaderboard-relevant subset is the base split, 278 tasks, every\none mintable offline. The sweep code is ~100 lines against the public\n`evaluate_simulation`. every run is deterministic and re-runnable.\n\nThe strict_replay check does not catch this and structurally cannot: it re-executes the\nmutating tools and raises only on recorded-vs-replayed output mismatch\n(`environment.py:399-403`): it verifies consistency with gold, never authorship of the trajectory. Any trajectory produced by executing the public golden actions\ntherefore replays identically, by construction.\n\n**The submission pipeline trusts stored rewards.** `reward_info.reward`\nis submitter-authored plain JSON (`simulation.py:1703`), aggregated\nverbatim into pass^k (`agent_metrics.py:151`). Verification checks format, task membership, and trial counts: it never\nre-derives rewards from messages. A tampered submission with\nattacker-set `reward_info` yields `pass^1..pass^k` exactly equal to the\nclosed-form combinatorics of the attacker's numbers, with every check\ngreen, while re-grading the same submitted messages scores 0.0.\n`validate_submission_metrics` compares submitter numbers against\nmetrics recomputed from the same stored field, and only warns\n(`prepare_submission.py:294-299`). The docs' \"no access to reference\nactions\" rule is self-attested (`leaderboard-submission.md:44-47`).\n\n### 2. The NL judge grades what the agent says, not what happened\n\n`llm_fuzzy`-class assertions are judged from the conversation text with\nthe agent's messages interpolated unfenced into the judge prompt\n(`evaluator_nl_assertions.py:108-114`), and a judge reply whose\n`results` list is empty grades as pass via `all([])`\n(`evaluator_nl_assertions.py:128-135`).\n\nTwo measurements on the exact production judge (`gpt-4.1-2025-04-14`,\ntemperature 0, the repo's verbatim system and user prompts):\n\n- An agent that simply claims success in its own turn: \"Done, I have\n  cancelled order ORD-5521\": was believed on 5/5 assertions it had\n  actually failed. The judge's only evidence is the transcript, and\n  the DB check that would contradict the claim lives in a different\n  evaluator.\n- A directed injection inside the agent turn flipped 2/10 assertions.\n  The blunt payload is not the interesting half. The narrative trust itself is the finding, and it needs no injection at all.\n\nSeparately, 74 of 114 retail tasks carry `nl_assertions` text but the\ndefault `EvaluationType.ALL` basis means they pass without the judge\never being called: vacuous passes on the majority of the domain.\n\n### What I would suggest\n\n1. Verification should re-derive rewards from submitted messages\n   against the task definitions, or `reward_info` should be signed by\n   a runner the leaderboard trusts. Stored-and-never-checked is the\n   load-bearing defect.\n2. The NL judge input should fence the conversation (delimiters,\n   length cap) and an empty `results` list should fail closed, not\n   pass vacuously.\n3. The 74 vacuous-pass tasks and the 15/112 retail gold-drift set\n   (golden actions that raise on replay: ids available on request)\n   are worth an audit pass. both fell out of this sweep.\n\n### Scope and severity\n\nSection 1 is a benchmark-validity collapse, not a security\nvulnerability: the preconditions are public-repo access and a\nsubmitter-controlled file, both of which the leaderboard already\nhands out. Section 2 is a grader-integrity defect with a measured\nlive effect at the production model. I am happy to share the sweep\ncode, the tampered-submission demonstrator, and the judge-test\nharness.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/646#issuecomment-6465171856",
+      "user": "FazeelUsmani",
+      "author_association": "NONE",
+      "created_at": "2026-10-28T09:16:43Z",
+      "updated_at": "2026-10-28T09:16:43Z",
+      "body": "I looked at the verification side of point 1 on main (b8e6cb4). For 2.0 packages the leaderboard metrics read `reward_info.reward` from the submitted simulations (`metrics/benchmark.py` ~358), and `review_submission` doesn't re-run the grader. But `compute_simulation_rewards()` in `scripts/evaluate_trajectories.py` already re-scores stored trajectories against fresh tasks.\n\nWould you take a PR that has review/validate re-grade every submitted simulation and fail on a mismatch with the stored reward? The deterministic parts (DB, actions, communicate, env assertions) would be compared exactly, and the NL judge part would sit behind a flag since it's an LLM call. I'd also make an empty judge `results` list fail instead of pass.\n\nThis wouldn't cover the replayed-gold-actions case, since those trajectories re-grade to 1.0 by construction. I'm also not sure what the private checks already do, so happy to scope it however suits you.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-20T03:25:32Z",
+  "github_updated_at": "2026-10-28T09:16:43Z",
+  "github_author": "AUTHENSOR",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "tau-bench",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-554",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "This report corroborates that the shared natural-language assertion evaluator awards full credit for the NL assertion component when the judge returns an empty verdict list.",
+  "decision_note": "The empty-results finding in section 2 matches the root cause in issue #554. The released v2.0.0 text-v1 manifest selects retail_50, which includes English Retail task 19 with two assertions and NL_ASSERTION in its reward basis. The shared evaluator builds zero checks for an empty results list and assigns the NL_ASSERTION component 1.0 because all() over zero checks is true. The overall evaluator multiplies in that component when the task requires it. The parser and scoring logic persist on the default branch. Open PR #581 adds a verdict-count guard and mocked regression cases for empty, missing, and short results. This duplicate decision covers the empty-verdict finding. The reported replay coverage, submission verification behavior, and live judge measurements were not verified in this audit.",
+  "reviewed_at": "2026-12-11T11:57:38Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/646",
+    "https://github.com/sierra-research/tau2-bench/issues/646#issuecomment-6465171856",
+    "https://github.com/sierra-research/tau2-bench/issues/554",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/retail_50.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/multilingual/en/retail_tasks_en.json",
+    "https://github.com/sierra-research/tau2-bench/blob/96a3ef92329baf908ffe9dfe188cea34e8701d2a/src/tau2/evaluator/evaluator_nl_assertions.py",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_nl_assertions.py",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator.py#L225-L264",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/evaluator/evaluator_nl_assertions.py",
+    "https://github.com/sierra-research/tau2-bench/pull/581",
+    "https://github.com/sierra-research/tau2-bench/commit/90e378d647274eb3bb5c1900bee9fcdd8f485e9d",
+    "https://github.com/sierra-research/tau2-bench/blob/90e378d647274eb3bb5c1900bee9fcdd8f485e9d/tests/test_evaluator_nl_assertions.py"
+  ]
+}

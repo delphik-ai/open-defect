@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/pull/699",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_pr",
+  "github_number": 699,
+  "title": "fix(submit): match complete instance IDs when copying trajectories",
+  "body": "#### Reference Issues/PRs\n\nNo existing issue found. Reproduced while checking the submission package's documented instance filter.\n\n#### What does this implement/fix? Explain your changes.\n\n`swebench submit package --trajs ...` copies trajectories only for instances in the selected dataset. Its current prefix check also accepts another instance whose ID merely starts with a selected one: selecting `a__a-1` includes `a__a-10.traj.json` and `a__a-1-backup.traj.json`. This happens with both flat agent output and the nested `<iid>/<iid>.traj.json` layout, so unrelated traces are included in the submission repository and its trajectory count.\n\nRequire either the complete instance ID or the complete ID followed by the file-extension separator. Existing multi-extension trajectory filenames and the flattening behavior are preserved. This changes only the instance-selection boundary; it does not change grading, predictions, or trajectory naming.\n\nTwo regression cases call the public `package_run()` and inspect the actual output directory, count, and retained JSON content for flat and nested layouts. They follow the existing tests' dataset/grading fixtures; the filesystem copying itself is real.\n\n#### Any other comments?\n\nValidation against base `02e7a74ffd0b707aab73d203fe87bdc7c76afc8e`:\n\n- Before the fix: `pytest tests/test_submit_package.py -k trajs -q` — 2 new failures, 1 existing pass. Both failures showed the two unrelated files in `submission-repo/trajs/`.\n- After the fix: `pytest tests/test_submit_package.py tests/test_submit_flow.py tests/test_submit_hf.py -q` — 87 passed; independently rerun with the same result.\n- Ruff 0.9.6 lint and formatting checks pass on both changed files.\n- An expanded run including `tests/test_cli.py` produced 88 passes and one environment-blocked integration failure: `test_one_instance` needs a Docker daemon, which returned `ConnectionRefusedError(61, 'Connection refused')`. A real Docker benchmark evaluation was not run.\n\nAI assistance: implementation and regression tests were prepared with Codex; a separate Codex agent independently reviewed the diff and reran the submission suite. This disclosure does not claim a human code review.\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/pull/699#issuecomment-6396265336",
+      "user": "Ricardo-M-L",
+      "author_association": "NONE",
+      "created_at": "2026-10-25T10:02:48Z",
+      "updated_at": "2026-10-25T10:02:48Z",
+      "body": "Could a maintainer review the trajectory-selection boundary fix and approve the pending [Pytest workflow](https://github.com/SWE-bench/SWE-bench/actions/runs/39981926519) when appropriate? Current head `eb6d474` is unchanged. Today's offline rerun of `test_submit_package.py`, `test_submit_flow.py` and `test_submit_hf.py` passes **87 tests**.\n\nTwo related, independently scoped fixes also have pending fork-workflow approval:\n- #698 (`9549656`): source-file preservation during container copy; **12/12** real tar/filesystem cases pass today. [Pytest run](https://github.com/SWE-bench/SWE-bench/actions/runs/39735245020).\n- #692 (`772f40c`): preserve significant whitespace in pytest node IDs; **17/17** regressions pass today, including a real pytest subprocess and grading-map checks. [Pytest run](https://github.com/SWE-bench/SWE-bench/actions/runs/39287515393).\n\nAll three heads match the tested worktrees, which remain clean. These runs use the existing environments with Hub/dataset offline mode and no Docker daemon. They do not replace Docker evaluation or claim those disclosed environment-dependent tests passed. AI-assisted implementation and validation; maintainer review is requested.\n"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/swebench/submit/package.py b/swebench/submit/package.py\nindex ea764b8f9..69782bbd2 100644\n--- a/swebench/submit/package.py\n+++ b/swebench/submit/package.py\n@@ -477,7 +477,7 @@ def _copy_trajs(src: Path, dest: Path, instance_ids: set[str]) -> int:\n             if path.parent == src\n             else f\"{path.parent.name}{''.join(path.suffixes)}\"\n         )\n-        if not any(name.startswith(iid) for iid in instance_ids):\n+        if not any(name == iid or name.startswith(f\"{iid}.\") for iid in instance_ids):\n             continue\n         shutil.copy2(path, dest / name)\n         copied += 1\ndiff --git a/tests/test_submit_package.py b/tests/test_submit_package.py\nindex e711b9e71..910eb361e 100644\n--- a/tests/test_submit_package.py\n+++ b/tests/test_submit_package.py\n@@ -221,6 +221,26 @@ def test_trajs_are_flattened(tmp_path, run, dataset):\n     ).is_file()\n \n \n+@pytest.mark.parametrize(\"nested\", [False, True])\n+def test_trajs_match_complete_instance_ids(tmp_path, run, dataset, nested):\n+    run(\"a__a-1\")\n+    dataset([\"a__a-1\"])\n+    src = tmp_path / \"agent-output\"\n+    for iid in (\"a__a-1\", \"a__a-10\", \"a__a-1-backup\"):\n+        parent = src / iid if nested else src\n+        parent.mkdir(parents=True, exist_ok=True)\n+        (parent / f\"{iid}.traj.json\").write_text(json.dumps({\"instance_id\": iid}))\n+\n+    result = pkg.package_run(run.run_dir, \"verified\", tmp_path / \"out\", trajs=src)\n+\n+    dest = tmp_path / \"out\" / \"submission-repo\" / \"trajs\"\n+    assert sorted(p.name for p in dest.iterdir()) == [\"a__a-1.traj.json\"]\n+    assert result.n_trajs == 1\n+    assert json.loads((dest / \"a__a-1.traj.json\").read_text()) == {\n+        \"instance_id\": \"a__a-1\"\n+    }\n+\n+\n def test_metadata_stub_is_valid_yaml_with_todos(tmp_path, run, dataset):\n     run(\"a__a-1\")\n     dataset([\"a__a-1\"])\n",
+  "github_state": "open",
+  "github_created_at": "2026-10-23T15:51:54Z",
+  "github_updated_at": "2026-10-25T10:02:48Z",
+  "github_author": "Ricardo-M-L",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "PR #699 tests the Verified submission path and fixes a prefix match that copies unrelated files into the optional leaderboard trajectory bundle and inflates the copy count. The current source grades instances and writes results before issuing the trajectory copy, and prediction export uses its own dataset-based selection. The change concerns post-evaluation submission artifacts and falls outside benchmark defect scope.",
+  "reviewed_at": "2026-12-11T11:59:23Z",
+  "checked_urls": [
+    "https://github.com/swe-bench/swe-bench/pull/699",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/docs/reference/cli.md#L86-L107",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/submit/package.py#L331-L430",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/submit/package.py#L459-L484",
+    "https://github.com/swe-bench/swe-bench/blob/eb6d474e5626ec650d0b24aaca616d54798390d5/swebench/submit/package.py#L474-L484",
+    "https://github.com/swe-bench/swe-bench/blob/eb6d474e5626ec650d0b24aaca616d54798390d5/tests/test_submit_package.py#L224-L241"
+  ]
+}

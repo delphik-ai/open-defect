@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/179",
+  "repo": "harbor-framework/terminal-bench-2-1",
+  "source_type": "github_issue",
+  "github_number": 179,
+  "title": "CI: static analysis fails for every submission PR since ~2026-07-23 (`harbor hub job show` exits 1 with empty stderr)",
+  "body": "Every open submission PR I can see is red on `static-analysis` with the same failure, including ones whose jobs are public and pass the same checks locally:\n\n```\n`harbor hub job show <uuid>` failed:\n##[error]Process completed with exit code 1.\n##[error]Either message or path input is required\n```\n\nAffected (all currently open, all SKIPPED at `promote`): #170, #172, #173, #174, #175, #176, #178. The oldest I checked is ~2026-07-23.\n\nTwo observations that may help:\n\n1. `hub_json()` in `leaderboard/core/hub.py` reports `proc.stderr.strip()`, which is **empty** here — so the CLI is exiting non-zero without an error message, and the CI comment step then dies too (`Either message or path input is required`), leaving no sticky comment for submitters to act on. Even after the root cause is fixed, surfacing stdout as well as stderr would make this class of failure diagnosable.\n2. Timing lines up with the harbor `>=0.20.0` bump (5c8eadf). Possibly a `harbor hub job show --json` contract or auth change on the runner.\n\nFor reference, running the current CI code (`upstream/main -- leaderboard/src`) locally against the Hub with an authenticated key, my submission's job (`9b6e31cc-e266-4a45-88f5-204b51a694e6`, public, 445 trials) passes **all 10 checks** — so this looks like a CI-side issue rather than bad submissions.\n\nHappy to test a fix against my PR (#178) — I can re-run `/check` on request.",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/179#issuecomment-6856324281",
+      "user": "Think-RGM-AI",
+      "author_association": "NONE",
+      "created_at": "2026-11-13T14:46:38Z",
+      "updated_at": "2026-11-13T14:46:38Z",
+      "body": "I think the root cause is that the CI's `HARBOR_API_KEY` is being rejected, and the reason is hidden because the error goes to stdout.\n\nWith the pinned harbor (0.20.0, from `leaderboard/uv.lock`), an invalid or missing key makes `harbor hub job show` exit 1 with an **empty stderr**. It prints the reason on stdout:\n\n```\n$ HARBOR_API_KEY=<invalid> harbor hub job show <uuid> --json      # exit 1, stderr empty\nError: AuthenticationError: API-key exchange rejected the key (HTTP 401). Check that HARBOR_API_KEY is valid and has not been revoked or expired.\n\n$ harbor hub job show <uuid> --json                                # no key: exit 1, stderr empty\nError: NotAuthenticatedError: Not authenticated. Please run `harbor auth login` first.\n```\n\n`hub_json()` in `leaderboard/core/hub.py` reports only `proc.stderr`, so CI shows `` `harbor hub job show <uuid>` failed: `` with nothing after it. That matches every affected run, including #244 and #254.\n\nWith a valid key, the same pinned harbor reads public submission jobs owned by other accounts without trouble (I checked the job in #244 and the jobs in #254), and `static_analysis` passes on #254 locally. So rotating the `HARBOR_API_KEY` repository secret should unblock the affected PRs. Including `proc.stdout` in that error message would make the next occurrence self-explanatory.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-07-28T07:50:16Z",
+  "github_updated_at": "2026-11-13T14:46:38Z",
+  "github_author": "razzant",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "terminal-bench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2-1__issue-179",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "Terminal-Bench 2.1 leaderboard validation drops Harbor Hub errors written to stdout",
+  "summary": "The shared Terminal-Bench 2.1 leaderboard validator discards Harbor CLI stdout on failure. When Harbor writes an authentication error to stdout, validation exits before rendering its report, leaving CI with a generic failure and the submission comment empty.",
+  "decision_note": "The current leaderboard pins the Terminal-Bench 2.1 dataset. Its static analysis fetches Hub job configuration before running submission checks or rendering the result. The workflow uses that rendered output for the pull request comment and requires static analysis to succeed before promotion. The public checks for PRs #178 and #254 show static analysis failing and promotion being skipped. Both submitters reported that the same submissions passed all ten checks with authenticated Hub access. PR #113 fixed a missing key in the separate reward-hack judge workflow. The current static-analysis workflow already passes the repository secret, and the public evidence does not establish whether that secret was missing, expired, or rejected in the affected runs.\n\nA containerized CLI check used Harbor 0.20.0 from the upstream lockfile, the current upstream hub_json helper, and the public submission job from PR #178. No benchmark tasks were sampled because the failure occurs before per-task validation. Harbor preflight was not applicable because this check did not start a Harbor task run. The raw CLI exited 1 with NotAuthenticatedError on stdout and empty stderr. The wrapper exited 1 with empty stdout and only the generic job-show failure on stderr, matching the reported diagnostic loss. The wrapper still discards stdout on failure in the current source.\n\nReproduce with:\n\ndocker run --rm -i --platform linux/amd64 --cpus 2 --memory 4096m python:3.12-slim sh -c 'python -m pip -q install harbor==0.20.0 && python -' <<'PY'\nimport os\nimport subprocess\nimport sys\nfrom urllib.request import urlopen\n\nos.environ.pop(\"HARBOR_API_KEY\", None)\njob = \"9b6e31cc-e266-4a45-88f5-204b51a694e6\"\nurl = \"https://raw.githubusercontent.com/harbor-framework/terminal-bench-2-1/12b7565679ce5006230b820666353673a133db93/leaderboard/src/leaderboard/core/hub.py\"\nwith urlopen(url, timeout=30) as response:\n    source = response.read().decode()\ncli = subprocess.run([\"harbor\", \"hub\", \"job\", \"show\", job, \"--json\"], capture_output=True, text=True)\nwrapper = subprocess.run([sys.executable, \"-c\", source + \"\\nhub_json(sys.argv[1:])\", \"job\", \"show\", job], capture_output=True, text=True)\nfor label, result in ((\"cli\", cli), (\"wrapper\", wrapper)):\n    print(label, \"exit\", result.returncode, \"stdout\", repr(result.stdout), \"stderr\", repr(result.stderr))\nassert cli.returncode == 1 and \"NotAuthenticatedError\" in cli.stdout and not cli.stderr\nassert wrapper.returncode == 1 and not wrapper.stdout\nassert wrapper.stderr.strip() == f\"`harbor hub job show {job}` failed:\"\nPY",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/179",
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/179#issuecomment-6856324281",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/178#issuecomment-5101422317",
+    "https://github.com/harbor-framework/terminal-bench-2-1/actions/runs/30339773215",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/254#issuecomment-6856233132",
+    "https://github.com/harbor-framework/terminal-bench-2-1/actions/runs/43444284212",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/leaderboard/src/leaderboard/core/hub.py#L22-L53",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/leaderboard/src/leaderboard/ci/static_analysis.py#L207-L219",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/leaderboard/src/leaderboard/ci/static_analysis.py#L392-L408",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/.github/workflows/leaderboard-check.yml#L125-L178",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/leaderboard/uv.lock#L472-L475",
+    "https://github.com/harbor-framework/terminal-bench-2-1/commit/4a5764b0c5fc2869b661b66a14877460a0807ebc"
+  ],
+  "reviewed_at": "2026-12-11T11:41:56Z"
+}

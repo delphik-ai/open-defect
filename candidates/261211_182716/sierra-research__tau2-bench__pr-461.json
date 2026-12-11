@@ -1,0 +1,53 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/461",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 461,
+  "title": "Fix go_away reconnection when the server goes silent",
+  "body": "## Description\r\n\r\nTLDR: `GeminiLiveProvider` can silently miss its `GoAway` reconnection window. When the Gemini Live server sends a `GoAway` and then stops emitting responses, the session gets dropped mid-simulation instead of being resumed, losing the rest of the conversation for that task. This has caused unnecessary tasks when we benchmark gemini models on telecom domain where the voice conversation needs to be longer than the default 10-min max session length of Gemini API or Gemini on vertex(https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/live-api/start-manage-session#session-lifetime). For some difficult cases, the conversation has to be 20-30 minutes to address all tasks in a single use case. \r\n\r\nThe details are below: The gemini provider records a `_reconnect_deadline` when it sees `GoAway`\r\n(`provider.py`), but the only place that deadline is re-checked is inside the receive loop's `async for response in turn` body (`provider.py`). That check is reached only when a new response arrives. If the server goes quiet\r\nafter the `GoAway`, which is what happens near the ~10 minute session timeout, the receive task stays parked in the `async for` and the deadline passes unnoticed.\r\n\r\nThe adapter's tick loop keeps running regardless of whether the receive task is blocked, so this makes the deadline observable from there instead.\r\n\r\n## Fix\r\n\r\n- Add `GeminiLiveProvider._goaway_deadline_elapsed()`: true once `_reconnect_at_turn_boundary` is set and     `_reconnect_deadline` has passed. Returns `False` when there is no running event loop, so it stays safe for\r\n  sync callers.\r\n- `needs_reconnection` now also reports `True` when that deadline has elapsed, so `DiscreteTimeGeminiAdapter._execute_tick()` picks it up at the next tick boundary, before any session I/O.\r\n- `perform_pending_reconnection()` takes over the reconnection in that case (logging a warning) rather than returning early, clearing `_reconnect_at_turn_boundary` / `_reconnect_deadline` the same way the receive loop does.\r\n\r\n\r\nOverall the behavior isn't changed when the server keeps responding after `go_away` is received. It only enables the harness to handle the session resumption during user simulator's turn or silence period.\r\n\r\n## Documentation\r\n\r\n`src/tau2/voice/audio_native/gemini/README.md` describes the GoAway flow (\"Provider sets `needs_reconnection` flag\" => \"Adapter checks at tick boundary\"). It still holds the same interface; so no doc change is included. I can add more descriptions for this session resumption in your doc if you prefer. \r\n\r\n## Tests\r\n\r\n- [x] Ran telecom on gemini-3.1-flash-live model and it looks good. \r\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/461#issuecomment-5390534549",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-08-24T03:57:30Z",
+      "updated_at": "2026-08-24T03:57:37Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Medium Risk**\nChanges reconnection timing in the Gemini Live provider, which is critical for long-running voice sessions, but the fix is narrowly scoped and preserves existing behavior when the server remains responsive.\n\n**Overview**\nFixes a race where `GeminiLiveProvider` could miss its `GoAway` reconnection window when the Gemini Live server goes silent after sending `GoAway`.\n\nThe receive loop only re-checks `_reconnect_deadline` inside `async for response in turn`, so a quiet server leaves it blocked past the deadline. The adapter's tick loop now polls a new `_goaway_deadline_elapsed()` check, and `needs_reconnection` reports `True` once the deadline passes. `perform_pending_reconnection()` then forces the reconnection at the next tick boundary, clearing the GoAway state and resuming the session before the connection drops.\n\nBehavior is unchanged when the server keeps responding after `GoAway`; this only covers the silent-server case.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 90aee4b00df58f777efbe72d5841144aa550855a. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/461#issuecomment-5721221031",
+      "user": "soham-sierra",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-09-17T21:05:58Z",
+      "updated_at": "2026-09-17T21:05:58Z",
+      "body": "LGTM"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/voice/audio_native/gemini/provider.py b/src/tau2/voice/audio_native/gemini/provider.py\nindex 9062516045..a34de212eb 100644\n--- a/src/tau2/voice/audio_native/gemini/provider.py\n+++ b/src/tau2/voice/audio_native/gemini/provider.py\n@@ -610,6 +610,24 @@ async def _reconnect_with_resumption(self) -> bool:\n             logger.error(f\"Session resumption failed: {e}\")\n             return False\n \n+    def _goaway_deadline_elapsed(self) -> bool:\n+        \"\"\"Whether a GoAway deadline has passed without the receive loop acting.\n+\n+        The receive loop only re-checks `_reconnect_deadline` when a response\n+        arrives (it is otherwise blocked in `async for response in turn`). If\n+        the server goes silent after sending GoAway, that check never runs and\n+        the reconnection window is missed entirely. The adapter polls this from\n+        its own tick loop, which keeps running independently of the receive\n+        task, so the deadline is honored either way.\n+        \"\"\"\n+        if not self._reconnect_at_turn_boundary or self._reconnect_deadline is None:\n+            return False\n+        try:\n+            now = asyncio.get_running_loop().time()\n+        except RuntimeError:  # no running loop (called from sync context)\n+            return False\n+        return now >= self._reconnect_deadline\n+\n     @property\n     def needs_reconnection(self) -> bool:\n         \"\"\"Whether a GoAway reconnection is pending.\n@@ -617,7 +635,7 @@ def needs_reconnection(self) -> bool:\n         The adapter should check this at the start of each tick and call\n         perform_pending_reconnection() before any session I/O.\n         \"\"\"\n-        return self._pending_reconnection\n+        return self._pending_reconnection or self._goaway_deadline_elapsed()\n \n     async def perform_pending_reconnection(self) -> bool:\n         \"\"\"Perform a pending GoAway reconnection.\n@@ -630,7 +648,17 @@ async def perform_pending_reconnection(self) -> bool:\n             True if reconnection succeeded, False otherwise.\n         \"\"\"\n         if not self._pending_reconnection:\n-            return True\n+            if not self._goaway_deadline_elapsed():\n+                return True\n+            # GoAway deadline expired while the receive loop sat blocked on a\n+            # silent server. Take over the reconnection here.\n+            logger.warning(\n+                \"GoAway deadline elapsed without the receive loop reacting \"\n+                \"(server silent); forcing reconnection at tick boundary\"\n+            )\n+            self._reconnect_at_turn_boundary = False\n+            self._reconnect_deadline = None\n+            self._pending_reconnection = True\n \n         self._pending_reconnection = False\n \n",
+  "github_state": "closed",
+  "github_created_at": "2026-08-07T20:56:08Z",
+  "github_updated_at": "2026-09-17T21:06:04Z",
+  "github_author": "rfan-debug",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-09-17T21:06:03Z",
+  "github_merged_at": "2026-09-17T21:06:03Z",
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The report concerns the shared Gemini Live adapter used by the Telecom domain in the τ-bench voice benchmark. Before PR #461, the deadline check ran inside the response iterator, so a silent server could leave the receive loop waiting past the GoAway reconnection deadline. The merged fix is included in v2.0.0, the latest public release. In that release, the voice-v2 adapter checks needs_reconnection before session I/O on each tick. That property now checks the deadline independently of incoming responses, and perform_pending_reconnection acts on an elapsed deadline.",
+  "reviewed_at": "2026-12-11T11:41:54Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/461",
+    "https://github.com/sierra-research/tau2-bench/blob/97e9abf8b4a4562779c73167c87fcfa7402e38ea/src/tau2/voice/audio_native/gemini/provider.py#L617-L624",
+    "https://github.com/sierra-research/tau2-bench/blob/97e9abf8b4a4562779c73167c87fcfa7402e38ea/src/tau2/voice/audio_native/gemini/provider.py#L847-L881",
+    "https://github.com/sierra-research/tau2-bench/commit/54759615a6f75a169c82f0afba4bd1c6477c6267",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/running-the-benchmark.md#L13-L21",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/running-the-benchmark.md#L101-L116",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/gemini/provider.py#L696-L744",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/gemini/discrete_time_adapter.py#L367-L385"
+  ]
+}

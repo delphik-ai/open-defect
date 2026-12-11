@@ -1,0 +1,70 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/514",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 514,
+  "title": "DB comparison via get_dict_hash is order-sensitive on lists: financially identical payment_history orderings flip the verdict (airline; likely root cause behind #325)",
+  "body": "`Environment.get_db_hash()` (`src/tau2/environment/toolkit.py:244`) fingerprints the DB with:\r\n\r\n```python\r\ndef get_dict_hash(obj: dict) -> str:\r\n    hash_string = json.dumps(obj, sort_keys=True, default=str)\r\n    return hashlib.sha256(hash_string.encode()).hexdigest()\r\n```\r\n\r\n`sort_keys=True` sorts dict keys but never list elements. `environment.py:267` compares this\r\nhash between the gold and the predicted environment to decide `db_match`, and that is the\r\nentire `DB` component of the reward. So for any field that is a **list**, the order the agent\r\nhappens to emit becomes part of the pass/fail criterion — `payment_history` in particular.\r\n\r\n## Minimal reproduction: same agent, same task, two runs\r\n\r\nThe clearest evidence is a pair of runs of the *same* agent on airline task 14, at\r\n`temperature=0`. Both runs produced the same cancellation and the same booking. The only\r\ndifference in the entire `book_reservation` call is the order of two gift cards inside\r\n`payment_methods`:\r\n\r\n| run | `payment_methods` | DB check |\r\n|---|---|---|\r\n| A | `[{gift_card_8020792, 198}, {gift_card_6136092, 129}]` | **pass** |\r\n| B | `[{gift_card_6136092, 129}, {gift_card_8020792, 198}]` | **fail** |\r\n\r\nSame cards, same amounts, same total, same reservation. Only the list order differs, and the\r\nverdict flips. The failing run scores `reward_breakdown = {\"DB\": 0.0, \"COMMUNICATE\": 1.0}`.\r\n\r\n## The two end states are equivalent by the project's own definition\r\n\r\nOn the full final DB state, `DeepDiff(gold_db, agent_db)` returns *only* those two\r\n`payment_history` entries as reordered, and `DeepDiff(gold_db, agent_db, ignore_order=True)`\r\nreturns `{}`. `docs/evaluation.md` states: *\"Any agent trajectory that produces an equivalent\r\nend state passes\"* — these two end states are equivalent.\r\n\r\nNothing in the task `instructions` or in `policy.md` specifies an ordering for\r\n`payment_history`, and the user is never told about card ordering. I also checked the user's\r\nprofile in `db.json` for a canonical order the gold might be following: there isn't one. The\r\nprofile lists `gift_card_8020792` before `certificate_3765853`, the opposite of the gold\r\naction's order, so there is no encoded ordering rule to preserve.\r\n\r\n## Why this matters beyond a single false negative\r\n\r\nThe ordering an LLM emits is not stable across runs. So the defect does not merely fail some\r\ncorrect solutions — it **injects variance into `pass^k`**. A genuinely solved task becomes a\r\ncoin flip, which inflates apparent model non-determinism and makes multi-trial reliability\r\nmetrics noisier than the agent under test actually is. In our own four-trial run of one agent,\r\ntask 14 passed 1 time out of 4 with materially identical actions.\r\n\r\n## Suggested scope for a fix (not a blanket `ignore_order`)\r\n\r\n`ignore_order=True` across the whole DB would be wrong: in the retail domain\r\n`payment_history[0]` is indexed positionally by several tools (apparently as the original\r\npayment method for refund routing), so order is load-bearing there.\r\n\r\nThe fix should be scoped to fields that are genuinely unordered sets in a given domain.\r\n`payment_history` in **airline** qualifies: it is written atomically in one transaction with a\r\nfixed `created_at` and no per-entry sequence number, so there is no ordering information to\r\npreserve between entries. Options: sort by `payment_id` before hashing, or keep an\r\nevaluator-level allowlist of order-insensitive fields per domain. Happy to open a PR if a\r\nmaintainer confirms the intended scope.\r\n\r\n## Relation to #325\r\n\r\nThis looks like the root cause behind #325 (retail, `modify_pending_order_items`), which\r\nobserved an order-sensitivity symptom but listed it as one of three unconfirmed hypotheses.\r\n`get_dict_hash` (`src/tau2/utils/utils.py:39-45`) would produce the same symptom there. This\r\nreport is airline-only, pins the mechanism, and includes a proof that the two DB states are\r\notherwise equivalent — so it is not a duplicate, but the missing mechanism for #325.\r\n\r\n## Context\r\n\r\nFound while building a failure taxonomy for a custom agent evaluated on all 50 airline tasks\r\nacross four trials. Two tasks (14 and 23) failed for this reason alone, both with DB states\r\nidentical modulo list order.",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/514#issuecomment-5607090539",
+      "user": "Migliaa",
+      "author_association": "NONE",
+      "created_at": "2026-09-09T18:53:49Z",
+      "updated_at": "2026-09-09T18:53:49Z",
+      "body": "Correction on the closing line: 'Two tasks (14 and 23) failed for this reason alone' overstates it. Breaking down all 4 trials by reward_breakdown:\n\n- Task 14: fails in trial 2 with DB=0/COMMUNICATE=1 (this bug's signature); also fails in trials 3 and 4 with COMMUNICATE=0 -- an unrelated failure.\n- Task 23: fails in trials 2, 3 and 4 with DB=0/COMMUNICATE=1 (this bug's signature); also fails in trial 1 with COMMUNICATE=0 -- unrelated.\n\nSo of the 7 total (task, trial) failures across these two tasks, 4 match this bug's signature and 3 don't. Doesn't change the reproduction or the mechanism above, just correcting the closing summary."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-08T17:22:42Z",
+  "github_updated_at": "2026-09-09T19:03:47Z",
+  "github_author": "Migliaa",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__pr-518",
+  "task_names": [
+    "14",
+    "20",
+    "23",
+    "24",
+    "25"
+  ],
+  "resolution": "fixing",
+  "summary": "Airline tasks 14 and 23 in τ-bench v2.0.0 English text-v1 lose all database credit when the two gift cards in a booking are listed in the opposite order, even though the same cards are charged the same amounts and the rest of the final database is identical.",
+  "decision_note": "PR #518 links this report from its v1.0.1 Airline text submission. The v2.0.0 English text-v1 manifest uses the airline_50 registry subset, and the released booking tool and evaluator retain the same root cause. The tool copies payment_methods into payment_history in argument order. The DB scoring component hashes JSON with sorted dictionary keys and preserved list order. The direct container setup completed with the locked dependencies. The evaluator replay on tasks 14, 20, 23, 24, and 25 exited successfully. Each reference trajectory scored DB reward 1.0, and each payment permutation scored 0.0. The only DB difference in each pair was entry order in HATHAT.payment_history, with every payment ID and amount unchanged. Tasks 14 and 23 specifically reproduced the reported swap of the two gift cards while holding the other tool calls fixed. Task 24 also reproduced the hash behavior and explicitly asks to use the smaller gift card first. Open PR #784 proposes normalizing Airline payment history for grading.\n\nRun the same replay on the public release with Docker.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 2 --memory 4096m python:3.12-bookworm bash -s <<'SH'\nset -eu\ngit clone -q --depth 1 --filter=blob:none --sparse --branch v2.0.0 https://github.com/sierra-research/tau2-bench.git\ncd tau2-bench\ntest \"$(git rev-parse HEAD)\" = 989d3285ae669e49503324bdb9981bf14fccedeb\ngit sparse-checkout set src/tau2 data/tau2/domains/airline data/tau2/task_subsets\npython -m pip -q install uv\nuv sync --frozen --no-dev\nexport TAU2_DATA_DIR=\"$PWD/data\"\nexport LITELLM_LOCAL_MODEL_COST_MAP=True\nexport LOGURU_LEVEL=WARNING\nuv run --no-sync python - <<'PY'\nfrom copy import deepcopy\nfrom pathlib import Path\nimport json\nfrom tau2.data_model.message import AssistantMessage, ToolCall\nfrom tau2.domains.airline.environment import get_environment, get_tasks\nfrom tau2.evaluator.evaluator_env import EnvironmentEvaluator\n\ndef assess(task, swap=False):\n    env = get_environment()\n    messages = []\n    changed = False\n    for action in task.evaluation_criteria.actions:\n        arguments = deepcopy(action.arguments)\n        payments = arguments.get(\"payment_methods\", [])\n        if swap and action.name == \"book_reservation\" and len(payments) > 1 and not changed:\n            gift = [i for i, p in enumerate(payments) if p[\"payment_id\"].startswith(\"gift_card\")]\n            i, j = gift[:2] if len(gift) >= 2 else (0, 1)\n            payments[i], payments[j] = payments[j], payments[i]\n            changed = True\n        call = ToolCall(id=action.action_id, name=action.name, arguments=arguments, requestor=action.requestor)\n        response = env.get_response(call)\n        assert not response.error, (task.id, response.content)\n        messages.extend([AssistantMessage(role=\"assistant\", tool_calls=[call]), response])\n    assert changed == swap\n    check = EnvironmentEvaluator.calculate_reward(get_environment, task, messages).db_check\n    return check.db_reward, env.tools.db.model_dump()\n\nids = set(json.loads(Path(\"data/tau2/task_subsets/airline_50.json\").read_text())[\"task_ids\"])\nfor task in get_tasks():\n    if task.id not in ids or not any(a.name == \"book_reservation\" and len(a.arguments[\"payment_methods\"]) > 1 for a in task.evaluation_criteria.actions or []):\n        continue\n    ref_reward, ref_db = assess(task)\n    swap_reward, swap_db = assess(task, swap=True)\n    changed = []\n    for key, res in ref_db[\"reservations\"].items():\n        history = res[\"payment_history\"]\n        other = swap_db[\"reservations\"][key][\"payment_history\"]\n        if history != other:\n            changed.append(key)\n            assert sorted(history, key=lambda p: p[\"payment_id\"]) == sorted(other, key=lambda p: p[\"payment_id\"])\n            swap_db[\"reservations\"][key][\"payment_history\"] = history\n    assert len(changed) == 1 and ref_db == swap_db, (task.id, changed)\n    print(f\"task {task.id}: reference={ref_reward}, reordered={swap_reward}, only DB difference={changed[0]}.payment_history\", flush=True)\n    assert (ref_reward, swap_reward) == (1.0, 0.0)\nPY\nSH\n```",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/514",
+    "https://github.com/sierra-research/tau2-bench/issues/514#issuecomment-5607090539",
+    "https://github.com/sierra-research/tau2-bench/pull/518",
+    "https://github.com/sierra-research/tau2-bench/blob/d27a2ab8e885671884ed87bf9d9c289169de8567/web/leaderboard/public/submissions/custom-agent-gemini-3-5-flash-lite-noreasoning_andrea-migliavacca-polimi_2026-09-09/submission.json#L33-L44",
+    "https://github.com/sierra-research/tau2-bench/issues/736#issuecomment-7061797152",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/commit/989d3285ae669e49503324bdb9981bf14fccedeb",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json#L1-L24",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/multilingual/en/pack.yaml#L154-L158",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/airline_50.json#L21-L48",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/airline/tasks.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/airline/policy.md#L70-L83",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/evaluation.md#L12-L20",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/airline/tools.py#L295-L307",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/airline/tools.py#L350-L383",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/toolkit.py#L242-L244",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/utils.py#L36-L42",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L117-L131",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/uv.lock",
+    "https://github.com/sierra-research/tau2-bench/pull/784",
+    "https://github.com/sierra-research/tau2-bench/blob/d3154406e1d35c8ebaf350ec52aa35cd1a5b4f2a/src/tau2/evaluator/db_equivalence.py",
+    "https://github.com/sierra-research/tau2-bench/blob/d3154406e1d35c8ebaf350ec52aa35cd1a5b4f2a/tests/test_domains/test_airline/test_db_hash.py"
+  ],
+  "reviewed_at": "2026-12-11T11:48:50Z"
+}

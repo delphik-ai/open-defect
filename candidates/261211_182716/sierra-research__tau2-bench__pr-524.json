@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/524",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 524,
+  "title": "perf: improve batch worker scheduling",
+  "body": "Stack 5 of 5 extracted from #519; depends on #520. Interleaves units across concurrent runs, adds optional Linux CPU partitioning for local worker processes, improves worker log-handle ownership, and honors explicitly configured user voice settings.\n\nVerified with Ruff lint and format checks plus controller tests: 14 passed. The cumulative tip of this stack has the exact same Git tree as #519.",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/524#issuecomment-5610041202",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-09-09T23:16:22Z",
+      "updated_at": "2026-09-09T23:16:32Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Medium Risk**\nChanges controller scheduling order and worker process launch (affinity/taskset); behavior shifts for multi-config grids but is opt-in for CPU partitioning.\n\n**Overview**\nImproves **multi-run batch scheduling** and optional **local worker CPU isolation**, and fixes voice runs to respect configured user voice settings.\n\nThe controller work queue now **round-robin interleaves** units across concurrent runs (`zip_longest`) instead of draining one run before the next, so a shared worker fleet makes fairer progress under global/provider caps. `run_domains` and `drive_batches` gain an opt-in **`partition_cpus`** flag that, on Linux, pins each spawned worker to an affinity-derived CPU set via `taskset` (with oversubscription when there are more workers than CPUs).\n\nWorker subprocess logging now opens the log file inside a **`with` block** so the parent does not keep a long-lived handle. **`make_voice_run_settings`** uses `config.user_voice_settings` when set instead of always building default `VoiceSettings`.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit c3fb319980150f5e9c35936925eac9469d7fc0f9. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/runner/batch.py b/src/tau2/runner/batch.py\nindex 3e31dc2cc4..96e1ed992f 100644\n--- a/src/tau2/runner/batch.py\n+++ b/src/tau2/runner/batch.py\n@@ -492,7 +492,7 @@ def make_voice_run_settings(\n     from the config (so a worker process re-derives the same values).\"\"\"\n     if not isinstance(config, VoiceRunConfig):\n         return None, None\n-    user_voice_settings = VoiceSettings(\n+    user_voice_settings = config.user_voice_settings or VoiceSettings(\n         transcription_config=None,\n         synthesis_config=SynthesisConfig(),\n     )\n@@ -1129,6 +1129,7 @@ def run_domains(\n     workers: int,\n     provider_limits: Optional[dict[str, int]] = None,\n     global_limit: Optional[int] = None,\n+    partition_cpus: bool = False,\n ) -> dict[str, Results]:\n     \"\"\"Run several configs concurrently under one controller.\n \n@@ -1180,6 +1181,7 @@ def run_domains(\n             provider_limits=provider_limits,\n             global_limit=global_limit,\n             monitor=monitor,\n+            partition_cpus=partition_cpus,\n         )\n     finally:\n         monitor.stop()\ndiff --git a/src/tau2/runner/controller.py b/src/tau2/runner/controller.py\nindex fb4ab0c5b4..51d803d221 100644\n--- a/src/tau2/runner/controller.py\n+++ b/src/tau2/runner/controller.py\n@@ -20,6 +20,7 @@\n import threading\n import time\n import uuid\n+from itertools import zip_longest\n from pathlib import Path\n from typing import Callable, Optional\n \n@@ -161,7 +162,12 @@ def __init__(\n             raise ValueError(\"Controller runs must have unique run_ids\")\n         self.runs = {run.run_id: run for run in runs}\n         self.queue = WorkQueue(\n-            [unit for run in runs for unit in run.units],\n+            [\n+                unit\n+                for group in zip_longest(*(run.units for run in runs))\n+                for unit in group\n+                if unit is not None\n+            ],\n             max_attempts=max_attempts,\n             lease_ttl_seconds=lease_ttl_seconds,\n             provider_limits=provider_limits,\n@@ -357,11 +363,14 @@ def _start_server(app, host: str, port: int):\n \n \n def _spawn_worker(\n-    controller_url: str, slots: int, index: int, log_dir: Path\n+    controller_url: str,\n+    slots: int,\n+    index: int,\n+    log_dir: Path,\n+    cpu_ids: Optional[list[int]] = None,\n ) -> subprocess.Popen:\n     log_dir.mkdir(parents=True, exist_ok=True)\n     log_path = log_dir / f\"worker_{index}.log\"\n-    log_file = open(log_path, \"w\")\n     cmd = [\n         sys.executable,\n         \"-m\",\n@@ -373,10 +382,13 @@ def _spawn_worker(\n         \"--worker-id\",\n         f\"local-{index}\",\n     ]\n+    if cpu_ids is not None:\n+        cmd = [\"taskset\", \"--cpu-list\", \",\".join(map(str, cpu_ids)), *cmd]\n     logger.info(f\"Spawning worker {index}: {' '.join(cmd)} (log: {log_path})\")\n-    return subprocess.Popen(\n-        cmd, stdout=log_file, stderr=subprocess.STDOUT, env=os.environ.copy()\n-    )\n+    with open(log_path, \"w\") as log_file:\n+        return subprocess.Popen(\n+            cmd, stdout=log_file, stderr=subprocess.STDOUT, env=os.environ.copy()\n+        )\n \n \n def drive_batches(\n@@ -389,6 +401,7 @@ def drive_batches(\n     monitor: Optional[StatusMonitor] = None,\n     worker_log_dir: Optional[Path] = None,\n     host: str = \"127.0.0.1\",\n+    partition_cpus: bool = False,\n ) -> Controller:\n     \"\"\"Drive prepared runs to completion with locally-spawned worker processes.\n \n@@ -398,6 +411,16 @@ def drive_batches(\n     if workers <= 0:\n         raise ValueError(\"drive_batches needs workers >= 1\")\n \n+    cpu_sets = [None] * workers\n+    if partition_cpus:\n+        if not hasattr(os, \"sched_getaffinity\"):\n+            raise ValueError(\"CPU partitioning requires Linux affinity support\")\n+        cpus = sorted(os.sched_getaffinity(0))\n+        # Bound FFmpeg pools even when isolating more I/O-bound sims than CPUs.\n+        # Oversubscribed workers share a CPU, not a Python interpreter/GIL.\n+        partitions = min(workers, len(cpus))\n+        cpu_sets = [cpus[index % partitions :: partitions] for index in range(workers)]\n+\n     runs = [ControllerRun.from_prep(prep.run_id, prep) for prep in preps]\n     controller = Controller(\n         runs,\n@@ -425,7 +448,8 @@ def drive_batches(\n         )\n \n     procs = [\n-        _spawn_worker(controller_url, slots, i, worker_log_dir) for i in range(workers)\n+        _spawn_worker(controller_url, slots, i, worker_log_dir, cpu_sets[i])\n+        for i in range(workers)\n     ]\n     ConsoleDisplay.console.print(\n         Text(\n",
+  "github_state": "open",
+  "github_created_at": "2026-09-09T21:42:41Z",
+  "github_updated_at": "2026-09-09T23:16:32Z",
+  "github_author": "keshav-sierra",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__pr-524",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Tau-bench voice batches ignore explicit caller voice settings",
+  "summary": "Tau-bench v2.0.0 accepts explicit caller voice settings in VoiceRunConfig. The shared batch runner and distributed workers substitute default settings before building the simulated caller, so configured synthesis settings are silently lost in voice-v1 and voice-v2 runs that supply them.",
+  "decision_note": "The v2.0.0 release documents voice-v1 and voice-v2 as supported benchmark frames. Both use the shared VoiceRunConfig and batch runner. VoiceRunConfig accepts user_voice_settings, but make_voice_run_settings unconditionally constructs a default VoiceSettings for the local batch and the distributed worker. The caller builder uses the returned settings as its synthesis base. The upstream diff in open PR #524 uses config.user_voice_settings when provided and retains the defaults as a fallback. The unconditional initialization also remains on the default branch.",
+  "reviewed_at": "2026-12-11T11:47:04Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/524",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/README.md#L39-L51",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/simulation.py#L337",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/run_config.py#L596-L610",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/batch.py#L545-L561",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/batch.py#L885-L888",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/worker.py#L158-L189",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/build.py#L292-L339",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/build.py#L742-L765",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/runner/batch.py#L550-L566",
+    "https://github.com/sierra-research/tau2-bench/commit/c3fb319980150f5e9c35936925eac9469d7fc0f9"
+  ]
+}

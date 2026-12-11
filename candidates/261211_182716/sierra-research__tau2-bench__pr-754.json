@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/754",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 754,
+  "title": "fix: send xhigh and max effort to Anthropic adaptive-thinking models",
+  "body": "## Problem\n`reasoning_effort` of `xhigh` or `max` never reached Claude models that use adaptive thinking (Opus 4.6–4.8, Fable 5.x):\n- `_apply_anthropic_adaptive_thinking` only mapped low/medium/high to `output_config.effort`, so xhigh/max were dropped silently and the model ran at its default effort.\n- Setting `output_config` by hand fails too: LiteLLM's Anthropic request transform (litellm <1.82.7) rejects `xhigh`, and allows `max` only on Opus 4.6.\n\nThe API accepts both (`GET /v1/models/claude-fable-5-2` lists low, medium, high, xhigh and max).\n\n## Fix\n- xhigh and max now map to `output_config.effort` like the other levels.\n- A small wrapper around LiteLLM's `AnthropicConfig.transform_request` holds an xhigh/max `output_config` back while LiteLLM builds the request, then puts it back on the built request. Nothing else in the request changes, and low/medium/high still go through LiteLLM's normal path.\n\n## Tests\n- Unit tests: xhigh/max become `output_config`; LiteLLM's built request keeps xhigh/max and high; an explicit `output_config` still wins.\n- Live check: `generate(\"anthropic/claude-fable-5-2\", ..., reasoning_effort=\"xhigh\"|\"max\")` returns normally, and the request carries `output_config: {effort: xhigh|max}`.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/754#issuecomment-6778769981",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-11-10T20:43:00Z",
+      "updated_at": "2026-11-10T20:43:05Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Medium Risk**\nMonkeypatches LiteLLM’s Anthropic request transform at import time; behavior is scoped to `xhigh`/`max` output_config but affects all Anthropic calls through that stack.\n\n**Overview**\n**`reasoning_effort` of `xhigh` or `max`** now maps to Anthropic adaptive-thinking requests via `output_config.effort` (the allowed-effort set in `llm_utils` was extended accordingly).\n\nBecause LiteLLM’s Anthropic `transform_request` would strip or reject those values, the module installs a **one-time wrapper** that temporarily removes `output_config` while LiteLLM builds the body, then restores it on the final request so the API still receives `xhigh`/`max`.\n\nTests cover generation kwargs for Opus/Fable models, the patched transform path, and the rule that an explicit `output_config` overrides `reasoning_effort`.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit e42bb8de5e22282960d7a141711113c15ca6f4b8. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/utils/llm_utils.py b/src/tau2/utils/llm_utils.py\nindex 9b0ed1ee7..812c78049 100644\n--- a/src/tau2/utils/llm_utils.py\n+++ b/src/tau2/utils/llm_utils.py\n@@ -436,7 +436,45 @@ def _write_llm_log(\n     \"claude-opus-4-8\",\n     \"claude-fable-5\",\n )\n-_ANTHROPIC_OUTPUT_CONFIG_EFFORTS = frozenset({\"low\", \"medium\", \"high\"})\n+_ANTHROPIC_OUTPUT_CONFIG_EFFORTS = frozenset({\"low\", \"medium\", \"high\", \"xhigh\", \"max\"})\n+# Efforts the API accepts but LiteLLM's Anthropic request transform rejects\n+# (it allows only low/medium/high, plus max on Opus 4.6).\n+_LITELLM_REJECTED_EFFORTS = frozenset({\"xhigh\", \"max\"})\n+\n+\n+def _allow_top_anthropic_efforts() -> None:\n+    \"\"\"Let xhigh and max effort through LiteLLM's Anthropic request check.\n+\n+    The effort is held back while LiteLLM builds the request and put back on\n+    the built request, so everything else LiteLLM does is unchanged.\n+    \"\"\"\n+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig\n+\n+    original = AnthropicConfig.transform_request\n+    if getattr(original, \"_tau2_top_efforts\", False):\n+        return\n+\n+    def transform_request(self, model, messages, optional_params, *args, **kwargs):\n+        output_config = optional_params.get(\"output_config\")\n+        held = None\n+        if (\n+            isinstance(output_config, dict)\n+            and output_config.get(\"effort\") in _LITELLM_REJECTED_EFFORTS\n+        ):\n+            held = output_config\n+            optional_params = {\n+                k: v for k, v in optional_params.items() if k != \"output_config\"\n+            }\n+        data = original(self, model, messages, optional_params, *args, **kwargs)\n+        if held is not None:\n+            data[\"output_config\"] = held\n+        return data\n+\n+    transform_request._tau2_top_efforts = True\n+    AnthropicConfig.transform_request = transform_request\n+\n+\n+_allow_top_anthropic_efforts()\n \n \n def _openai_responses_bridge_model(model: str) -> str:\ndiff --git a/tests/test_llm_utils_reasoning.py b/tests/test_llm_utils_reasoning.py\nindex 02a979341..485af3370 100644\n--- a/tests/test_llm_utils_reasoning.py\n+++ b/tests/test_llm_utils_reasoning.py\n@@ -74,6 +74,55 @@ def test_recognized_effort_levels_become_output_config(\n     assert capture_completion.get(\"thinking\") == {\"type\": \"adaptive\"}\n \n \n+@pytest.mark.parametrize(\"model\", [\"claude-opus-4-8\", \"anthropic/claude-fable-5-2\"])\n+@pytest.mark.parametrize(\"effort\", [\"xhigh\", \"max\"])\n+def test_top_effort_levels_become_output_config(\n+    capture_completion, messages, model, effort\n+):\n+    llm_utils.generate(model, messages, reasoning_effort=effort)\n+    assert capture_completion.get(\"thinking\") == {\"type\": \"adaptive\"}\n+    assert capture_completion.get(\"output_config\") == {\"effort\": effort}\n+    assert \"reasoning_effort\" not in capture_completion\n+\n+\n+def _build_anthropic_request(optional_params: dict) -> dict:\n+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig\n+\n+    return AnthropicConfig().transform_request(\n+        model=\"claude-fable-5-2\",\n+        messages=[{\"role\": \"user\", \"content\": \"hi\"}],\n+        optional_params=optional_params,\n+        litellm_params={},\n+        headers={},\n+    )\n+\n+\n+@pytest.mark.parametrize(\"effort\", [\"xhigh\", \"max\"])\n+def test_litellm_request_keeps_top_effort(effort):\n+    data = _build_anthropic_request(\n+        {\"thinking\": {\"type\": \"adaptive\"}, \"output_config\": {\"effort\": effort}}\n+    )\n+    assert data[\"output_config\"] == {\"effort\": effort}\n+    assert data[\"thinking\"] == {\"type\": \"adaptive\"}\n+\n+\n+def test_litellm_request_keeps_high_effort():\n+    data = _build_anthropic_request(\n+        {\"thinking\": {\"type\": \"adaptive\"}, \"output_config\": {\"effort\": \"high\"}}\n+    )\n+    assert data[\"output_config\"] == {\"effort\": \"high\"}\n+\n+\n+def test_explicit_output_config_wins(capture_completion, messages):\n+    llm_utils.generate(\n+        \"claude-fable-5-2\",\n+        messages,\n+        reasoning_effort=\"max\",\n+        output_config={\"effort\": \"low\"},\n+    )\n+    assert capture_completion.get(\"output_config\") == {\"effort\": \"low\"}\n+\n+\n @pytest.mark.parametrize(\"effort\", [\"minimal\", \"none\", \"weird\"])\n def test_unrecognized_effort_sends_bare_adaptive(capture_completion, messages, effort):\n     llm_utils.generate(\"claude-opus-4-8\", messages, reasoning_effort=effort)\n",
+  "github_state": "closed",
+  "github_created_at": "2026-11-10T20:42:46Z",
+  "github_updated_at": "2026-11-10T20:51:09Z",
+  "github_author": "soham-sierra",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-11-10T20:51:09Z",
+  "github_merged_at": "2026-11-10T20:51:09Z",
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "tau-bench",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__pr-754",
+  "task_names": [],
+  "resolution": "fixed",
+  "defect_title": "τ-bench silently drops xhigh and max reasoning effort for Claude adaptive-thinking models",
+  "summary": "The shared τ-bench v2.0.0 text harness silently drops reasoning_effort=xhigh or max for Claude models that use adaptive thinking. When adaptive thinking is configured automatically, the request leaves output_config.effort unset and uses the provider's default effort.",
+  "decision_note": "The latest published stable release, τ-bench v2.0.0, forwards agent and simulated-user model arguments to the shared generate function. Its adaptive-thinking helper removes reasoning_effort and only copies low, medium, and high into output_config.effort. This affects the shared text harness across tasks. Merged PR #754 adds xhigh and max to the mapping, preserves both values through LiteLLM's Anthropic request transform, and adds regression tests for both steps. The merge landed after v2.0.0, which still contains the defect.",
+  "reviewed_at": "2026-12-11T12:20:52Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/754",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/llm_utils.py#L433-L439",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/llm_utils.py#L487-L504",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/agent/llm_agent.py#L138-L144",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/user/user_simulator.py#L194-L200",
+    "https://github.com/sierra-research/tau2-bench/commit/c06b07dd7c4d4ec61ba6ff9bcdf0b15dd7ef36d4",
+    "https://github.com/sierra-research/tau2-bench/blob/c06b07dd7c4d4ec61ba6ff9bcdf0b15dd7ef36d4/tests/test_llm_utils_reasoning.py#L77-L112"
+  ]
+}

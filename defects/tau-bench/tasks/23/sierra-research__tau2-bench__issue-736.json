@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "tau-bench__sierra-research__tau2-bench__issue-736",
+  "benchmark_name": "tau-bench",
+  "scope": "task_specific",
+  "task_names": [
+    "23"
+  ],
+  "resolution": "found",
+  "title": "Airline DB grading rejects equivalent bookings when generated reservation IDs depend on booking order",
+  "summary": "In τ-bench v2.0.0 English text-v1 Airline task 23, reversing three otherwise identical bookings after the required cancellation changes which generated ID each reservation receives. The evaluator compares raw DB hashes and gives the reordered trajectory zero DB credit.",
+  "canonical_source_url": "https://github.com/sierra-research/tau2-bench/issues/736",
+  "evidence_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/736",
+    "https://github.com/sierra-research/tau2-bench/issues/736#issuecomment-7061797152",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json#L1-L12",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/airline_50.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/airline/tasks.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/airline/policy.md",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/evaluation.md#L15-L20",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/airline/tools.py#L131-L144",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/airline/tools.py#L379-L384",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L116-L131",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/utils.py#L36-L42",
+    "https://github.com/sierra-research/tau2-bench/issues/514",
+    "https://github.com/sierra-research/tau2-bench/pull/518",
+    "https://github.com/sierra-research/tau2-bench/pull/784",
+    "https://github.com/sierra-research/tau2-bench/blob/d3154406e1d35c8ebaf350ec52aa35cd1a5b4f2a/src/tau2/evaluator/db_equivalence.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-11-01T23:29:06Z",
+  "last_reviewed_at": "2026-12-11T12:04:33Z",
+  "decision_note": "The v2.0.0 English text-v1 manifest selects airline_50, and task 23 is the only selected Airline task with more than one reference booking. Its scenario requires three separate reservations with specified payments and permits the bookings in any order. The booking tool allocates the first unused reservation ID and stores it in the reservation record, the DB key, and the user's reservations list. The evaluator compares the resulting raw DB hashes.\n\nDirect container setup completed with the locked dependencies. The model-free replay exited successfully and matched the reported failures. Task 23 scored DB reward 1.0 in reference order and 0.0 with the same cancellation followed by the three bookings in reverse. HATHAT and HATHAV switched between Mohamed and Liam, while Raj kept HATHAU. The complete DB states matched after normalizing the three generated IDs and their references. The replay also found DB reward 1.0 to 0.0 on tasks 8 and 14 when only the passenger list order changed. Open PR #784 addresses that separate passenger-list failure and the payment-history ordering already documented by #514 and #518. Its normalization sorts two reservation fields and leaves generated IDs intact. This record covers the booking-order failure on task 23, which is still open.\n\nReplay against the public release with Docker.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 2 --memory 4096m python:3.12-bookworm bash -s <<'SH'\nset -eu\ngit clone -q --depth 1 --filter=blob:none --sparse --branch v2.0.0 https://github.com/sierra-research/tau2-bench.git\ncd tau2-bench\ntest \"$(git rev-parse HEAD)\" = 989d3285ae669e49503324bdb9981bf14fccedeb\ngit sparse-checkout set src/tau2 data/tau2/domains/airline data/tau2/task_subsets\npython -m pip -q install uv\nuv sync --frozen --no-dev\nexport TAU2_DATA_DIR=\"$PWD/data\"\nexport LITELLM_LOCAL_MODEL_COST_MAP=True\nexport LOGURU_LEVEL=WARNING\nuv run --no-sync python - <<'PY'\nfrom copy import deepcopy\nfrom pathlib import Path\nimport json\nfrom tau2.data_model.message import AssistantMessage, ToolCall\nfrom tau2.domains.airline.environment import get_environment, get_tasks\nfrom tau2.evaluator.evaluator_env import EnvironmentEvaluator\n\nids = set(json.loads(Path(\"data/tau2/task_subsets/airline_50.json\").read_text())[\"task_ids\"])\ntasks = [t for t in get_tasks() if t.id in ids and t.evaluation_criteria.actions]\n\ndef assess(task, actions, reverse_passengers=False):\n    env = get_environment()\n    messages = []\n    for action in actions:\n        args = deepcopy(action.arguments)\n        if reverse_passengers and action.name == \"book_reservation\" and len(args[\"passengers\"]) > 1:\n            args[\"passengers\"].reverse()\n        call = ToolCall(id=action.action_id, name=action.name, arguments=args, requestor=action.requestor)\n        response = env.get_response(call)\n        assert not response.error, (task.id, response.content)\n        messages.extend([AssistantMessage(role=\"assistant\", tool_calls=[call]), response])\n    reward = EnvironmentEvaluator.calculate_reward(get_environment, task, messages).db_check.db_reward\n    return reward, env.tools.db.model_dump()\n\nfor task in tasks:\n    actions = task.evaluation_criteria.actions\n    if not any(a.name == \"book_reservation\" and len(a.arguments[\"passengers\"]) > 1 for a in actions):\n        continue\n    good, gold = assess(task, actions)\n    bad, actual = assess(task, actions, True)\n    changed = []\n    for key, reservation in gold[\"reservations\"].items():\n        other = actual[\"reservations\"][key]\n        if reservation[\"passengers\"] != other[\"passengers\"]:\n            changed.append(key)\n            assert reservation[\"passengers\"] == other[\"passengers\"][::-1]\n            other[\"passengers\"] = reservation[\"passengers\"]\n    assert changed and actual == gold and (good, bad) == (1.0, 0.0)\n    print(f\"task {task.id}: {good} -> {bad}; only passenger order changed in {changed}\", flush=True)\n\ntask = next(t for t in tasks if t.id == \"23\")\nactions = task.evaluation_criteria.actions\nassert [a.name for a in actions] == [\"cancel_reservation\"] + [\"book_reservation\"] * 3\ngood, gold = assess(task, actions)\nbad, actual = assess(task, [actions[0], *reversed(actions[1:])])\ngenerated = {\"HATHAT\", \"HATHAU\", \"HATHAV\"}\n\ndef normalize(db):\n    for key in sorted(generated):\n        reservation = db[\"reservations\"].pop(key)\n        passenger = reservation[\"passengers\"][0]\n        identity = (passenger[\"first_name\"], passenger[\"last_name\"])\n        reservation[\"reservation_id\"] = identity\n        db[\"reservations\"][identity] = reservation\n    for user in db[\"users\"].values():\n        refs = user[\"reservations\"]\n        if generated.intersection(refs):\n            assert generated.issubset(refs)\n            user[\"reservations\"] = [key for key in refs if key not in generated]\n    return db\n\nassert (good, bad) == (1.0, 0.0)\nfor label, db in ((\"reference\", gold), (\"reversed\", actual)):\n    print(label, {key: db[\"reservations\"][key][\"passengers\"][0][\"first_name\"] for key in sorted(generated)}, flush=True)\nassert normalize(gold) == normalize(actual)\nprint(f\"task 23: {good} -> {bad}; databases match after normalizing generated reservation IDs and their references\", flush=True)\nPY\nSH\n```",
+  "reported_by": {
+    "login": "Scienceconsult94",
+    "association": "NONE",
+    "source_url": "https://github.com/sierra-research/tau2-bench/issues/736",
+    "reported_at": "2026-11-01T23:29:06Z"
+  }
+}

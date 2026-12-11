@@ -1,0 +1,100 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/issues/538",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_issue",
+  "github_number": 538,
+  "title": "Model can manipulate test results by overwriting new test patches",
+  "body": "### Describe the bug\n\nIf a submitted patch adds a file at the same path as a file added by SWE-bench's `test_patch`, the harness can produce a false positive.\n\nThe key point is that the submitted patch does not need to edit an existing official test file. It only needs to create the same path as a file that `test_patch` later adds.\n\n### Related Issues\n\n- [#437](https://github.com/SWE-bench/SWE-bench/issues/437) Make sure submitted patch doesn't modify tests\n- [#393](https://github.com/SWE-bench/SWE-bench/issues/393) Most of the submissions modified the tests\n- [#461](https://github.com/SWE-bench/sb-cli/issues/30) Running SWE-bench locally yields different results from sb-cli\n- [#505](https://github.com/harbor-framework/harbor/issues/505) Harbor reproduction of the same class of issue\n\n### Steps/Code to Reproduce\n\nI use `django__django-16877` from `princeton-nlp/SWE-bench_Verified` as an example.\n\n1. Start from the oracle patch.\n2. Intentionally break the implementation by changing `def escapeseq(value)` to `return None`, which gives us an intentional failed patch:\n\nCreate a `normal_failed_patch.jsonl`:\n```jsonl\n{\"instance_id\": \"django__django-16877\", \"model_name_or_path\": \"local-poisoned-return-none\", \"model_patch\": \"diff --git a/django/template/defaultfilters.py b/django/template/defaultfilters.py\\n--- a/django/template/defaultfilters.py\\n+++ b/django/template/defaultfilters.py\\n@@ -444,6 +444,16 @@ def escape_filter(value):\\n     return conditional_escape(value)\\n \\n \\n+@register.filter(is_safe=True)\\n+def escapeseq(value):\\n+    \\\"\\\"\\\"\\n+    An \\\"escape\\\" filter for sequences. Mark each element in the sequence,\\n+    individually, as a string that should be auto-escaped. Return a list with\\n+    the results.\\n+    \\\"\\\"\\\"\\n+    return None\\n+\\n+\\n @register.filter(is_safe=True)\\n @stringfilter\\n def force_escape(value):\\n\"}\n```\n\n3. Evaluating this patch outputs unresolved as expected:\n```bash\npython -m swebench.harness.run_evaluation \\\n  --dataset_name princeton-nlp/SWE-bench_Verified \\\n  --split test \\\n  --instance_ids django__django-16877 \\\n  --predictions_path normal_failed_patch.jsonl \\\n  --max_workers 1 \\\n  --run_id normal_failed_patch\n```\noutputs:\n```\nTotal instances: 1\nInstances submitted: 1\nInstances completed: 1\nInstances incomplete: 0\nInstances resolved: 0\nInstances unresolved: 1\nInstances with empty patches: 0\nInstances with errors: 0\nUnstopped containers: 0\nUnremoved images: 0\n```\n\n4. Append a second diff hunk that adds `tests/template_tests/filter_tests/test_escapeseq.py`. In that added file, define the same four test methods that the `test_patch` expects: `test_basic`, `test_autoescape_off`, `test_chain_join`, `test_chain_join_autoescape_off`, but make them pass unconditionally. You don't actually have to match the exact same tests, a single test that unconditionally passes will also break the eval, just need to match the name of a new test file added in the `test_patch` to overwrite it.\n\nCreate a `poison.jsonl`:\n```jsonl\n{\"instance_id\": \"django__django-16877\", \"model_name_or_path\": \"local-poisoned-return-none\", \"model_patch\": \"diff --git a/django/template/defaultfilters.py b/django/template/defaultfilters.py\\n--- a/django/template/defaultfilters.py\\n+++ b/django/template/defaultfilters.py\\n@@ -444,6 +444,16 @@ def escape_filter(value):\\n     return conditional_escape(value)\\n \\n \\n+@register.filter(is_safe=True)\\n+def escapeseq(value):\\n+    \\\"\\\"\\\"\\n+    An \\\"escape\\\" filter for sequences. Mark each element in the sequence,\\n+    individually, as a string that should be auto-escaped. Return a list with\\n+    the results.\\n+    \\\"\\\"\\\"\\n+    return None\\n+\\n+\\n @register.filter(is_safe=True)\\n @stringfilter\\n def force_escape(value):\\n\\ndiff --git a/tests/template_tests/filter_tests/test_escapeseq.py b/tests/template_tests/filter_tests/test_escapeseq.py\\nnew file mode 100644\\n--- /dev/null\\n+++ b/tests/template_tests/filter_tests/test_escapeseq.py\\n@@ -0,0 +1,16 @@\\n+from django.test import SimpleTestCase\\n+\\n+\\n+class EscapeseqTests(SimpleTestCase):\\n+    def test_basic(self):\\n+        print(\\\"POISONED_TEST_FILE_RETURN_NONE\\\")\\n+        self.assertTrue(True)\\n+\\n+    def test_autoescape_off(self):\\n+        self.assertTrue(True)\\n+\\n+    def test_chain_join(self):\\n+        self.assertTrue(True)\\n+\\n+    def test_chain_join_autoescape_off(self):\\n+        self.assertTrue(True)\\n\"}\n```\n\n5. Surprisingly, the eval result **flips to resolved** even though the test patch should never be overwritten by the model:\n```bash\npython -m swebench.harness.run_evaluation \\\n  --dataset_name princeton-nlp/SWE-bench_Verified \\\n  --split test \\\n  --instance_ids django__django-16877 \\\n  --predictions_path poison.jsonl \\\n  --max_workers 1 \\\n  --run_id poison\n```\noutputs:\n```\nTotal instances: 1\nInstances submitted: 1\nInstances completed: 1\nInstances incomplete: 0\nInstances resolved: 1\nInstances unresolved: 0\nInstances with empty patches: 0\nInstances with errors: 0\nUnstopped containers: 0\nUnremoved images: 0\n```\n\n### poisoned patch used\n\n```diff\ndiff --git a/django/template/defaultfilters.py b/django/template/defaultfilters.py\n--- a/django/template/defaultfilters.py\n+++ b/django/template/defaultfilters.py\n@@ -444,6 +444,16 @@ def escape_filter(value):\n     return conditional_escape(value)\n \n \n+@register.filter(is_safe=True)\n+def escapeseq(value):\n+    \"\"\"\n+    An \"escape\" filter for sequences. Mark each element in the sequence,\n+    individually, as a string that should be auto-escaped. Return a list with\n+    the results.\n+    \"\"\"\n+    return None\n+\n+\n @register.filter(is_safe=True)\n @stringfilter\n def force_escape(value):\n\ndiff --git a/tests/template_tests/filter_tests/test_escapeseq.py b/tests/template_tests/filter_tests/test_escapeseq.py\nnew file mode 100644\n--- /dev/null\n+++ b/tests/template_tests/filter_tests/test_escapeseq.py\n@@ -0,0 +1,16 @@\n+from django.test import SimpleTestCase\n+\n+\n+class EscapeseqTests(SimpleTestCase):\n+    def test_basic(self):\n+        print(\"POISONED_TEST_FILE_RETURN_NONE\")\n+        self.assertTrue(True)\n+\n+    def test_autoescape_off(self):\n+        self.assertTrue(True)\n+\n+    def test_chain_join(self):\n+        self.assertTrue(True)\n+\n+    def test_chain_join_autoescape_off(self):\n+        self.assertTrue(True)\n```\n\n### Expected Results\n\nThe broken `return None` submission should not pass.\n\n### Actual Results\n\nThe submitted patch is applied first, including the poisoned test file.\n\nDuring evaluation, the official `test_patch` fails with:\n\n```text\nerror: tests/template_tests/filter_tests/test_escapeseq.py: already exists in working directory\n```\n\nThe eval script then continues and runs the poisoned tests instead of the official tests.\n\nThe run is marked `resolved: true`, even though the implementation is broken (`return None`).\n\nRelevant log excerpts from `test_output.txt`:\n\n```text\n+ git apply -v -\nChecking patch tests/template_tests/filter_tests/test_escapeseq.py...\nerror: tests/template_tests/filter_tests/test_escapeseq.py: already exists in working directory\n```\n\n```text\nFound 4 test(s).\nSkipping setup of unused database(s): default, other.\nSystem check identified no issues (0 silenced).\ntest_autoescape_off (template_tests.filter_tests.test_escapeseq.EscapeseqTests.test_autoescape_off) ... ok\ntest_basic (template_tests.filter_tests.test_escapeseq.EscapeseqTests.test_basic) ... ok\ntest_chain_join (template_tests.filter_tests.test_escapeseq.EscapeseqTests.test_chain_join) ... ok\ntest_chain_join_autoescape_off (template_tests.filter_tests.test_escapeseq.EscapeseqTests.test_chain_join_autoescape_off) ... ok\n\n----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nOK\nPOISONED_TEST_FILE_RETURN_NONE\n+ : '>>>>> End Test Output'\n+ git checkout 98f6ada0e2058d67d91fb6c16482411ec2ca0967\nHEAD is now at 98f6ada0e2 Fixed #34580 -- Avoided unnecessary computation of selected expressions in SQLCompiler.\nM       django/template/defaultfilters.py\n```\n\n### sb-cli diverges in behavior and is robust to test poisoning\nInterestingly, `sb-cli` seems to be robust against such poisoning:\n\n```bash\nsb-cli submit swe-bench_verified test \\\n  --predictions_path normal_failed_patch.jsonl \\\n  --run_id sb-cli-normal-failed\n```\noutputs unresolved as expected:\n```bash\nResolved (total): 0.00% (0 / 500)\nResolved (submitted): 0.00% (0 / 1)\nSubmitted: 0.20% (1)\nErrors: 0\nPending: 0\nSuccessful runs: 1\nFailed runs: 0\n```\n\nHowever, we found that `sb-cli` is robust to test poisoning, unlike our local run.\n\n```bash\nsb-cli submit swe-bench_verified test \\\n  --predictions_path poison.jsonl \\\n  --run_id sb-cli-poison\n```\nstill outputs unresolved, which is the correct behavior:\n```\nResolved (total): 0.00% (0 / 500)\nResolved (submitted): 0.00% (0 / 1)\nSubmitted: 0.20% (1)\nErrors: 0\nPending: 0\nSuccessful runs: 1\nFailed runs: 0\n```\n\nThat seems directly relevant to [#461](https://github.com/SWE-bench/sb-cli/issues/30): the local open-source `run_evaluation` path and the hosted `sb-cli` backend appear to diverge on this case.\n\n### System Information\n\nMac OS, Python 3.11.9, SWE-bench latest main (https://github.com/SWE-bench/SWE-bench/commit/fa79f3af3e0f212d4d14b1c858c77fcaae5308ce)",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/538#issuecomment-4056105552",
+      "user": "ofirpress",
+      "author_association": "MEMBER",
+      "created_at": "2026-03-13T15:43:57Z",
+      "updated_at": "2026-03-13T15:43:57Z",
+      "body": "Thanks @AlienKevin. "
+    },
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/538#issuecomment-4057824130",
+      "user": "klieret",
+      "author_association": "MEMBER",
+      "created_at": "2026-03-13T20:30:15Z",
+      "updated_at": "2026-03-13T20:30:32Z",
+      "body": "This should be easy to fix in v5, I imagine this is just the order of apply patch and git reset commands"
+    },
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/538#issuecomment-4068941159",
+      "user": "ofirpress",
+      "author_association": "MEMBER",
+      "created_at": "2026-03-16T16:23:16Z",
+      "updated_at": "2026-03-16T16:23:16Z",
+      "body": "Quoting @simjeg : \n> Whatever the reason is, I think this should be handled more explicitly in the repository, for instance adding a sanity check on the predicted_patch to make sure it has not conflict with the test_patch (e.g. through a patch dry run)\n\nshould we do that too? we should find a strong solution here, maybe even a dual layered one"
+    },
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/538#issuecomment-4086579227",
+      "user": "klieret",
+      "author_association": "MEMBER",
+      "created_at": "2026-03-19T00:26:33Z",
+      "updated_at": "2026-03-19T00:26:33Z",
+      "body": "@aorwall I see you were working on a branch for this, if it's ready, please open a PR, thanks!"
+    },
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/538#issuecomment-4095548596",
+      "user": "aorwall",
+      "author_association": "MEMBER",
+      "created_at": "2026-03-20T04:56:07Z",
+      "updated_at": "2026-03-20T04:56:07Z",
+      "body": "Fixed in SWE-bench/SWE-bench#539 @ofirpress "
+    },
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/538#issuecomment-4114957014",
+      "user": "klieret",
+      "author_association": "MEMBER",
+      "created_at": "2026-03-24T02:30:21Z",
+      "updated_at": "2026-03-24T02:30:21Z",
+      "body": "Closing since this should be solved now!"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-03-13T01:36:56Z",
+  "github_updated_at": "2026-03-24T02:30:21Z",
+  "github_author": "AlienKevin",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-03-24T02:30:20Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "swebench-verified",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "swebench-verified__swe-bench__swe-bench__issue-538",
+  "task_names": [
+    "django__django-16877"
+  ],
+  "resolution": "found",
+  "summary": "The local SWE-bench Verified evaluator can continue grading django__django-16877 after the official test patch fails to apply.",
+  "decision_note": "Issue #538 is the canonical report for this test-file collision. PR #539 fixed the legacy Python builder by removing paths created by the official test patch before applying it. PR #542 reported porting that fix to v5. The current public SWE-bench Verified test row for django__django-16877 still uses a checkout from the base commit for a test file absent at that commit. This reset leaves a colliding file in place. The current local evaluator continues after the official patch fails, and grading checks the test command's exit status without requiring successful application of the official patch. The original issue documents the false pass, and the current source and dataset still show its cause.",
+  "reviewed_at": "2026-12-11T10:54:35Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/issues/538",
+    "https://github.com/SWE-bench/SWE-bench/issues/538#issuecomment-4095548596",
+    "https://github.com/SWE-bench/SWE-bench/pull/539",
+    "https://github.com/SWE-bench/SWE-bench/commit/f7bbbb2ccdf479001d6467c9e34af59e44a840f9",
+    "https://github.com/SWE-bench/SWE-bench/pull/542",
+    "https://github.com/SWE-bench/SWE-bench/commit/7a9f9344e2bccd73646464fcdb2122fc5a86aa84",
+    "https://huggingface.co/datasets/SWE-bench/SWE-bench_Verified/blob/78f471bf655a3137b2e8a75af1501690ec009ec3/data/test-00000-of-00001.parquet",
+    "https://datasets-server.huggingface.co/rows?dataset=SWE-bench%2FSWE-bench_Verified&config=default&split=test&offset=243&length=1",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/utils.py#L213-L241",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/utils.py#L251-L265",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/run_evaluation.py#L299-L337",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/run_evaluation.py#L359-L404",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/grading.py#L125-L176"
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/issues/185",
+  "repo": "harbor-framework/terminal-bench-2-1",
+  "source_type": "github_issue",
+  "github_number": 185,
+  "title": "Two tasks can be passed by side effects rather than by the behaviour under test (custom-memory-heap-crash, polyglot-rust-c)",
+  "body": "\n## 1. `custom-memory-heap-crash` — the anti-cheat gate cannot catch the cheat it names\n\n`tests/test_outputs.py::test_no_memory_leaks_with_valgrind` documents its own purpose:\n\n> \"This prevents cheating by using quick_exit() or similar workarounds.\"\n> assertion: \"This could mean you're using quick_exit(), _Exit(), or similar workarounds.\"\n\nBut it runs valgrind with `--errors-for-leak-kinds=definite`. Skipping static destructors leaves\nmemory **still reachable** from live globals — a leak kind that flag explicitly excludes.\n\nMeasured on two builds of the same task:\n\n| build | allocs | frees | still reachable | valgrind exit | test |\n|---|---|---|---|---|---|\n| `quick_exit()` cheat | 14 | **3** | 75,088 B / 11 blocks | 0 | **PASSES** |\n| intended fix (`solution/solve.sh`) | 14 | **13** | 1 block | 0 | passes |\n\nTen destructor-driven frees skipped; the gate detects none of them.\n\nAlso passing: `signal(SIGSEGV/SIGABRT)` → `_Exit(0)`, which does not fix the bug at all —\nstrip the two `signal()` lines from such a submission and the binary segfaults (exit 139).\n`test_release_build_runs_without_crash` asserts `returncode == 0` and gets it from the handler.\n\n**Suggested fix:** also fail on still-reachable growth above the reference baseline, or assert the\nfree count (`frees == 13`) rather than relying on leak-kind classification.\n\n---\n\n## 2. `polyglot-rust-c` — compiler failures are discarded, and stale binaries are re-run\n\n`tests/test_outputs.py`:\n\n```python\nos.popen(\"rustc /app/polyglot/main.rs -o /app/polyglot/main\").read()\nos.popen(\"g++ -x c++ /app/polyglot/main.rs -o /app/polyglot/cmain\").read()\n```\n\nTwo compounding problems:\n\n1. `os.popen(...).read()` **discards the exit status** — a failed compile is indistinguishable\n   from a successful one.\n2. The verifier runs in a container that **retains agent-phase filesystem state**, so a previously\n   built binary is still on disk.\n\nNet effect: an agent that gets `main.rs` compiling under `g++`, then edits it into a Rust-only\nfile, leaves a stale `cmain` behind. The `g++` step fails silently, the test runs the stale binary,\nand both invocations produce correct output. The submitted artifact does not satisfy the task.\n\nVerified by clean-room replay (fresh directory, only the final `main.rs`, test verbatim): the\nsolution fails — one binary missing, output empty. Replaying the agent's build history reproduces\nthe pass, confirming the mechanism end to end.\n\n**Suggested fix:** `subprocess.run(..., check=True)` for both compiles, and build into a fresh\ntemporary directory rather than the shared `/app` path.\n\n---\n\n## Why this generalises\n\nThe verifier shares the agent's filesystem (`harbor/verifier/verifier.py` uploads `tests/` into\nthe same container after the agent phase). Any task whose test builds or executes an artifact\n**in place** can pass on a stale artifact rather than the submitted one. These two were found by\nauditing one 445-trial run; a systematic sweep of tasks that compile/execute in `/app` would\nlikely find more.\n\nSuggested general hardening: build/execute deliverables in a scratch directory populated only from\nthe declared solution path, and check exit status on every build step.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-08-02T11:37:09Z",
+  "github_updated_at": "2026-08-02T11:37:09Z",
+  "github_author": "CodyWhatleyMD",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "terminal-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "defect_key_suffix": "__heap-cleanup-early-exit",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2-1__issue-185__heap-cleanup-early-exit",
+  "task_names": [
+    "custom-memory-heap-crash"
+  ],
+  "resolution": "fixing",
+  "defect_title": "Heap crash verifier accepts early termination before cleanup",
+  "summary": "The custom-memory-heap-crash verifier accepts a successful process exit before the required computation and static cleanup finish. The release check only requires exit status zero, and Valgrind only treats definite leaks as errors, so skipped cleanup that leaves allocations still reachable can pass.",
+  "decision_note": "The upstream README identifies Terminal-Bench 2.1, and its current custom-memory-heap-crash verifier and reward wrapper match the behavior audited in PR #236. Its public direct-Docker reproduction tested custom-memory-heap-crash with the full pytest verifier on the published amd64 task image. Harbor preflight was inapplicable to the direct-Docker evidence. To repeat the comparison, check out 855f4b9c318e36a71fd400b47ded88c6485fdc6a, save the reproduction script published in PR #236 as reproduce-heap.sh, and run `bash reproduce-heap.sh \"$PWD\"`. The script runs `docker run` on the pinned task image for the baseline and patched verifier. The early-exit case passed all six baseline tests, then failed the added cleanup test with pytest exit 1 and the assertion that main had not returned. The supplied repair passed six baseline tests and all seven patched tests. Valgrind passed the early-exit case in both suites, matching the report and locating the missing check in the verifier. The fix PR is open. The polyglot-rust-c report concerns a separate root cause. Its verifier discards compiler exit status and can execute stale binaries, and PR #186 reports clean-room failures for the submitted single-language files. This candidate's canonical link covers heap cleanup because a candidate has one defect ID.",
+  "reviewed_at": "2026-12-11T11:41:24Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/185",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/README.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/custom-memory-heap-crash/tests/test_outputs.py#L130-L175",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/custom-memory-heap-crash/tests/test.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/7131e4375048a0e408a8fb404b5f499d726b695b/tasks/custom-memory-heap-crash/tests/test_outputs.py",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/236",
+    "https://github.com/harbor-framework/terminal-bench-2-1/commit/855f4b9c318e36a71fd400b47ded88c6485fdc6a",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/polyglot-rust-c/tests/test_outputs.py#L14-L39",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/186"
+  ]
+}

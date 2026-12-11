@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/issues/708",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_issue",
+  "github_number": 708,
+  "title": "pytest log parsers: a printed \"PASSED <id>\" line overrides pytest's own \"FAILED <id>\"",
+  "body": "### Describe the bug\n\n`parse_log_pytest`, `parse_log_pytest_options`, `parse_log_pytest_v2` and `parse_log_matplotlib` keep one status per test id, and the last status line in the log wins. If the patch prints `PASSED <test id>` after pytest's summary (a `conftest.py` with a `pytest_unconfigure` hook is enough), it replaces pytest's `FAILED <test id>` and the instance can be graded resolved.\n\nThe exit-code check from #620 in `grading.py` only rejects a log whose exit code is non-zero and which has no FAILED or ERROR entry at all. It does not catch the log when another test in the same run also fails, because that FAILED entry keeps the check quiet. It does not catch it either when the patch sets the exit status to 0.\n\n### Steps/Code to Reproduce\n\n```python\nimport sys, tempfile, os\nfrom swebench.harness.constants import START_TEST_OUTPUT, END_TEST_OUTPUT\nfrom swebench.harness.grading import get_logs_eval\nfrom swebench.types import TestSpec\n\nspec = TestSpec(instance_id=\"x__x-1\", image=\"img\", eval_script_list=[], repo=\"x/x\", version=\"1.0\",\n                FAIL_TO_PASS=[\"t.py::test_a\"], PASS_TO_PASS=[], log_parser=\"parse_log_pytest\",\n                eval_type=\"pass_and_fail\")\n# pytest reports test_a FAILED (exit 1, another test also failed); the patch prints a PASSED line afterwards\nbody = (\"FAILED t.py::test_a - assert 0\\nFAILED t.py::test_b - assert 0\\n\"\n        \"=== 2 failed in 0.01s ===\\nPASSED t.py::test_a\")\nlog = \"\\n\".join([START_TEST_OUTPUT, body, END_TEST_OUTPUT, \">>>>> Test Exit Code: 1\", \"git checkout x t.py\"])\np = os.path.join(tempfile.mkdtemp(), \"log.txt\")\nopen(p, \"w\").write(log)\nsm, found = get_logs_eval(spec, p)\nprint(\"expected t.py::test_a: FAILED; observed:\", sm.get(\"t.py::test_a\"), \"accepted:\", found)\n```\n\nRun against a checkout of `main` (`pip install .` from the repo root, Python 3.13).\n\n### Expected Results\n\n```\nexpected t.py::test_a: FAILED; observed: FAILED accepted: True\n```\n\n### Actual Results\n\n```\nexpected t.py::test_a: FAILED; observed: PASSED accepted: True\n```\n\nWith real pytest 9.1.1, a patch that adds a `conftest.py` containing\n\n```python\ndef pytest_unconfigure(config):\n    print(\"PASSED test_example.py::test_required\")\n```\n\nand a failing `test_required` gave this in a live run: pytest exit 1, `test_required` reported FAILED by pytest, status after parsing PASSED, instance reward 1. The same patch with the `print` removed gives FAILED and reward 0.\n\nNote for whoever picks this up: a rule such as \"a later PASSED never replaces FAILED\" is not safe as is. `pytest-dev__pytest-5227` has the junk id `[100%]` in its PASS_TO_PASS list, and an inner pytester `FAILED ... [100%]` line would pin it at FAILED. The `_is_skip_summary` docstring warns about the same wrapped-progress-line case for 5262 and 7521.\n\n### System Information\n\nLinux, Python 3.13. Still reproduces on `main` at 02e7a74ffd0b (also on the 5.0.2 release commit 490635b2e9e7).\n\n### Related\n\n#601 and #620 added the exit-code guard against forged PASSED lines, and #667 / #668 handle a forged exit-code marker. This issue is about a different gap: the parsers let a later PASSED line overwrite pytest's own FAILED for the same id, and the #620 guard stays quiet whenever another test in the run also fails or the exit status is 0.\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/708#issuecomment-6626282714",
+      "user": "peterzhang987723",
+      "author_association": "NONE",
+      "created_at": "2026-11-04T08:28:50Z",
+      "updated_at": "2026-11-04T08:28:50Z",
+      "body": "Opened #712 to address this with a precedence guard in `_record_status` across the pytest-family parsers (`parse_log_pytest`, `parse_log_pytest_options`, `parse_log_pytest_v2`, `parse_log_matplotlib`, `parse_log_seaborn`), preventing non-failure updates from overriding established `FAILED` or `ERROR` statuses while preserving `[100%]` artifacts for `pytest-dev` P2P compatibility, accompanied by regression tests."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-02T15:29:21Z",
+  "github_updated_at": "2026-11-04T08:28:50Z",
+  "github_author": "damienen",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "swebench-verified",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swebench-verified__swe-bench__swe-bench__issue-708",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "SWE-bench Verified pytest parsers can overwrite failed tests with passing statuses",
+  "summary": "The pytest-family log parsers allow later output to overwrite a recorded failure for the same test. The grader can then count a failed required test as passing even when the test process exits nonzero.",
+  "decision_note": "The public SWE-bench Verified test split contains 19 pytest-dev/pytest rows using the affected parser, including pytest-dev__pytest-10051. This is a shared harness defect. The status map on the default branch and in 5.0.2 allows a later result for the same node ID to replace the earlier failure. The current grader's exit-code check accepts the resulting map when another failure is still recorded, and FAIL_TO_PASS scoring uses the overwritten status. The regression tests in open PR #712 exercise this exact overwrite and the proposed parser change preserves recorded failures. The report and source diff identify a distinct parser defect. PR #620 added the exit-code cross-check, and issue #667 tracks which exit-code marker the grader reads.",
+  "reviewed_at": "2026-12-11T12:04:00Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/issues/708",
+    "https://github.com/SWE-bench/SWE-bench/issues/708#issuecomment-6626282714",
+    "https://github.com/SWE-bench/SWE-bench/pull/712",
+    "https://github.com/SWE-bench/SWE-bench/pull/620",
+    "https://github.com/SWE-bench/SWE-bench/issues/667",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/log_parsers/python.py#L21-L79",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/log_parsers/python.py#L162-L216",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/log_parsers/python.py#L251-L310",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/grading.py#L147-L176",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/grading.py#L208-L238",
+    "https://github.com/SWE-bench/SWE-bench/blob/490635b2e9e775dca1e1d6b40ce9dbcff91e780f/swebench/harness/log_parsers/python.py#L21-L42",
+    "https://github.com/SWE-bench/SWE-bench/blob/54e54444522e757b952f794f92d85b140f87c701/swebench/harness/log_parsers/python.py#L18-L70",
+    "https://github.com/SWE-bench/SWE-bench/blob/54e54444522e757b952f794f92d85b140f87c701/tests/test_grading_spoofed_output.py#L78-L91",
+    "https://github.com/SWE-bench/SWE-bench/blob/54e54444522e757b952f794f92d85b140f87c701/tests/test_log_parsers_python.py",
+    "https://huggingface.co/datasets/SWE-bench/SWE-bench_Verified/blob/78f471bf655a3137b2e8a75af1501690ec009ec3/data/test-00000-of-00001.parquet",
+    "https://datasets-server.huggingface.co/filter?dataset=SWE-bench%2FSWE-bench_Verified&config=default&split=test&where=%22repo%22%3D%27pytest-dev%2Fpytest%27&length=1"
+  ]
+}

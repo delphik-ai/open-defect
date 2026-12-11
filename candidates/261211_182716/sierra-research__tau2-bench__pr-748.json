@@ -1,0 +1,60 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/748",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 748,
+  "title": "fix(evaluator): forward strict_replay to EnvironmentEvaluator on ignore-basis types",
+  "body": "## Problem\n\n`evaluate_simulation(..., strict_replay=False)` honors the flag for\n`EvaluationType.ALL` but silently drops it for `ALL_IGNORE_BASIS` and\n`ALL_WITH_NL_ASSERTIONS_IGNORE_BASIS`: the ignore-basis branch calls\n`EnvEvaluator.calculate_reward` without `strict_replay`, so the call falls back\nto the strict default.\n\nThis is a real user path: `tau2 evaluate-trajs` always passes\n`strict_replay=False` (`src/tau2/scripts/evaluate_trajectories.py:245`) and\nexposes `--evaluation-type`. Re-grading a historical trajectory with\n`all_ignore_basis` therefore aborts on cosmetic replay drift instead of\nproducing a reward.\n\n## Reproduction (mock domain, no model/API key)\n\nA recorded trajectory whose `create_task` tool result differs cosmetically from\nwhat current code returns (the recorded `description` is the title instead of\n`null`), replayed with `strict_replay=False`:\n\n```\n# before\nall                  OK      reward=1.0\nall_ignore_basis     RAISED  ValueError: Tool call: ...\nRESULT: strict_replay=False was ignored on at least one branch (bug reproduced)\n\n# after\nall                  OK      reward=1.0\nall_ignore_basis     OK      reward=1.0\nRESULT: strict_replay=False honored on every evaluation type\n```\n\n```\n# regression test, before fix\n1 failed, 1 passed\n# after fix\n2 passed\n# related suites\npytest tests/test_evaluator tests/test_environment.py tests/test_evaluate_trajectories.py\n77 passed\n```\n\n## Modification\n\n- `src/tau2/evaluator/evaluator.py`: pass `strict_replay=strict_replay` in the\n  ignore-basis branch (one line, same argument the `all` branch already passes).\n- `tests/test_evaluator/test_strict_replay_forwarding.py`: end-to-end\n  regression test over `ALL` and `ALL_IGNORE_BASIS`.\n\nDefault behaviour (`strict_replay=True`) is unchanged; only the explicit\n`False` case differs.\n\nRelated: #502 discusses replay semantics in `evaluate-trajs`. This PR does not\nchange that script's defaults; it only makes the existing flag reach the\nenvironment evaluator on the ignore-basis types.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/748#issuecomment-6723302620",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-11-08T15:23:30Z",
+      "updated_at": "2026-11-08T15:23:36Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nSingle-argument forwarding fix in evaluation routing; default strict replay is unchanged and tests lock in lenient re-grading for ignore-basis types.\n\n**Overview**\nFixes a gap where **`ALL_IGNORE_BASIS`** and **`ALL_WITH_NL_ASSERTIONS_IGNORE_BASIS`** called `EnvEvaluator.calculate_reward` without forwarding `strict_replay`, so lenient re-grading (`strict_replay=False`) still used the strict default and could fail on cosmetic trajectory drift.\n\nThe ignore-basis branch now passes **`strict_replay=strict_replay`**, matching the **`ALL`** path. **`strict_replay=True`** behavior is unchanged.\n\nAdds **`tests/test_evaluator/test_strict_replay_forwarding.py`**, which replays a drifted mock trajectory with `strict_replay=False` for **`ALL`** and **`ALL_IGNORE_BASIS`** and expects reward **1.0**—covering the `tau2 evaluate-trajs` re-grade path.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit f52ddcf81ce9f82a6f715cb9d262ecfd955d66ab. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/evaluator/evaluator.py b/src/tau2/evaluator/evaluator.py\nindex 782b294cc..186086dfe 100644\n--- a/src/tau2/evaluator/evaluator.py\n+++ b/src/tau2/evaluator/evaluator.py\n@@ -301,6 +301,7 @@ def evaluate_simulation(\n             full_trajectory=trajectory,\n             solo_mode=solo_mode,\n             env_kwargs=env_kwargs,\n+            strict_replay=strict_replay,\n         )\n         action_reward_info = ActEvaluator.calculate_reward(\n             task=task,\ndiff --git a/tests/test_evaluator/test_strict_replay_forwarding.py b/tests/test_evaluator/test_strict_replay_forwarding.py\nnew file mode 100644\nindex 000000000..7adbf43a6\n--- /dev/null\n+++ b/tests/test_evaluator/test_strict_replay_forwarding.py\n@@ -0,0 +1,84 @@\n+\"\"\"Regression tests for ``strict_replay`` forwarding in ``evaluate_simulation``.\n+\n+A lenient replay is the documented mode for re-grading historical\n+trajectories (``docs/evaluation.md``), so ``strict_replay=False`` must reach\n+``Environment.set_state`` on every evaluation type. The ignore-basis branches\n+used to drop the argument and fall back to the strict default, aborting a\n+re-grade that the ``all`` branch completes.\n+\"\"\"\n+\n+import json\n+from pathlib import Path\n+\n+import pytest\n+\n+from tau2.data_model.message import (\n+    AssistantMessage,\n+    ToolCall,\n+    ToolMessage,\n+    UserMessage,\n+)\n+from tau2.data_model.semantic_communication import CommunicateScoring\n+from tau2.data_model.simulation import SimulationRun, TerminationReason\n+from tau2.data_model.tasks import Task\n+from tau2.evaluator.evaluator import EvaluationType, evaluate_simulation\n+\n+MOCK_DATA_DIR = Path(__file__).resolve().parents[2] / \"data/tau2/domains/mock\"\n+\n+\n+def _mock_task() -> Task:\n+    tasks = json.loads((MOCK_DATA_DIR / \"tasks.json\").read_text())\n+    return Task.model_validate(next(t for t in tasks if t[\"id\"] == \"create_task_1\"))\n+\n+\n+def _drifted_simulation(task_id: str) -> SimulationRun:\n+    \"\"\"Trajectory whose recorded tool output cosmetically predates current code\n+    (``description`` was recorded as the title instead of ``null``).\"\"\"\n+    return SimulationRun(\n+        id=\"sim-drift\",\n+        task_id=task_id,\n+        start_time=\"2026-01-01T00:00:00\",\n+        end_time=\"2026-01-01T00:01:00\",\n+        duration=60.0,\n+        termination_reason=TerminationReason.USER_STOP,\n+        messages=[\n+            UserMessage(id=\"1\", role=\"user\", content=\"Create a task for user_1\"),\n+            AssistantMessage(\n+                id=\"2\",\n+                role=\"assistant\",\n+                content=None,\n+                tool_calls=[\n+                    ToolCall(\n+                        id=\"3\",\n+                        name=\"create_task\",\n+                        arguments={\"user_id\": \"user_1\", \"title\": \"Important Meeting\"},\n+                    )\n+                ],\n+            ),\n+            ToolMessage(\n+                id=\"3\",\n+                role=\"tool\",\n+                content='{\"task_id\": \"task_2\", \"title\": \"Important Meeting\", '\n+                '\"description\": \"Important Meeting\", \"status\": \"pending\"}',\n+            ),\n+            AssistantMessage(id=\"4\", role=\"assistant\", content=\"Done.\"),\n+        ],\n+    )\n+\n+\n+@pytest.mark.parametrize(\n+    \"evaluation_type\",\n+    [EvaluationType.ALL, EvaluationType.ALL_IGNORE_BASIS],\n+)\n+def test_lenient_replay_reaches_environment_evaluator(evaluation_type):\n+    task = _mock_task()\n+    info = evaluate_simulation(\n+        simulation=_drifted_simulation(task.id),\n+        task=task,\n+        evaluation_type=evaluation_type,\n+        solo_mode=False,\n+        domain=\"mock\",\n+        strict_replay=False,\n+        communicate_scoring=CommunicateScoring(),\n+    )\n+    assert info.reward == 1.0\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-08T15:23:17Z",
+  "github_updated_at": "2026-11-08T15:23:36Z",
+  "github_author": "aidless",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__pr-748",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Ignore-basis evaluation modes silently enforce strict trajectory replay",
+  "summary": "The shared τ-bench v2.0.0 evaluator drops strict_replay=False in ALL_IGNORE_BASIS and ALL_WITH_NL_ASSERTIONS_IGNORE_BASIS. Programmatic regrading in either mode can raise ValueError and leave the trajectory unscored when a replayed mutating tool returns a different response from the one recorded.",
+  "decision_note": "The v2.0.0 evaluation guide documents both ignore-basis modes. They share a call to EnvEvaluator.calculate_reward that omits strict_replay. The callee defaults to True and passes it to Environment.set_state, which raises on a mismatched mutating tool response. The released tau2 evaluate-trajs command uses the default ALL mode and exposes no --evaluation-type option. The affected path is programmatic regrading with an explicit ignore-basis mode. Issue #502 concerns solo-mode detection, PR #573 concerns reporting replay mismatches, and PRs #467 and #609 primarily address grading from replayed state. The latter two also include the forwarding change. Open PR #748 targets the missing argument directly and adds a mock regression test for ALL and ALL_IGNORE_BASIS.",
+  "reviewed_at": "2026-12-11T12:05:43Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/748",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/evaluation.md#L180-L186",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator.py#L294-L304",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L22-L43",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L85-L103",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/environment.py#L393-L418",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/scripts/evaluate_trajectories.py#L233-L246",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/scripts/evaluate_trajectories.py#L260-L264",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/cli.py#L995-L1014",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/cli.py#L1183-L1194",
+    "https://github.com/sierra-research/tau2-bench/issues/502",
+    "https://github.com/sierra-research/tau2-bench/pull/573",
+    "https://github.com/sierra-research/tau2-bench/blob/b9b3d2a06bc40ba41d40026869826788302b3796/src/tau2/evaluator/evaluator.py#L280-L291",
+    "https://github.com/sierra-research/tau2-bench/blob/0c3d6838a5507d8db4d79aa14df7e1c9116dac90/src/tau2/evaluator/evaluator.py#L298-L311",
+    "https://github.com/sierra-research/tau2-bench/blob/f52ddcf81ce9f82a6f715cb9d262ecfd955d66ab/src/tau2/evaluator/evaluator.py#L294-L305",
+    "https://github.com/sierra-research/tau2-bench/blob/f52ddcf81ce9f82a6f715cb9d262ecfd955d66ab/tests/test_evaluator/test_strict_replay_forwarding.py"
+  ]
+}

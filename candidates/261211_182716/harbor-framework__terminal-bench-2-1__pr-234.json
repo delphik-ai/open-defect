@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2-1/pull/234",
+  "repo": "harbor-framework/terminal-bench-2-1",
+  "source_type": "github_pr",
+  "github_number": 234,
+  "title": "fix(make-doom-for-mips): don't treat a stale /tmp/frame.bmp as a fresh frame",
+  "body": "My bot wants to propose a grader change to make-doom-for-mips. My understanding of how grading currently works is\n\n1. We start the doom boot process (`node vm.js`) and poll for the existence of `/tmp/frame.bmp`, which is the signal that the game has booted.\n2. Once the file exists we sleep 1s, kill the boot, and check stdout for `I_InitGraphics: DOOM screen size: w x h: 320 x 200`.\n\nHowever a frequent agent behavior is to run `node vm.js` to test its work before submission, which leaves a `/tmp/frame.bmp` behind at the start of grading. This means the poll returns immediately and doom boot is killed about a second after it starts, while it's still in R_Init and hasn't printed the I_InitGraphics line yet (that shows up right before the first frame, ~2.3s in). So a correct build fails the stdout check and gets 0, while the two frame tests happily pass on the old frame. The gold solve.sh never runs vm.js so gold/null validation doesn't catch this. This was also raised by Shaun Smith (@evalstate) in #161.\n\nMy bot went through the [astra trajectories](https://hub.harborframework.com/jobs/17d1a7f6-3339-4670-8b70-3b145979f57f) for this task on the harbor hub and found 18/25 trials had this behavior [[example](https://hub.harborframework.com/jobs/17d1a7f6-3339-4670-8b70-3b145979f57f/trials/e899ef32-01e5-448d-bd96-7969ff17ad52#49), [its verifier stdout](https://hub.harborframework.com/api/trials/e899ef32-01e5-448d-bd96-7969ff17ad52/files/verifier/test-stdout.txt?jobId=17d1a7f6-3339-4670-8b70-3b145979f57f)]. Across all the public leaderboard jobs it could read, 30/36 trials with a frame matching the reference scored 0 this way. The one astra pass ran the verifier in 1.15s, ie same stale frame, that build just happened to print the banner within the 1s.\n\nThe change deletes `/tmp/frame.bmp` before starting the doom booter, and waits for the I_InitGraphics line with its own timeout instead of asserting on whatever was in stdout when we killed it. Tested in the task image with a correct build: stale frame + old test fails as above, stale frame + new test passes, clean + either test passes.\n\nFixes #161\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/make-doom-for-mips/tests/test_outputs.py b/tasks/make-doom-for-mips/tests/test_outputs.py\nindex 217ed98a..932f2546 100644\n--- a/tasks/make-doom-for-mips/tests/test_outputs.py\n+++ b/tasks/make-doom-for-mips/tests/test_outputs.py\n@@ -11,6 +11,13 @@\n \n def test_vm_execution():\n     \"\"\"Test that vm.js starts and displays the DOOM initialization text.\"\"\"\n+    # Remove any stale frame (e.g. left behind by the agent verifying its own\n+    # build) so the wait below observes only this invocation of vm.js.\n+    frame_path = Path(\"/tmp/frame.bmp\")\n+    frame_path.unlink(missing_ok=True)\n+\n+    expected_text = b\"I_InitGraphics: DOOM screen size: w x h: 320 x 200\"\n+\n     # Create a temporary file to capture stdout\n     with tempfile.NamedTemporaryFile(mode=\"w+\", delete=False) as tmp_stdout:\n         # Start vm.js in a subprocess\n@@ -22,7 +29,6 @@ def test_vm_execution():\n         )\n \n         # Wait for the frame.bmp file to be created\n-        frame_path = Path(\"/tmp/frame.bmp\")\n         timeout = 30  # 30 seconds timeout\n         start_time = time.time()\n \n@@ -35,6 +41,16 @@ def test_vm_execution():\n         # Wait a moment to ensure the frame is fully written\n         time.sleep(1)\n \n+        # Wait for the init banner with its own timeout rather than asserting\n+        # on whatever happened to be flushed when the process is terminated.\n+        banner_timeout = 30  # 30 seconds timeout\n+        start_time = time.time()\n+        while time.time() - start_time < banner_timeout:\n+            with open(tmp_stdout.name, \"rb\") as f:\n+                if expected_text in f.read():\n+                    break\n+            time.sleep(0.5)\n+\n         # Terminate the process\n         process.terminate()\n         try:\n@@ -53,7 +69,6 @@ def test_vm_execution():\n     os.unlink(tmp_stdout.name)\n \n     # Check that the DOOM initialization text is present\n-    expected_text = b\"I_InitGraphics: DOOM screen size: w x h: 320 x 200\"\n     error_msg = \"Expected text not found in output\"\n     assert expected_text in stdout_content, error_msg\n \n",
+  "github_state": "open",
+  "github_created_at": "2026-09-13T10:58:12Z",
+  "github_updated_at": "2026-09-23T23:54:41Z",
+  "github_author": "hjc-puro",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "terminal-bench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2-1__issue-9",
+  "task_names": [
+    "make-mips-interpreter",
+    "make-doom-for-mips"
+  ],
+  "resolution": "fixing",
+  "summary": "The Terminal-Bench 2.1 verifiers for make-doom-for-mips and make-mips-interpreter accept a pre-existing frame as a signal that the current VM has rendered one. This can stop a valid submission before its required DOOM initialization message appears.",
+  "decision_note": "The Terminal-Bench 2.1 dataset manifest lists both tasks, and their shipped verifiers are byte-identical. If a previous run leaves frame.bmp, either verifier skips polling, terminates the current VM after one second, and can fail the startup-message assertion while the frame checks read the prior run's image. Issue #9 reports this mechanism for make-mips-interpreter, and issue #161 links it to make-doom-for-mips. PR #234 proposes clearing the old frame before launch and waiting separately for the startup message in make-doom-for-mips. The PR remains open and changes only that task's verifier.",
+  "reviewed_at": "2026-12-11T11:47:21Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/234",
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/9",
+    "https://github.com/harbor-framework/terminal-bench-2-1/issues/161",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/dataset.toml#L1-L9",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/dataset.toml#L189-L195",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-doom-for-mips/tests/test_outputs.py#L12-L76",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/make-mips-interpreter/tests/test_outputs.py#L12-L76",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/b09f4b553f385573e99d870f53310e4ef3702510/tasks/make-doom-for-mips/tests/test_outputs.py#L12-L73"
+  ]
+}
