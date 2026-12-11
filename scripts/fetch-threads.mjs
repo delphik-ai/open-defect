@@ -219,16 +219,16 @@ async function graphql(query, variables) {
 }
 
 const COMMENT_BATCH = 25
-const COMMENT_FIELDS = 'comments(first: 100) { pageInfo { hasNextPage } nodes { url body createdAt updatedAt author { login __typename } } }'
+const COMMENT_FIELDS = 'comments(first: 100) { pageInfo { hasNextPage } nodes { url body createdAt updatedAt authorAssociation author { login __typename } } }'
 
 // Same fields and login spelling as a REST issue comment (bots as name[bot], deleted users as ghost).
 function graphqlComment(node) {
   const login = !node.author ? 'ghost' : node.author.__typename === 'Bot' ? `${node.author.login}[bot]` : node.author.login
-  return { url: node.url, user: login, created_at: node.createdAt, updated_at: node.updatedAt, body: node.body || '' }
+  return { url: node.url, user: login, author_association: node.authorAssociation || null, created_at: node.createdAt, updated_at: node.updatedAt, body: node.body || '' }
 }
 
 function restComment(comment) {
-  return { url: comment.html_url, user: comment.user?.login || null, created_at: comment.created_at, updated_at: comment.updated_at, body: comment.body || '' }
+  return { url: comment.html_url, user: comment.user?.login || null, author_association: comment.author_association || null, created_at: comment.created_at, updated_at: comment.updated_at, body: comment.body || '' }
 }
 
 // Comments of a repo's threads, COMMENT_BATCH threads per GraphQL query: GraphQL has its own rate
@@ -294,6 +294,11 @@ async function buildThread(repo, issue, comments) {
     github_state: issue.state || '',
     github_created_at: issue.created_at || null,
     github_updated_at: issue.updated_at || null,
+    // Who opened the thread and when it closed or merged: reporter credit and maintainer response.
+    github_author: issue.user?.login || 'ghost',
+    github_author_association: issue.author_association || null,
+    github_closed_at: issue.closed_at || null,
+    github_merged_at: issue.pull_request?.merged_at || null,
   }
 }
 

@@ -83,6 +83,12 @@ function normalizeCandidate(raw) {
     github_state: raw.github_state || raw.state || '',
     github_created_at: raw.github_created_at || raw.created_at,
     github_updated_at: raw.github_updated_at || raw.updated_at,
+    ...('github_author' in raw ? {
+      github_author: raw.github_author,
+      github_author_association: raw.github_author_association ?? null,
+      github_closed_at: raw.github_closed_at ?? null,
+      github_merged_at: raw.github_merged_at ?? null,
+    } : {}),
     candidate_benchmark_names: [...new Set(candidateBenchmarks.filter(Boolean))].sort(),
   }
 }

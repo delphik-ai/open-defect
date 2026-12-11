@@ -129,6 +129,23 @@ let skipped = 0
 const confirmedFirst = [...candidates].sort((a, b) =>
   Number(a.candidate.terminal_status !== 'confirmed') - Number(b.candidate.terminal_status !== 'confirmed'))
 
+
+// Credit: the author of a defect's canonical thread reported it; authors of its duplicate-evidence
+// threads corroborated it. Badges count reported_by only.
+function reporter(candidate) {
+  return {
+    login: candidate.github_author,
+    association: candidate.github_author_association ?? null,
+    source_url: candidate.source_url,
+    reported_at: candidate.github_created_at,
+  }
+}
+
+function corroborators(defect, candidate) {
+  const known = defect.corroborated_by || []
+  if (known.some((entry) => entry.source_url === candidate.source_url)) return known
+  return [...known, { login: candidate.github_author, source_url: candidate.source_url, reported_at: candidate.github_created_at }]
+}
 for (const { candidate } of confirmedFirst) {
   if (!['confirmed', 'duplicate_evidence'].includes(candidate.terminal_status)) {
     skipped += 1
@@ -172,6 +189,7 @@ for (const { candidate } of confirmedFirst) {
       first_reported_at: candidate.github_created_at,
       last_reviewed_at: candidate.reviewed_at,
       decision_note: candidate.decision_note,
+      ...(candidate.github_author ? { reported_by: reporter(candidate) } : {}),
     })
     existingDefects.set(expectedId, { file: outPath, defect: readJson(outPath) })
     created += 1
@@ -187,6 +205,7 @@ for (const { candidate } of confirmedFirst) {
     evidence_urls: unique([...linked.defect.evidence_urls, candidate.source_url]),
     resolution: candidate.resolution,
     last_reviewed_at: candidate.reviewed_at,
+    ...(candidate.github_author ? { corroborated_by: corroborators(linked.defect, candidate) } : {}),
   }
   writeJson(linked.file, next)
   existingDefects.set(candidate.linked_defect_id, { file: linked.file, defect: next })
