@@ -83,6 +83,7 @@ Run steps:
    `candidate_benchmark_names` is a repo-derived candidate list, not benchmark attribution evidence.
    If one GitHub repo contains multiple benchmark seeds/splits/versions/variants, first prove the exact current variant from thread/source/task evidence.
    - Pick one benchmark from candidate_benchmark_names that matches the thread/source/task evidence.
+   - A report-source thread (`config/report-sources.json`: issues people file on this repository for benchmarks whose own repository takes no issues) gets candidate_benchmark_names from the issue form's Benchmark field and `benchmark:<slug>` labels. If that is empty or names no benchmark on posttrain.dev/benchmarks, pick the benchmark from the thread's evidence; if none fits, the candidate is out_of_scope.
    - For multi-benchmark repos, verify current benchmark variant attribution from at least one of: benchmark name in title/body/comment, task id, dataset path, config, PR diff, or task table.
    - For the SWE-bench repo, distinguish Verified/Lite/Multimodal/Pro.
    - For Terminal-Bench repos, tell the three task sets apart: TB1 (`terminal-bench-1`, terminal-bench-core), TB2 (`terminal-bench`: 2.0, and 2.1 which fixes the same 89 tasks), TB3/4 (`terminal-bench-3-4`: one continuous set released as 3.0, 4.0, 4.1).

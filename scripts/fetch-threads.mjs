@@ -35,6 +35,7 @@ const runId = argValue('--run')
 const sinceArg = argValue('--since')
 const stateFile = argValue('--state-file') || 'data/github-fetch-state.json'
 const watchMapPath = argValue('--watch-map') || 'config/repo-watch-map.json'
+const reportSourcesPath = argValue('--report-sources') || 'config/report-sources.json'
 const repoFilter = argValue('--repo')
 const fullBackfill = hasArg('--full-backfill')
 const skipPrDiff = hasArg('--skip-pr-diff')
@@ -338,6 +339,28 @@ for (const repo of orderRepos(watched, repoStates, repoOrder)) {
   if (backfilling) backfillLeft -= issues.length
   nextStates[repo] = nextRepoState(repoStates[repo], { newestUpdatedAt, reachedEnd, fetchedAt })
   console.log(`[fetch] ${repo} fetched=${issues.length}${backfilling ? ' (backfill)' : ''}${reachedEnd ? '' : ' (continues next run)'}`)
+}
+
+// Report sources: repositories that take defect reports for benchmarks whose own repository does not
+// (config/report-sources.json). Only issues with the source's label are fetched, in full each run from
+// the source's cursor, outside the watch map and the backfill budget.
+const reportSources = readJson(reportSourcesPath, {})
+for (const [source, { label }] of Object.entries(reportSources)) {
+  const repo = normalizeRepo(source)
+  if (repoFilter && repo !== normalizeRepo(repoFilter)) continue
+  const since = repoSince(repoStates[repo], { sinceArg, fullBackfill })
+  const sinceParam = since ? `&since=${encodeURIComponent(since)}` : ''
+  const { items, reachedEnd } = await ghPaginate(`/repos/${repo}/issues?state=all&labels=${encodeURIComponent(label)}${sinceParam}&sort=updated&direction=asc&per_page=100`, maxPages)
+  const issues = items.filter((issue) => !issue.pull_request)
+  const comments = await fetchComments(repo, issues)
+  let newestUpdatedAt = null
+  for (const issue of issues) {
+    const thread = { ...await buildThread(repo, issue, comments.get(issue.number) || []), github_labels: (issue.labels || []).map((l) => l.name) }
+    threads.push(thread)
+    if (!newestUpdatedAt || thread.github_updated_at > newestUpdatedAt) newestUpdatedAt = thread.github_updated_at
+  }
+  nextStates[repo] = nextRepoState(repoStates[repo], { newestUpdatedAt, reachedEnd, fetchedAt })
+  console.log(`[fetch] ${repo} report issues fetched=${issues.length}`)
 }
 
 const outDir = path.join(root, 'data', 'raw', runId)

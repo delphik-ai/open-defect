@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { MAX_DIFF_CHARS, normalizeRepo, requireGithubSourceUrl } from './lib/artifact-keys.mjs'
 
@@ -18,6 +18,7 @@ function usage() {
 const runId = argValue('--run')
 const inputPath = argValue('--input')
 const watchMapPath = argValue('--watch-map') || 'config/repo-watch-map.json'
+const reportSourcesPath = argValue('--report-sources') || 'config/report-sources.json'
 
 if (!runId || !/^\d{6}_\d{6}$/.test(runId)) usage()
 if (!inputPath) usage()
@@ -65,8 +66,9 @@ function normalizeCandidate(raw) {
     throw new Error(`source_type does not match source_url for ${sourceUrl}`)
   }
 
-  const candidateBenchmarks = watchMap.get(`${parsed.owner}/${parsed.repo}`) || []
-  if (!candidateBenchmarks.length) {
+  const reportSource = reportSources.get(`${parsed.owner}/${parsed.repo}`)
+  const candidateBenchmarks = reportSource ? reportedBenchmarks(raw, reportSource) : watchMap.get(`${parsed.owner}/${parsed.repo}`) || []
+  if (!reportSource && !candidateBenchmarks.length) {
     throw new Error(`Repo is missing from ${watchMapPath}: ${parsed.owner}/${parsed.repo}`)
   }
 
@@ -90,6 +92,7 @@ function normalizeCandidate(raw) {
       github_merged_at: raw.github_merged_at ?? null,
     } : {}),
     candidate_benchmark_names: [...new Set(candidateBenchmarks.filter(Boolean))].sort(),
+    ...(Array.isArray(raw.github_labels) ? { github_labels: raw.github_labels } : {}),
   }
 }
 
@@ -102,6 +105,21 @@ function cappedDiff(diff, sourceUrl) {
 const outDir = path.join(root, 'candidates', runId)
 mkdirSync(outDir, { recursive: true })
 const watchMap = readWatchMap(watchMapPath)
+const reportSources = new Map(Object.entries(existsSync(reportSourcesPath) ? JSON.parse(readFileSync(reportSourcesPath, 'utf8')) : {})
+  .map(([repo, source]) => [normalizeRepo(repo), source]))
+
+// A report names its benchmark in the issue form's Benchmark field (a posttrain.dev/benchmarks slug);
+// a benchmark:<slug> label added by a maintainer counts too. Empty means the audit attributes it.
+function reportedBenchmarks(raw, source) {
+  const names = []
+  const heading = new RegExp(`^###\\s+${source.benchmark_heading}\\s*\\n+([^\\n]+)`, 'm')
+  const value = (raw.body || '').match(heading)?.[1]?.trim()
+  if (value && value !== '_No response_') names.push(value.toLowerCase())
+  for (const label of raw.github_labels || []) {
+    if (label.startsWith(source.benchmark_label_prefix)) names.push(label.slice(source.benchmark_label_prefix.length).trim().toLowerCase())
+  }
+  return names
+}
 
 let written = 0
 for (const file of inputFiles(inputPath)) {
