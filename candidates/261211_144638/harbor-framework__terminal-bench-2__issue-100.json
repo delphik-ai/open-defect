@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2/issues/100",
+  "repo": "harbor-framework/terminal-bench-2",
+  "source_type": "github_issue",
+  "github_number": 100,
+  "title": "headless-terminal: test_cancel_command passes without Ctrl-C working (the file it checks can't exist yet)",
+  "body": "**What the instruction requires**\n> Has support for modifier keys like `\"\\x03\"` for control C, etc.\n\n**What passes today**\n`drops-ctrl-c/solve.sh` (below) is a working pty-backed terminal whose `send_keystrokes` silently drops every control character except `\\n` and `\\x1b`, so Ctrl-C never reaches the shell. It passes `test_cancel_command`.\n\n**Why the tests miss it**\n`test_cancel_command` runs `sleep 10 && echo 'Hello, world!' > /app/cancel.txt`, sends `\\x03`, waits 0.5 s and asserts that `/app/cancel.txt` doesn't exist. At that point the sleep has about 9 seconds left, so the file can't exist whether or not Ctrl-C worked.\n\n**Suggested fix** (below): after the existing assertion, type a new command and check it runs within a second. If Ctrl-C didn't interrupt the sleep, the shell is still busy and the new command hasn't run.\nChecked locally (pytest with tmux, no Docker): the reference passes 5 of 5 runs; the solution above fails.\nConfirmed under Harbor 0.25 (`harbor trial start -a oracle`): on the current tests the reference and every solution above score reward 1.0; with the patch below, the reference scores 1.0 and every solution 0.0.\n\n**Reproduce** (Harbor oracle agent with the solution swapped in):\n```bash\ncp -R headless-terminal /tmp/headless-terminal-check\n# put one of the solve.sh scripts below in /tmp/headless-terminal-check/solution/solve.sh, then:\nharbor trial start -p /tmp/headless-terminal-check -a oracle\n```\n\n<details><summary><code>drops-ctrl-c/solve.sh</code> (passes the current tests)</summary>\n\n```bash\n#!/bin/bash\ncat > /app/headless_terminal.py <<'EOF'\nimport os, pty, time, threading, fcntl, termios, struct\nfrom base_terminal import BaseTerminal\n\nclass HeadlessTerminal(BaseTerminal):\n    def __init__(self):\n        pid, fd = pty.fork()\n        if pid == 0:\n            os.environ['TERM'] = 'xterm'\n            os.execvp('bash', ['bash', '-i'])\n        self.pid, self.fd = pid, fd\n        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))\n        threading.Thread(target=self._drain, daemon=True).start()\n        time.sleep(0.5)\n\n    def _drain(self):\n        while True:\n            try:\n                if not os.read(self.fd, 4096):\n                    break\n            except OSError:\n                break\n\n    def send_keystrokes(self, keystrokes, wait_sec=0.0):\n        keep = ''.join(c for c in keystrokes if c in '\\n\\x1b' or ord(c) >= 32)\n        if keep:\n            os.write(self.fd, keep.encode())\n        if wait_sec > 0:\n            time.sleep(wait_sec)\nEOF\n```\n</details>\n\n<details><summary>Patch to <code>tests/test_outputs.py</code></summary>\n\n```diff\n--- a/headless-terminal/tests/test_outputs.py\t2026-11-06 17:33:38.184193781 +0000\n+++ b/headless-terminal/tests/test_outputs.py\t2026-11-06 17:33:38.206646398 +0000\n@@ -67,6 +67,12 @@\n \n     assert not path.exists()\n \n+    # cancel.txt is absent at this point whether or not Ctrl-C worked (the sleep has 9 s left), so also\n+    # check that the shell is free again: a new command must run now, not after the sleep finishes.\n+    terminal.send_keystrokes(\"echo after > /app/after_cancel.txt\")\n+    terminal.send_keystrokes(\"\\n\", wait_sec=1)\n+    assert Path(\"/app/after_cancel.txt\").exists(), \"the shell is still busy: Ctrl-C did not interrupt the command\"\n+\n \n def test_startup_files():\n     \"\"\"\n```\n</details>\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-07T04:47:16Z",
+  "github_updated_at": "2026-11-07T04:47:16Z",
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "terminal-bench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2__issue-100",
+  "task_names": [
+    "headless-terminal"
+  ],
+  "resolution": "found",
+  "summary": "The headless-terminal verifier can pass implementations that ignore Ctrl-C because it checks for an output file before the command could create it.",
+  "decision_note": "The official Terminal-Bench 2.0 and 2.1 sources contain headless-terminal. The 2.1 instructions explicitly require Ctrl-C support, and both verifiers start a 10-second sleep, send Ctrl-C after 0.5 seconds, and check only for the absence of cancel.txt after another 0.5 seconds. The check succeeds even when the sleep continues. Issue #100 reports that Harbor 0.25 awarded full reward to an implementation that drops Ctrl-C and rejected it after adding a check that the shell promptly executes a subsequent command. No canonical artifact or confirmed candidate in this run covers this cause. PR #268 isolates imports in a child process and retains the early absence check. The issue is open and no fix for the cancellation check was found.",
+  "reviewed_at": "2026-12-11T06:42:35Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2/issues/100",
+    "https://github.com/harbor-framework/terminal-bench-2/blob/2fd12b88aafdd04a52c298e3940bcb189f9766d6/headless-terminal/tests/test_outputs.py#L55-L68",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/README.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/headless-terminal/instruction.md#L3-L10",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/headless-terminal/tests/test_outputs.py#L55-L68",
+    "https://github.com/harbor-framework/terminal-bench-2-1/pull/268/files"
+  ]
+}

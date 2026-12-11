@@ -1,0 +1,60 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/datacurve-ai/deep-swe/pull/114",
+  "repo": "datacurve-ai/deep-swe",
+  "source_type": "github_pr",
+  "github_number": 114,
+  "title": "fix(drizzle-orm-window-function-builders): resolve yanked drizzle-kit canary to published 0.25.0",
+  "body": "npm unpublished the canary `drizzle-kit@0.25.0-b1faa33`, so `pnpm install --frozen-lockfile` in this task's environment 404s on every build — deterministic failure for all models since ~Oct 6 (0/5 valid attempts on every cell that runs this task).\n\nSwap the workspace pin and the pnpm-lock integrity to the **published 0.25.0** release and allow lockfile re-resolution (`--no-frozen-lockfile`).\n\n**Validated**: full 8-step image build succeeds on Cloud Build in 8m16s (previously: `ERR_PNPM_FETCH_404` at step 5 on every attempt).",
+  "comments": [
+    {
+      "url": "https://github.com/datacurve-ai/deep-swe/pull/114#issuecomment-6037673554",
+      "user": "astronautas",
+      "created_at": "2026-10-07T12:14:27Z",
+      "updated_at": "2026-10-07T12:29:43Z",
+      "body": "@Ynng Had this weird image build issue in our fork of the repo of yours. We run on GKE, building task images via CloudBuild. npm apparently 404s on one of the dependencies, the suggestion is to bump, but since we cannot affect the source, nor I want to mess with git history to avoid solution leaking, just replacing inline."
+    },
+    {
+      "url": "https://github.com/datacurve-ai/deep-swe/pull/114#issuecomment-6452458266",
+      "user": "astronautas",
+      "created_at": "2026-10-27T20:12:21Z",
+      "updated_at": "2026-10-27T20:12:21Z",
+      "body": "Adding two more env-build fixes (ded9018, eb1a9f9) — same class of failure as the drizzle-kit one: floating upstream deps broke the env builds, now deterministically, for every provider (all deepseek topup trials for these two tasks died with RuntimeError before the agent ran).\n\n**dateutil-rfc5545-timezone-interop** — the unpinned `pip3 download python-dateutil` now resolves to 3.0.0, whose PyPI sdist is PEP 625-named (`python_dateutil-3.0.0.tar.gz`); the `python-dateutil-*.tar.gz` glob matched nothing → `tar: Cannot open` → build step exit 2. Fix: pin `==2.9.0.post0` (what the env was authored against; keeps the 3.x major out) + scheme-tolerant glob. Verified: image builds end-to-end.\n\n**pest-character-class-coalescing** — `bootstrap/Cargo.toml` pulls `pest_generator` from crates.io with a floating \"2.1.1\" (→ latest 2.x, currently 2.9.5). Generators newer than 2.8.6 emit code calling `ParserState::check_stack_limit` (added to pest core after 2.8.6), which the time-traveled in-tree pest 2.8.6 doesn't have → `pest_meta (lib test)` failed with 10× E0599 + 3× E0282 → build step exit 101. Fix: exact-pin the bootstrap generator to `\"=2.8.6\"` (published the same day as the task's BASE_SHA) via env-setup sed + `git update-index --skip-worktree` so the pristine-worktree guard / model.patch hygiene never sees it (a path dep is not an option: bootstrap → generator → pest_meta → bootstrap is a build cycle, which is why upstream bootstraps from the published crate). Verified: image builds end-to-end, including the previously-failing `cargo nextest --no-run` warm build.\n\nBoth images built locally from these exact Dockerfiles on linux/amd64."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/tasks/dateutil-rfc5545-timezone-interop/environment/Dockerfile b/tasks/dateutil-rfc5545-timezone-interop/environment/Dockerfile\nindex 65ca3df2..5f447f42 100644\n--- a/tasks/dateutil-rfc5545-timezone-interop/environment/Dockerfile\n+++ b/tasks/dateutil-rfc5545-timezone-interop/environment/Dockerfile\n@@ -21,13 +21,20 @@ RUN git clone https://github.com/dateutil/dateutil . \\\n # stays porcelain-clean and Step 0's `git add -A` never folds it into model.patch.\n RUN echo 'src/dateutil/zoneinfo/dateutil-zoneinfo.tar.gz' >> .git/info/exclude\n \n+# Pin python-dateutil==2.9.0.post0 — the latest 2.x release this env was authored\n+# against. Unpinned, the download now resolves to python-dateutil 3.0.0, whose PyPI\n+# sdist name is PEP 625-normalized (python_dateutil-3.0.0.tar.gz): the old\n+# `python-dateutil-*.tar.gz` glob matched nothing and every image build failed with\n+# `tar: python-dateutil-*.tar.gz: Cannot open: No such file or directory`. The pin\n+# also keeps the new 3.x major out of the env; the glob stays tolerant to both the\n+# legacy hyphen and the PEP 625 underscore file naming.\n RUN mkdir -p src/dateutil/zoneinfo && \\\n     if [ ! -f src/dateutil/zoneinfo/dateutil-zoneinfo.tar.gz ]; then \\\n       tmpdir=$(mktemp -d) && \\\n-      pip3 download python-dateutil --no-deps --no-binary :all: -d \"$tmpdir\" -q && \\\n+      pip3 download \"python-dateutil==2.9.0.post0\" --no-deps --no-binary :all: -d \"$tmpdir\" -q && \\\n       cd \"$tmpdir\" && \\\n-      tar xzf python-dateutil-*.tar.gz && \\\n-      cp python-dateutil-*/src/dateutil/zoneinfo/dateutil-zoneinfo.tar.gz /app/src/dateutil/zoneinfo/ && \\\n+      tar xzf python*dateutil-2.9.0.post0.tar.gz && \\\n+      cp python*dateutil-2.9.0.post0/src/dateutil/zoneinfo/dateutil-zoneinfo.tar.gz /app/src/dateutil/zoneinfo/ && \\\n       cd /app && \\\n       rm -rf \"$tmpdir\"; \\\n     fi\ndiff --git a/tasks/drizzle-orm-window-function-builders/environment/Dockerfile b/tasks/drizzle-orm-window-function-builders/environment/Dockerfile\nindex d935dbaa..7bd5ddb6 100644\n--- a/tasks/drizzle-orm-window-function-builders/environment/Dockerfile\n+++ b/tasks/drizzle-orm-window-function-builders/environment/Dockerfile\n@@ -16,7 +16,13 @@ RUN git clone https://github.com/drizzle-team/drizzle-orm . \\\n  && git gc --prune=now \\\n  && (git submodule update --init --recursive || true)\n \n-RUN pnpm install --frozen-lockfile\n+# rca-patch: npm yanked drizzle-kit@0.25.0-b1faa33 (canary unpublished from the\n+# registry), so --frozen-lockfile 404s on every build. Resolve the workspace\n+# pin to the published 0.25.0 release and swap the lockfile integrity to match.\n+# MUST run BEFORE pnpm install.\n+RUN sed -i \"s/0\\.25\\.0-b1faa33/0.25.0/g\" drizzle-kit/package.json pnpm-lock.yaml \\\n+ && sed -i \"s|sha512-WMRuEgxt1oTc62EPVQhGD+pGs6LiqzT8UqxuI6mKfA5SCeCEIt87nFzzJ5WlwsqbuoSgXBXc5zhsHvqXRD03DA==|sha512-Rcf0nYCAKizwjWQCY+d3zytyuTbDb81NcaPor+8NebESlUz1+9W3uGl0+r9FhU4Qal5Zv9j/7neXCSCe7DHzjA==|\" pnpm-lock.yaml\n+RUN pnpm install --no-frozen-lockfile\n \n # v1.1 node-id scoring (CTRF route): vitest's built-in JUnit reporter is used\n # at verify time (`--reporter=junit --outputFile=...`) and the XML is converted\ndiff --git a/tasks/pest-character-class-coalescing/environment/Dockerfile b/tasks/pest-character-class-coalescing/environment/Dockerfile\nindex 3467c049..1f917b06 100644\n--- a/tasks/pest-character-class-coalescing/environment/Dockerfile\n+++ b/tasks/pest-character-class-coalescing/environment/Dockerfile\n@@ -16,6 +16,21 @@ RUN git clone https://github.com/pest-parser/pest . \\\n  && git gc --prune=now \\\n  && (git submodule update --init --recursive || true)\n \n+# Pin the bootstrap codegen. bootstrap/Cargo.toml pulls pest_generator from crates.io\n+# with a floating \"2.1.1\" (=^2.1.1, currently resolves to 2.9.x). Generators newer\n+# than 2.8.6 emit code against newer pest core APIs (ParserState::check_stack_limit,\n+# added after 2.8.6) which the time-traveled in-tree pest 2.8.6 does not have, so\n+# pest_meta (lib test) failed to compile with 10x E0599 + 3x E0282 and every image\n+# build died. Exact-pin the bootstrap generator to the release matching the checked-\n+# out tree (2.8.6, published 2026-02-05, the same day as BASE_SHA). A path dep would\n+# not work here — bootstrap -> generator -> pest_meta -> bootstrap is a build cycle,\n+# which is exactly why upstream uses the published crate for bootstrapping.\n+# skip-worktree keeps the pristine-worktree guard (and trial-time `git add -A`, i.e.\n+# model.patch hygiene) from ever seeing this env-only pin as an agent change.\n+RUN sed -i 's|^pest_generator = \"2.1.1\".*$|pest_generator = \"=2.8.6\" # exact-pinned: newer generators emit code for newer pest core APIs|' bootstrap/Cargo.toml \\\n+ && grep -q 'pest_generator = \"=2.8.6\"' bootstrap/Cargo.toml \\\n+ && git update-index --skip-worktree bootstrap/Cargo.toml\n+\n RUN cargo fetch && cargo build --package pest_bootstrap\n \n # v1.1 node-id scoring: cargo-nextest (pinned prebuilt binary) emits JUnit XML.\n",
+  "github_state": "open",
+  "github_created_at": "2026-10-07T10:20:14Z",
+  "github_updated_at": "2026-10-27T20:12:21Z",
+  "candidate_benchmark_names": [
+    "deep-swe"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "deep-swe",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "deep-swe__datacurve-ai__deep-swe__issue-51",
+  "task_names": [
+    "drizzle-orm-window-function-builders"
+  ],
+  "resolution": "fixing",
+  "summary": "DeepSWE의 drizzle-orm-window-function-builders 이미지 빌드는 잠금 파일이 고정한 drizzle-kit canary를 npm에서 내려받을 수 없어 실패한다. 열린 PR #114는 설치 전에 공개된 0.25.0으로 교체한다.",
+  "decision_note": "공식 DeepSWE main의 task.toml에서 현재 v1.1 태스크를 확인했다. Dockerfile은 e8e6edfef5ca69c6188d320388ad440265911057에서 pnpm install --frozen-lockfile을 실행하며, 해당 커밋의 잠금 파일이 고정한 drizzle-kit@0.25.0-b1faa33 tarball은 npm에서 404, 대체 버전 0.25.0은 200을 반환했다. 이는 기존 #51의 ERR_PNPM_FETCH_404와 동일하다. #114의 diff는 설치 전 버전과 잠금 파일을 바꾸며, PR 본문은 수정 후 Cloud Build 성공을 보고한다. #114와 #57은 열려 있고 공식 Dockerfile에는 수정이 반영되지 않아 fixing이다. 10월 27일 댓글과 diff의 dateutil 및 pest 변경은 별개 원인이므로, 단일 linked_defect_id를 쓰는 이 후보의 중복 연결은 PR 제목과 본문이 다루는 Drizzle에만 적용한다. 기존 #30의 dateutil 항목은 채점 중 타임존 테스트 실패를 다룬다.",
+  "reviewed_at": "2026-12-11T06:09:22Z",
+  "checked_urls": [
+    "https://github.com/datacurve-ai/deep-swe/blob/main/README.md",
+    "https://github.com/datacurve-ai/deep-swe/releases",
+    "https://github.com/datacurve-ai/deep-swe/tags",
+    "https://github.com/datacurve-ai/deep-swe/pull/114",
+    "https://github.com/datacurve-ai/deep-swe/pull/114/files",
+    "https://github.com/datacurve-ai/deep-swe/pull/114#issuecomment-6452458266",
+    "https://github.com/datacurve-ai/deep-swe/pull/57",
+    "https://github.com/datacurve-ai/deep-swe/issues/51",
+    "https://github.com/datacurve-ai/deep-swe/issues/30",
+    "https://github.com/datacurve-ai/deep-swe/blob/main/tasks/drizzle-orm-window-function-builders/task.toml",
+    "https://github.com/datacurve-ai/deep-swe/blob/main/tasks/drizzle-orm-window-function-builders/environment/Dockerfile",
+    "https://github.com/drizzle-team/drizzle-orm/blob/e8e6edfef5ca69c6188d320388ad440265911057/pnpm-lock.yaml",
+    "https://registry.npmjs.org/drizzle-kit/-/drizzle-kit-0.25.0-b1faa33.tgz",
+    "https://registry.npmjs.org/drizzle-kit/-/drizzle-kit-0.25.0.tgz"
+  ]
+}

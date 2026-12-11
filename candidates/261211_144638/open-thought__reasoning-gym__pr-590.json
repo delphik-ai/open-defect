@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/open-thought/reasoning-gym/pull/590",
+  "repo": "open-thought/reasoning-gym",
+  "source_type": "github_pr",
+  "github_number": 590,
+  "title": "Keep bf difficulty 3 programs inside 8-bit cells",
+  "body": "Fixes #563\n\nAt difficulty 3, `generate_bfit_code` picks `target = x * y * randint(1, 9) + randint(1, 9) + 50`, so target can reach 626, and each loop step adds up to `x + y`. BF cells are 8-bit, so acc wraps past 255 and some loops never end. `bfi.interpret` is called with no time limit, so `ds[idx]` just hangs.\n\nRepro: seed 12345, item 289 has target 251, x 6, y 4. acc goes 250 -> 260, wraps to 4, and loops forever.\n\nOn seed 12345 with 5000 difficulty 3 items, 26 (0.52%) never halt and 744 (14.9%) have target > 255.\n\nChanges:\n- difficulty 3 redraws x, y and target until `target + x + y <= 255`. acc is below target before each step, so it can never pass 255 and every loop halts.\n- items whose first draw passes the guard keep the same rng draws, so they are unchanged. the guard is conservative, so some draws that would have halted are resampled too (56 of 5000 on seed 12345, item 26 is one).\n\nDifficulty 2 already stays under 255 (max target 189, max step 9), so it is not touched.\n\nTested:\n- new tests in `tests/test_bf.py`, using a small pure Python 8-bit run of the generated loop:\n  - seed 12345 item 289 halts and its answer matches\n  - 2000 difficulty 3 items (seed 12345) all halt\n  - answers from bfi match the 8-bit run\n- the halting checks run the 8-bit model before touching the dataset item, so a regression fails fast instead of hanging CI\n- before the fix the item 289 test and the 2000 item test fail (5 hanging items in the first 2000). After the fix they pass.\n- after the fix: 0 of 5000 items hang and 0 have target > 255\n- full `pytest tests` passes, `pre-commit run -a` clean\n\n",
+  "comments": [
+    {
+      "url": "https://github.com/open-thought/reasoning-gym/pull/590#issuecomment-6891780465",
+      "user": "dhiraj-niural",
+      "created_at": "2026-11-15T08:36:34Z",
+      "updated_at": "2026-11-15T08:36:34Z",
+      "body": "Ran the focused BF tests at `0eb0f40`: all 5 pass. I also checked all 146,240 distinct accepted parameter tuples with a byte-state model; they halt without overflow. That check covers the loop template, not the compiler.\n\nOne small compatibility note: seed 12345, item 26 already halts at 252 without wrapping, but the new guard resamples it. So the description could say that some safe instances change too. Doesn't look like a blocker for the fix.\n"
+    },
+    {
+      "url": "https://github.com/open-thought/reasoning-gym/pull/590#issuecomment-6892765869",
+      "user": "ankit373",
+      "created_at": "2026-11-15T10:07:59Z",
+      "updated_at": "2026-11-15T10:07:59Z",
+      "body": "thanks for running it. you're right, the guard is conservative: it resamples any draw where target + x + y > 255, even when the loop would stop before acc wraps. on seed 12345 that's 56 of 5000 items, item 26 included. fixed the description."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/reasoning_gym/code/bf.py b/reasoning_gym/code/bf.py\nindex 973a41a6..695325ed 100644\n--- a/reasoning_gym/code/bf.py\n+++ b/reasoning_gym/code/bf.py\n@@ -90,9 +90,13 @@ def generate_bfit_code(self, difficulty, rng: Random) -> str:\n }}\n \"\"\"\n         elif difficulty == 3:\n-            x = rng.randint(1, 7)\n-            y = rng.randint(1, 9)\n-            target = x * y * rng.randint(1, 9) + rng.randint(1, 9) + 50\n+            # cells are 8-bit: acc must not pass 255 or it wraps and the loop may never end\n+            while True:\n+                x = rng.randint(1, 7)\n+                y = rng.randint(1, 9)\n+                target = x * y * rng.randint(1, 9) + rng.randint(1, 9) + 50\n+                if target + x + y <= 255:\n+                    break\n             conditional = target - rng.randint(1, 40)\n             bfit_template = f\"\"\"\n int main() {{\ndiff --git a/tests/test_bf.py b/tests/test_bf.py\nindex 523e3ec6..3fe90d92 100644\n--- a/tests/test_bf.py\n+++ b/tests/test_bf.py\n@@ -1,3 +1,6 @@\n+import re\n+from random import Random\n+\n import pytest\n \n from reasoning_gym.code.bf import BFConfig, BFCurriculum, BFDataset\n@@ -50,3 +53,50 @@ def test_bf_curriculum():\n     curriculum.increment_attr_level(\"difficulty\")\n     increased_cfg = curriculum.generate_configuration(base_value)\n     assert increased_cfg.difficulty == 2\n+\n+\n+def _run_bfit_8bit(bfit_code: str):\n+    \"\"\"Run the difficulty-3 loop with 8-bit cells. Returns acc, or None if it never halts.\"\"\"\n+\n+    def literal(pattern: str) -> int:\n+        return int(re.search(pattern, bfit_code).group(1)) % 256\n+\n+    target = literal(r\"int target = (\\d+);\")\n+    x = literal(r\"int x = (\\d+);\")\n+    y = literal(r\"int y = (\\d+);\")\n+    cond = literal(r\"acc > (\\d+)\")\n+    acc = 0\n+    # acc is the only state, so 257 iterations without halting means a cycle\n+    for _ in range(257):\n+        if acc >= target:\n+            return acc\n+        acc = (acc + x) % 256\n+        if acc > cond:\n+            acc = (acc + y) % 256\n+    return None\n+\n+\n+def _difficulty_3_code(dataset: BFDataset, idx: int) -> str:\n+    return dataset.generate_bfit_code(3, Random(dataset.seed + idx))\n+\n+\n+def test_bf_difficulty_3_seed_12345_item_289_halts():\n+    dataset = BFDataset(BFConfig(seed=12345, size=500, difficulty=3))\n+    expected = _run_bfit_8bit(_difficulty_3_code(dataset, 289))\n+    # check before dataset[289], which hangs when the program never halts\n+    assert expected is not None\n+    assert dataset[289][\"answer\"] == str(expected)\n+\n+\n+def test_bf_difficulty_3_programs_halt():\n+    dataset = BFDataset(BFConfig(seed=12345, size=2000, difficulty=3))\n+    hanging = [i for i in range(len(dataset)) if _run_bfit_8bit(_difficulty_3_code(dataset, i)) is None]\n+    assert hanging == []\n+\n+\n+def test_bf_difficulty_3_answers_match_8bit_run():\n+    dataset = BFDataset(BFConfig(seed=7, size=10, difficulty=3))\n+    for i in range(len(dataset)):\n+        expected = _run_bfit_8bit(_difficulty_3_code(dataset, i))\n+        assert expected is not None\n+        assert dataset[i][\"answer\"] == str(expected)\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-10T10:48:15Z",
+  "github_updated_at": "2026-11-15T10:07:59Z",
+  "candidate_benchmark_names": [
+    "reasoning-gym-easy",
+    "reasoning-gym-hard"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "열린 PR #590의 소스 diff와 회귀 테스트는 이슈 #563의 8비트 누산기 래핑에 따른 무한 루프를 난이도 3 생성 경로에서 수정한다. Harbor의 Reasoning Gym Easy와 Hard에서 bf 태스크 설정을 각각 3개 모두 확인했다. 모두 seed 45의 인덱스 0–2이며, Easy는 BFConfig 기본값인 난이도 1, Hard는 명시된 난이도 2를 사용한다. PR이 수정하는 난이도 3 생성 경로는 현재 두 벤치마크의 태스크 범위 밖이다.",
+  "reviewed_at": "2026-12-11T06:44:32Z",
+  "checked_urls": [
+    "https://github.com/open-thought/reasoning-gym/pull/590",
+    "https://github.com/open-thought/reasoning-gym/pull/590/files",
+    "https://github.com/open-thought/reasoning-gym/issues/563",
+    "https://github.com/open-thought/reasoning-gym/blob/5aea50d292a6427f12c63c77873ec8ae945cd2c0/reasoning_gym/code/bf.py",
+    "https://github.com/harbor-framework/harbor/blob/77a3a305cda7b78305caf605c9ef21a883695344/adapters/reasoning-gym/easy.yaml",
+    "https://github.com/harbor-framework/harbor/blob/77a3a305cda7b78305caf605c9ef21a883695344/adapters/reasoning-gym/hard.yaml",
+    "https://github.com/harbor-framework/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/easy/reasoning-gym-code-bf-easy00cea0a5-seed45-0/tests/dataset_params.json",
+    "https://github.com/harbor-framework/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/easy/reasoning-gym-code-bf-easy00cea0a5-seed45-1/tests/dataset_params.json",
+    "https://github.com/harbor-framework/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/easy/reasoning-gym-code-bf-easy00cea0a5-seed45-2/tests/dataset_params.json",
+    "https://github.com/harbor-framework/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/hard/reasoning-gym-code-bf-hard0292e21f-seed45-0/tests/dataset_params.json",
+    "https://github.com/harbor-framework/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/hard/reasoning-gym-code-bf-hard0292e21f-seed45-1/tests/dataset_params.json",
+    "https://github.com/harbor-framework/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/hard/reasoning-gym-code-bf-hard0292e21f-seed45-2/tests/dataset_params.json"
+  ]
+}

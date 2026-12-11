@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/frontier-evals/pull/172",
+  "repo": "openai/frontier-evals",
+  "source_type": "github_pr",
+  "github_number": 172,
+  "title": "fix(nanoeval): respect host file descriptor hard limits",
+  "body": "## Summary\n\nMake nanoeval startup raise the open-file soft limit only as far as the host's existing hard limit allows.\n\n`nanoeval_entrypoint()` currently calls:\n\n```python\nresource.setrlimit(resource.RLIMIT_NOFILE, (131_072, 131_072))\n```\n\nThat attempts to set both the soft and hard limits to 131,072. On constrained containers and hosts whose hard `RLIMIT_NOFILE` is lower, an unprivileged process cannot raise the hard limit, so evaluation startup can fail before the supplied entrypoint runs.\n\n## Fix\n\n- read the current soft and hard `RLIMIT_NOFILE` values first\n- raise only the soft limit\n- cap the requested soft limit at the current finite hard limit\n- preserve an unlimited hard limit unchanged\n- do not lower an already-higher soft limit\n\nThis retains the intent of providing enough descriptors for nanoeval's default concurrency without requiring privilege to modify the process hard limit.\n\n## Regression coverage\n\nAdded focused tests covering:\n\n- a constrained finite hard limit below 131,072\n- an unlimited hard limit\n- an existing soft limit already above the target\n\n## Risk\n\nLow. Hosts that already permit a 131,072 soft limit keep that behavior. Constrained hosts now use the highest permitted soft limit instead of failing while trying to raise the hard limit.\n\n## Issue number\n\nN/A. Found while auditing nanoeval startup portability.\n\n## Validation update 6 November 2026\n\n3 focused tests passed locally on Python 3.11/macOS arm64. A disposable conflict-resolved combination of the repository's 36 topic PRs passed 78 selected tests across four project-specific suites. That combined checkout was not published; conflict resolution there does not imply every independent merge order is conflict-free.\n\nNo live model calls, production containers or hosted workflow execution were included in the local evidence. Existing fork workflow approvals require maintainer action or refresh. This review does not change the original scope of the PR.\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/frontier-evals/pull/172#issuecomment-5928410933",
+      "user": "sylvesterkaczmarek",
+      "created_at": "2026-10-01T09:14:37Z",
+      "updated_at": "2026-10-01T09:14:37Z",
+      "body": "This PR is still current, mergeable, and CLEAN, with no failing/error status or outstanding human review feedback. It has been quiet for more than two weeks. Could a maintainer please review it when convenient, or let me know if anything further is needed?"
+    },
+    {
+      "url": "https://github.com/openai/frontier-evals/pull/172#issuecomment-6715024142",
+      "user": "sylvesterkaczmarek",
+      "created_at": "2026-11-08T00:25:41Z",
+      "updated_at": "2026-11-08T00:25:41Z",
+      "body": "Thanks for reviewing the file-descriptor limit behavior, @agammann. I rechecked exact head `7f52808` and reran the three existing helper regression tests under Python 3.11 against the unchanged `_raise_open_file_limit` function isolated from the module; all passed. This was a focused source-level test, not a full nanoeval installation or evaluation run. Appreciate the review."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/project/common/nanoeval/nanoeval/setup.py b/project/common/nanoeval/nanoeval/setup.py\nindex 65c8aa64..321eb46a 100644\n--- a/project/common/nanoeval/nanoeval/setup.py\n+++ b/project/common/nanoeval/nanoeval/setup.py\n@@ -50,6 +50,23 @@ def properly_closed_thread_pool(n_threads: int = 10_000) -> Generator[None, None\n                 pass\n \n \n+def _raise_open_file_limit(target: int = 131_072) -> None:\n+    soft_limit, hard_limit = resource.getrlimit(resource.RLIMIT_NOFILE)\n+    if soft_limit == resource.RLIM_INFINITY:\n+        return\n+\n+    target_soft_limit = (\n+        target\n+        if hard_limit == resource.RLIM_INFINITY\n+        else min(target, hard_limit)\n+    )\n+    if soft_limit < target_soft_limit:\n+        resource.setrlimit(\n+            resource.RLIMIT_NOFILE,\n+            (target_soft_limit, hard_limit),\n+        )\n+\n+\n async def _main_process_async_entrypoint(entry: Coroutine[Any, Any, None]) -> None:\n     with properly_closed_thread_pool():\n         nanoeval_logging()\n@@ -71,10 +88,9 @@ def nanoeval_entrypoint(entry: Coroutine[Any, Any, None]) -> None:\n     * default asyncio thread pool executor of 10_000 threads\n     \"\"\"\n \n-    # Raise the open file limit (so we don't run out of file descriptors)\n-    # We do this by default because the default concurrency is 2048, and we\n-    # open a logging file for each attempt by default. So we'll use min\n-    # 2048 fds already.\n-    resource.setrlimit(resource.RLIMIT_NOFILE, (131_072, 131_072))\n+    # Raise the open file limit as far as the host allows, up to the target\n+    # needed by nanoeval's default concurrency. Do not attempt to raise the\n+    # process hard limit, which is not permitted on many constrained hosts.\n+    _raise_open_file_limit()\n \n     asyncio.run(_main_process_async_entrypoint(entry))\ndiff --git a/project/common/nanoeval/nanoeval/setup_test.py b/project/common/nanoeval/nanoeval/setup_test.py\nnew file mode 100644\nindex 00000000..daa612e5\n--- /dev/null\n+++ b/project/common/nanoeval/nanoeval/setup_test.py\n@@ -0,0 +1,55 @@\n+import resource\n+\n+from nanoeval.setup import _raise_open_file_limit\n+\n+\n+def test_raise_open_file_limit_caps_at_finite_hard_limit(monkeypatch):\n+    calls = []\n+    monkeypatch.setattr(resource, \"getrlimit\", lambda _resource: (1_024, 4_096))\n+    monkeypatch.setattr(\n+        resource,\n+        \"setrlimit\",\n+        lambda which, limits: calls.append((which, limits)),\n+    )\n+\n+    _raise_open_file_limit()\n+\n+    assert calls == [(resource.RLIMIT_NOFILE, (4_096, 4_096))]\n+\n+\n+def test_raise_open_file_limit_preserves_unlimited_hard_limit(monkeypatch):\n+    calls = []\n+    monkeypatch.setattr(\n+        resource,\n+        \"getrlimit\",\n+        lambda _resource: (1_024, resource.RLIM_INFINITY),\n+    )\n+    monkeypatch.setattr(\n+        resource,\n+        \"setrlimit\",\n+        lambda which, limits: calls.append((which, limits)),\n+    )\n+\n+    _raise_open_file_limit()\n+\n+    assert calls == [\n+        (resource.RLIMIT_NOFILE, (131_072, resource.RLIM_INFINITY))\n+    ]\n+\n+\n+def test_raise_open_file_limit_does_not_lower_existing_soft_limit(monkeypatch):\n+    calls = []\n+    monkeypatch.setattr(\n+        resource,\n+        \"getrlimit\",\n+        lambda _resource: (200_000, resource.RLIM_INFINITY),\n+    )\n+    monkeypatch.setattr(\n+        resource,\n+        \"setrlimit\",\n+        lambda which, limits: calls.append((which, limits)),\n+    )\n+\n+    _raise_open_file_limit()\n+\n+    assert calls == []\n",
+  "github_state": "open",
+  "github_created_at": "2026-08-19T23:50:39Z",
+  "github_updated_at": "2026-11-08T00:25:41Z",
+  "candidate_benchmark_names": [
+    "paperbench",
+    "swe-lancer-diamond"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "swe-lancer-diamond",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swe-lancer-diamond__openai__frontier-evals__pr-172",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "SWE-Lancer Diamond의 공통 nanoeval 시작 코드가 파일 디스크립터의 하드 한도를 131072로 올리려 해, 더 낮은 하드 한도를 가진 비특권 호스트에서 평가가 시작되기 전에 실패한다.",
+  "decision_note": "공식 SWE-Lancer README의 `swelancer.split=diamond` 실행 명령은 `run_swelancer.py`를 통해 공통 `nanoeval_entrypoint`를 호출한다. 현재 공개 main의 이 함수는 비동기 평가가 시작되기 전에 `RLIMIT_NOFILE`의 소프트·하드 한도를 모두 131072로 설정한다. 기존 canonical artifact의 원인과 PR이 일치한다. L3는 Harbor 외부에서 시작 단계의 OS 호출을 재현했다. 사전 확인에서 UID 502인 비특권 Python 프로세스를 확인했고, 공통 시작 경로의 결함이므로 개별 task는 샘플링하지 않았다. 수정 전에는 제한을 (1024, 4096)으로 설정한 뒤 현재 소스의 호출에서 `ValueError: not allowed to raise maximum limit`가 발생했다. 수정 후에는 PR head의 실제 헬퍼를 같은 제한에서 실행해 (4096, 4096)을 확인했다. 두 결과가 PR의 결함 및 수정 설명과 일치한다. PR #172는 open이며 미병합 상태다.\n수정 전 명령\npython3 -B -c 'import os, resource; assert os.geteuid() != 0; r = resource.RLIMIT_NOFILE; resource.setrlimit(r, (1024, 4096)); resource.setrlimit(r, (131_072, 131_072))'\n수정 후 명령\nset -o pipefail\ngh api 'repos/openai/frontier-evals/contents/project/common/nanoeval/nanoeval/setup.py?ref=7f52808476df4700f7b2c9198b6ff7fd31c7f6c7' --jq .content | base64 -D | python3 -B -c 'import ast, os, resource, sys; r = resource.RLIMIT_NOFILE; assert os.geteuid() != 0; resource.setrlimit(r, (1024, 4096)); exec(compile(ast.Module([next(n for n in ast.parse(sys.stdin.read()).body if isinstance(n, ast.FunctionDef) and n.name == \"_raise_open_file_limit\")], []), \"<PR head>\", \"exec\")); _raise_open_file_limit(); assert resource.getrlimit(r) == (4096, 4096); print(resource.getrlimit(r))'",
+  "checked_urls": [
+    "https://github.com/openai/frontier-evals/pull/172",
+    "https://github.com/openai/frontier-evals/pull/172/files",
+    "https://github.com/openai/frontier-evals/pull/172#pullrequestreview-5815504039",
+    "https://github.com/openai/frontier-evals/releases",
+    "https://github.com/openai/frontier-evals/tags",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/README.md",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/swelancer/run_swelancer.py",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/pyproject.toml",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/common/nanoeval/nanoeval/setup.py#L66-L80",
+    "https://github.com/openai/frontier-evals/blob/7f52808476df4700f7b2c9198b6ff7fd31c7f6c7/project/common/nanoeval/nanoeval/setup.py"
+  ],
+  "reviewed_at": "2026-12-11T06:06:13Z"
+}

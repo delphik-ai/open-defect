@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/open-thought/reasoning-gym/issues/528",
+  "repo": "open-thought/reasoning-gym",
+  "source_type": "github_issue",
+  "github_number": 528,
+  "title": "[propositional_logic] Unsatisfiable premise sets make score_answer vacuously return 1.0 for most conclusions (Principle of Explosion)",
+  "body": "Hi, thanks for building this dataset — I've been using it for an RL training experiment and really appreciate the work.\n\nWhile running experiments with the `propositional_logic` task, I noticed that some generated items have mutually contradictory premise sets. For example, this item contains both `¬S` and `(S ∧ R)` as premises, which directly contradict each other:\n\n**Premises:**\n1. (P ∧ P)\n2. (Q → S)\n3. ¬S\n4. (S ∧ R)\n\nBecause the premise set is unsatisfiable, `_is_valid_conclusion` never finds a counterexample — so it vacuously returns `True` for every candidate\nconclusion. This means `score_answer` gives 1.0 to explicit contradictions like `(S ∧ ¬S)`:\n\n```python\nentry = {\n    \"metadata\": {\n        \"premises\": [\"(P ∧ P)\", \"(Q → S)\", \"¬S\", \"(S ∧ R)\"],\n        \"variables\": [\"P\", \"Q\", \"R\", \"S\"],\n    }\n}\n\nfor ans in [\"(Q ∨ R)\", \"(S ∧ ¬S)\", \"(P ∧ ¬P)\", \"¬Q\", \"(Q ↔ R)\", \"P\"]:\n    print(f\"{ans:15s}  {dataset.score_answer(ans, entry)}\")\n```\nOutput:\n(Q ∨ R)          1.0\n(S ∧ ¬S)         1.0\n(P ∧ ¬P)         1.0\n¬Q               1.0\n(Q ↔ R)          1.0\nP                0.25   ← 0.25 because _is_trivial catches single variables\n\nIn practice I found roughly ~37% of items are affected out of 2000 generated items I tested, which noticeably distorts reward signals during RL training.\n\nAs a workaround, I added a satisfiability filter using sympy before training:\n\n```python\ndef _propositional_premises_sat(item: dict) -> bool:\n    try:\n        from sympy import symbols\n        from sympy.logic.boolalg import And, Or, Not, Implies, Equivalent\n        from sympy.logic.inference import satisfiable\n\n        meta = item.get(\"metadata\", {})\n        variables = meta.get(\"variables\", [])\n        premises_raw = meta.get(\"premises\", [])\n        if not premises_raw or not variables:\n            return True\n\n        sym_map = {v: symbols(v) for v in variables}\n\n        def parse_expr(s, sym_map):\n            s = s.strip()\n            while s.startswith(\"(\") and s.endswith(\")\"):\n                depth = 0\n                matched = True\n                for i, ch in enumerate(s):\n                    if ch == \"(\": depth += 1\n                    elif ch == \")\": depth -= 1\n                    if depth == 0 and i < len(s) - 1:\n                        matched = False\n                        break\n                if matched:\n                    s = s[1:-1].strip()\n                else:\n                    break\n\n            if s in sym_map:\n                return sym_map[s]\n\n            depth = 0\n            i = 0\n            while i < len(s):\n                ch = s[i]\n                if ch == \"(\": depth += 1\n                elif ch == \")\": depth -= 1\n                elif depth == 0:\n                    for sym in [\"↔\", \"→\", \"∨\", \"∧\"]:\n                        if s[i:i+len(sym)] == sym:\n                            left = parse_expr(s[:i], sym_map)\n                            right = parse_expr(s[i+len(sym):], sym_map)\n                            if sym == \"↔\": return Equivalent(left, right)\n                            if sym == \"→\": return Implies(left, right)\n                            if sym == \"∨\": return Or(left, right)\n                            if sym == \"∧\": return And(left, right)\n                i += 1\n\n            if s.startswith(\"¬\"):\n                return Not(parse_expr(s[1:], sym_map))\n\n            raise ValueError(f\"Cannot parse: {s!r}\")\n\n        clauses = [parse_expr(p, sym_map) for p in premises_raw]\n        formula = And(*clauses)\n        return bool(satisfiable(formula))\n    except Exception:\n        return True\n```\n\nThe fix ideally belongs in `_generate_premises` — regenerate until the premise set is satisfiable. Hope this is helpful. \n\nThanks again!",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-04-30T12:03:43Z",
+  "github_updated_at": "2026-11-08T12:54:51Z",
+  "candidate_benchmark_names": [
+    "reasoning-gym-easy",
+    "reasoning-gym-hard"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "reasoning-gym-hard",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "reasoning-gym-hard__open-thought__reasoning-gym__pr-541",
+  "task_names": [
+    "reasoning-gym-logic-propositional-logic-hard0292e21f-seed45-0",
+    "reasoning-gym-logic-propositional-logic-hard0292e21f-seed45-1",
+    "reasoning-gym-logic-propositional-logic-hard0292e21f-seed45-2"
+  ],
+  "resolution": "fixed",
+  "summary": "The propositional_logic generator could emit jointly unsatisfiable premises, causing contradictory answers to receive full credit. PR #541 adds a satisfiability check during generation.",
+  "decision_note": "PR #541 explicitly fixes issue #528, and the existing canonical artifact maps this generator defect to all three reasoning-gym-hard propositional_logic hard0292e21f seed45 task rows. In the pre-fix source, _generate_premises independently appends each premise, so mutually contradictory premises leave _is_valid_conclusion without a counterexample and score_answer awards full credit to well-formed contradictions. The PR diff and merged source add a satisfiability guard to the generator. The upstream regression test asserts 0.05 for contradictory answers on generated inputs, versus 1.0 before the fix as reported in the PR. This is the same root cause as canonical PR #541. The fix was merged on 2026-11-08.",
+  "reviewed_at": "2026-12-11T05:59:55Z",
+  "checked_urls": [
+    "https://github.com/open-thought/reasoning-gym/issues/528",
+    "https://api.github.com/repos/open-thought/reasoning-gym/issues/528/timeline",
+    "https://github.com/open-thought/reasoning-gym/pull/541",
+    "https://github.com/open-thought/reasoning-gym/pull/541/files",
+    "https://github.com/open-thought/reasoning-gym/blob/1be838ff6061162930b03a501b9f4273dc8a76eb/reasoning_gym/logic/propositional_logic.py",
+    "https://github.com/open-thought/reasoning-gym/blob/0472fc8a03971b47f2f1bce69fb8ab4fc242aa55/reasoning_gym/logic/propositional_logic.py",
+    "https://github.com/open-thought/reasoning-gym/commit/0472fc8a03971b47f2f1bce69fb8ab4fc242aa55"
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/datacurve-ai/deep-swe/pull/144",
+  "repo": "datacurve-ai/deep-swe",
+  "source_type": "github_pr",
+  "github_number": 144,
+  "title": "httpx-streaming-json-iteration: check that iter_json yields before the stream ends",
+  "body": "The instruction asks for an iterator that \"yields parsed JSON values incrementally\", but every test reads a stream to completion before looking at the values.\n\nA patch can pass all 108 feature tests with an `iter_json()` that reads the whole body and then calls `json.loads`. Nothing is yielded until the stream ends, so it is not usable on a long-lived NDJSON stream.\n\nI added `test_iter_json_ndjson_yields_before_stream_ends` to `tests/test_json_stream.py`. Its stream yields one complete NDJSON line and then raises, standing in for a producer that has not sent more yet. `next(response.iter_json())` must return the first value without reading further. I added the id to `f2p_node_ids`. `test.sh` is unchanged. This covers the gap listed in #105 under \"HTTPX streaming-JSON tests never check that values arrive before the stream ends\".\n\nI ran the full verifier (`tests/test.sh` in the pinned image, network off) on this branch:\n\n| submission | reward | f2p | p2p |\n|---|---|---|---|\n| reference `solution.patch` | 1 | 109/109 | 1404/1404 |\n| read-all-then-parse patch | 0 | 108/109 | 1404/1404 |\n| empty patch | 0 | 0/109 | 1404/1404 |\n\nFound with envaudit, https://www.shreshthrajan.com/envaudit\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/httpx-streaming-json-iteration/tests/config.json b/tasks/httpx-streaming-json-iteration/tests/config.json\nindex 912a9d62..70ac67f4 100644\n--- a/tasks/httpx-streaming-json-iteration/tests/config.json\n+++ b/tasks/httpx-streaming-json-iteration/tests/config.json\n@@ -98,6 +98,7 @@\n   \"tests.test_json_stream.test_iter_json_ndjson_non_utf8_encodings[utf-16-le]\",\n   \"tests.test_json_stream.test_iter_json_ndjson_non_utf8_encodings[utf-32-be]\",\n   \"tests.test_json_stream.test_iter_json_ndjson_non_utf8_encodings[utf-32-le]\",\n+  \"tests.test_json_stream.test_iter_json_ndjson_yields_before_stream_ends\",\n   \"tests.test_json_stream.test_iter_json_rejects_non_json_media_types[]\",\n   \"tests.test_json_stream.test_iter_json_rejects_non_json_media_types[application/jsonp]\",\n   \"tests.test_json_stream.test_iter_json_rejects_non_json_media_types[application/x-www-form-urlencoded]\",\ndiff --git a/tasks/httpx-streaming-json-iteration/tests/test.patch b/tasks/httpx-streaming-json-iteration/tests/test.patch\nindex e31d3ce9..30c89dc8 100644\n--- a/tasks/httpx-streaming-json-iteration/tests/test.patch\n+++ b/tasks/httpx-streaming-json-iteration/tests/test.patch\n@@ -26,10 +26,10 @@ index 0000000..18a0ae7\n +\n diff --git a/tests/test_json_stream.py b/tests/test_json_stream.py\n new file mode 100755\n-index 0000000..1996798\n+index 0000000..f91a374\n --- /dev/null\n +++ b/tests/test_json_stream.py\n-@@ -0,0 +1,634 @@\n+@@ -0,0 +1,652 @@\n +import json\n +import typing\n +\n@@ -664,3 +664,21 @@ index 0000000..1996798\n +    with pytest.raises(httpx.StreamConsumed):\n +        response.read()\n +\n++\n++\n++def test_iter_json_ndjson_yields_before_stream_ends() -> None:\n++    class FirstLineThenFail(httpx.SyncByteStream):\n++        def __iter__(self) -> typing.Iterator[bytes]:\n++            yield b'{\"a\": 1}\\n'\n++            raise RuntimeError(\"the rest of the stream is not available yet\")\n++\n++    response = httpx.Response(\n++        200,\n++        headers={\"Content-Type\": \"application/x-ndjson\"},\n++        stream=FirstLineThenFail(),\n++        request=httpx.Request(\"GET\", \"https://example.org/\"),\n++    )\n++    values = response.iter_json()\n++    # The first line is complete in the first chunk, so its value must be\n++    # yielded before the rest of the stream is read.\n++    assert next(values) == {\"a\": 1}\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-22T23:53:26Z",
+  "github_updated_at": "2026-11-22T23:53:26Z",
+  "candidate_benchmark_names": [
+    "deep-swe"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "deep-swe",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "deep-swe__datacurve-ai__deep-swe__pr-144",
+  "task_names": [
+    "httpx-streaming-json-iteration"
+  ],
+  "resolution": "fixing",
+  "summary": "The DeepSWE HTTPX streaming JSON task awards full credit to iterators that buffer the entire response before yielding any value.",
+  "decision_note": "현행 DeepSWE main(0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea)의 task.toml에서 httpx-streaming-json-iteration 태스크 ID와 v1.1 이미지 태그를 확인했다. 지시문은 JSON 값을 점진적으로 반환하라고 요구하지만, 현재 test.patch는 동기와 비동기 스트림을 끝까지 소비한 뒤 결과를 검사한다. config.json의 F2P 108개와 P2P 1404개를 grader.py가 채점하며, 스트림 종료 전 첫 값을 검사하는 테스트는 없다. 공개 재현 기록을 대조한 L3 감사다. 공개 실행은 고정 이미지의 Docker 검증기를 직접 사용했으므로 Harbor preflight는 해당 없으며 이 세션에서 재실행하지 않았다. 공개 실행 명령은 `bash evidence/C1/run_verifier.sh \"$DS\" httpx-streaming-json-iteration inputs/buffer-whole-stream/model.patch /tmp/out-buffer-whole-stream`이다. 이 단일 태스크의 저장된 검증기 결과는 F2P 108/108, P2P 1404/1404, 보상 1이다. 별도 동작 확인 로그에서 전체 버퍼링 구현의 iter_json()과 aiter_json()은 모두 4개 중 4번째 청크를 읽은 뒤 첫 값을 냈고, 참조 구현은 첫 청크에서 값을 냈다. 관측 결과는 제보와 일치한다. 미병합 PR #144는 동기 NDJSON의 첫 값 반환 시점을 확인하는 회귀 테스트를 F2P에 추가한다. PR 작성자는 변경 후 전체 버퍼링 구현이 F2P 108/109로 보상 0, 참조 구현이 109/109로 보상 1을 받았다고 보고했다. #105의 기존 canonical은 제출로 변경 가능한 테스트 인프라를 통한 결과 조작을 다루며, 동일한 첫 값 반환 시점 검증 누락을 기록한 기존 artifact나 같은 run의 confirmed 후보는 없다.",
+  "reviewed_at": "2026-12-11T06:54:16Z",
+  "checked_urls": [
+    "https://github.com/datacurve-ai/deep-swe/pull/144",
+    "https://github.com/datacurve-ai/deep-swe/pull/144/files",
+    "https://github.com/datacurve-ai/deep-swe/issues/105",
+    "https://github.com/datacurve-ai/deep-swe/tree/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/httpx-streaming-json-iteration/task.toml",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/httpx-streaming-json-iteration/instruction.md",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/httpx-streaming-json-iteration/tests/test.patch",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/httpx-streaming-json-iteration/tests/config.json",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/httpx-streaming-json-iteration/tests/test.sh",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/httpx-streaming-json-iteration/tests/grader.py",
+    "https://github.com/tokenless-ai/envcheck-findings/blob/post/2026-10-grader-defects/posts/2026-10-grader-defects/findings/httpx-json-stream-delivery-unchecked/README.md",
+    "https://github.com/tokenless-ai/envcheck-findings/blob/post/2026-10-grader-defects/posts/2026-10-grader-defects/findings/httpx-json-stream-delivery-unchecked/REPRODUCE.md",
+    "https://github.com/tokenless-ai/envcheck-findings/blob/post/2026-10-grader-defects/posts/2026-10-grader-defects/findings/httpx-json-stream-delivery-unchecked/evidence/C1/run_verifier.sh",
+    "https://github.com/tokenless-ai/envcheck-findings/blob/post/2026-10-grader-defects/posts/2026-10-grader-defects/findings/httpx-json-stream-delivery-unchecked/evidence/C1/buffer-whole-stream-oracle.txt",
+    "https://github.com/tokenless-ai/envcheck-findings/blob/post/2026-10-grader-defects/posts/2026-10-grader-defects/findings/httpx-json-stream-delivery-unchecked/evidence/buffer-whole-stream/buffer-whole-stream-reward.json"
+  ]
+}

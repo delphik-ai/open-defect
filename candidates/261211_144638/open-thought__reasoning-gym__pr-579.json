@@ -1,0 +1,31 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/open-thought/reasoning-gym/pull/579",
+  "repo": "open-thought/reasoning-gym",
+  "source_type": "github_pr",
+  "github_number": 579,
+  "title": "Fix Rush Hour grading of illegal moves and target index bounds",
+  "body": "Rush Hour grading currently awards full credit when illegal moves are clipped or ignored, provided the resulting board is solved. Require every parsed move to execute its full requested distance before awarding full credit; illegal moves receive the existing unsuccessful-answer score of 0.01. Keep the board API's permissive replay and surrounding-text parsing behavior unchanged.\n\nAlso fix the target index bounds check in `Board.move` so an index equal to the piece count is ignored instead of raising `IndexError`.\n\nRegression coverage includes the issue's examples, valid solutions, surrounding text, illegal moves after solving, nonexistent cars, walls, zero-distance moves, and out-of-range target indices.\n\nValidation: `uv run pytest tests/test_rush_hour.py` (19 passed); `git diff --check`.\n\nFixes #568.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/reasoning_gym/games/rush_hour.py b/reasoning_gym/games/rush_hour.py\nindex 5274fc01..2a3b6d1d 100644\n--- a/reasoning_gym/games/rush_hour.py\n+++ b/reasoning_gym/games/rush_hour.py\n@@ -180,7 +180,8 @@ def score_answer(self, answer: Optional[str], entry: dict) -> float:\n             entry: The problem entry containing board configuration\n \n         Returns:\n-            1.0 if solution reaches goal state, 0.0 otherwise\n+            1.0 if all moves are legal and reach the goal, 0.01 for unsuccessful\n+            solutions, and 0.0 for malformed input\n         \"\"\"\n         if not isinstance(answer, str) or len(answer) == 0:\n             return 0.0\n@@ -189,8 +190,20 @@ def score_answer(self, answer: Optional[str], entry: dict) -> float:\n             # Create board from config\n             board = Board(entry[\"metadata\"][\"board_config\"])\n \n-            # Perform the moves\n-            board.perform_moves(answer)\n+            # Require every parsed move to execute fully, without changing the\n+            # permissive behavior of Board.perform_moves.\n+            for target, sign, num in re.findall(r\"([A-Z])([+-])(\\d+)\", answer):\n+                steps = int(num) if sign == \"+\" else -int(num)\n+                i = ord(target) - ord(\"A\")\n+                if i >= len(board._pieces) or steps == 0:\n+                    return 0.01\n+                piece = board._pieces[i]\n+                if piece.fixed:\n+                    return 0.01\n+                before = piece.position\n+                board.move(target, steps)\n+                if piece.position - before != steps * piece.stride:\n+                    return 0.01\n \n             # Check if solved\n             return 1.0 if board.solved else 0.01\n@@ -279,7 +292,7 @@ def move(self, target: str, dir: int) -> None:\n         boardMask = self.mask()\n         # validate input before using index\n         i = ord(target) - ord(\"A\")\n-        if i < 0 or i > len(self._pieces):\n+        if i < 0 or i >= len(self._pieces):\n             return\n \n         piece = self._pieces[i]\ndiff --git a/tests/test_rush_hour.py b/tests/test_rush_hour.py\nindex 70d0d562..69ba4864 100644\n--- a/tests/test_rush_hour.py\n+++ b/tests/test_rush_hour.py\n@@ -83,6 +83,39 @@ def test_score_answer():\n     assert dataset.score_answer(\"AA+3 ÜÜ-1\", puzzle) == 0.01\n \n \n+@pytest.mark.parametrize(\n+    \"answer, expected\",\n+    [\n+        (\"C-1 D-1 F+2 A+4\", 1.0),\n+        (\"Solution: C-1 D-1 F+2 A+4\", 1.0),\n+        (\"C-1 D-1 F+9 A+9\", 0.01),\n+        (\"A+4 C-1 D-1 F+2 A+4\", 0.01),\n+        (\"C-1 D-1 F+2 A+4 A+1\", 0.01),\n+        (\"Z+1 C-1 D-1 F+2 A+4\", 0.01),\n+        (\"A+0 C-1 D-1 F+2 A+4\", 0.01),\n+    ],\n+)\n+def test_score_answer_requires_legal_moves(answer, expected):\n+    dataset = RushHourDataset(RushHourConfig(seed=42))\n+    assert dataset.score_answer(answer, dataset[14]) == expected\n+\n+\n+def test_score_answer_rejects_wall_moves():\n+    dataset = RushHourDataset(RushHourConfig(seed=42))\n+    # B is the wall appended after car A. Ignoring B+1 would allow A+4 to solve.\n+    entry = {\"metadata\": {\"board_config\": \"xoooooooooooAAoooooooooooooooooooooo\"}}\n+    assert dataset.score_answer(\"A+4\", entry) == 1.0\n+    assert dataset.score_answer(\"B+1 A+4\", entry) == 0.01\n+\n+\n+@pytest.mark.parametrize(\"target\", [\"@\", \"B\", \"Z\"])\n+def test_move_ignores_out_of_range_targets(target):\n+    board = Board(\"ooooooooooooAAoooooooooooooooooooooo\")\n+    before = board.board_str()\n+    board.move(target, 1)\n+    assert board.board_str() == before\n+\n+\n def test_perform_moves():\n     b = Board(\"GBBoLoGHIoLMGHIAAMCCCKoMooJKDDEEJFFo\")\n \n",
+  "github_state": "closed",
+  "github_created_at": "2026-11-09T21:21:47Z",
+  "github_updated_at": "2026-11-09T21:52:31Z",
+  "candidate_benchmark_names": [
+    "reasoning-gym-easy",
+    "reasoning-gym-hard"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "병합된 PR #579의 diff와 회귀 테스트에서 Rush Hour 전용 채점기가 불법 이동을 포함한 풀이에 만점(1.0)을 줄 수 있던 문제와 Board.move가 조각 수와 같은 인덱스에서 IndexError를 일으키던 경계값 오류가 수정됐음을 확인했다. 이슈 #568의 재현은 upstream 기본 설정의 seed=42, 인덱스 14를 사용한다. 현행 Posttrain Easy·Hard 태스크 테이블과 해당 Harbor 배포 디렉터리를 대조한 결과, 각 variant의 seed45 태스크 288개 중 Rush Hour는 없다.",
+  "reviewed_at": "2026-12-11T06:43:16Z",
+  "checked_urls": [
+    "https://github.com/open-thought/reasoning-gym/pull/579",
+    "https://github.com/open-thought/reasoning-gym/pull/579/files",
+    "https://github.com/open-thought/reasoning-gym/issues/568",
+    "https://posttrain.dev/api/tasks?benchmark=reasoning-gym-easy&include_all_tasks=1",
+    "https://posttrain.dev/api/tasks?benchmark=reasoning-gym-hard&include_all_tasks=1",
+    "https://github.com/laude-institute/harbor-datasets/tree/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/reasoning-gym/easy",
+    "https://github.com/laude-institute/harbor-datasets/tree/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/reasoning-gym/hard"
+  ]
+}

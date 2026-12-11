@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/abundant-ai/swe-marathon/issues/300",
+  "repo": "abundant-ai/swe-marathon",
+  "source_type": "github_issue",
+  "github_number": 300,
+  "title": "CUA grader: its Opus 4.7 session and judge calls are never counted in cost",
+  "body": "The four CUA graded tasks (excel-clone, mastodon-clone, s3-clone, slack-clone) grade each trial with a second agent: `tests/cua_verifier.py` runs harbor's `Computer1` on `anthropic/claude-opus-4-7` for up to 200, 150, 150 and 80 turns (`cua_config.json`), then makes one judge call per rubric criterion (11, 10, 7 and 9). None of that spend ends up in recorded cost.\n\n### Where it drops\n\n- `_run_cua` passes a throwaway `AgentContext()` and never reads it back ([cua_verifier.py L466-L496](https://github.com/abundant-ai/swe-marathon/blob/8eebe71b0eb1bb7e7f346bb6ac9832bc01cc89db/tasks/slack-clone/tests/cua_verifier.py#L466-L496)). The session totals are written to `/logs/verifier/ux/trajectory.json`, and nothing in harbor or swe-marathon sums them.\n- `_judge_one` drops `response.usage` ([L371-L418](https://github.com/abundant-ai/swe-marathon/blob/8eebe71b0eb1bb7e7f346bb6ac9832bc01cc89db/tasks/slack-clone/tests/cua_verifier.py#L371-L418)), so the judge calls are recorded nowhere.\n- `metrics.json` has no cost or token fields ([L567-L580](https://github.com/abundant-ai/swe-marathon/blob/8eebe71b0eb1bb7e7f346bb6ac9832bc01cc89db/tasks/slack-clone/tests/cua_verifier.py#L567-L580)), and harbor's `VerifierResult` holds only `rewards`.\n\nThe four copies of `cua_verifier.py` are identical.\n\n### Size, from the public leaderboard data\n\nThe 9,410 v1.1 trial records embedded in the swe-marathon.org bundle (read Oct 19) have 1,344 trials on these four tasks. 1,272 of them have a UX score above 0, so the grader ran on each of those. The recorded agent cost of the 1,344 trials is $20,245. The grading on top of that is not in any published number.\n\n### The grader also misses the fix in abundant-ai/harbor#84\n\nAll four images install `harbor[computer-1]` from upstream `harbor-framework/harbor@86d3bc0a`, not from the fork ([excel-clone Dockerfile L96](https://github.com/abundant-ai/swe-marathon/blob/8eebe71b0eb1bb7e7f346bb6ac9832bc01cc89db/tasks/excel-clone/environment/Dockerfile#L93-L96), mastodon-clone L105, s3-clone L123, slack-clone L141, and [cua_stage.sh L24](https://github.com/abundant-ai/swe-marathon/blob/8eebe71b0eb1bb7e7f346bb6ac9832bc01cc89db/tasks/slack-clone/tests/cua_stage.sh#L24) as a fallback). At that commit:\n\n- `Computer1Chat.chat` sends no `max_tokens` ([computer_1.py L195-L220](https://github.com/harbor-framework/harbor/blob/86d3bc0a367ae2785502de12f1aee5d2cd209597/src/harbor/agents/computer_1/computer_1.py#L195-L220));\n- `_query_litellm` makes up to 3 attempts on any error except context length and bad request ([L1281-L1290](https://github.com/harbor-framework/harbor/blob/86d3bc0a367ae2785502de12f1aee5d2cd209597/src/harbor/agents/computer_1/computer_1.py#L1281-L1290));\n- cost is added only after a successful reply ([L248-L252](https://github.com/harbor-framework/harbor/blob/86d3bc0a367ae2785502de12f1aee5d2cd209597/src/harbor/agents/computer_1/computer_1.py#L248-L252)).\n\nThe open #84 changes the first two in the fork and leaves the third out of scope, and the grader doesn't install the fork, so merging #84 leaves the grader as it is. `cua_verifier.py` passes no `llm_kwargs` to `Computer1`, so nothing caps it from the task side either.\n\n`_judge_one` also sends no `max_tokens`, and on any exception it sends the whole request again without `response_format` ([L406-L411](https://github.com/abundant-ai/swe-marathon/blob/8eebe71b0eb1bb7e7f346bb6ac9832bc01cc89db/tasks/slack-clone/tests/cua_verifier.py#L406-L411)).\n\n### For when the tasks move past Harbor 0.20.0\n\n`cua_verifier.py` exits 1 with no reward on any grader failure, by design. On fork main since abundant-ai/harbor#130, that raises `VerifierCommandError` ([verifier.py L338-L342](https://github.com/abundant-ai/harbor/blob/feb2b25ef314ec896356f3cff1e6c40ebc1531b9/src/harbor/verifier/verifier.py#L338-L342)), which is not in the default `exclude_exceptions` ([config.py L297-L311](https://github.com/abundant-ai/harbor/blob/feb2b25ef314ec896356f3cff1e6c40ebc1531b9/src/harbor/models/job/config.py#L297-L311)). With trial retries on, a judge rate limit would re-run the whole agent trial plus a new grader session. Before #130 the same case raised `RewardFileNotFoundError`, which is excluded. The repo itself pins PyPI `harbor[modal]==0.20.0`, which predates #130; jobs run on fork main would hit this.\n\n### Possible fixes\n\n1. After `agent.run`, write the grader's token and cost totals and the judge calls' `usage` (with `litellm.completion_cost`) into `metrics.json`, for example under `grader_usage`.\n2. Pass `llm_kwargs={\"max_tokens\": ..., \"num_retries\": 0}` to `Computer1` and a `max_tokens` to the judge calls, or pin the grader to a commit that carries #84.\n3. Retry the judge without `response_format` only on a bad request error.\n4. Longer term, an optional usage block on harbor's `VerifierResult`, read from a file the verifier writes, would let `JobStats` count grading in every job.\n\n_Edited Oct 19: scoped the counts to the v1.1 records, corrected the retry count (3 attempts in total) and what #84 covers (it is still open)._\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-19T13:55:55Z",
+  "github_updated_at": "2026-10-19T16:29:01Z",
+  "candidate_benchmark_names": [
+    "swe-marathon"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "swe-marathon",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "swe-marathon__abundant-ai__swe-marathon__issue-300",
+  "task_names": [
+    "excel-clone",
+    "mastodon-clone",
+    "s3-clone",
+    "slack-clone",
+    "mattermost-clone"
+  ],
+  "resolution": "found",
+  "summary": "SWE-Marathon v1.2 trial cost records omit the Computer1 browser-grading session for five clone tasks because the verifier does not export its token or cost totals to trial accounting.",
+  "decision_note": "Issue #300 reports v1.1. The public leaderboard bundle identifies v1.2, and merged PR #315 plus the current dataset manifest establish the v1.2 task scope. The upstream rewrite removed the four original tasks’ separate per-criterion judge calls, but each of their current verifiers still passes a fresh AgentContext to Computer1 and exports only verdict and reward metrics. The added mattermost-clone uses the same accounting path in its configured actor mode. Computer1 writes usage to that local context, and Harbor 0.20.0 computes trial token and cost totals from solver agent contexts. This confirms the surviving browser-session cost omission by source inspection. The original v1.1 cost figures and separate judge calls were not carried forward. No existing artifact or confirmed same-run candidate covers this root cause, and no accounting fix was identified.",
+  "reviewed_at": "2026-12-11T06:13:23Z",
+  "checked_urls": [
+    "https://github.com/abundant-ai/swe-marathon/issues/300",
+    "https://www.swe-marathon.org/assets/index-CBaerJPI.js",
+    "https://github.com/abundant-ai/swe-marathon/blob/v1.1-official/tasks/slack-clone/tests/cua_verifier.py#L371-L418",
+    "https://github.com/abundant-ai/swe-marathon/pull/315/files",
+    "https://github.com/abundant-ai/swe-marathon/blob/a619189a8390311c5f5e0c6821d91c5c98c40c8c/tasks/dataset.toml",
+    "https://github.com/abundant-ai/swe-marathon/blob/c7c8a8e33a918b26022340dbdec585731751396e/tasks/excel-clone/tests/cua_verifier.py",
+    "https://github.com/abundant-ai/swe-marathon/blob/c7c8a8e33a918b26022340dbdec585731751396e/tasks/mastodon-clone/tests/cua_verifier.py",
+    "https://github.com/abundant-ai/swe-marathon/blob/c7c8a8e33a918b26022340dbdec585731751396e/tasks/s3-clone/tests/cua_verifier.py",
+    "https://github.com/abundant-ai/swe-marathon/blob/c7c8a8e33a918b26022340dbdec585731751396e/tasks/slack-clone/tests/cua_verifier.py",
+    "https://github.com/abundant-ai/swe-marathon/blob/c7c8a8e33a918b26022340dbdec585731751396e/tasks/mattermost-clone/tests/cua_verifier.py",
+    "https://github.com/abundant-ai/swe-marathon/blob/c7c8a8e33a918b26022340dbdec585731751396e/tasks/mattermost-clone/tests/cua_config.json",
+    "https://github.com/harbor-framework/harbor/blob/86d3bc0a367ae2785502de12f1aee5d2cd209597/src/harbor/agents/computer_1/computer_1.py#L415-L434",
+    "https://github.com/harbor-framework/harbor/blob/v0.20.0/src/harbor/models/trial/result.py",
+    "https://github.com/harbor-framework/harbor/blob/v0.20.0/src/harbor/models/verifier/result.py",
+    "https://github.com/abundant-ai/harbor/pull/84"
+  ]
+}

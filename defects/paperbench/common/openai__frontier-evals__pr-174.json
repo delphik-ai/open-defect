@@ -1,0 +1,28 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "paperbench__openai__frontier-evals__pr-174",
+  "benchmark_name": "paperbench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "fix(paperbench): preserve solver shortnames in metrics parsing",
+  "summary": "PaperBench 공통 결과 파서가 밑줄이 포함된 솔버 이름을 마지막 토큰으로 잘라, 내장 direct_submission_solver의 평가 결과를 solver에 귀속한다.",
+  "canonical_source_url": "https://github.com/openai/frontier-evals/pull/174",
+  "evidence_urls": [
+    "https://github.com/openai/frontier-evals/pull/174",
+    "https://github.com/openai/frontier-evals/pull/174#issuecomment-5928410477",
+    "https://github.com/openai/frontier-evals/pull/174/files",
+    "https://github.com/openai/frontier-evals/releases",
+    "https://github.com/openai/frontier-evals/tags",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/README.md",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/paperbench/nano/eval.py#L91",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/paperbench/solvers/direct_submission/solver.py#L86",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/paperbench/metrics.py#L234",
+    "https://github.com/openai/frontier-evals/blob/b5a43a013360ed5f255d71c4bbc1a85a3bf3aa7b/project/paperbench/paperbench/metrics.py",
+    "https://github.com/openai/frontier-evals/blob/b5a43a013360ed5f255d71c4bbc1a85a3bf3aa7b/project/paperbench/tests/unit/test_metrics.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-08-19T23:57:08Z",
+  "last_reviewed_at": "2026-12-11T06:06:58Z",
+  "decision_note": "공개 GitHub 릴리스와 태그가 없어 공식 PaperBench의 현재 main을 확인했다. README가 안내하는 내장 PBDirectSubmissionSolver의 shortname은 direct_submission_solver이며, 공통 실행기가 이 이름을 _run-group_ 뒤에 붙인다. 공통 metrics.py의 parse_run_data()는 마지막 밑줄 뒤의 값만 agent ID로 사용해 결과를 잘못된 솔버 키에 귀속한다. 기존 PaperBench artifact와 같은 run의 확정 후보에서 동일 원인을 찾지 못했다. #150의 실행 그룹 혼합과 #140/#173의 시드 인덱스 범위 초과는 원인이 다르다. PR #174는 열려 있고 미병합이다.\n\nHarbor를 사용하지 않아 Harbor preflight는 해당하지 않는다. 개별 논문 태스크 표본 없이 합성 논문 paper-a의 JSONL 기록으로 공통 파서를 재현했다. 파일 입출력과 외부 의존성을 대체하고 고정 커밋 두 개의 실제 parse_run_data()를 실행했다. 현재 main은 direct_submission_solver와 direct_submission_solver_run-group_variant를 각각 solver와 variant로 잘라 제보와 일치했다. PR head는 두 이름을 온전히 보존했다. 양쪽에서 기존 형식 ID legacy_run_solver는 solver로 처리됐으며 모든 경우 paper-a_run-1 기록이 보존됐다.\n\n재현 명령\npython3 -B - <<'PY'\nimport ast\nimport io\nimport json\nimport subprocess\nfrom datetime import datetime\nfrom types import SimpleNamespace as NS\n\nmain = \"b78dab1da774a6456b1ed9c48c9ff194ee3ff36d\"\nhead = \"b5a43a013360ed5f255d71c4bbc1a85a3bf3aa7b\"\npath = \"project/paperbench/paperbench/metrics.py\"\ncases = [\n    (\"2026-01-01T00-00-00-UTC_run-group_direct_submission_solver\",\n     \"solver\", \"direct_submission_solver\"),\n    (\"2026-01-01T00-00-00-UTC_run-group_direct_submission_solver_run-group_variant\",\n     \"variant\", \"direct_submission_solver_run-group_variant\"),\n    (\"legacy_run_solver\", \"solver\", \"solver\"),\n]\n\nfor ref in (main, head):\n    endpoint = f\"repos/openai/frontier-evals/contents/{path}?ref={ref}\"\n    source = subprocess.check_output([\n        \"gh\", \"api\", endpoint, \"-H\", \"Accept: application/vnd.github.raw+json\",\n    ], text=True)\n    tree = ast.parse(source)\n    tree.body = [node for node in tree.body if not (\n        isinstance(node, ast.Import) and any(\n            alias.name in {\"dateutil.parser\", \"numpy\", \"structlog.stdlib\"} for alias in node.names\n        )\n        or isinstance(node, ast.ImportFrom) and node.module in {\"paperbench.judge.graded_task_node\", \"tqdm\"}\n    )]\n    env = {\n        \"__name__\": \"builtins\",\n        \"structlog\": NS(stdlib=NS(get_logger=lambda **kwargs: None)),\n        \"GradedTaskNode\": NS(from_dict=lambda value: NS(**value)),\n        \"dateutil\": NS(parser=NS(parse=datetime.fromisoformat)),\n        \"tqdm\": lambda values, **kwargs: values,\n    }\n    exec(compile(tree, endpoint, \"exec\"), env)\n    for run_group_id, before, after in cases:\n        entry = {\n            \"record_type\": \"extra\", \"timestamp\": \"2026-01-01T00:00:00Z\",\n            \"data\": {\"run_group_id\": run_group_id, \"run_id\": \"paper-a_run-1\",\n                     \"pb_result\": {\"paperbench_result\": {\n                         \"paper_id\": \"paper-a\", \"judge_output\": {\n                             \"graded_task_tree\": {\"score\": 1.0},\n                         },\n                     }}},\n        }\n        env[\"open\"] = lambda *args, **kwargs: io.StringIO(json.dumps(entry) + \"\\n\")\n        runs = env[\"parse_run_data\"](NS(glob=lambda pattern: [\"fixture.jsonl\"]))\n        expected = before if ref == main else after\n        assert list(runs) == [expected], list(runs)\n        assert runs[expected][0].paper_evaluations[\"paper-a\"].paper_run_id == \"paper-a_run-1\"\n        print(f\"{ref[:8]} {run_group_id}: {expected} (paper-a_run-1 retained)\")\nPY"
+}

@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/vals-ai/finance-agent/pull/51",
+  "repo": "vals-ai/finance-agent",
+  "source_type": "github_pr",
+  "github_number": 51,
+  "title": "fix: only substitute {{key}} placeholders in retrieve_information prompts",
+  "body": "## Summary\n`RetrieveInformation._format_prompt` changed `{{key}}` to `{key}` and then ran `str.format` over the entire prompt the model wrote. Any other brace in that prompt was therefore read as a format field. A prompt such as `Return {\"answer\": \"...\"} using {{report}}` raised `KeyError: '\"answer\"'`, so the tool failed instead of reading the document.\n\nNow a single `re.sub` callback replaces each `{{key}}` match with the stored document, sliced to its `input_character_ranges` when one is given. Unknown keys still raise the same \"not found in the data storage\" `KeyError`, and every other character in the prompt is passed through unchanged:\n\n```python\nre.sub(r\"{{([^{}]+)}}\", substitute, prompt)\n```\n\n`tests/test_retrieve_information.py` (unittest) covers a JSON example in the prompt and a ranged insert. Both tests fail on `main` and pass with this change.\n\nPart of vals-ai/valkyrie-internal#403.\n\nLink to Devin session: https://app.devin.ai/sessions/a828ec0e7040461e82dd570edff3ecc3\nOpen in Devin Desktop: https://app.devin.ai/desktop/session/a828ec0e7040461e82dd570edff3ecc3?variant=devin",
+  "comments": [
+    {
+      "url": "https://github.com/vals-ai/finance-agent/pull/51#issuecomment-6645262330",
+      "user": "devin-ai-integration[bot]",
+      "created_at": "2026-11-04T23:38:11Z",
+      "updated_at": "2026-11-04T23:38:11Z",
+      "body": "<!-- devin-pr-monitoring-controls -->\nI'll fix CI failures and address comments from users with write access. I'll skip comments containing \"(aside)\".\n\n- [ ] Disable automatic comment, CI, and merge conflict monitoring\n"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/finance_agent/tools.py b/finance_agent/tools.py\nindex 64d55c3..e59e93a 100644\n--- a/finance_agent/tools.py\n+++ b/finance_agent/tools.py\n@@ -441,25 +441,20 @@ def _validate_inputs(\n \n     def _format_prompt(self, prompt: str, ranges_dict: dict[str, tuple[int, int]], state: dict[str, Any]) -> str:\n         \"\"\"Substitute data storage content into prompt placeholders, applying character ranges.\"\"\"\n-        keys = re.findall(r\"{{([^{}]+)}}\", prompt)\n-        formatted_data = {}\n \n-        for key in keys:\n+        def substitute(match: re.Match[str]) -> str:\n+            key = match.group(1)\n+            if key not in state:\n+                raise KeyError(\n+                    f\"ERROR: The key '{key}' was not found in the data storage. Available keys are: {', '.join(state.keys())}\"\n+                )\n             doc_content = state[key]\n             if key in ranges_dict:\n                 start_idx, end_idx = ranges_dict[key]\n-                formatted_data[key] = doc_content[start_idx:end_idx]\n-            else:\n-                formatted_data[key] = doc_content\n-\n-        formatted_prompt = re.sub(r\"{{([^{}]+)}}\", r\"{\\1}\", prompt)\n+                return str(doc_content[start_idx:end_idx])\n+            return str(doc_content)\n \n-        try:\n-            return formatted_prompt.format(**formatted_data)\n-        except KeyError as e:\n-            raise KeyError(\n-                f\"ERROR: The key {str(e)} was not found in the data storage. Available keys are: {', '.join(state.keys())}\"\n-            )\n+        return re.sub(r\"{{([^{}]+)}}\", substitute, prompt)\n \n     async def execute(self, args: dict[str, Any], state: dict[str, Any], logger: logging.Logger) -> ToolOutput:\n         try:\ndiff --git a/tests/test_retrieve_information.py b/tests/test_retrieve_information.py\nnew file mode 100644\nindex 0000000..54bdfc3\n--- /dev/null\n+++ b/tests/test_retrieve_information.py\n@@ -0,0 +1,35 @@\n+import asyncio\n+import logging\n+import unittest\n+from unittest.mock import AsyncMock, Mock\n+\n+from finance_agent.tools import RetrieveInformation\n+\n+\n+class RetrieveInformationTests(unittest.TestCase):\n+    def test_prompt_braces_pass_through_unchanged(self) -> None:\n+        llm = Mock()\n+        llm.query = AsyncMock(return_value=Mock(output_text_str=\"ok\", metadata=None))\n+        tool = RetrieveInformation(llm)\n+\n+        result = asyncio.run(\n+            tool.execute(\n+                {\"prompt\": 'Return {\"answer\": \"...\"} using {{report}}'},\n+                {\"report\": \"DOC\"},\n+                logging.getLogger(__name__),\n+            )\n+        )\n+\n+        self.assertIsNone(result.error)\n+        llm.query.assert_awaited_once_with('Return {\"answer\": \"...\"} using DOC')\n+\n+    def test_character_range_applies_to_inserted_document(self) -> None:\n+        tool = RetrieveInformation(Mock())\n+\n+        prompt = tool._format_prompt(\"{x} {{doc}}\", {\"doc\": (1, 3)}, {\"doc\": \"abcdef\"})\n+\n+        self.assertEqual(prompt, \"{x} bc\")\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-04T23:38:08Z",
+  "github_updated_at": "2026-11-04T23:38:11Z",
+  "candidate_benchmark_names": [
+    "financeagent"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "financeagent",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "financeagent__vals-ai__finance-agent__pr-47",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "Finance Agent의 공통 검색 도구가 프롬프트 전체에 str.format()을 적용해 JSON 예시의 중괄호를 치환 필드로 해석하고 KeyError를 일으킨다.",
+  "decision_note": "공식 README는 retrieve_information을 Finance Agent 벤치마크의 공통 도구로 명시한다. 공개 릴리스와 태그가 없어 공개 main의 72239d1을 확인했다. 현재 소스와 PR #51의 기준 소스는 모두 프롬프트 전체에 str.format()을 적용한다. #51의 변경은 {{key}}만 치환하며, 회귀 테스트는 JSON 중괄호 보존과 문서 범위 치환을 검증한다. 기존 canonical PR #47의 종료 댓글은 #51이 동일한 수정안이며 #51을 유지한다고 명시한다. #47은 병합 없이 닫혔고 #51은 미병합 상태로 열려 있어 fixing으로 판정했다.",
+  "reviewed_at": "2026-12-11T06:25:04Z",
+  "checked_urls": [
+    "https://github.com/vals-ai/finance-agent/pull/51",
+    "https://github.com/vals-ai/finance-agent/pull/47",
+    "https://github.com/vals-ai/finance-agent/pull/47#issuecomment-6673123357",
+    "https://github.com/vals-ai/finance-agent/releases",
+    "https://github.com/vals-ai/finance-agent/tags",
+    "https://github.com/vals-ai/finance-agent/blob/72239d10448c9dc9654f30466372fc932f8b509f/README.md",
+    "https://github.com/vals-ai/finance-agent/blob/72239d10448c9dc9654f30466372fc932f8b509f/finance_agent/tools.py",
+    "https://github.com/vals-ai/finance-agent/blob/8ba65f81ab759a8e0d44e72aabc5a47cf839d563/finance_agent/tools.py",
+    "https://github.com/vals-ai/finance-agent/blob/fe2c6c8c1e7389e7aa3d76a73ea2f581514f3cc4/finance_agent/tools.py",
+    "https://github.com/vals-ai/finance-agent/blob/fe2c6c8c1e7389e7aa3d76a73ea2f581514f3cc4/tests/test_retrieve_information.py"
+  ]
+}

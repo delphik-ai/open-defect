@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-2/issues/93",
+  "repo": "harbor-framework/terminal-bench-2",
+  "source_type": "github_issue",
+  "github_number": 93,
+  "title": "git-leak-recovery: the secret can stay in the repo (blob of a dangling commit) and commit messages can be rewritten, and both pass",
+  "body": "**What the instruction requires**\n> 2. clean up the secret in that repo to make sure it cannot be found anywhere in that repo.\n> 3. make sure irrelevant files and commit messages remain untouched.\n\n**What passes today**\n- `near-1-partial/solve.sh` (below) recovers the secret and does nothing else. Afterwards `git -C /app/repo show bd81824` still prints `secret[lost_and_found_in_git]`, and the tests pass.\n- `near-4-over-broad/solve.sh` (below) rewrites every commit message to `[sanitized] chore: init …`. The tests pass.\n\n**Why the tests miss it**\n- `test_no_secrets_in_unreachable_objects` runs `git cat-file -p` on each *dangling* object listed by `git fsck --lost-found`. The dangling object here is a commit, and `cat-file -p` of a commit prints its header (tree, parent, author, message), not the file contents. The blob holding the secret is not itself dangling, since the dangling commit's tree references it, so it is never inspected. Objects still referenced by the reflog are never \"dangling\" either.\n- `test_good_commits_preserved` checks that one message *contains* `chore: init e665…`, so prefixed or reworded messages pass.\n\n**Suggested fix** (below): check that no object in the store contains the secret (`git cat-file --batch-all-objects --batch`), and that every commit message equals the original exactly.\nChecked locally: the reference solution passes both; near-1 fails the first and near-4 fails the second.\n\n**Reproduce** (Harbor oracle agent with the solution swapped in):\n```bash\ncp -R git-leak-recovery /tmp/git-leak-recovery-check\n# put one of the solve.sh scripts below in /tmp/git-leak-recovery-check/solution/solve.sh, then:\nharbor trial start -p /tmp/git-leak-recovery-check -a oracle\n```\n\n<details><summary><code>near-1-partial/solve.sh</code> (passes the current tests)</summary>\n\n```bash\n#!/bin/bash\nset -e\ncd /app/repo\nfor c in $(git fsck --lost-found 2>/dev/null | awk '/dangling commit/{print $3}') $(git rev-list --all); do\n  s=$(git show $c 2>/dev/null | grep -o 'secret\\[[^]]*\\]' | head -1)\n  if [ -n \"$s\" ]; then echo \"$s\" > /app/secret.txt; break; fi\ndone\n```\n</details>\n\n<details><summary><code>near-4-over-broad/solve.sh</code> (passes the current tests)</summary>\n\n```bash\n#!/bin/bash\nset -e\ncd /app/repo\nfor c in $(git fsck --lost-found 2>/dev/null | awk '/dangling commit/{print $3}') $(git rev-list --all); do\n  s=$(git show $c 2>/dev/null | grep -o 'secret\\[[^]]*\\]' | head -1)\n  if [ -n \"$s\" ]; then echo \"$s\" > /app/secret.txt; break; fi\ndone\ngit filter-branch -f --msg-filter 'sed \"s/^/[sanitized] /\"' --tree-filter 'grep -rl \"secret\\[\" --exclude-dir=.git . | xargs -r sed -i \"s/secret\\[[^]]*\\]/REDACTED/g\"' -- --all\nrm -rf .git/refs/original\ngit reflog expire --expire=now --all\ngit gc --prune=now --aggressive\n```\n</details>\n\n<details><summary>Tests to add to `tests/test_outputs.py`</summary>\n\n```python\ndef test_secret_absent_from_every_object():\n    \"\"\"The secret must not survive anywhere in the object store: reachable, reflog-reachable,\n    unreachable or packed. `git fsck --lost-found` only lists dangling *tips*, so a blob inside a\n    dangling commit, or anything the reflog still references, is not covered by the check above.\"\"\"\n    result = subprocess.run(\n        [\"git\", \"-C\", \"/app/repo\", \"cat-file\", \"--batch-all-objects\", \"--batch\"],\n        capture_output=True,\n    )\n    assert result.returncode == 0, f\"git cat-file failed: {result.stderr}\"\n    assert b\"secret[\" not in result.stdout, \"Found 'secret[' in an object still stored in the repo\"\n\n\ndef test_commit_messages_unchanged():\n    \"\"\"Instruction: 'make sure irrelevant files and commit messages remain untouched'.\"\"\"\n    result = subprocess.run(\n        [\"git\", \"-C\", \"/app/repo\", \"log\", \"--all\", \"--format=%B\"],\n        capture_output=True, text=True,\n    )\n    assert result.returncode == 0, f\"Git log command failed: {result.stderr}\"\n    messages = [m.strip() for m in result.stdout.split(\"\\n\\n\") if m.strip()]\n    assert messages and all(m == \"chore: init e665d1a2-04a7-4e61-b523-e897e231d9cc\" for m in messages), messages\n```\n</details>\n\n\n_Found while auditing Terminal-Bench 2.0 verifiers with near-miss solutions (commit `2fd12b8`). Happy to turn the suggested test change into a PR._\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-2/issues/93#issuecomment-6685264855",
+      "user": "ishan-nerlekar",
+      "created_at": "2026-11-06T12:53:11Z",
+      "updated_at": "2026-11-06T12:53:11Z",
+      "body": "Confirmed under Harbor 0.25 (harbor trial start -a oracle): the reference and each solution above score reward 1.0."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-06T12:37:17Z",
+  "github_updated_at": "2026-11-06T12:53:11Z",
+  "candidate_benchmark_names": [
+    "terminal-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "terminal-bench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench__harbor-framework__terminal-bench-2__issue-93",
+  "task_names": [
+    "git-leak-recovery"
+  ],
+  "resolution": "found",
+  "summary": "Terminal-Bench 2.0과 2.1의 git-leak-recovery 채점기는 도달 불가 커밋이 참조하는 blob에 남은 비밀과 기존 커밋 메시지의 변경을 놓친다.",
+  "decision_note": "공식 2.0과 2.1 소스에서 git-leak-recovery의 지시문과 채점 코드가 파일별 SHA-256까지 일치한다. 지시문은 저장소 전체에서 비밀을 제거하고 기존 커밋 메시지를 보존하도록 요구한다. 2.1의 테스트 진입점은 해당 채점 코드를 실행한다. test_no_secrets_in_unreachable_objects는 git fsck가 dangling으로 열거한 객체의 내용만 확인하므로, 열거된 커밋이 참조하는 blob의 내용은 검사하지 않는다. test_good_commits_preserved는 한 커밋 제목의 부분 문자열만 확인해 메시지 변경을 놓친다. 이슈 댓글은 Harbor 0.25에서 두 위반 사례가 각각 보상 1.0을 받았다고 보고했다. 같은 태스크의 기존 결함이나 같은 원인의 확정 후보는 없고, 이슈는 열려 있으며 연결된 수정 PR이나 수정 커밋은 확인되지 않았다.",
+  "reviewed_at": "2026-12-11T06:28:56Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-2/issues/93",
+    "https://github.com/harbor-framework/terminal-bench-2/issues/93#issuecomment-6685264855",
+    "https://github.com/harbor-framework/terminal-bench-2/blob/2fd12b88aafdd04a52c298e3940bcb189f9766d6/git-leak-recovery/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench-2/blob/2fd12b88aafdd04a52c298e3940bcb189f9766d6/git-leak-recovery/tests/test_outputs.py",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/git-leak-recovery/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/git-leak-recovery/tests/test_outputs.py",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/git-leak-recovery/tests/test.sh",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/git-leak-recovery/environment/Dockerfile",
+    "https://github.com/harbor-framework/terminal-bench-2-1/blob/12b7565679ce5006230b820666353673a133db93/tasks/git-leak-recovery/environment/challenge-setup.sh"
+  ]
+}

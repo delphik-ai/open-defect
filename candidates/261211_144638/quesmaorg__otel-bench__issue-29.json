@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/QuesmaOrg/otel-bench/issues/29",
+  "repo": "quesmaorg/otel-bench",
+  "source_type": "github_issue",
+  "github_number": 29,
+  "title": "cpp-advanced: unsynchronized `std::cout` makes `test_console_output` fail in about 3 of 10 runs",
+  "body": "Found while running the reference solutions of every task under Harbor 0.25.0 for a Harbor adapter. Runs were made at `bb6e21a`; `main` (`5afbba1`) differs only by the canary lines, so the files below are the same there.\n\n## What happens\n\n`app.cpp` (the starter in `environment/Dockerfile` and the version written by `solution/solve.sh`) prints from the main thread and from five request threads with chained `<<`:\n\n```cpp\nstd::cout << \"Handling request \" << request_id << \" for endpoint: \" << endpoint << std::endl;\n...\nstd::cout << \"Health check: \" << health_result.response << std::endl;\n```\n\nEach `<<` is a separate write, so pieces of different lines interleave. `tests/test_outputs.py::test_console_output` then looks for exact substrings in the captured output and counts `\"Handling request req_\"`:\n\n```\nAssertionError: Expected at least 5 requests, found 4\nAssertionError: Expected pattern 'Health check: OK' not found in output\n  ... 'Handling request req_2 for endpoint: /api/usersHealth check: \\nOK\\nHandling request req_1 ...'\n```\n\n## Evidence\n\nThe reference solution's binary, built and run in the task image (4 CPUs, host 1-minute load 7 to 9 on 16 cores), with the real `test_console_output` applied to each run's output:\n\n| Variant | Runs | Console check passed | Failed |\n|---------|------|----------------------|--------|\n| `solution/solve.sh` as shipped | 200 | 143 | 57 (48 × \"found 4\", 7 × \"found 3\", 1 × \"found 2\", 1 × `Health check: OK` split) |\n| same, each print statement writing its line in one locked call | 200 | 200 | 0 |\n\nThrough Harbor 0.25.0 the shipped oracle scored 0 in 5 of 7 runs on the unmodified task (2 of 3 on an idle host, 2 of 3 at moderate load, 1 of 1 at heavy load); `test_console_output` was the only failing test each time. An agent that keeps the program's print statements inherits the same odds.\n\n## Suggested fix\n\nMake each line one write, in the starter and in the solution. For example:\n\n```cpp\nstruct AtomicLine {\n    std::ostringstream line;\n    ~AtomicLine() {\n        static std::mutex console_mutex;\n        std::lock_guard<std::mutex> lock(console_mutex);\n        std::cout << line.str() << std::flush;\n    }\n    template <typename T>\n    AtomicLine& operator<<(const T& value) { line << value; return *this; }\n    AtomicLine& operator<<(std::ostream& (*manipulator)(std::ostream&)) { line << manipulator; return *this; }\n};\n// AtomicLine() << \"Handling request \" << request_id << \" for endpoint: \" << endpoint << std::endl;\n```\n\nAlternatively relax the test to tolerate interleaving (count `req_` ids rather than whole phrases).\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-11T04:28:37Z",
+  "github_updated_at": "2026-11-11T04:28:37Z",
+  "candidate_benchmark_names": [
+    "otel-bench"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "otel-bench",
+  "scope": "task_specific",
+  "linked_defect_id": "otel-bench__quesmaorg__otel-bench__issue-29",
+  "task_names": [
+    "cpp-advanced"
+  ],
+  "resolution": "fixing",
+  "summary": "In cpp-advanced, concurrent writes interleave console output and can make the verifier reject the reference solution and correct submissions that retain the starter logging.",
+  "decision_note": "공식 OTelBench의 datasets/otel/cpp-advanced/task.toml(1.0)과 Harbor 어댑터 PR #87의 Quesma Hub 배포 기록으로 태스크 귀속을 확인했다. 보고 시점 bb6e21a와 현재 main e2c2b1e에서 task.toml, 스타터 Dockerfile, 참조 해답, test.sh 및 test_outputs.py를 대조했다. 카나리 주석을 제외한 비교 결과가 동일하며, 스타터와 참조 해답 모두 여러 스레드에서 std::cout 연쇄 삽입을 동기화 없이 수행한다. 검증기는 ./app > console_output.txt 2>&1로 모은 출력에서 Health check: OK의 정확한 문자열과 Handling request req_의 최소 5회 출현을 검사한다. L3는 공개 반복 실행과 현재 검증 함수의 메모리 재현으로 수행했다. 로컬 Harbor를 실행하지 않아 Harbor preflight는 해당 없다. 현재 test_outputs.py를 gh api로 읽어 python3 -B -c로 실행하고 open을 io.StringIO로 대체했다. 정상 출력은 통과했고, #29의 섞인 출력 조각을 넣으면 Health check: OK 누락으로, 요청 문자열을 분리한 입력에서는 Expected at least 5 requests, found 4로 실패했다. cpp-advanced의 공개 반복 실행에서 실제 태스크 이미지의 참조 바이너리는 원본 200회 중 57회, 줄 단위 잠금 적용 후 200회 중 0회 콘솔 검증에 실패했다. Harbor 0.25.0 oracle은 원본 7회 중 5회 실패, 수정본 3회 모두 통과했다. 공개 어댑터 설정의 명령은 uvx --from harbor==0.25.0 harbor run -c src/otel-bench/run_otel-bench.yaml 이다. 관찰한 검증 오류와 공개 반복 결과가 이슈의 원인과 일치한다. PR #34가 스타터와 참조 해답의 출력을 줄 단위로 잠그며 열려 있다. 기존 아티팩트와 같은 run의 확정 후보에서 같은 원인을 찾지 못했다.",
+  "reviewed_at": "2026-12-11T06:46:22Z",
+  "checked_urls": [
+    "https://github.com/QuesmaOrg/otel-bench/issues/29",
+    "https://github.com/QuesmaOrg/otel-bench/pull/34",
+    "https://github.com/QuesmaOrg/otel-bench/pull/34/files",
+    "https://github.com/harbor-framework/adapters/pull/87",
+    "https://hub.harborframework.com/orgs/quesma/datasets/otel-bench",
+    "https://github.com/Mike-7777777/adapters/blob/4ae362a7077864769eadee492cb7d16065795005/src/otel-bench/README.md#notes--caveats",
+    "https://github.com/Mike-7777777/adapters/blob/4ae362a7077864769eadee492cb7d16065795005/src/otel-bench/run_otel-bench.yaml",
+    "https://github.com/QuesmaOrg/otel-bench/tree/bb6e21ad3caeceb82617dc5bf36e47deb33172ae/datasets/otel/cpp-advanced",
+    "https://github.com/QuesmaOrg/otel-bench/blob/e2c2b1e7e8e8652db00577155494d7404852a625/datasets/otel/cpp-advanced/task.toml",
+    "https://github.com/QuesmaOrg/otel-bench/blob/e2c2b1e7e8e8652db00577155494d7404852a625/datasets/otel/cpp-advanced/environment/Dockerfile",
+    "https://github.com/QuesmaOrg/otel-bench/blob/e2c2b1e7e8e8652db00577155494d7404852a625/datasets/otel/cpp-advanced/solution/solve.sh",
+    "https://github.com/QuesmaOrg/otel-bench/blob/e2c2b1e7e8e8652db00577155494d7404852a625/datasets/otel/cpp-advanced/tests/test.sh",
+    "https://github.com/QuesmaOrg/otel-bench/blob/e2c2b1e7e8e8652db00577155494d7404852a625/datasets/otel/cpp-advanced/tests/test_outputs.py"
+  ]
+}

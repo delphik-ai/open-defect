@@ -1,0 +1,28 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "algotune__oripress__algotune__pr-21",
+  "benchmark_name": "algotune",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "Iterate over a snapshot of sys.modules in the benchmark worker",
+  "summary": "AlgoTune의 공통 타이밍 워커가 캐시 정리 중 지연 import로 크기가 바뀌는 sys.modules를 직접 순회하면 RuntimeError가 발생해 해당 타이밍 실행이 실패한다.",
+  "canonical_source_url": "https://github.com/oripress/AlgoTune/pull/21",
+  "evidence_urls": [
+    "https://github.com/oripress/AlgoTune/pull/21",
+    "https://github.com/oripress/AlgoTune/pull/21/files",
+    "https://github.com/oripress/AlgoTune/releases",
+    "https://github.com/oripress/AlgoTune/tags",
+    "https://github.com/oripress/AlgoTune/blob/dff9914c10800c7a031c9e8c3d4d1c8cd1b38906/README.md#evaluating-code-without-running-the-agent",
+    "https://github.com/oripress/AlgoTune/blob/dff9914c10800c7a031c9e8c3d4d1c8cd1b38906/AlgoTuner/utils/benchmark.py#L498-L506",
+    "https://github.com/oripress/AlgoTune/blob/dff9914c10800c7a031c9e8c3d4d1c8cd1b38906/AlgoTuner/utils/isolated_benchmark.py#L878-L992",
+    "https://github.com/oripress/AlgoTune/blob/dff9914c10800c7a031c9e8c3d4d1c8cd1b38906/AlgoTuner/utils/isolated_benchmark.py#L1041-L1047",
+    "https://github.com/oripress/AlgoTune/blob/dff9914c10800c7a031c9e8c3d4d1c8cd1b38906/AlgoTuner/utils/isolated_benchmark.py#L1417-L1438",
+    "https://github.com/oripress/AlgoTune/blob/15df489ab6c5bcac1b81287f59a48e336eec9539/AlgoTuner/utils/isolated_benchmark.py#L878-L992",
+    "https://github.com/oripress/AlgoTune/pull/13/files"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-11-14T10:53:54Z",
+  "last_reviewed_at": "2026-12-11T06:48:39Z",
+  "decision_note": "공식 AlgoTune 저장소에 태그와 GitHub 릴리스가 없어 최신 공개 main(dff9914c10800c7a031c9e8c3d4d1c8cd1b38906)을 확인했다. README의 독립 평가 경로에서 사용하는 공통 벤치마크 코드가 run_isolated_benchmark를 호출한다. _fork_run_worker는 타이밍 시작 전 clear_solver_caches를 실행하고, 여기서 예외가 나오면 success=False를 반환하며 부모는 해당 실행을 오류로 기록한다. PR #13은 자체 정리 로직을 수정한 별개 결함이고 같은 run에 동일 원인의 판정 후보는 없었다. PR #21은 외부 기여자의 미병합 fix이며 유지보수자 승인이나 upstream 회귀 테스트가 없어 L3로 판정했다. Harbor를 사용하지 않는 함수 단위 동등 재현으로 Harbor preflight는 해당 없음. 특정 태스크 샘플 없이 공통 워커의 원본 캐시 정리 함수를 추출해 Solver 속성 접근과 inspect.getmembers 경로에서 각각 표준 라이브러리 colorsys 지연 import를 유발했다. 두 경로 모두 main에서는 3회 중 3회 RuntimeError: dictionary changed size during iteration가 발생했고 PR head에서는 3회 중 3회 정상 반환했다. 두 순회의 스냅샷 변경 외에 함수 AST가 동일함도 확인했다. 관측 결과는 PR이 설명한 원인과 일치한다. 특정 NumPy/SciPy 조합의 발생 빈도나 전체 태스크 실패율은 측정하지 않았다.\n\n실행한 재현 명령\npython3 -B - <<'PY'\nimport ast\nimport base64\nimport gc\nimport importlib\nimport logging\nimport subprocess\nimport sys\nimport types\n\nrepo = \"repos/oripress/AlgoTune\"\npath = \"AlgoTuner/utils/isolated_benchmark.py\"\nrefs = {\n    \"main\": \"dff9914c10800c7a031c9e8c3d4d1c8cd1b38906\",\n    \"pr21\": \"15df489ab6c5bcac1b81287f59a48e336eec9539\",\n}\n\ndef load(label, ref):\n    content = subprocess.check_output(\n        [\"gh\", \"api\", f\"{repo}/contents/{path}?ref={ref}\", \"--jq\", \".content\"]\n    )\n    tree = ast.parse(base64.b64decode(content))\n    worker = next(node for node in tree.body if getattr(node, \"name\", \"\") == \"_fork_run_worker\")\n    function = next(\n        node for node in ast.walk(worker)\n        if isinstance(node, ast.FunctionDef) and node.name == \"clear_solver_caches\"\n    )\n    env = {\"gc\": gc, \"logging\": logging, \"np\": types.SimpleNamespace(linalg=None)}\n    exec(compile(ast.Module(body=[function], type_ignores=[]), f\"{label}/{path}\", \"exec\"), env)\n    return function, env[function.name]\n\nbefore_tree, before = load(\"main\", refs[\"main\"])\nafter_tree, after = load(\"pr21\", refs[\"pr21\"])\nsnapshots = [\n    node for node in ast.walk(after_tree)\n    if isinstance(node, ast.For) and ast.unparse(node.iter) == \"list(sys.modules.items())\"\n]\nassert len(snapshots) == 2\nfor loop in snapshots:\n    loop.iter = loop.iter.args[0]\nassert ast.dump(before_tree) == ast.dump(after_tree)\n\ndef run(clear, probe):\n    fixture_key = \"_algotune_audit_fixture\"\n    lazy_module = \"colorsys\"\n    saved_module = sys.modules.pop(lazy_module, None)\n    module = types.ModuleType(fixture_key)\n    module.__file__ = \"AlgoTune/audit_fixture.py\"\n    module.__dir__ = lambda: [\"lazy\"] if probe == \"lazy\" else []\n    triggered = []\n\n    def getattr_lazy(name):\n        if name == probe:\n            assert lazy_module not in sys.modules\n            triggered.append(name)\n            return importlib.import_module(lazy_module)\n        raise AttributeError(name)\n\n    module.__getattr__ = getattr_lazy\n    sys.modules[fixture_key] = module\n    try:\n        try:\n            clear()\n        except RuntimeError as error:\n            result = str(error)\n        else:\n            result = \"returned normally\"\n        assert triggered == [probe] and lazy_module in sys.modules\n        return result\n    finally:\n        del sys.modules[fixture_key]\n        sys.modules.pop(lazy_module, None)\n        if saved_module is not None:\n            sys.modules[lazy_module] = saved_module\n\nfor probe in (\"Solver\", \"lazy\"):\n    expected = \"dictionary changed size during iteration\"\n    actual_before = [run(before, probe) for _ in range(3)]\n    actual_after = [run(after, probe) for _ in range(3)]\n    print(f\"{probe}: main={actual_before}, pr21={actual_after}\")\n    assert actual_before == [expected] * 3\n    assert actual_after == [\"returned normally\"] * 3\nPY"
+}

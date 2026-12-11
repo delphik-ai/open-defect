@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/frontier-evals/pull/164",
+  "repo": "openai/frontier-evals",
+  "source_type": "github_pr",
+  "github_number": 164,
+  "title": "Fix PaperBench code-only fallback for non-code rubrics",
+  "body": "## Summary\n\n- make the `code_only=True` fallback produce a valid single Code Development task when a rubric contains no Code Development leaves\n- avoid constructing invalid intermediate `TaskNode` states\n- preserve the existing pruning path when Code Development criteria are present\n\n`run_judge()` currently falls back with:\n\n```python\ntask_tree.set_task_category(\"Code Development\").set_sub_tasks([])\n```\n\nwhen `task_tree.code_only()` returns `None`. `TaskNode` validation forbids a task category on an internal node, so the first call raises before `set_sub_tasks([])` can run. Reversing the calls has the analogous problem because a leaf with no task category is also invalid.\n\nThe fix performs the fallback atomically with `dataclasses.replace`, creating the intended leaf without passing through an invalid intermediate tree.\n\nRegression coverage verifies both the no-code fallback and the existing path where a Code Development subtree is present.\n\n## Validation update 6 November 2026\n\n2 focused tests passed locally on Python 3.11/macOS arm64. A disposable conflict-resolved combination of the repository's 36 topic PRs passed 78 selected tests across four project-specific suites. That combined checkout was not published; conflict resolution there does not imply every independent merge order is conflict-free.\n\nNo live model calls, production containers or hosted workflow execution were included in the local evidence. Existing fork workflow approvals require maintainer action or refresh. This review does not change the original scope of the PR.\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/frontier-evals/pull/164#issuecomment-5928412616",
+      "user": "sylvesterkaczmarek",
+      "created_at": "2026-10-01T09:14:44Z",
+      "updated_at": "2026-10-01T09:14:44Z",
+      "body": "This PR is still current, mergeable, and CLEAN, with no failing/error status or outstanding human review feedback. It has been quiet for more than two weeks. Could a maintainer please review it when convenient, or let me know if anything further is needed?"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/project/paperbench/paperbench/grade.py b/project/paperbench/paperbench/grade.py\nindex ae294933..344118bc 100644\n--- a/project/paperbench/paperbench/grade.py\n+++ b/project/paperbench/paperbench/grade.py\n@@ -5,7 +5,7 @@\n import tempfile\n import time\n from contextlib import nullcontext\n-from dataclasses import dataclass\n+from dataclasses import dataclass, replace\n from pathlib import Path\n from typing import Any\n \n@@ -80,6 +80,14 @@ def success(self) -> bool:\n         return self.num_invalid_leaf_nodes < self.num_leaf_nodes\n \n \n+def _code_only_task_tree(task_tree: TaskNode) -> TaskNode:\n+    code_only_tree = task_tree.code_only()\n+    if code_only_tree is not None:\n+        return code_only_tree\n+\n+    return replace(task_tree, sub_tasks=[], task_category=\"Code Development\")\n+\n+\n async def run_judge(\n     submission_path: Path,\n     paper_id: str,\n@@ -107,9 +115,7 @@ async def run_judge(\n     with open(rubric_path, \"r\") as f:\n         task_tree = TaskNode.from_dict(json.load(f))\n     if code_only:\n-        task_tree = task_tree.code_only() or task_tree.set_task_category(\n-            \"Code Development\"\n-        ).set_sub_tasks([])\n+        task_tree = _code_only_task_tree(task_tree)\n     if resources_provided:\n         task_tree = task_tree.resources_provided()\n \ndiff --git a/project/paperbench/tests/unit/test_grade_code_only.py b/project/paperbench/tests/unit/test_grade_code_only.py\nnew file mode 100644\nindex 00000000..083f1e5e\n--- /dev/null\n+++ b/project/paperbench/tests/unit/test_grade_code_only.py\n@@ -0,0 +1,50 @@\n+from paperbench.grade import _code_only_task_tree\n+from paperbench.rubric.tasks import TaskNode\n+\n+\n+def test_code_only_fallback_collapses_non_code_rubric_to_valid_leaf() -> None:\n+    leaf = TaskNode(\n+        id=\"analysis\",\n+        requirements=\"analyse results\",\n+        weight=1,\n+        task_category=\"Result Analysis\",\n+    )\n+    root = TaskNode(\n+        id=\"root\",\n+        requirements=\"complete the paper\",\n+        weight=3,\n+        sub_tasks=[leaf],\n+    )\n+\n+    code_only = _code_only_task_tree(root)\n+\n+    assert code_only.is_leaf()\n+    assert code_only.task_category == \"Code Development\"\n+    assert code_only.id == root.id\n+    assert code_only.requirements == root.requirements\n+    assert code_only.weight == root.weight\n+\n+\n+def test_code_only_keeps_existing_code_development_subtree() -> None:\n+    code_leaf = TaskNode(\n+        id=\"code\",\n+        requirements=\"implement method\",\n+        weight=1,\n+        task_category=\"Code Development\",\n+    )\n+    analysis_leaf = TaskNode(\n+        id=\"analysis\",\n+        requirements=\"analyse results\",\n+        weight=1,\n+        task_category=\"Result Analysis\",\n+    )\n+    root = TaskNode(\n+        id=\"root\",\n+        requirements=\"complete the paper\",\n+        weight=2,\n+        sub_tasks=[code_leaf, analysis_leaf],\n+    )\n+\n+    code_only = _code_only_task_tree(root)\n+\n+    assert [node.id for node in code_only.get_leaf_nodes()] == [\"code\"]\n",
+  "github_state": "open",
+  "github_created_at": "2026-08-17T21:54:56Z",
+  "github_updated_at": "2026-11-07T11:41:07Z",
+  "candidate_benchmark_names": [
+    "paperbench",
+    "swe-lancer-diamond"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "공식 GitHub 릴리스와 태그가 없어 현재 main을 기준으로 확인했다. 공식 README는 paperbench.judge.code_only=True를 별도 PaperBench Code-Dev variant의 실행 옵션으로 지정한다. PR #164의 diff와 현재 grade.py를 대조한 결과, 변경 대상은 이 옵션을 켰을 때 Code Development 항목이 없는 루브릭에서 실행되는 fallback에 한정된다. 현재 TaskNode는 이 fallback이 내부 노드에 카테고리를 먼저 지정할 때 ValueError를 일으키도록 검증한다. 후보 목록의 paperbench는 전체 평가를 가리키며 Code-Dev는 현재 집계 범위 밖이다.",
+  "reviewed_at": "2026-12-11T06:05:13Z",
+  "checked_urls": [
+    "https://github.com/openai/frontier-evals/pull/164",
+    "https://github.com/openai/frontier-evals/pull/164/files",
+    "https://github.com/openai/frontier-evals/releases",
+    "https://github.com/openai/frontier-evals/tags",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/README.md#L288-L302",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/paperbench/grade.py#L101-L114",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/paperbench/grade.py#L134-L145",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/paperbench/rubric/tasks.py#L71-L76",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/paperbench/rubric/tasks.py#L338-L344"
+  ]
+}

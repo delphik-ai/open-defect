@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ShishirPatil/gorilla/issues/1391",
+  "repo": "shishirpatil/gorilla",
+  "source_type": "github_issue",
+  "github_number": 1391,
+  "title": "[BFCL] JSON return-format decoder returns [] for calls whose arguments contain a list of objects",
+  "body": "**Describe the issue**\n\n`parse_json_function_call` in `bfcl_eval/model_handler/parser/json_parser.py` finds the JSON array with the lazy regex `\\[\\s*{.*?}\\s*(?:,\\s*{.*?}\\s*)*\\]`. When an argument is itself a list whose last element is an object, the match stops at that inner `}]`. The cut-off text fails `json.loads`, the function returns `[]`, and the grader reports `Wrong number of functions.` for a correct answer.\n\n**ID datapoint**\n1. Datapoint / Model Handler permalink: https://github.com/ShishirPatil/gorilla/blob/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard/bfcl_eval/model_handler/parser/json_parser.py#L6\n2. Issue: `simple_python_96` in the JSON return-format variant of format sensitivity.\n3. Gorilla repo commit #: 6ea57973c7a6097fd7c5915698c54c17c5b1b6c8\n\n**What is the issue**\n\nDecoding a correct answer for `simple_python_96`:\n\n```python\nfrom bfcl_eval.model_handler.parser.json_parser import parse_json_function_call\ns = '[{\"function\": \"database.query\", \"parameters\": {\"table\": \"user\", \"conditions\": [{\"field\": \"age\", \"operation\": \">\", \"value\": \"25\"}, {\"field\": \"job\", \"operation\": \"=\", \"value\": \"engineer\"}]}}]'\nprint(parse_json_function_call(s))\n```\n\nExpected:\n\n```\n[{'database.query': {'table': 'user', 'conditions': [{'field': 'age', 'operation': '>', 'value': '25'}, {'field': 'job', 'operation': '=', 'value': 'engineer'}]}}]\n```\n\nActual: `[]`. Graded with the repo's `ast_checker` against the `simple_python_96` answer key, this is score 0 with error `Wrong number of functions.`; with the decoded list it scores 1.\n\nThis only affects the JSON return-format prompt variants, and I only checked the one entry above.\n\n**Proposed Changes**\n\nFind the start of the array with `\\[\\s*{` and parse from there with `json.JSONDecoder().raw_decode`, which stops at the end of the array. Invalid JSON still returns `[]`.\n\n**Additional context**\n\nReproduces on main at 6ea57973c7a6.\n",
+  "comments": [
+    {
+      "url": "https://github.com/ShishirPatil/gorilla/issues/1391#issuecomment-7081203555",
+      "user": "littlemuu",
+      "created_at": "2026-11-22T15:18:34Z",
+      "updated_at": "2026-11-22T15:18:34Z",
+      "body": "Hi @damienen, thanks for the clear write-up and repro. Are you planning to open a PR for this? If not, I'd be happy to take it on.\n\nMy plan:\n- Switch `parse_json_function_call` to locate the array start with `\\[\\s*{` and decode with `json.JSONDecoder().raw_decode`, as you proposed (invalid JSON still returns `[]`).\n- Add unit tests covering nested lists of objects, invalid JSON, and text before/after the array.\n- Re-run the JSON return-format variants to check how many entries besides `simple_python_96` are affected, and report the numbers in the PR.\n\nI'll wait a few days for your reply before starting, to avoid duplicate work."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-02T15:25:50Z",
+  "github_updated_at": "2026-11-22T15:18:34Z",
+  "candidate_benchmark_names": [
+    "bfcl"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L3",
+  "decision_note": "공식 리더보드와 공개 bfcl-eval 2026.3.23 배포본에서 보고된 simple_python_96이 BFCL V4의 format_sensitivity JSON 반환 형식 변형에 해당함을 확인했다. 배포본의 실제 JSON 디코더와 AST 채점기를 해당 문항과 정답으로 메모리에서 직접 실행했다. 정답 JSON을 디코더에 넣으면 []가 반환되고 채점이 Wrong number of functions.로 실패했다. 같은 JSON을 표준 파서로 완전히 읽어 구성한 호출은 채점을 통과해 업스트림 보고와 일치했다. Delphik이 추적하는 Harbor bfcl/bfcl@1.0의 3,641개 작업과 어댑터 문서를 확인했다. 원본 문항을 사용하는 bfcl-simple-python-96은 Harbor 배포에 있지만, 이 작업의 검증기는 별도 형식 변형 없이 /app/result.json을 json.load로 읽어 정답과 비교한다. 문제가 보고된 format_sensitivity 변형은 Harbor 배포의 평가 범위에 포함되지 않는다. 재현은 Python에서 공개 배포본의 디코더와 채점기를 직접 실행했으며 Harbor CLI 사전 점검은 이 방식에 적용되지 않는다.\n\n재현 명령\npython3 -B - <<'PY'\nimport ast, hashlib, io, json, re, urllib.request, zipfile\nfrom pathlib import Path\nfrom types import SimpleNamespace\n\nartifact = \"https://files.pythonhosted.org/packages/ba/41/ed458527c770c50225b60bae3b0c3444b26804ee455fa2d8f187018d2cb2/bfcl_eval-2026.3.23-py3-none-any.whl\"\ndata = urllib.request.urlopen(artifact).read()\nassert hashlib.sha256(data).hexdigest() == \"3bb6dfa5f0c68ad403c9ec50b00db2bb3b4cc9b38ab1ff33f48fe30d853d3a0a\"\nwheel = zipfile.ZipFile(io.BytesIO(data))\ndef read(path):\n    return wheel.read(\"bfcl_eval/\" + path).decode()\n\nns = {\"re\": re, \"MODEL_CONFIG_MAPPING\": {\"probe\": SimpleNamespace(underscore_to_dot=False)}}\nfor path in (\"constants/enums.py\", \"model_handler/parser/json_parser.py\"):\n    exec(compile(read(path), path, \"exec\"), ns)\npath = \"model_handler/utils.py\"\nmodule = ast.parse(read(path))\nmodule.body = [node for node in module.body if isinstance(node, ast.FunctionDef)\n               and node.name in (\"ast_parse\", \"default_decode_ast_prompting\")]\nexec(compile(module, path, \"exec\"), ns)\npath = \"eval_checker/ast_eval/ast_checker.py\"\nmodule = ast.parse(read(path))\nmodule.body = [node for node in module.body if not isinstance(node, ast.ImportFrom)]\nexec(compile(module, path, \"exec\"), ns)\n\ntask = \"simple_python_96\"\nassert task in json.loads(read(\"data/BFCL_v4_format_sensitivity.json\"))[\"simple_python\"]\ndef row(path):\n    return next(item for item in map(json.loads, read(path).splitlines()) if item[\"id\"] == task)\nprompt = row(\"data/BFCL_v4_simple_python.json\")[\"function\"]\ngold = row(\"data/possible_answer/BFCL_v4_simple_python.json\")[\"ground_truth\"]\ncandidate = json.loads(Path(\"candidates/261211_144638/shishirpatil__gorilla__issue-1391.json\").read_text())\nraw = ast.literal_eval(next(line[4:] for line in candidate[\"body\"].splitlines() if line.startswith(\"s = \")))\ndecoded = ns[\"default_decode_ast_prompting\"](raw, ns[\"ReturnFormat\"].JSON)\ncontrol = [{call[\"function\"]: call[\"parameters\"]} for call in json.loads(raw)]\ndef grade(calls):\n    return ns[\"ast_checker\"](prompt, calls, gold, ns[\"Language\"].PYTHON, \"simple_python\", \"probe\")\nfailure = grade(decoded)\nsuccess = grade(control)\nprint(task, decoded, failure, success)\nassert decoded == [] and failure[\"error\"] == [\"Wrong number of functions.\"] and not failure[\"valid\"] and success[\"valid\"]\nPY",
+  "checked_urls": [
+    "https://github.com/ShishirPatil/gorilla/issues/1391",
+    "https://github.com/ShishirPatil/gorilla/issues/1391#issuecomment-7081203555",
+    "https://gorilla.cs.berkeley.edu/leaderboard",
+    "https://pypi.org/pypi/bfcl-eval/json",
+    "https://files.pythonhosted.org/packages/ba/41/ed458527c770c50225b60bae3b0c3444b26804ee455fa2d8f187018d2cb2/bfcl_eval-2026.3.23-py3-none-any.whl",
+    "https://github.com/ShishirPatil/gorilla/blob/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard/bfcl_eval/model_handler/parser/json_parser.py#L6",
+    "https://posttrain.dev/api/tasks?benchmark=bfcl&include_all_tasks=1",
+    "https://github.com/harbor-framework/harbor-datasets/blob/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/bfcl/README.md",
+    "https://github.com/harbor-framework/harbor-datasets/blob/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/bfcl/dataset.toml",
+    "https://github.com/harbor-framework/harbor-datasets/tree/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/bfcl",
+    "https://github.com/harbor-framework/harbor-datasets/blob/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/bfcl/bfcl-simple-python-96/task.toml",
+    "https://github.com/harbor-framework/harbor-datasets/blob/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/bfcl/bfcl-simple-python-96/instruction.md",
+    "https://github.com/harbor-framework/harbor-datasets/blob/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/bfcl/bfcl-simple-python-96/tests/evaluate.py",
+    "https://github.com/harbor-framework/harbor-datasets/blob/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/bfcl/bfcl-simple-python-96/tests/test.sh",
+    "https://github.com/ShishirPatil/gorilla/issues/1215",
+    "https://github.com/ShishirPatil/gorilla/pull/660"
+  ],
+  "reviewed_at": "2026-12-11T06:21:10Z"
+}

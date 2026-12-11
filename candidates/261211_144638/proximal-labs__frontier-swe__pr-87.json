@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Proximal-Labs/frontier-swe/pull/87",
+  "repo": "proximal-labs/frontier-swe",
+  "source_type": "github_pr",
+  "github_number": 87,
+  "title": "Mount persisted trial-state volume at sandbox startup",
+  "body": "## Summary\n\n`ManagedModalEnvironment.start()` creates `self._persist_trial_state_volume`\nvia `Volume.from_name(..., create_if_missing=True)`, but never adds it to\n`volumes_config` — the dict that's actually passed into sandbox creation.\nThat handle is only ever used later by `_persist_trial_state()` at\n`stop()`-time, for the one-way upload of trial state out of the sandbox.\n\nSo a job that sets `persist_trial_state_volume` /\n`persist_trial_state_mount_path` (e.g. `tasks/dart-style-haskell/job.yaml`,\nwhich sets `persist_trial_state_mount_path: \"/mnt/harbor-trial-state\"`)\nsilently never gets that path mounted — agent and verifier code running\ninside the sandbox cannot read or write it during the trial, even though\nthe config implies they should be able to.\n\n## Fix\n\n- Added a small static helper, `_merge_persist_volume_mount`, that adds the\n  persist-state volume into `volumes_config` at the configured mount path,\n  reusing an already-configured identical mount and raising a clear\n  `ValueError` if a *different* volume is already mounted at that path.\n- Wired it into `start()` right after the volume handle is created.\n\n## Testing\n\nVerified against the real `harbor`/`modal` packages (installed per\n`pyproject.toml`'s `harbor` dependency group), not stubs:\n\n```\npython3 -m compileall -q harbor_ext/modal_managed.py tests/test_modal_managed_persist_volume.py\npython3 -m unittest tests.test_modal_managed_persist_volume -v\n```\n\nAll 3 cases pass (mount-with-no-conflict, reuse-identical-mount,\nraise-on-conflicting-mount).\n\nCloses #54\n\nA prior attempt at this (#55) was opened and self-closed without being\nmerged; this is an independent, smaller fix (no new constructor-time\nresolution method, reuses the volume handle already created in `start()`).",
+  "comments": [
+    {
+      "url": "https://github.com/Proximal-Labs/frontier-swe/pull/87#issuecomment-6581881156",
+      "user": "SID-6921",
+      "created_at": "2026-11-02T16:05:42Z",
+      "updated_at": "2026-11-18T16:13:19Z",
+      "body": "Checking in. This has been open about three weeks with no review yet. Still green and mergeable. Let me know if anything needs changing."
+    },
+    {
+      "url": "https://github.com/Proximal-Labs/frontier-swe/pull/87#issuecomment-6802337457",
+      "user": "SID-6921",
+      "created_at": "2026-11-11T17:13:21Z",
+      "updated_at": "2026-11-18T16:13:20Z",
+      "body": "Checking in again. Still green and mergeable, now over a month open. Happy to adjust anything."
+    },
+    {
+      "url": "https://github.com/Proximal-Labs/frontier-swe/pull/87#issuecomment-7018130184",
+      "user": "SID-6921",
+      "created_at": "2026-11-19T18:25:17Z",
+      "updated_at": "2026-11-19T18:25:17Z",
+      "body": "Checking back in. Still green and mergeable, no review yet."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/harbor_ext/modal_managed.py b/harbor_ext/modal_managed.py\nindex 8f9c6ad7..df82f98b 100644\n--- a/harbor_ext/modal_managed.py\n+++ b/harbor_ext/modal_managed.py\n@@ -545,6 +545,22 @@ def _build_registry_secrets(self) -> list[Secret]:\n     def _trial_state_volume_target_dir(self) -> str:\n         return f\"{self.environment_name}/{self.session_id}\"\n \n+    @staticmethod\n+    def _merge_persist_volume_mount(\n+        volumes_config: dict[str, Volume],\n+        volume_names: dict[str, str],\n+        persist_volume_name: str,\n+        persist_mount_path: str,\n+        persist_volume: Volume,\n+    ) -> None:\n+        existing_name = volume_names.get(persist_mount_path)\n+        if existing_name and existing_name != persist_volume_name:\n+            raise ValueError(\n+                f\"persist_trial_state_mount_path {persist_mount_path!r} conflicts \"\n+                f\"with an existing volume mount ({existing_name!r})\"\n+            )\n+        volumes_config[persist_mount_path] = persist_volume\n+\n     @staticmethod\n     def _normalize_directory_source(source_dir: str) -> tuple[str, str, str]:\n         normalized = source_dir.rstrip(\"/\") or \"/\"\n@@ -816,6 +832,15 @@ async def start(self, force_build: bool) -> None:\n                 self._persist_trial_state_volume_name,\n                 create_if_missing=True,\n             )\n+            # ponytail: mount it so agent/verifier code can actually read it at\n+            # runtime, not just at stop()-time upload.\n+            self._merge_persist_volume_mount(\n+                volumes_config,\n+                self._volumes,\n+                self._persist_trial_state_volume_name,\n+                self._persist_trial_state_mount_path,\n+                self._persist_trial_state_volume,\n+            )\n \n         self._sandbox = await self._create_sandbox(\n             gpu_config=gpu_config,\ndiff --git a/tests/test_modal_managed_persist_volume.py b/tests/test_modal_managed_persist_volume.py\nnew file mode 100644\nindex 00000000..c82428d9\n--- /dev/null\n+++ b/tests/test_modal_managed_persist_volume.py\n@@ -0,0 +1,43 @@\n+\"\"\"Regression test for issue #54: persist_trial_state volume must be mounted\n+at sandbox startup, not only held for stop()-time upload.\"\"\"\n+\n+import unittest\n+\n+from harbor_ext.modal_managed import ManagedModalEnvironment\n+\n+\n+class TestMergePersistVolumeMount(unittest.TestCase):\n+    def test_mounts_when_no_existing_volume_at_path(self):\n+        volumes_config = {}\n+        sentinel = object()\n+        ManagedModalEnvironment._merge_persist_volume_mount(\n+            volumes_config, {}, \"state-vol\", \"/mnt/harbor-trial-state\", sentinel\n+        )\n+        self.assertIs(volumes_config[\"/mnt/harbor-trial-state\"], sentinel)\n+\n+    def test_reuses_identical_existing_mount(self):\n+        volumes_config = {}\n+        sentinel = object()\n+        ManagedModalEnvironment._merge_persist_volume_mount(\n+            volumes_config,\n+            {\"/mnt/harbor-trial-state\": \"state-vol\"},\n+            \"state-vol\",\n+            \"/mnt/harbor-trial-state\",\n+            sentinel,\n+        )\n+        self.assertIs(volumes_config[\"/mnt/harbor-trial-state\"], sentinel)\n+\n+    def test_raises_on_conflicting_mount_path(self):\n+        volumes_config = {\"/mnt/harbor-trial-state\": object()}\n+        with self.assertRaises(ValueError):\n+            ManagedModalEnvironment._merge_persist_volume_mount(\n+                volumes_config,\n+                {\"/mnt/harbor-trial-state\": \"other-vol\"},\n+                \"state-vol\",\n+                \"/mnt/harbor-trial-state\",\n+                object(),\n+            )\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "open",
+  "github_created_at": "2026-10-14T00:55:07Z",
+  "github_updated_at": "2026-11-19T18:25:17Z",
+  "candidate_benchmark_names": [
+    "frontier-swe"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "frontier-swe",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "frontier-swe__proximal-labs__frontier-swe__pr-87",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "Frontier-SWE 공통 Modal 하네스에서 trial state 볼륨을 생성해도 샌드박스 시작 시 설정된 경로에 마운트되지 않는다.",
+  "decision_note": "공식 FrontierSWE main과 공개 실행 핀에서 공통 ManagedModalEnvironment 및 dart-style-haskell의 작업 설정을 확인했다. 이 작업은 persist_trial_state_volume과 /mnt/harbor-trial-state를 설정한다. 이슈 #54, 닫힌 미병합 PR #55, 열린 PR #87은 같은 원인을 다루며, 기존 defect와 같은 run의 confirmed 후보에는 일치하는 원인이 없었다. 공통 하네스의 볼륨 설정 처리 결함이며, dart-style-haskell은 해당 설정을 사용하는 재현 사례다. L3 재현 명령은 python3 -B - (표준 입력으로 Python 하네스 전달)였다. 공식 main 및 PR head의 start()와 _create_sandbox(), PR의 마운트 병합 함수를 AST에서 그대로 실행하고 dart-style-haskell의 job.yaml과 task.toml 설정을 주입했다. Modal 호출은 로컬 테스트 대역으로 받아 Sandbox.create.aio의 volumes 인자를 검사했다. Harbor 실행을 사용하지 않아 Harbor preflight는 해당하지 않는다. main은 볼륨 핸들을 만들었지만 volumes 키가 []였고, PR head는 동일한 핸들을 /mnt/harbor-trial-state에 전달했다. 이슈 #54의 누락 증상 및 PR #87의 수정 동작과 일치한다. PR #87은 열려 있고 미병합 상태다.",
+  "reviewed_at": "2026-12-11T06:11:00Z",
+  "checked_urls": [
+    "https://github.com/Proximal-Labs/frontier-swe/pull/87",
+    "https://github.com/Proximal-Labs/frontier-swe/pull/87/files",
+    "https://github.com/Proximal-Labs/frontier-swe/issues/54",
+    "https://github.com/Proximal-Labs/frontier-swe/pull/55",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/5c285349aff51eb6c2d161c0aa67b8bcc4c878e5/README.md",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/5c285349aff51eb6c2d161c0aa67b8bcc4c878e5/harbor_ext/modal_managed.py",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/5c285349aff51eb6c2d161c0aa67b8bcc4c878e5/tasks/dart-style-haskell/job.yaml",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/5c285349aff51eb6c2d161c0aa67b8bcc4c878e5/tasks/dart-style-haskell/task.toml",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/8ba3afe785a0f99a78d1017127b97eef60e63b3b/harbor_ext/modal_managed.py",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/8ba3afe785a0f99a78d1017127b97eef60e63b3b/tasks/dart-style-haskell/job.yaml",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/1dbcc30ce220911636fd8a9266c9300fc151edda/harbor_ext/modal_managed.py"
+  ]
+}

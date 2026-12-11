@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/frontier-evals/pull/162",
+  "repo": "openai/frontier-evals",
+  "source_type": "github_pr",
+  "github_number": 162,
+  "title": "Group binary agent outcomes for standard metrics",
+  "body": "## Summary\n\n- group agent-summary answers by their binary correctness outcome instead of assigning every rollout a unique answer group\n- deduplicate the per-instance correctness mapping for the two binary groups\n- preserve existing outcome counts and system-error handling\n\n`get_summary_error_aware()` only has a binary result for each rollout: correct or incorrect. `_compute_metrics_plus_outcome_aggregations()` currently assigns `answer_group_id` with `groupby(...).cumcount()`, so every attempt is treated as a different answer even when multiple attempts have the same outcome.\n\nThat does not affect the repository's minimal accuracy-only backend, but it breaks the answer-group contract for richer standard metric backends that use group identity for consensus-style metrics. Two correct attempts should belong to the same answer group, as should two incorrect attempts.\n\nThe fix uses `1` for correct and `0` for incorrect, and keeps one correctness row per `(instance, answer_group_id)` so repeated outcomes do not duplicate the correctness mapping.\n\nRegression coverage verifies that repeated correct attempts share one group while incorrect attempts use the other group.\n\n## Validation update 6 November 2026\n\n1 focused tests passed locally on Python 3.11/macOS arm64. A disposable conflict-resolved combination of the repository's 36 topic PRs passed 78 selected tests across four project-specific suites. That combined checkout was not published; conflict resolution there does not imply every independent merge order is conflict-free.\n\nNo live model calls, production containers or hosted workflow execution were included in the local evidence. Existing fork workflow approvals require maintainer action or refresh. This review does not change the original scope of the PR.\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/frontier-evals/pull/162#issuecomment-5928413098",
+      "user": "sylvesterkaczmarek",
+      "created_at": "2026-10-01T09:14:46Z",
+      "updated_at": "2026-10-01T09:14:46Z",
+      "body": "This PR is still current, mergeable, and CLEAN, with no failing/error status or outstanding human review feedback. It has been quiet for more than two weeks. Could a maintainer please review it when convenient, or let me know if anything further is needed?"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/project/common/nanoeval/nanoeval/metrics/agents.py b/project/common/nanoeval/nanoeval/metrics/agents.py\nindex f7950b68..1e169702 100644\n--- a/project/common/nanoeval/nanoeval/metrics/agents.py\n+++ b/project/common/nanoeval/nanoeval/metrics/agents.py\n@@ -13,10 +13,13 @@ def _compute_metrics_plus_outcome_aggregations(samples_df: pd.DataFrame) -> dict\n     Compute standard metrics and aggregations for a given DataFrame of samples.\n     \"\"\"\n \n-    # Get answer_group_id on samples_df\n-    samples_df[\"answer_group_id\"] = samples_df.groupby(\"instance\").cumcount()\n-    answer_group_correctness_df = samples_df[[\"instance\", \"attempt\", \"answer_group_id\"]]\n-    answer_group_correctness_df[\"is_correct\"] = samples_df[\"correct\"]\n+    # Binary agent outcomes have two answer groups: incorrect and correct.\n+    samples_df[\"answer_group_id\"] = samples_df[\"correct\"].astype(int)\n+    answer_group_correctness_df = (\n+        samples_df[[\"instance\", \"answer_group_id\", \"correct\"]]\n+        .drop_duplicates(subset=[\"instance\", \"answer_group_id\"])\n+        .rename(columns={\"correct\": \"is_correct\"})\n+    )\n \n     metrics: dict[str, Any] = {\n         **compute_default_metrics(samples_df, answer_group_correctness_df),\ndiff --git a/project/common/nanoeval/nanoeval/metrics/agents_test.py b/project/common/nanoeval/nanoeval/metrics/agents_test.py\nnew file mode 100644\nindex 00000000..a0795e0e\n--- /dev/null\n+++ b/project/common/nanoeval/nanoeval/metrics/agents_test.py\n@@ -0,0 +1,36 @@\n+import pandas as pd\n+\n+import nanoeval.metrics.agents as agents\n+\n+\n+def test_binary_agent_outcomes_share_answer_groups(monkeypatch) -> None:\n+    captured: dict[str, pd.DataFrame] = {}\n+\n+    def capture_metrics(\n+        samples_df: pd.DataFrame, answer_group_correctness_df: pd.DataFrame\n+    ) -> dict[str, float]:\n+        captured[\"samples\"] = samples_df.copy()\n+        captured[\"correctness\"] = answer_group_correctness_df.copy()\n+        return {\"accuracy\": 2 / 3}\n+\n+    monkeypatch.setattr(agents, \"compute_default_metrics\", capture_metrics)\n+\n+    samples = pd.DataFrame(\n+        {\n+            \"instance\": [\"q\", \"q\", \"q\"],\n+            \"attempt\": [0, 1, 2],\n+            \"correct\": [True, True, False],\n+            \"system_error\": [False, False, False],\n+            \"error\": [None, None, None],\n+        }\n+    )\n+\n+    summary = agents._compute_metrics_plus_outcome_aggregations(samples)\n+\n+    assert captured[\"samples\"][\"answer_group_id\"].tolist() == [1, 1, 0]\n+    assert captured[\"correctness\"].to_dict(\"records\") == [\n+        {\"instance\": \"q\", \"answer_group_id\": 1, \"is_correct\": True},\n+        {\"instance\": \"q\", \"answer_group_id\": 0, \"is_correct\": False},\n+    ]\n+    assert summary[\"aggregations\"][\"num_correct\"] == 2\n+    assert summary[\"aggregations\"][\"num_incorrect\"] == 1\n",
+  "github_state": "open",
+  "github_created_at": "2026-08-17T21:54:39Z",
+  "github_updated_at": "2026-11-07T11:40:32Z",
+  "candidate_benchmark_names": [
+    "paperbench",
+    "swe-lancer-diamond"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #162와 diff, 현재 main의 평가 경로를 대조했다. SWE-Lancer Diamond가 호출하는 get_summary_error_aware에는 rollout마다 별도 그룹을 만드는 cumcount()가 남아 있다. 공식 실행 진입점의 SWELancerLibraryConfig는 로깅만 재정의하고, 상속된 기본 집계기는 그룹 ID를 정오답 조회에 사용해 정확도만 계산한다. 시도별 그룹과 정오답별 그룹 모두 각 시도에 동일한 정오답 값을 연결하므로 현재 점수는 동일하다. PaperBench는 논문별 점수 요약을 별도로 계산한다. 열린 PR과 모의 집계기를 쓰는 회귀 테스트가 다루는 영향은 그룹 일치도 지표를 계산하는 커스텀 백엔드에 한정된다.",
+  "reviewed_at": "2026-12-11T06:05:17Z",
+  "checked_urls": [
+    "https://github.com/openai/frontier-evals/pull/162",
+    "https://github.com/openai/frontier-evals/pull/162/files",
+    "https://github.com/openai/frontier-evals/pull/162#issuecomment-5928413098",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/README.md#L159",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/swelancer/eval.py#L591",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/swelancer/run_swelancer.py#L14",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/swelancer/utils/custom_logging.py#L62",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/common/nanoeval/nanoeval/metrics/agents.py#L11",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/common/nanoeval/nanoeval/metrics/standard.py#L46",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/common/nanoeval/nanoeval/library_config.py#L223",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/paperbench/nano/eval.py#L198"
+  ]
+}

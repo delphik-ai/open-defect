@@ -1,0 +1,35 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/open-thought/reasoning-gym/issues/577",
+  "repo": "open-thought/reasoning-gym",
+  "source_type": "github_issue",
+  "github_number": 577,
+  "title": "ReseedingDataset reuses effective seeds across adjacent chunks",
+  "body": "## Version\n\nObserved on Reasoning Gym at commit `bc482a34d4bba09a45da5d9412da17204f18ef83` (package reports `0.1.26.dev0` at that commit). The same seed lines are still present on `main` as of this draft.\n\n## Summary\n\n`ReseedingDataset` sets each chunk seed to `base_seed + chunk_num`. Generators such as `BasicArithmeticDataset` then use `Random(seed + local_index)`. Adjacent chunks therefore share effective seeds, so later chunks replay earlier items.\n\n## Minimal reproduction\n\n```python\nfrom reasoning_gym.arithmetic.basic_arithmetic import (\n    BasicArithmeticDataset,\n    BasicArithmeticDatasetConfig,\n)\nfrom reasoning_gym.dataset import ReseedingDataset\n\ncfg = BasicArithmeticDatasetConfig(\n    min_terms=3,\n    max_terms=4,\n    min_digits=4,\n    max_digits=5,\n    operators=[\"+\"],\n    allow_parentheses=False,\n    allow_negation=False,\n    seed=42,\n    size=5000,\n)\nds = BasicArithmeticDataset(cfg)\nstream = ReseedingDataset(ds, chunk_size=500)\nit = iter(stream)\n\nchunk0_idx0 = next(it)\nfor _ in range(499):\n    next(it)\nchunk1_idx0 = next(it)\nchunk0_idx1 = ds[1]\n\nprint(\"chunk0_idx0:\", chunk0_idx0[\"question\"], \"->\", chunk0_idx0[\"answer\"])\nprint(\"chunk1_idx0:\", chunk1_idx0[\"question\"], \"->\", chunk1_idx0[\"answer\"])\nprint(\"chunk0_idx1:\", chunk0_idx1[\"question\"], \"->\", chunk0_idx1[\"answer\"])\nprint(\n    \"chunk1_idx0 == chunk0_idx1:\",\n    chunk1_idx0[\"question\"] == chunk0_idx1[\"question\"]\n    and str(chunk1_idx0[\"answer\"]) == str(chunk0_idx1[\"answer\"]),\n)\n\nit2 = iter(ReseedingDataset(BasicArithmeticDataset(cfg), chunk_size=500))\nseen = set()\ndup = 0\nN = 10000\nfor _ in range(N):\n    item = next(it2)\n    qa = (item[\"question\"], str(item[\"answer\"]))\n    if qa in seen:\n        dup += 1\n    else:\n        seen.add(qa)\nprint(f\"N={N} unique={len(seen)} duplicates={dup} duplicate_fraction={dup/N}\")\n```\n\n### Actual output of the script above\n\n```\nchunk0_idx0: Calculate 4506 + 4012 + 3657. -> 12175\nchunk1_idx0: Calculate 91255 + 99966 + 18865. -> 210086\nchunk0_idx1: Calculate 91255 + 99966 + 18865. -> 210086\nchunk1_idx0 == chunk0_idx1: True\nN=10000 unique=519 duplicates=9481 duplicate_fraction=0.9481\n```\n\n## Expected vs actual\n\n**Expected:** each chunk of an \"infinite\" stream yields fresh items. With chunk size `m` and `C` full chunks, about `m * C` distinct effective seeds (and, for this deterministic arithmetic config, about that many distinct question/answer pairs).\n\n**Actual:** effective seed for `(chunk_num, local_idx)` is `(base_seed + chunk_num) + local_idx`, so chunk 0 index 1 collides with chunk 1 index 0, and so on. For `C` full chunks the number of distinct effective seeds is only `m + C - 1`. At `N=10000`, `chunk_size=500`: 9481 / 10000 items are exact duplicates (519 unique).\n\nRelevant lines at `bc482a34d4bba09a45da5d9412da17204f18ef83`:\n\n- `reasoning_gym/dataset.py:118`: `new_config.seed = (self.dataset.seed + chunk_num) % (2**32)`\n- `reasoning_gym/arithmetic/basic_arithmetic.py:84`: `rng = Random(self.seed + idx)`\n\n## Downstream callers that hit this path\n\nPublic configs that build `ReseedingDataset` over a composite Reasoning Gym mix and redraw every round (`num_train_samples: 2`, default `chunk_size: 500`):\n\n1. **gensyn-ai/genrl** recipe `recipes/rgym/rgym-torch.yaml` at commit `8efc24885cabd54f947f090a1d675c0ee8947ca7` (`max_round: 500`, training seed 561). Replaying 501 round loads (1002 draws) through the recipe's `datasets.yaml` mix gave **955 / 1002** unique question/answer pairs (**4.69%** duplicates). First recycled `(source_dataset, source_index)` appeared at round 251 (just after the first chunk boundary).\n\n2. **gensyn-ai/rl-swarm** config `rgym_exp/config/rg-swarm.yaml` at commit `0737c2e158df633ccc395bfc34a2993e9097edd4` (training seed 42; pre-CodeZero Reasoning Gym path). Same 1002-draw horizon: **942 / 1002** unique (**5.99%** duplicates). At a 2000-round cap (4002 draws): **2672 / 4002** unique (**33.23%** duplicates). Source-key recycling from chunk wrap began at round 258.\n\nComposite mixes duplicate less than pure arithmetic at the same draw count because reseeding also changes which sub-dataset is selected for a given local index, but duplication still appears after the chunk boundary and grows with rounds.\n\n## Suggested fix\n\nPrefer a stride that does not overlap the local-index namespace, for example:\n\n- `new_config.seed = (base_seed + chunk_num * chunk_size) % (2**32)`, or\n- a hash-based derivation such as `seed = hash((base_seed, chunk_num)) % 2**32` (or an equivalent splitmix/spawn scheme).\n\nA fixed-stride control with `seed = base + chunk * chunk_size` on the same arithmetic stream produced **0** duplicates at `N=10000` and `N=100000`.\n\n## Out of scope\n\nNo effect on training outcomes was measured.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-11-09T13:26:33Z",
+  "github_updated_at": "2026-11-09T21:51:32Z",
+  "candidate_benchmark_names": [
+    "reasoning-gym-easy",
+    "reasoning-gym-hard"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "이슈 #577의 재현은 ReseedingDataset으로 감싼 무한 스트림에서 청크 간 유효 시드가 겹치는 경우이며, 보고된 downstream 사용처는 학습 레시피다. 최신 공개 릴리스 v0.1.25의 dataset.py에는 해당 시드 계산이 남아 있고, 병합된 PR #578의 diff와 회귀 테스트에서 수정 근거를 확인했다. v0.1.25의 Easy와 Hard 공식 평가 설정은 모두 공통 eval.py에서 create_dataset에 크기와 시드를 넘기고 반환된 유한 데이터셋을 list(dataset)으로 순회한다. factory.py도 데이터셋 인스턴스를 직접 반환한다. 따라서 두 평가 variant 모두 청크 재시딩 경로를 실행하지 않는다.",
+  "reviewed_at": "2026-12-11T06:43:11Z",
+  "checked_urls": [
+    "https://github.com/open-thought/reasoning-gym/issues/577",
+    "https://github.com/open-thought/reasoning-gym/issues/577/timeline",
+    "https://github.com/open-thought/reasoning-gym/pull/578",
+    "https://github.com/open-thought/reasoning-gym/pull/578/files",
+    "https://github.com/open-thought/reasoning-gym/releases/tag/v0.1.25",
+    "https://github.com/open-thought/reasoning-gym/blob/v0.1.25/reasoning_gym/dataset.py",
+    "https://github.com/open-thought/reasoning-gym/blob/v0.1.25/reasoning_gym/arithmetic/basic_arithmetic.py#L84",
+    "https://github.com/open-thought/reasoning-gym/blob/v0.1.25/reasoning_gym/factory.py#L73",
+    "https://github.com/open-thought/reasoning-gym/blob/v0.1.25/eval/eval.py#L559-L569",
+    "https://github.com/open-thought/reasoning-gym/blob/v0.1.25/eval/yaml/easy/claude-3.5-sonnet.yaml",
+    "https://github.com/open-thought/reasoning-gym/blob/v0.1.25/eval/yaml/hard/claude-3.5-sonnet.yaml"
+  ]
+}

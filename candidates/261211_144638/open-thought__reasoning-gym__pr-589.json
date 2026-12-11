@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/open-thought/reasoning-gym/pull/589",
+  "repo": "open-thought/reasoning-gym",
+  "source_type": "github_pr",
+  "github_number": 589,
+  "title": "Check puzzle24 answers use the item's numbers",
+  "body": "puzzle24 `score_answer` only checked that the answer had 4 numbers in the configured range and that `int(parse_expr(answer)) == 24`. It never compared those numbers to the puzzle's numbers.\n\nSo `6*4*1*1` scores 1.0 on every item. On a 200 item dataset (seed 42) it scored 1.0 on 200/200. `7*7/2*1` also scored 1.0 on 200/200, because `int()` truncates 24.5 to 24.\n\nChanges:\n- the numbers in the answer must match `metadata[\"numbers\"]` as a multiset\n- the exact sympy value is compared to 24, no int cast\n- only digits, spaces, parentheses and `+ - * /` are passed to `parse_expr` (no `**`, no names), since it evals its input\n\nTested:\n- new tests in `tests/test_puzzle24.py` for both exploit answers, an answer with an extra number, `**`, and reordered/parenthesized correct answers. They fail before the fix and pass after.\n- after the fix `6*4*1*1` scores 1.0 only on the 4/200 items whose numbers are actually 6, 4, 1, 1, and `7*7/2*1` on 0/200\n- every generated gold answer still scores 1.0 (5000 items across 3 configs)\n- full `pytest tests` passes, pre-commit clean",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/reasoning_gym/games/puzzle24.py b/reasoning_gym/games/puzzle24.py\nindex 4334be81..085bd863 100644\n--- a/reasoning_gym/games/puzzle24.py\n+++ b/reasoning_gym/games/puzzle24.py\n@@ -116,18 +116,15 @@ def score_answer(self, answer: Optional[str], entry: dict[str, Any]) -> float:\n         if answer is not None:\n             try:\n                 answer = answer.strip()\n-                user_answer = int(parse_expr(answer))\n-                solved = user_answer == 24\n-                used_numbers = [int(num) for num in re.findall(r\"\\b\\d+\\b\", answer)]\n-                if len(used_numbers) != 4:\n-                    reward = 0.01\n-                elif any(num > self.config.max_value or num < self.config.min_value for num in used_numbers):\n-                    reward = 0.01\n-                elif not solved:\n-                    reward = 0.01\n-                else:\n+                # Only plain arithmetic reaches parse_expr, which evals its input.\n+                if not re.fullmatch(r\"[\\d\\s()+\\-*/]+\", answer) or \"**\" in answer:\n+                    return reward\n+                used_numbers = sorted(int(num) for num in re.findall(r\"\\d+\", answer))\n+                if used_numbers != sorted(entry[\"metadata\"][\"numbers\"]):\n+                    return reward\n+                if parse_expr(answer) == 24:\n                     reward = 1.0\n-            except Exception as e:\n+            except Exception:\n                 reward = 0.01\n         return reward\n \ndiff --git a/tests/test_puzzle24.py b/tests/test_puzzle24.py\nindex 4b6d3036..29874e06 100644\n--- a/tests/test_puzzle24.py\n+++ b/tests/test_puzzle24.py\n@@ -87,6 +87,31 @@ def test_puzzle24_score_answer_individual():\n     assert dataset.score_answer(\"not a valid expression\", entry) == 0.01  # Invalid expression\n \n \n+def test_puzzle24_score_answer_requires_item_numbers():\n+    config = Puzzle24Config(seed=42, size=50)\n+    dataset = Puzzle24Dataset(config)\n+    for item in dataset:\n+        if sorted(item[\"metadata\"][\"numbers\"]) != [1, 1, 4, 6]:\n+            assert dataset.score_answer(\"6*4*1*1\", item) == 0.01\n+\n+    entry = {\"metadata\": {\"numbers\": [4, 5, 7, 8]}}\n+    assert dataset.score_answer(\"(8 - 7 + 5) * 4\", entry) == 1.0\n+    assert dataset.score_answer(\"4*(5+8-7)\", entry) == 1.0\n+    assert dataset.score_answer(\"6*4*1*1\", entry) == 0.01\n+    assert dataset.score_answer(\"4*(5+8-7)+0\", entry) == 0.01  # Extra number\n+\n+\n+def test_puzzle24_score_answer_exact_value():\n+    config = Puzzle24Config(seed=42)\n+    dataset = Puzzle24Dataset(config)\n+    entry = {\"metadata\": {\"numbers\": [7, 7, 2, 1]}}\n+    assert dataset.score_answer(\"7*7/2*1\", entry) == 0.01  # 24.5, not 24\n+\n+    entry = {\"metadata\": {\"numbers\": [2, 3, 3, 1]}}\n+    assert dataset.score_answer(\"2**3*3*1\", entry) == 0.01  # '**' is not an allowed operator\n+    assert dataset.score_answer(\"__import__('os')\", entry) == 0.01\n+\n+\n def test_puzzle24_iteration():\n     \"\"\"Test that iteration respects dataset size\"\"\"\n     config = Puzzle24Config(size=5, seed=42)  # Small size for testing\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-10T06:26:21Z",
+  "github_updated_at": "2026-11-10T06:26:21Z",
+  "candidate_benchmark_names": [
+    "reasoning-gym-easy",
+    "reasoning-gym-hard"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "decision_note": "Harbor parity 레지스트리에서 Easy와 Hard에 각각 등록된 seed 45 puzzle24 행을 확인했다. 단일 벤치마크 귀속은 PR의 두 오채점 사례가 모두 재현 가능한 범위 1–10의 Easy로 정했다. Hard의 범위는 1–6이라 PR에 제시된 두 번째 식의 숫자 7을 거부한다. Easy 검증기는 Dockerfile에서 버전 고정 없이 reasoning-gym을 설치하며, 출시된 PyPI 0.1.25의 scorer가 GitHub 태그 소스와 일치한다. 검증기는 각 행의 설정과 entry를 score_answer에 넘기지만, 해당 버전의 scorer는 숫자 4개의 범위와 int로 변환한 값만 검사한다. 등록된 Easy 세 행의 numbers는 각각 [5,5,10,4], [7,5,6,4], [1,10,4,9]다. 어느 행에도 해당하지 않는 6*4*1*1과 정확한 값이 24.5인 7*7/2*1은 소스상 모두 만점 조건을 통과한다. PR diff의 숫자 다중집합 대조 및 정확한 값 비교와 추가 회귀 테스트를 읽어 원인과 수정 범위를 확인했다. PR은 열려 있고 미병합 상태다. 동일 원인의 기존 artifact나 같은 run의 confirmed candidate는 확인되지 않았다.",
+  "reviewed_at": "2026-12-11T06:46:37Z",
+  "checked_urls": [
+    "https://github.com/open-thought/reasoning-gym/pull/589",
+    "https://github.com/open-thought/reasoning-gym/pull/589/files",
+    "https://github.com/harbor-framework/harbor/blob/77a3a305cda7b78305caf605c9ef21a883695344/registry.json",
+    "https://github.com/laude-institute/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/easy/reasoning-gym-games-puzzle24-easy00cea0a5-seed45-0/environment/Dockerfile",
+    "https://github.com/laude-institute/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/easy/reasoning-gym-games-puzzle24-easy00cea0a5-seed45-0/tests/test_output.py",
+    "https://github.com/laude-institute/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/easy/reasoning-gym-games-puzzle24-easy00cea0a5-seed45-0/tests/dataset_params.json",
+    "https://github.com/laude-institute/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/easy/reasoning-gym-games-puzzle24-easy00cea0a5-seed45-0/tests/entry_data.json",
+    "https://github.com/laude-institute/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/easy/reasoning-gym-games-puzzle24-easy00cea0a5-seed45-1/tests/entry_data.json",
+    "https://github.com/laude-institute/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/easy/reasoning-gym-games-puzzle24-easy00cea0a5-seed45-2/tests/entry_data.json",
+    "https://github.com/laude-institute/harbor-datasets/blob/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/hard/reasoning-gym-games-puzzle24-hard0292e21f-seed45-0/tests/dataset_params.json",
+    "https://pypi.org/project/reasoning-gym/0.1.25/",
+    "https://github.com/open-thought/reasoning-gym/blob/v0.1.25/reasoning_gym/games/puzzle24.py"
+  ],
+  "benchmark_name": "reasoning-gym-easy",
+  "scope": "task_specific",
+  "linked_defect_id": "reasoning-gym-easy__open-thought__reasoning-gym__pr-589",
+  "task_names": [
+    "reasoning-gym-games-puzzle24-easy00cea0a5-seed45-0",
+    "reasoning-gym-games-puzzle24-easy00cea0a5-seed45-1",
+    "reasoning-gym-games-puzzle24-easy00cea0a5-seed45-2"
+  ],
+  "resolution": "fixing",
+  "summary": "Puzzle24 채점기가 문제에 제시된 숫자 조합을 확인하지 않고 계산값을 정수로 잘라 비교해 잘못된 식에 만점을 준다."
+}

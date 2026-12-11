@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Future-House/BixBench/pull/51",
+  "repo": "future-house/bixbench",
+  "source_type": "github_pr",
+  "github_number": 51,
+  "title": "fix(utils): select last complete XML tag pair and raise ValueError on missing tags in parse_response",
+  "body": "### Summary\n- Replaces fragile `text.find(f\"<{tag}>\")` / `text.find(f\"</{tag}>\")` slicing in `bixbench/utils.py::parse_response` with `re.findall(rf\"<{re.escape(tag)}>(.*?)</{re.escape(tag)}>\", text, flags=re.DOTALL)` selecting `matches[-1]` and raising `ValueError` when no complete `<tag>...</tag>` pair exists.\n- Previously, missing tags produced `start = -1 + len(tag) + 2` and `end = -1`, silently slicing `text[7:-1]` on prose/refusals instead of triggering the error-handling branch in callers such as `bixbench/zero_shot.py`; prompt-echo examples before the final answer were also selected first instead of the final answer block.\n- Adds isolated regression tests in `tests/test_parse_response_tags.py` (no overlap with open PRs `#44`–`#48`).\n\n### Verification\n- `pytest` on `tests/test_parse_response_tags.py`: `20 passed`\n- `ruff check` & `ruff format --check`: clean",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/bixbench/utils.py b/bixbench/utils.py\nindex f71b4a2..25c716c 100644\n--- a/bixbench/utils.py\n+++ b/bixbench/utils.py\n@@ -1,5 +1,6 @@\n import asyncio\n import random\n+import re\n import string\n import uuid\n from collections.abc import AsyncIterator, Awaitable, Iterable\n@@ -40,9 +41,12 @@ class LLMConfig(BaseModel):\n def parse_response(\n     text: str, tag: str = \"answer\", answer_mode: AnswerMode = AnswerMode.openanswer\n ) -> str:\n-    start = text.find(f\"<{tag}>\") + len(f\"<{tag}>\")\n-    end = text.find(f\"</{tag}>\")\n-    answer = text[start:end]\n+    matches = re.findall(\n+        rf\"<{re.escape(tag)}>(.*?)</{re.escape(tag)}>\", text, flags=re.DOTALL\n+    )\n+    if not matches:\n+        raise ValueError(f\"Missing complete <{tag}>...</{tag}> tags in response.\")\n+    answer = matches[-1]\n     if answer_mode == AnswerMode.openanswer:\n         return answer\n     return answer.strip().upper()\ndiff --git a/tests/test_parse_response_tags.py b/tests/test_parse_response_tags.py\nnew file mode 100644\nindex 0000000..5156598\n--- /dev/null\n+++ b/tests/test_parse_response_tags.py\n@@ -0,0 +1,36 @@\n+\"\"\"Tests for strict <tag>...</tag> extraction in bixbench.utils.parse_response.\"\"\"\n+\n+import pytest\n+from bixbench.utils import AnswerMode, parse_response\n+\n+\n+@pytest.mark.parametrize(\n+    (\"text\", \"expected\"),\n+    [\n+        (\n+            \"Example Output: <answer> X </answer>\\nFinal: <answer>b</answer>\",\n+            \"B\",\n+        ),\n+        (\n+            \"Reasoning with </answer> stray tag\\n<answer> c </answer>\",\n+            \"C\",\n+        ),\n+    ],\n+)\n+def test_parse_response_selects_last_complete_tag(text: str, expected: str) -> None:\n+    assert parse_response(text, answer_mode=AnswerMode.mcq) == expected\n+\n+\n+@pytest.mark.parametrize(\n+    \"text\",\n+    [\n+        \"Option A.\",\n+        \"I cannot answer this question.\",\n+        \"<answer>42.5\",\n+        \"42.5</answer>\",\n+        \"</answer> reasoning <answer>42.5\",\n+    ],\n+)\n+def test_parse_response_raises_on_missing_or_unclosed_tags(text: str) -> None:\n+    with pytest.raises(ValueError, match=\"Missing complete <answer>\"):\n+        parse_response(text, answer_mode=AnswerMode.openanswer)\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-22T08:22:49Z",
+  "github_updated_at": "2026-11-22T08:22:49Z",
+  "candidate_benchmark_names": [
+    "bixbench",
+    "bixbench-cli"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "bixbench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "bixbench__future-house__bixbench__pr-51",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "BixBench v1.5의 zero-shot 응답 파서가 <answer> 태그 없는 응답을 잘라 예측값으로 기록하고, 예시 태그를 되풀이한 응답에서는 최종 답 대신 예시를 기록한다.",
+  "decision_note": "공식 README가 최신으로 표시한 BixBench v1.5의 zero-shot 스크립트는 futurehouse/BixBench 데이터셋으로 ZeroshotBaseline을 실행한다. 현재 main의 generate_zeroshot_answers는 공통 parse_response의 반환값을 그대로 predicted에 저장하며, 태그가 누락된 경우에도 기존 파서가 예외 없이 문자열을 잘라 반환한다. 기존 canonical #13의 MCQ refusal 판정과 #46의 <grade> 분류는 각각 별도 경로이고, 같은 run의 BixBench 후보에도 이 원인은 없다. L3는 Harbor가 아닌 공식 소스의 파서와 호출 메서드를 추출하여 메모리에서 실행했으므로 Harbor preflight는 해당하지 않는다. 실제 task 샘플 없이 공통 평가 경로에 고정 완료 응답 3개(태그 누락, 예시 다음 최종 태그, 앞선 닫는 태그)를 넣었다. 현재 main은 각각 't answer this question', 'X', 빈 문자열을 predicted에 기록했고, 열린 PR #51의 파서로 바꾸자 'failed', 'B', 'C'를 기록했다. 관측 결과가 PR의 결함 주장과 일치한다. L3 재현 명령:\npython3 - <<'PY'\nimport __future__\nimport ast\nimport asyncio\nimport re\nimport subprocess\nfrom enum import Enum, auto\nfrom types import SimpleNamespace as NS\n\nmain = \"49311180bdacb324c596f2e07596c126f2004008\"\npatch = \"591e928431f728af1b14ccd89b220da26cb07101\"\ndef load(path, ref, names, env):\n    route = f\"repos/Future-House/BixBench/contents/{path}?ref={ref}\"\n    source = subprocess.check_output([\"gh\", \"api\", \"-H\", \"Accept: application/vnd.github.raw+json\", route], text=True)\n    nodes = [n for n in ast.walk(ast.parse(source)) if getattr(n, \"name\", None) in names]\n    assert len(nodes) == len(names)\n    exec(compile(ast.Module(body=nodes, type_ignores=[]), path, \"exec\", flags=__future__.annotations.compiler_flag), env)\n\nasync def predict(env, mode, response):\n    async def complete(_messages):\n        return NS(model_dump=lambda: {\"text\": response})\n    harness = NS(answer_mode=env[\"AnswerMode\"][mode], _prep_query=lambda: (\"fixture\", \"B\", None),\n                 llm_client=NS(call_single=complete))\n    return (await env[\"generate_zeroshot_answers\"](harness, NS())).predicted\n\nfor ref, expected in ((main, (\"t answer this question\", \"X\", \"\")), (patch, (\"failed\", \"B\", \"C\"))):\n    env = {\"StrEnum\": Enum, \"auto\": auto, \"re\": re, \"Message\": NS}\n    load(\"bixbench/utils.py\", ref, {\"AnswerMode\", \"parse_response\"}, env)\n    load(\"bixbench/zero_shot.py\", main, {\"generate_zeroshot_answers\"}, env)\n    cases = ((\"openanswer\", \"I cannot answer this question.\"),\n             (\"mcq\", \"Example Output: <answer> X </answer>\\nFinal: <answer>b</answer>\"),\n             (\"mcq\", \"Reasoning </answer>\\n<answer>c</answer>\"))\n    actual = tuple(asyncio.run(predict(env, *case)) for case in cases)\n    print(ref, repr(actual))\n    assert actual == expected, (actual, expected)\nPY",
+  "checked_urls": [
+    "https://github.com/Future-House/BixBench/pull/51",
+    "https://github.com/Future-House/BixBench/pull/51/files",
+    "https://github.com/Future-House/BixBench/blob/49311180bdacb324c596f2e07596c126f2004008/README.md",
+    "https://github.com/Future-House/BixBench/blob/49311180bdacb324c596f2e07596c126f2004008/scripts/run_zeroshot.sh",
+    "https://github.com/Future-House/BixBench/blob/49311180bdacb324c596f2e07596c126f2004008/generate_zeroshot_evals.py",
+    "https://github.com/Future-House/BixBench/blob/49311180bdacb324c596f2e07596c126f2004008/bixbench/zero_shot.py",
+    "https://github.com/Future-House/BixBench/blob/49311180bdacb324c596f2e07596c126f2004008/bixbench/utils.py",
+    "https://github.com/Future-House/BixBench/blob/49311180bdacb324c596f2e07596c126f2004008/bixbench/prompts.py",
+    "https://github.com/Future-House/BixBench/blob/591e928431f728af1b14ccd89b220da26cb07101/bixbench/utils.py",
+    "https://github.com/Future-House/BixBench/pull/13/files",
+    "https://github.com/Future-House/BixBench/pull/46/files"
+  ],
+  "reviewed_at": "2026-12-11T06:52:34Z"
+}

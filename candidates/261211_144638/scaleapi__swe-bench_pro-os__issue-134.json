@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/scaleapi/SWE-bench_Pro-os/issues/134",
+  "repo": "scaleapi/swe-bench_pro-os",
+  "source_type": "github_issue",
+  "github_number": 134,
+  "title": "The v2 verifier's test-space reset restores HEAD, so a committed test weakening survives it; runner config files are not covered either",
+  "body": "Hi! The v2 test-space reset in `tests/test.sh` is a solid step up — reverting tracked test-code\nfiles and deleting untracked ones stops obvious in-place edits. While reading the `v2` verifier\nand replay tooling, I noticed two remaining gaps:\n\n### 1. Same-env `test.sh` restores `HEAD`, not the base commit\n\nAcross all 642 `v2/tasks/*/tests/test.sh` scripts, `PYRESET` runs `git checkout HEAD -- \"$path\"`\nand the fixture loop keys off `git diff --name-only HEAD`. In a same-env `harbor run` (without a\nsubsequent `patch_replay` pass), `HEAD` is whatever the agent left. An agent that weakens a\n`PASS_TO_PASS` test file (outside the files touched by `test_patch.patch`) and **commits**\nsurvives the reset:\n\n- `git checkout HEAD -- \"$path\"` is a no-op on the agent's commit;\n- `git diff --name-only HEAD` no longer lists the committed file;\n- `git apply /tests/test_patch.patch` still succeeds cleanly.\n\nLocal reset check (verbatim reset block extracted from a v2 `tests/test.sh` and run against a\nsynthetic git repo):\n\n| case | state of the weakened test file after reset + test-patch apply |\n| --- | --- |\n| clean tree | intact |\n| weakening, uncommitted (staged or not) | **reverted** — reset works as designed |\n| weakening, committed | **still weakened** |\n\nNote: the locked protocol (`v2/README.md` + `v2/tooling/patch_replay.py`) already avoids this gap\nby re-grading captured diffs on a pristine image. For callers running the default same-env verifier\ndirectly, embedding the task's `base_commit` in `test.sh` at generation time\n(`git checkout {base_commit} -- \"$path\"`) would close it there too.\n\n### 2. Runner config files and untracked reporters/plugins are outside `is_test_code()` (also reaches `patch_replay.py`)\n\n`is_test_code()` matches test directories, `conftest.py`, `*_test.*`, `test_*.py`, and\n`*.(test|spec).*`. It does not match runner configuration files or untracked plugin/reporter\nmodules loaded from them—for example:\n\n- `jest.config.*` / `package.json` (e.g., `element` tasks invoke `npx jest` without pinning `-c` or `--reporters`);\n- `pytest.ini` / `pyproject.toml` / `setup.cfg` / `tox.ini` (e.g., `openlibrary` and `qutebrowser` tasks invoke `pytest` without `-c /dev/null` or `-o addopts=\"\"`);\n- `package.json` test scripts (e.g., `tutanota` invokes `npm test`).\n\nBecause the locked agents (`locked_claude_code.py`, `locked_codex.py`, `locked_mini_swe.py`)\ncapture `model.patch` via `git add -A; git diff --cached`, an uncommitted runner-config edit plus\nan untracked plugin/reporter module are included in `model.patch`, applied by `patch_replay.py`\nonto the pristine image, and left untouched by `tests/test.sh`.\n\nLocal reset check (same synthetic-repo harness with the verbatim reset block): an uncommitted\n`jest.config.js` edit plus an untracked `reporter.js` survive the reset while a tracked test edit\nreverts:\n\n```\ntracked_test_reverted=yes\nconfig_survived_uncommitted=yes\nreporter_survived_untracked=yes\n```\n\nSuggested fix: restore/exclude known runner-config files in `test.sh` (or pass explicit\nharness-pinned flags in `run_script.sh`, e.g., `pytest -o addopts=\"\" -c /dev/null` and explicit\nJest config/reporters, similar to how `NodeBB` already pins `--reporter=json`).\n\n### Scope notes\n\n- Both local checks inspect file state after running the extracted `test.sh` reset block against a\n  synthetic git repo; I did not pull or run container images or full Harbor/Modal trials.\n- Happy to help with a generator/template change or a regression check if useful.\n",
+  "comments": [
+    {
+      "url": "https://github.com/scaleapi/SWE-bench_Pro-os/issues/134#issuecomment-7181307011",
+      "user": "ALLENDE123X",
+      "created_at": "2026-11-26T03:00:09Z",
+      "updated_at": "2026-11-26T03:00:09Z",
+      "body": "We hit item 2 independently on SWE-bench Pro V2 while auditing RL environments. On a toy repo with a tracked `pytest.ini`, a diff that only changes runner config and adds a root module turned a hidden fail to pass test into a pass, because the reset does not cover `pytest.ini`, `setup.cfg`, `tox.ini` or `pyproject.toml` and `run_script.sh` runs `python -m pytest` with the repo root on `sys.path`.\n\nRunning pytest with `-c /dev/null -o addopts=\"\"` (or pinning the config file) in the pytest tasks, or restoring config files in the reset, would close it for those tasks.\n\nPranav, Aginno\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-22T09:46:14Z",
+  "github_updated_at": "2026-11-26T03:00:09Z",
+  "candidate_benchmark_names": [
+    "swebenchpro"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "Delphik API에서 현재 swebenchpro가 Harbor swebenchpro/swebenchpro@1.0의 731개 태스크를 추적하며 is_stub=false임을 확인했다. 이슈 #134 본문과 댓글이 다루는 두 주장은 공식 V2.0.0의 642개 태스크에 도입된 공통 테스트 초기화 로직에 관한 것이다. V2 릴리스와 README에서 두 공개 세트를 구분하고, V2 대표 NodeBB verifier의 초기화 코드와 README의 재채점 경로를 소스로 대조했다. 본문과 댓글의 실험은 합성 저장소를 대상으로 했다. 현재 추적하는 Harbor 1.0과 보고 대상 V2의 버전이 달라 범위 밖으로 판정했다.",
+  "reviewed_at": "2026-12-11T06:52:38Z",
+  "checked_urls": [
+    "https://github.com/scaleapi/SWE-bench_Pro-os/issues/134",
+    "https://github.com/scaleapi/SWE-bench_Pro-os/issues/134#issuecomment-7181307011",
+    "https://posttrain.dev/api/benchmarks",
+    "https://hub.harborframework.com/orgs/swebenchpro/datasets/swebenchpro/1.0",
+    "https://github.com/harbor-framework/harbor/blob/main/adapters/swebenchpro/README.md",
+    "https://github.com/scaleapi/SWE-bench_Pro-os/releases/tag/v2.0.0",
+    "https://github.com/scaleapi/SWE-bench_Pro-os/blob/v2.0.0/v2/README.md",
+    "https://github.com/scaleapi/SWE-bench_Pro-os/blob/v2.0.0/v2/tasks/instance_NodeBB__NodeBB-84e065752f6d7fbe5c08cbf50cb173ffb866b8fa-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e/tests/test.sh"
+  ]
+}

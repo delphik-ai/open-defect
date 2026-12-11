@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/datacurve-ai/deep-swe/pull/149",
+  "repo": "datacurve-ai/deep-swe",
+  "source_type": "github_pr",
+  "github_number": 149,
+  "title": "kcp-go-multiplexed-kcp-streams: check that a half-closed stream stays in the session map",
+  "body": "The instruction says: \"A stream is removed from the session map only when both sides have closed AND all buffered data is drained.\"\n\nThe existing test for stream removal (`TestMuxNumStreamsDecreasesAfterClose`) closes both sides and then waits for `NumStreams()` to reach 0. No test checks `NumStreams()` after only one side has closed.\n\nTwo passing leaderboard patches from gpt-5-6-terra remove the stream as soon as one side calls `Close()`. After the client opens a stream, the server accepts it and only the client closes it, `NumStreams()` is 0 on both peers under those patches. The reference keeps it at 1 on both peers until the server side closes too.\n\nI added one test, `TestMuxStreamRetainedUntilBothClosed`, to `mux_test.go`. It opens and accepts a stream, closes the client side, waits 300 ms and checks that `NumStreams()` is 1 on both sessions. It then closes the server side and waits up to 3 s for both counts to reach 0. I added the id to `f2p_node_ids`. `test.sh` is unchanged.\n\nI ran the full verifier (`tests/test.sh` in the pinned image, network off) on this branch, and on `main` for the leaderboard patches:\n\n| submission | tests from | reward | f2p | p2p | new test |\n|---|---|---|---|---|---|\n| reference `solution.patch` | this branch | 1 | 31/31 | 12/12 | passed |\n| gpt-5-6-terra patch (`kcp-go-multiplexed-kcp-streams__F43X9Rq`) | upstream `main` | 1 | 30/30 | 12/12 | n/a (not in main) |\n| gpt-5-6-terra patch (`kcp-go-multiplexed-kcp-streams__F43X9Rq`) | this branch | 0 | 30/31 | 12/12 | failed |\n| gpt-5-6-terra patch (`kcp-go-multiplexed-kcp-streams__qVguEGu`) | upstream `main` | 1 | 30/30 | 12/12 | n/a (not in main) |\n| gpt-5-6-terra patch (`kcp-go-multiplexed-kcp-streams__qVguEGu`) | this branch | 0 | 30/31 | 12/12 | failed |\n| empty patch | this branch | 0 | 0/31 | 12/12 | failed |\n\nThe leaderboard patches are the `artifacts/model.patch` files of the named trials at https://deepswe-downloads.datacurve.ai/v1.1/trial-artifacts/.\n\nI also graded every passing leaderboard submission for this task that could be downloaded (71) with the new test. The reference passes. 3 of the 71 are now rejected and all three fail only the new test: the two gpt-5-6-terra patches above, which were reviewed by hand against the instruction, and one gpt-5-5 patch (`kcp-go-multiplexed-kcp-streams__SLW7B5e`), which was not reviewed separately. The other 68 still pass.\n\nFound with envaudit, https://www.shreshthrajan.com/envaudit\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/kcp-go-multiplexed-kcp-streams/tests/config.json b/tasks/kcp-go-multiplexed-kcp-streams/tests/config.json\nindex ca5177b5..a1bdba11 100644\n--- a/tasks/kcp-go-multiplexed-kcp-streams/tests/config.json\n+++ b/tasks/kcp-go-multiplexed-kcp-streams/tests/config.json\n@@ -29,6 +29,7 @@\n   \"github.com/xtaci/kcp-go/v5.TestMuxStreamIDParity\",\n   \"github.com/xtaci/kcp-go/v5.TestMuxStreamIDsMatchAcrossPeers\",\n   \"github.com/xtaci/kcp-go/v5.TestMuxStreamNotRemovedUntilBothClosed\",\n+  \"github.com/xtaci/kcp-go/v5.TestMuxStreamRetainedUntilBothClosed\",\n   \"github.com/xtaci/kcp-go/v5.TestMuxStreamRetainedUntilDataDrained\",\n   \"github.com/xtaci/kcp-go/v5.TestMuxWriteReturnsFullCount\"\n  ],\ndiff --git a/tasks/kcp-go-multiplexed-kcp-streams/tests/test.patch b/tasks/kcp-go-multiplexed-kcp-streams/tests/test.patch\nindex b6c5042c..90bc8417 100644\n--- a/tasks/kcp-go-multiplexed-kcp-streams/tests/test.patch\n+++ b/tasks/kcp-go-multiplexed-kcp-streams/tests/test.patch\n@@ -21,10 +21,10 @@ index 0000000..ba0970f\n +esac\n diff --git a/mux_test.go b/mux_test.go\n new file mode 100644\n-index 0000000..67490c6\n+index 0000000..4867ef3\n --- /dev/null\n +++ b/mux_test.go\n-@@ -0,0 +1,1674 @@\n+@@ -0,0 +1,1706 @@\n +//go:build kcpmux\n +// +build kcpmux\n +\n@@ -1699,3 +1699,35 @@ index 0000000..67490c6\n +\t}\n +}\n +\n++\n++func TestMuxStreamRetainedUntilBothClosed(t *testing.T) {\n++\tcfg := kcp.DefaultMuxConfig()\n++\tclient, server := newMuxPair(t, cfg)\n++\n++\tcs, err := client.OpenStream(kcp.MuxPriorityNormal)\n++\tif err != nil {\n++\t\tt.Fatalf(\"open: %v\", err)\n++\t}\n++\tss, err := server.AcceptStream()\n++\tif err != nil {\n++\t\tt.Fatalf(\"accept: %v\", err)\n++\t}\n++\n++\tif err := cs.Close(); err != nil {\n++\t\tt.Fatalf(\"client stream close: %v\", err)\n++\t}\n++\ttime.Sleep(300 * time.Millisecond)\n++\n++\tif n := client.NumStreams(); n != 1 {\n++\t\tt.Fatalf(\"client NumStreams after half-close = %d, want 1\", n)\n++\t}\n++\tif n := server.NumStreams(); n != 1 {\n++\t\tt.Fatalf(\"server NumStreams after half-close = %d, want 1\", n)\n++\t}\n++\n++\tif err := ss.Close(); err != nil {\n++\t\tt.Fatalf(\"server stream close: %v\", err)\n++\t}\n++\tpollUntil(t, func() bool { return client.NumStreams() == 0 && server.NumStreams() == 0 },\n++\t\t3*time.Second, \"streams should be removed after both sides closed\")\n++}\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-23T15:32:02Z",
+  "github_updated_at": "2026-11-23T15:32:02Z",
+  "candidate_benchmark_names": [
+    "deep-swe"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "deep-swe",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "deep-swe__datacurve-ai__deep-swe__pr-149",
+  "task_names": [
+    "kcp-go-multiplexed-kcp-streams"
+  ],
+  "resolution": "fixing",
+  "summary": "DeepSWE v1.1의 KCP 멀티플렉싱 채점은 한쪽만 닫힌 스트림을 세션 맵에서 조기에 제거하는 구현을 통과시킬 수 있다.",
+  "decision_note": "공식 DeepSWE v1.1 커밋과 현재 main의 task.toml 및 instruction.md에서 이 태스크의 귀속과 양쪽이 닫히고 버퍼가 비워질 때까지 스트림을 유지해야 한다는 요구를 확인했다. 채점 대상인 TestMuxStreamNotRemovedUntilBothClosed는 서버 스트림 수가 1인 첫 관측에서 pollUntil이 즉시 반환할 수 있고 클라이언트도 한 번만 확인하므로, 이후 종료 프레임 처리로 스트림이 조기에 제거되는 경우를 놓칠 수 있다. PR #149는 한쪽을 닫고 300ms 뒤 양쪽의 스트림 수를 확인하는 회귀 테스트를 추가하고 그 ID를 f2p_node_ids에 등록한다. PR의 고정 이미지 채점표에서 기존 검증을 통과한 두 제출은 새 테스트에서만 실패했고 참조 해법은 F2P 31/31과 P2P 12/12를 통과했다. 기존 artifact와 이 run의 confirmed 후보에서 같은 원인을 찾지 못했으며 수정 PR은 열려 있다.",
+  "reviewed_at": "2026-12-11T06:54:28Z",
+  "checked_urls": [
+    "https://github.com/datacurve-ai/deep-swe/pull/149",
+    "https://github.com/datacurve-ai/deep-swe/pull/149/files",
+    "https://github.com/datacurve-ai/deep-swe/commit/8cae5984d5dd0ee37445beff0e928dc10c331116",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/kcp-go-multiplexed-kcp-streams/task.toml",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/kcp-go-multiplexed-kcp-streams/instruction.md",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/kcp-go-multiplexed-kcp-streams/tests/test.patch",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/kcp-go-multiplexed-kcp-streams/tests/config.json",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/kcp-go-multiplexed-kcp-streams/tests/test.sh",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/kcp-go-multiplexed-kcp-streams/tests/grader.py"
+  ]
+}

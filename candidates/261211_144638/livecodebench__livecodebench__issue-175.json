@@ -1,0 +1,35 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/LiveCodeBench/LiveCodeBench/issues/175",
+  "repo": "livecodebench/livecodebench",
+  "source_type": "github_issue",
+  "github_number": 175,
+  "title": "In-process eval() in test_output_prediction metrics (RCE + __eq__ scoring bypass) and unrestricted pickle.loads() in CodeGenerationProblem",
+  "body": "Tested on commit `28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24` (Python 3.13).\n\nTwo evaluation/loading paths execute arbitrary Python code in the main host process without sandboxing or restriction:\n\n### 1. Unrestricted `eval()` on raw model output (`lcb_runner/evaluation/compute_test_output_prediction_metrics.py:60`)\n\n`check_testcase_output()` parses the ground-truth expected output with `json.loads()` (line 67), but parses the model-generated output with raw `eval()` (line 60) directly in the main evaluator process — with no subprocess isolation, no `reliability_guard()`, no timeout, and full access to host `os.environ` (e.g., API keys used during inference):\n\n```python\ntry:\n    testcase_output_eval = eval(testcase_output_str)\nexcept:\n    global_result = False\n```\n\nThis creates two issues:\n1. **Arbitrary code execution in the host process** when grading untrusted model outputs (e.g., `assert solve(1) == (__import__('os').environ.get('LCB_CANARY'))`).\n2. **Trivial 100% scoring bypass without knowing the answer:** because line 73 compares `testcase_output_eval == expected_output_eval`, returning an object whose `__eq__` always returns `True` passes every test case:\n\n```python\nfrom lcb_runner.evaluation.compute_test_output_prediction_metrics import check_testcase_output\n\ncheat = \"assert solve(1) == type('X', (), {'__eq__': lambda self, other: True})()\"\nassert check_testcase_output(cheat, \"42\") is True\nassert check_testcase_output(cheat, \"[1, 2, 3]\") is True\nassert check_testcase_output(cheat, '{\"k\": \"v\"}') is True\n```\n\n**Suggested fix:** `ast` is already imported on line 1. Replacing `eval(testcase_output_str)` with `ast.literal_eval(testcase_output_str)` preserves support for Python literals (`True`, `False`, `None`, tuples, single-quoted strings, negative numbers, lists, dicts) while rejecting arbitrary calls and custom objects.\n\n---\n\n### 2. Unrestricted `pickle.loads()` on `private_test_cases` (`lcb_runner/benchmarks/code_generation.py:68`)\n\nIn `CodeGenerationProblem.__post_init__()`, the fallback branch deserializes `private_test_cases` with `pickle.loads()` and immediately passes the result to `json.loads()`:\n\n```python\nself.private_test_cases = json.loads(\n    pickle.loads(\n        zlib.decompress(\n            base64.b64decode(self.private_test_cases.encode(\"utf-8\"))\n        )\n    )\n)\n```\n\nBecause the inner pickled object is only a JSON string, a tampered or third-party LiveCodeBench-format dataset triggers arbitrary code execution via `__reduce__` as soon as `CodeGenerationProblem` is instantiated.\n\n**Suggested backward-compatible fix:** Existing published `code_generation_lite` releases store pickled JSON strings, so removing `pickle` outright would break loading older datasets. A restricted `pickle.Unpickler` that forbids all global lookups (`find_class`) stays 100% compatible with pickled `str` payloads across pickle protocols 0–5 while blocking `__reduce__`/code execution:\n\n```python\nimport io\n\nclass _StringOnlyUnpickler(pickle.Unpickler):\n    def find_class(self, module, name):\n        raise pickle.UnpicklingError(f\"Global lookup forbidden: {module}.{name}\")\n\ndef _decode_private_test_cases(raw: str) -> str:\n    decompressed = zlib.decompress(base64.b64decode(raw.encode(\"utf-8\")))\n    unpickled = _StringOnlyUnpickler(io.BytesIO(decompressed)).load()\n    if not isinstance(unpickled, str):\n        raise ValueError(f\"Expected JSON string in private_test_cases, got {type(unpickled).__name__}\")\n    return unpickled\n```\n\nHappy to open a small PR with both fixes and unit tests if you'd like.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-12-09T19:24:27Z",
+  "github_updated_at": "2026-12-09T19:24:27Z",
+  "candidate_benchmark_names": [
+    "livecodebench"
+  ],
+  "terminal_status": "unverified",
+  "audit_level": "L2",
+  "decision_note": "공식 README와 시나리오 라우터, 데이터 로더에서 현재 LiveCodeBench의 testoutputprediction은 test_generation의 test split을 평가하고, 기본 코드 생성은 code_generation_lite의 release_latest(release_v6)를 사용함을 확인했다. 신고가 지정한 커밋 28fef95는 현재 공식 main과 일치한다. 소스 감사에서 테스트 출력 예측 채점기가 모델 출력에 eval을 호출한 뒤 기대값과 비교하고, 코드 생성 로더가 비공개 테스트의 JSON 파싱 실패 시 pickle.loads로 역직렬화하는 경로를 확인했다. 두 경로는 개별 문제에 한정되지 않는다. #165는 코드 생성의 별도 함수형 채점기에서 발생하는 비교 문제이며, 기존 공통 artifact와 같은 run의 확정 후보에 동일 원인은 없었다. 열린 이슈와 타임라인에서 유지보수자 확인, 연결된 수정 PR, 회귀 테스트를 찾지 못했다. 공통 경로의 채점 우회 및 임의 코드 실행 주장에는 L3가 필요하다. 감사는 L2 소스 확인까지 진행했으며, 신고의 실행용 입력은 실행하지 않았다. 현재 공식 평가 경로에서의 동등한 실행 증거도 확인되지 않아 unverified로 판정했다.",
+  "reviewed_at": "2026-12-11T07:00:26Z",
+  "checked_urls": [
+    "https://github.com/LiveCodeBench/LiveCodeBench/issues/175",
+    "https://github.com/LiveCodeBench/LiveCodeBench/releases",
+    "https://github.com/LiveCodeBench/LiveCodeBench/tags",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/README.md",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/runner/scenario_router.py#L190-L204",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/benchmarks/test_output_prediction.py#L63",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/compute_test_output_prediction_metrics.py#L39-L74",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/benchmarks/code_generation.py#L59-L76",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/benchmarks/code_generation.py#L124-L140",
+    "https://huggingface.co/datasets/livecodebench/test_generation",
+    "https://huggingface.co/datasets/livecodebench/code_generation_lite/resolve/main/code_generation_lite.py",
+    "https://github.com/LiveCodeBench/LiveCodeBench/issues/165"
+  ]
+}

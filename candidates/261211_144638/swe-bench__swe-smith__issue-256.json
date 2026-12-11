@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-smith/issues/256",
+  "repo": "swe-bench/swe-smith",
+  "source_type": "github_issue",
+  "github_number": 256,
+  "title": "Patch-apply fallback can silently revert already-applied hunks (pre-fix SWE-bench chain in GIT_APPLY_CMDS)",
+  "body": "Hi, thanks for SWE-smith. Your patch-application fallback uses the same three-step chain that upstream SWE-bench has since fixed. On a partially applied tree it can undo a patch's code changes and still report success.\n\n### Where\n\n`swesmith/constants.py` defines\n\n```python\nGIT_APPLY_CMDS = [\n    \"git apply --verbose\",\n    \"git apply --verbose --reject\",\n    \"patch --batch --fuzz=5 -p1 -i\",\n]\n```\n\nand `swesmith/harness/utils.py` tries them in order, stopping at the first exit code 0, with no reset between attempts (current `main`, utils.py last changed in `4b9fc1c`). The same list is copied into R2E-Gym and several projects built on SWE-smith.\n\n### What happens\n\n1. `git apply --verbose` fails because one hunk conflicts (for example a config file the environment has already edited).\n2. `git apply --verbose --reject` applies the hunks that fit, rejects the conflicting one and exits non-zero, so the fallback continues. The working tree now contains part of the patch.\n3. `patch --batch --fuzz=5 -p1 -i` runs on that partially patched tree. In batch mode, GNU patch treats hunks that are already applied as reversed (`Reversed (or previously applied) patch detected!  Assuming -R.`) and undoes them. If the remaining hunk applies with fuzz, it exits 0.\n4. The patch is reported as applied, but the code changes are gone. A correct patch is graded as failing.\n\n<details>\n<summary>Minimal reproduction (bash; needs git and GNU patch)</summary>\n\n```bash\n#!/usr/bin/env bash\n# Minimal reproduction: the git apply -> git apply --reject -> patch --batch\n# fallback silently reverts a code fix and still exits 0.\n# Needs git and GNU patch (on macOS: brew install gpatch, then put\n# /opt/homebrew/opt/gpatch/libexec/gnubin first on PATH).\nset -u\nwork=$(mktemp -d)\ncd \"$work\"\ngit init -q .\ngit config user.email repro@example.com\ngit config user.name repro\n\nprintf 'def answer():\\n    return 1  # bug\\n' > code.py\nprintf '[tox]\\nenvlist = py\\n\\n[testenv]\\ncommands = pytest\\n' > tox.ini\ngit add . && git commit -qm base\n\n# The submitted patch fixes code.py and also edits tox.ini.\nprintf 'def answer():\\n    return 2  # fixed\\n' > code.py\nprintf '[tox]\\nenvlist = py\\n\\n[testenv]\\ncommands = pytest -x\\n' > tox.ini\ngit diff > ../model.patch\ngit checkout -q -- .\n\n# The evaluation environment has already edited a nearby tox.ini line\n# (as harness setup steps do), so the patch no longer applies atomically.\nprintf '[tox]\\nenvlist = py311\\n\\n[testenv]\\ncommands = pytest\\n' > tox.ini\n\nfor cmd in \"git apply --verbose\" \"git apply --verbose --reject\" \"patch --batch --fuzz=5 -p1 -i\"; do\n  echo \"--- $cmd\"\n  $cmd ../model.patch\n  ec=$?\n  echo \"exit code: $ec\"\n  echo \"code.py now says: $(tail -1 code.py)\"\n  [ \"$ec\" -eq 0 ] && break\ndone\n\necho\necho \"Final exit code: $ec; code.py: $(tail -1 code.py)\"\necho \"Expected: code.py contains the fix. Observed: the fix was reverted.\"\necho \"With 'patch --batch --forward ...' the last step skips already-applied hunks instead of reversing them.\"\n```\n\nOutput of the last step:\n\n```\n--- patch --batch --fuzz=5 -p1 -i\npatching file code.py\nReversed (or previously applied) patch detected!  Assuming -R.\npatching file tox.ini\nHunk #1 succeeded at 2 with fuzz 1.\nexit code: 0\ncode.py now says:     return 1  # bug\n```\n\nReplacing the last command with `patch --batch --forward --fuzz=5 -p1 -i` keeps the fix (the already-applied hunk is skipped instead of reversed).\n</details>\n\n### Evidence that it matters in practice\n\nWe have not observed this in your pipeline. We did observe it at scale in SWE-ABS, which bundles the same pre-fix chain: 79 correct SWE-bench Verified patches from four top systems were graded as failing, because the evaluation environment pre-edits `tox.ini` / `setup.py` / `pyproject.toml` and the patches also edited those files ([SWE-ABS issue](https://github.com/OpenAgentEval/SWE-ABS/issues/2)).\n\n### Why it matters here\n\nThe harness both validates task instances and grades patches, so a silent reversal can mark a correct fix as failing and can affect which instances pass validation. Because upstream SWE-bench already fixed this, syncing would also keep the two harnesses consistent.\n\n### Suggested fix\n\nUpstream SWE-bench changed this chain on 9 August 2026 in [`6cd91d8`](https://github.com/SWE-bench/SWE-bench/commit/6cd91d8cde95649252150f876f8d5efa5e54bb2b): it adds `git apply --verbose --3way`, uses `patch --batch --forward --fuzz=5 -p1 -i`, and restores a clean tree (`git checkout -- . ; git clean -fd`) before each fallback attempt. Porting that change should remove the problem. If your environment keeps setup edits as uncommitted changes, reset to that prepared state rather than to `HEAD`.\n\nHappy to help test a fix.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-05T03:53:46Z",
+  "github_updated_at": "2026-11-05T03:53:46Z",
+  "candidate_benchmark_names": [
+    "swesmith"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "swesmith",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swesmith__swe-bench__swe-smith__issue-256",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "SWE-smith의 패치 적용 대체 경로가 이미 적용한 코드 변경을 되돌리고 성공을 반환해 올바른 제출을 실패로 채점할 수 있다.",
+  "decision_note": "SWE-smith 최신 공개 태그 v0.0.6과 현재 main(9b74ac0)의 constants.py 및 harness/utils.py에서 동일한 명령 순서와 첫 종료 코드 0을 성공으로 처리하는 _apply_patch를 확인했다. L3는 #256의 공개 GNU patch 재현 로그와 #257의 공식 하네스 함수 회귀 테스트 및 보고된 전후 결과를 대조했다. 재현은 환경에서 tox.ini의 문맥을 바꾼 뒤 git apply --verbose ../model.patch, git apply --verbose --reject ../model.patch, patch --batch --fuzz=5 -p1 -i ../model.patch를 순서대로 실행한다. 두 번째 명령이 code.py만 수정한 뒤 실패하고, 세 번째가 Assuming -R을 출력하며 코드 수정을 되돌렸는데도 0을 반환했다. 회귀 테스트 실행 대상은 pytest -q tests/harness/test_patch_application.py::test_patch_fallback_preserves_code_and_setup이다. 테스트는 실제 명령들을 실행하고 코드 수정, 준비된 설정, 추적되지 않는 준비 파일의 보존을 검증한다. #257은 변경 전 8건 중 6건 실패(코드 수정 역적용 포함), --reject 제거 및 --forward 적용 후 8건 통과를 보고했다. 공개 재현은 공통 하네스 경로에서 주장한 동작과 일치한다. 배포 태스크 표본은 없으며 합성 code.py/tox.ini를 사용했다. 공개 재현 근거를 사용했으며 로컬 실행과 Harbor preflight는 수행하지 않았다. 기존 공통 결함과 같은 원인이 발견되지 않았다. #252는 체크아웃 대상과 재빌드 경로의 문제다. 수정 PR #257은 열려 있고 병합되지 않았다.",
+  "reviewed_at": "2026-12-11T06:26:34Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-smith/issues/256",
+    "https://github.com/SWE-bench/SWE-smith/tree/v0.0.6",
+    "https://github.com/SWE-bench/SWE-smith/blob/v0.0.6/swesmith/constants.py#L40-L44",
+    "https://github.com/SWE-bench/SWE-smith/blob/v0.0.6/swesmith/harness/utils.py#L64-L92",
+    "https://github.com/SWE-bench/SWE-smith/blob/9b74ac08118a85c39c356802f7961893af73e07f/swesmith/constants.py#L40-L44",
+    "https://github.com/SWE-bench/SWE-smith/blob/9b74ac08118a85c39c356802f7961893af73e07f/swesmith/harness/utils.py#L70-L98",
+    "https://github.com/SWE-bench/SWE-smith/blob/9b74ac08118a85c39c356802f7961893af73e07f/swesmith/harness/utils.py#L219-L242",
+    "https://github.com/SWE-bench/SWE-smith/pull/257",
+    "https://github.com/SWE-bench/SWE-smith/pull/257/files",
+    "https://github.com/SWE-bench/SWE-smith/blob/4ff6ec1c8ad5ac7be167ddbb47d65d9afc7f04ac/tests/harness/test_patch_application.py",
+    "https://github.com/SWE-bench/SWE-smith/pull/90",
+    "https://github.com/SWE-bench/SWE-smith/pull/95"
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/abundant-ai/swe-marathon/issues/317",
+  "repo": "abundant-ai/swe-marathon",
+  "source_type": "github_issue",
+  "github_number": 317,
+  "title": "timer.sh can diverge from Harbor's enforced agent deadline",
+  "body": "## Summary\n\nThe agent-facing `/app/timer.sh` duplicates the timeout as a constant baked into the task image, while Harbor independently computes and enforces the actual agent timeout. These two clocks can diverge, causing an agent to plan work past the real deadline.\n\nThis matters because task instructions explicitly tell agents to use `/app/timer.sh` as the source of remaining wall-clock time, and issue #266 describes the timer as the mitigation for accidental self-termination/timeouts.\n\n## Observed behavior\n\nFor `tasks/find-network-alignments`:\n\n- `task.toml` specified `[agent].timeout_sec = 28800.0` (8 hours).\n- The checked-out `environment/timer.sh` specified `TIMEOUT_SEC=28800`.\n- The task instruction said: \"You have 8 hours. Run `bash /app/timer.sh` to check how much wall-clock time remains.\"\n- On the first command in a trial (reported wall time: 0.1s), `/app/timer.sh` printed:\n\n```text\nRemaining time (hours:minutes):\n9:59\n```\n\n- Harbor later terminated the agent with:\n\n```text\nAgentTimeoutError: Agent execution timed out after 28800.0 seconds\n```\n\nThe run used a prebuilt content-addressed Docker environment with `force_build=false`. The most likely immediate cause is a stale or incorrectly selected image containing a 10-hour timer. The original container was not retained, so that image-level mechanism is an inference; the 10-hour runtime timer output and the 8-hour Harbor termination are directly observed.\n\n## Why this is broader than one cache implementation\n\nThe current timer derives elapsed time from PID 1 but derives the total budget from a hard-coded value in the image:\n\n```bash\nTIMEOUT_SEC=28800\nELAPSED=$(ps -o etimes= -p 1 ...)\nREMAINING=$((TIMEOUT_SEC - ELAPSED))\n```\n\nHarbor derives the authoritative timeout separately from task configuration and can also apply timeout multipliers or overrides. Therefore divergence is possible whenever:\n\n- a stale/prebuilt image is selected,\n- an agent timeout override is used, or\n- a timeout multiplier changes the effective deadline.\n\nThe source-level CI check that keeps `task.toml` and `timer.sh` equal cannot detect runtime image/config divergence.\n\n## Expected behavior\n\nThe countdown shown to the agent should use the same authoritative deadline that Harbor enforces. A trial should not start silently if the two differ materially.\n\n## Suggested fix\n\n1. Have the runner inject an authoritative absolute deadline, e.g. `HARBOR_AGENT_DEADLINE_EPOCH`, into the task container.\n2. Make `timer.sh` compute remaining time from that deadline, using the static task timeout only as a local-development fallback.\n3. At trial startup, compare the timer's reported remaining budget with the runner deadline and fail fast on a mismatch.\n4. Add regression coverage for timeout overrides/multipliers and reused prebuilt images.\n\nAn absolute deadline is preferable to only injecting a duration because it also avoids ambiguity about whether image startup/setup time is included.\n",
+  "comments": [
+    {
+      "url": "https://github.com/abundant-ai/swe-marathon/issues/317#issuecomment-6816583054",
+      "user": "CaucherWang",
+      "created_at": "2026-11-12T06:34:11Z",
+      "updated_at": "2026-11-12T06:34:11Z",
+      "body": "Follow-up after reproducing this on the original run machine: the observed 10h/8h mismatch was caused by our downstream custom prebuild helper, not by SWE-Marathon or Harbor's normal task-image build path.\\n\\nThe helper instantiated all Docker environments up front, which froze each content-addressed image tag, then built tasks sequentially from a mutable workspace that could be updated by rsync. In this run, the tag was computed from the 8h timer, the build later copied a 10h timer, and the helper unconditionally attached the stale 8h hash tag. The original machine still showed source  while the selected  image contained . A minimal reproduction confirmed that mutating the context after  construction changes the live environment hash while  remains frozen.\\n\\nWe fixed the downstream builder to hash and build from the same immutable per-task snapshot. Closing this issue because the reported incident is not an upstream framework bug. The broader suggestion of deriving agent-visible time from the runner's authoritative deadline may still be useful, but it was not the root cause here."
+    },
+    {
+      "url": "https://github.com/abundant-ai/swe-marathon/issues/317#issuecomment-6816588915",
+      "user": "CaucherWang",
+      "created_at": "2026-11-12T06:34:32Z",
+      "updated_at": "2026-11-12T06:34:32Z",
+      "body": "Correction to the code-formatted fields in my closing comment (the shell consumed the backticks):\n\n- Original machine source: `TIMEOUT_SEC=28800`\n- Selected image: `hb__4a752113a094b6348df18525ec2bff00`\n- Timer inside that image: `TIMEOUT_SEC=36000`\n- Reproduction: mutating the context after `DockerEnvironment` construction changes the live environment hash, while the already-computed `_main_image_name` remains frozen.\n\nThis confirms that the downstream prebuild helper attached a stale content hash to content read later from a mutable build context.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-11-12T06:06:21Z",
+  "github_updated_at": "2026-11-12T06:34:32Z",
+  "candidate_benchmark_names": [
+    "swe-marathon"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "decision_note": "이슈 본문은 SWE-Marathon의 find-network-alignments 실행을 지목한다. 제보자는 원래 실행 머신에서 재현한 뒤, 자체 이미지 사전 빌드 도구가 8시간 설정에서 계산한 태그를 변경 가능한 빌드 컨텍스트에서 나중에 읽은 10시간 타이머 이미지에 붙였음을 확인했다. 제보자는 도구가 동일한 불변 스냅샷에서 해시 계산과 빌드를 수행하도록 수정하고 이슈를 닫았다. 실제 재현 원인은 다운스트림 도구에 있었으며, Harbor가 강제하는 기한을 타이머에 반영하자는 제안은 별도의 개선 아이디어로 남았다. 이슈 #266이 다룬 원인은 광범위한 pkill 패턴에 따른 에이전트 종료다.",
+  "reviewed_at": "2026-12-11T06:46:19Z",
+  "checked_urls": [
+    "https://github.com/abundant-ai/swe-marathon/issues/317",
+    "https://github.com/abundant-ai/swe-marathon/issues/317#issuecomment-6816583054",
+    "https://github.com/abundant-ai/swe-marathon/issues/317#issuecomment-6816588915",
+    "https://github.com/abundant-ai/swe-marathon/issues/266"
+  ]
+}

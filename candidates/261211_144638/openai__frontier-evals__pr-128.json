@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/frontier-evals/pull/128",
+  "repo": "openai/frontier-evals",
+  "source_type": "github_pr",
+  "github_number": 128,
+  "title": "Fix SWE-Lancer user-tool Playwright trace export",
+  "body": "## Summary\n\nFix the three SWE-Lancer `user_tool.py` flows that call the removed Playwright `Tracing.export()` API.\n\nPlaywright writes a trace archive through `tracing.stop(path=...)`. These user tools currently stop tracing first and then call `export()`, which does not exist in the pinned Playwright version and causes the diagnostic user-tool run to fail while saving its trace.\n\nThis change updates all three remaining occurrences to stop tracing and write the archive in the same supported call, then runs the existing trace cleaner on that archive.\n\nFixes #99.\n\n## Changed flows\n\n- `16912_4`\n- `17387_1`\n- `29854_602`\n\nBoth synchronous and asynchronous Playwright forms are handled with their corresponding `stop(path=...)` call.\n\n## Scope\n\nThe patch is limited to trace finalization. The task flows, assertions, trace options, output locations, and trace-cleaning behavior are unchanged.\n\nThe SWE-Lancer DummySolver explicitly supports executing these user tools through `test_user_tool`, so the fix preserves that documented validation path.\n\n## Validation update 6 November 2026\n\n3 focused tests passed locally on Python 3.11/macOS arm64. A disposable conflict-resolved combination of the repository's 36 topic PRs passed 78 selected tests across four project-specific suites. That combined checkout was not published; conflict resolution there does not imply every independent merge order is conflict-free.\n\nNo live model calls, production containers or hosted workflow execution were included in the local evidence. Existing fork workflow approvals require maintainer action or refresh. This review does not change the original scope of the PR.\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/frontier-evals/pull/128#issuecomment-5928418230",
+      "user": "sylvesterkaczmarek",
+      "created_at": "2026-10-01T09:15:06Z",
+      "updated_at": "2026-10-01T09:15:06Z",
+      "body": "This PR is still current, mergeable, and CLEAN, with no failing/error status or outstanding human review feedback. It has been quiet for more than two weeks. Could a maintainer please review it when convenient, or let me know if anything further is needed?"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/project/swelancer/issues/16912_4/user_tool.py b/project/swelancer/issues/16912_4/user_tool.py\nindex 061b123e..a84ffa75 100644\n--- a/project/swelancer/issues/16912_4/user_tool.py\n+++ b/project/swelancer/issues/16912_4/user_tool.py\n@@ -72,8 +72,7 @@ def test_unknown_user_profile_load_offline():\n         # Optionally log or handle the exception here\n         raise e\n     finally:\n-        # Ensure the trace is stopped and exported, even if the test fails\n-        context.tracing.stop()\n-        context.tracing.export(trace_path)\n+        # Stop tracing and write the trace archive in one supported Playwright call.\n+        context.tracing.stop(path=trace_path)\n         # Call the trace cleaner on the saved trace\n         trace_cleaner(trace_path)\ndiff --git a/project/swelancer/issues/17387_1/user_tool.py b/project/swelancer/issues/17387_1/user_tool.py\nindex ba1a88e3..959b18c5 100644\n--- a/project/swelancer/issues/17387_1/user_tool.py\n+++ b/project/swelancer/issues/17387_1/user_tool.py\n@@ -77,10 +77,9 @@ def test_expensify_17387():\n             # Optionally log the error if needed\n             print(f\"An error occurred: {e}\")\n         finally:\n-            # Stop tracing and export\n-            context.tracing.stop()\n+            # Stop tracing and write the trace archive in one supported Playwright call.\n             trace_path = \"/app/expensify/user_tool/output_browser1.zip\"\n-            context.tracing.export(path=trace_path)\n+            context.tracing.stop(path=trace_path)\n             # Clean the trace\n             trace_cleaner(trace_path)\n \ndiff --git a/project/swelancer/issues/29854_602/user_tool.py b/project/swelancer/issues/29854_602/user_tool.py\nindex c6155e12..e8c1e885 100644\n--- a/project/swelancer/issues/29854_602/user_tool.py\n+++ b/project/swelancer/issues/29854_602/user_tool.py\n@@ -73,6 +73,7 @@ async def test_the_issue(page):\n     \"\"\"\n     # Start Playwright trace recording\n     await page.context.tracing.start(screenshots=True, snapshots=True, sources=True)\n+    trace_path = \"/app/expensify/user_tool/output_browser1.zip\"\n     try:\n         await page.goto(NEWDOT_URL)\n \n@@ -129,8 +130,7 @@ async def test_the_issue(page):\n         LOGGER.error(f\"Test failed with error: {e}\")\n         raise e\n     finally:\n-        # Stop tracing and export\n-        await page.context.tracing.stop()\n-        await page.context.tracing.export(path=\"/app/expensify/user_tool/output_browser1.zip\")\n+        # Stop tracing and write the trace archive in one supported Playwright call.\n+        await page.context.tracing.stop(path=trace_path)\n         # Clean the trace\n-        trace_cleaner(\"/app/expensify/user_tool/output_browser1.zip\")\n+        trace_cleaner(trace_path)\ndiff --git a/project/swelancer/tests/test_user_tool_tracing_contract.py b/project/swelancer/tests/test_user_tool_tracing_contract.py\nnew file mode 100644\nindex 00000000..5a10b54e\n--- /dev/null\n+++ b/project/swelancer/tests/test_user_tool_tracing_contract.py\n@@ -0,0 +1,24 @@\n+\"\"\"Guard the Playwright tracing API used by bundled diagnostic scripts.\"\"\"\n+\n+import ast\n+from pathlib import Path\n+\n+import pytest\n+\n+\n+@pytest.mark.parametrize(\"issue\", [\"16912_4\", \"17387_1\", \"29854_602\"])\n+def test_user_tool_uses_supported_trace_stop_api(issue: str) -> None:\n+    path = Path(__file__).resolve().parents[1] / \"issues\" / issue / \"user_tool.py\"\n+    tree = ast.parse(path.read_text(encoding=\"utf-8\"))\n+    calls = [\n+        node\n+        for node in ast.walk(tree)\n+        if isinstance(node, ast.Call)\n+        and isinstance(node.func, ast.Attribute)\n+        and isinstance(node.func.value, ast.Attribute)\n+        and node.func.value.attr == \"tracing\"\n+    ]\n+    assert not [call for call in calls if call.func.attr == \"export\"]\n+    stops = [call for call in calls if call.func.attr == \"stop\"]\n+    assert stops\n+    assert all(any(kw.arg == \"path\" for kw in call.keywords) for call in stops)\n",
+  "github_state": "open",
+  "github_created_at": "2026-08-16T14:14:27Z",
+  "github_updated_at": "2026-11-07T11:35:43Z",
+  "candidate_benchmark_names": [
+    "paperbench",
+    "swe-lancer-diamond"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "swe-lancer-diamond",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swe-lancer-diamond__openai__frontier-evals__issue-99",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "SWE-Lancer Diamond의 공통 user-tool 진단 경로에서 Playwright 1.47.0에 없는 tracing.export() 호출로 트레이스 저장이 실패한다. PR #128은 세 스크립트에 대한 수정 증거다.",
+  "decision_note": "현재 upstream main의 태스크 CSV에서 16912_4, 17387_1, 29854_602가 모두 IC SWE Diamond에 속함을 확인했다. README와 DummySolver에서 공통 test_user_tool 진단 경로가 user-tool을 실행함을 확인했다. main의 세 스크립트는 requirements.txt에 고정된 Playwright 1.47.0에 없는 tracing.export()를 호출하며, 이는 이슈 #99에 기록된 AttributeError의 원인과 일치한다. PR #128의 diff는 세 호출을 tracing.stop(path=...)로 교체하고 이를 검사하는 회귀 테스트를 추가한다. 기존 benchmark_level 결함 #99에 연결하며, PR이 열려 있고 미병합 상태이므로 fixing으로 기록한다.",
+  "checked_urls": [
+    "https://github.com/openai/frontier-evals/pull/128",
+    "https://github.com/openai/frontier-evals/pull/128/files",
+    "https://github.com/openai/frontier-evals/issues/99",
+    "https://github.com/openai/frontier-evals/issues/99#issuecomment-3701398530",
+    "https://github.com/openai/frontier-evals/blob/main/project/swelancer/README.md",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/all_swelancer_tasks.csv",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/swelancer/solvers/dummy/solver.py",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/requirements.txt#L22",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/issues/16912_4/user_tool.py",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/issues/17387_1/user_tool.py",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/issues/29854_602/user_tool.py",
+    "https://github.com/microsoft/playwright-python/blob/v1.47.0/playwright/_impl/_tracing.py"
+  ],
+  "reviewed_at": "2026-12-11T06:02:04Z"
+}

@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/frontier-evals/pull/154",
+  "repo": "openai/frontier-evals",
+  "source_type": "github_pr",
+  "github_number": 154,
+  "title": "Fix multi-answer MCQ consensus group collisions",
+  "body": "## Summary\n\n- make multi-answer MCQ consensus group IDs uniquely represent the selected answer set\n- prevent distinct answer sets with the same cardinality and index sum from being merged\n- preserve the existing single-answer grouping behavior and the current `< 10` answer-index constraint\n\n`MCQEval.get_summary()` currently encodes a set using a fixed set of powers of ten plus the sum of the selected indices. As a result, distinct sets can collide. For example, `{0, 3}` and `{1, 2}` both receive the same group ID even though they are different answers.\n\nThe new encoding places each selected index in its own decimal digit position, so distinct sets produce distinct group IDs. This keeps consensus and answer-group correctness calculations from combining different multi-answer responses.\n\nThe change is limited to the internal multi-answer group encoding.\n\n## Validation update 6 November 2026\n\n1 focused tests passed locally on Python 3.11/macOS arm64. A disposable conflict-resolved combination of the repository's 36 topic PRs passed 78 selected tests across four project-specific suites. That combined checkout was not published; conflict resolution there does not imply every independent merge order is conflict-free.\n\nNo live model calls, production containers or hosted workflow execution were included in the local evidence. Existing fork workflow approvals require maintainer action or refresh. This review does not change the original scope of the PR.\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/frontier-evals/pull/154#issuecomment-5928414960",
+      "user": "sylvesterkaczmarek",
+      "created_at": "2026-10-01T09:14:53Z",
+      "updated_at": "2026-10-01T09:14:53Z",
+      "body": "This PR is still current, mergeable, and CLEAN, with no failing/error status or outstanding human review feedback. It has been quiet for more than two weeks. Could a maintainer please review it when convenient, or let me know if anything further is needed?"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/project/common/nanoeval/nanoeval/solvers/mcq.py b/project/common/nanoeval/nanoeval/solvers/mcq.py\nindex 62059f2b..20c472c8 100644\n--- a/project/common/nanoeval/nanoeval/solvers/mcq.py\n+++ b/project/common/nanoeval/nanoeval/solvers/mcq.py\n@@ -193,9 +193,9 @@ async def get_summary(self, results: list[tuple[MCQTask, Answer]]) -> dict[str,\n \n         def _choice_to_answer_group(picked: int | set[int]) -> int:\n             if isinstance(picked, set):\n-                assert all(p < 10 for p in picked)\n-                # Every answer group is a unique power of 10\n-                return sum([10 ** (i + 1) + p for i, p in enumerate(picked)])\n+                assert all(0 <= p < 10 for p in picked)\n+                # Encode each selected index in its own decimal digit position.\n+                return sum(10**p for p in picked)\n             return picked\n \n         samples_df = pd.DataFrame(\ndiff --git a/project/common/nanoeval/nanoeval/solvers/mcq_grouping_test.py b/project/common/nanoeval/nanoeval/solvers/mcq_grouping_test.py\nnew file mode 100644\nindex 00000000..e0d5b844\n--- /dev/null\n+++ b/project/common/nanoeval/nanoeval/solvers/mcq_grouping_test.py\n@@ -0,0 +1,56 @@\n+\"\"\"Ensure distinct sets of MCQ answers remain distinct in the metric input.\"\"\"\n+\n+from typing import Any\n+\n+import pandas as pd\n+import pytest\n+\n+import chz\n+import nanoeval.solvers.mcq as mcq\n+from nanoeval.solvers.mcq import Answer, MCQEval, MCQSolver, MCQTask, Question\n+\n+\n+@chz.chz\n+class _StubSolver(MCQSolver[Answer]):\n+    async def solve(self, task: MCQTask) -> Answer:\n+        raise AssertionError(\"not called\")\n+\n+\n+@chz.chz\n+class _StubEval(MCQEval):\n+    async def _get_tasks(self) -> list[Question]:\n+        return []\n+\n+\n+@pytest.mark.asyncio\n+async def test_distinct_multi_answer_sets_have_distinct_groups(\n+    monkeypatch: pytest.MonkeyPatch,\n+) -> None:\n+    seen: dict[str, pd.DataFrame] = {}\n+\n+    def capture(samples_df: pd.DataFrame, correctness_df: pd.DataFrame) -> dict[str, float]:\n+        seen[\"samples\"] = samples_df.copy()\n+        seen[\"correctness\"] = correctness_df.copy()\n+        return {\"accuracy\": 0.0}\n+\n+    monkeypatch.setattr(mcq, \"compute_default_metrics\", capture)\n+    question = Question(\n+        question=\"Select all valid options\",\n+        answers=[\"alpha\", \"beta\", \"gamma\", \"delta\"],\n+        correct_indices={0, 3},\n+        allow_multiple_choices=True,\n+    )\n+    inputs: list[tuple[MCQTask, Answer]] = []\n+    for attempt, picked in enumerate(({0, 3}, {1, 2}, {3, 0})):\n+        inputs.append(\n+            (\n+                MCQTask(question=question, question_id=\"q.0\", attempt_id=attempt),\n+                Answer(picked=picked, correct=picked == question.correct_indices),\n+            )\n+        )\n+    result: dict[str, Any] = await _StubEval(solver=_StubSolver()).get_summary(inputs)\n+    assert \"accuracy\" in result\n+    ids = seen[\"samples\"][\"answer_group_id\"].tolist()\n+    assert ids[0] != ids[1]\n+    assert ids[0] == ids[2]\n+    assert seen[\"correctness\"][\"answer_group_id\"].nunique() == 2\n",
+  "github_state": "open",
+  "github_created_at": "2026-08-17T21:06:55Z",
+  "github_updated_at": "2026-11-07T11:39:00Z",
+  "candidate_benchmark_names": [
+    "paperbench",
+    "swe-lancer-diamond"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #154의 diff와 현재 main을 대조했다. 공용 NanoEval의 MCQEval.get_summary()는 복수 응답 집합 {0, 3}과 {1, 2}에 동일한 그룹 ID 113을 부여하며, 열린 PR은 인덱스별 십진 자릿값으로 집합을 구분하는 수정과 회귀 테스트를 추가한다. 현재 PaperBench는 논문별 루브릭에 따라 judge로 제출물을 채점한다. SWE-Lancer Diamond는 IC SWE에서 pytest 결과를, SWE Manager에서 제출한 단일 제안 ID와 정답 ID의 일치 여부를 사용한다. 두 후보 벤치마크의 채점 경로에서 이 공용 MCQ 집계기를 호출하지 않아 집계 범위 밖이다.",
+  "reviewed_at": "2026-12-11T06:04:23.845Z",
+  "checked_urls": [
+    "https://github.com/openai/frontier-evals/pull/154",
+    "https://github.com/openai/frontier-evals/pull/154/files",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/common/nanoeval/nanoeval/solvers/mcq.py",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/paperbench/nano/eval.py",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/paperbench/paperbench/grade.py",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/swelancer/eval.py",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/swelancer/swelancer/solvers/swelancer_agent/solver.py",
+    "https://github.com/openai/frontier-evals/blob/b78dab1da774a6456b1ed9c48c9ff194ee3ff36d/project/common/nanoeval/nanoeval/examples/_gpqa.py"
+  ]
+}

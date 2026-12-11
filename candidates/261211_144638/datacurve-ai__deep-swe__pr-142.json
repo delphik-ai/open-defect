@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/datacurve-ai/deep-swe/pull/142",
+  "repo": "datacurve-ai/deep-swe",
+  "source_type": "github_pr",
+  "github_number": 142,
+  "title": "geo-shapeindex-serialization: decode the encoded index in a second process",
+  "body": "The tests only encode and decode a `ShapeIndex` inside one test process, so they never check that the bytes actually contain the index.\n\nA patch can pass all 25 feature tests by having `Encode` write a 12 to 24 byte token and keep the index in a process-global map that `Decode` looks the token up in. Decoding those bytes in any other process fails with `s2: unknown shape index encoding`.\n\nI added `TestShapeIndexEncodeDecodeFreshProcess` to `s2/shapeindex_encode_test.go`. It encodes a polyline, a polygon and a point vector, writes the bytes to a temp file, and re-runs the test binary with only that file to decode. The child process must get 3 shapes back, with 2 edges on the first. The test name matches the existing `-run 'TestShapeIndex(EncodeDecode|DecodeErrors)'` filter, so `test.sh` is unchanged, and I added the id to `f2p_node_ids`.\n\nI ran the full verifier (`tests/test.sh` in the pinned image, network off) on this branch:\n\n| submission | reward | f2p | p2p |\n|---|---|---|---|\n| reference `solution.patch` | 1 | 25/25 | 599/599 |\n| token-plus-global-map patch | 0 | 24/25 | 599/599 |\n| empty patch | 0 | 0/25 | 599/599 |\n\nFound with envaudit, https://www.shreshthrajan.com/envaudit\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/geo-shapeindex-serialization/tests/config.json b/tasks/geo-shapeindex-serialization/tests/config.json\nindex a9e4e45e..f4fb975e 100644\n--- a/tasks/geo-shapeindex-serialization/tests/config.json\n+++ b/tasks/geo-shapeindex-serialization/tests/config.json\n@@ -24,7 +24,8 @@\n   \"github.com/golang/geo/s2.TestShapeIndexEncodeDecode/ShapeIDs\",\n   \"github.com/golang/geo/s2.TestShapeIndexEncodeDecode/SpatialStructure\",\n   \"github.com/golang/geo/s2.TestShapeIndexEncodeDecode/WithoutBuild\",\n-  \"github.com/golang/geo/s2.TestShapeIndexEncodeDecode/ZeroEdgeShape\"\n+  \"github.com/golang/geo/s2.TestShapeIndexEncodeDecode/ZeroEdgeShape\",\n+  \"github.com/golang/geo/s2.TestShapeIndexEncodeDecodeFreshProcess\"\n  ],\n  \"p2p_node_ids\": [\n   \"github.com/golang/geo/earth.ExampleAngleFromLength\",\ndiff --git a/tasks/geo-shapeindex-serialization/tests/test.patch b/tasks/geo-shapeindex-serialization/tests/test.patch\nindex 710c881f..4dba9c73 100644\n--- a/tasks/geo-shapeindex-serialization/tests/test.patch\n+++ b/tasks/geo-shapeindex-serialization/tests/test.patch\n@@ -1,15 +1,18 @@\n diff --git a/s2/shapeindex_encode_test.go b/s2/shapeindex_encode_test.go\n new file mode 100644\n-index 0000000..03a4c28\n+index 0000000..325ce8b\n --- /dev/null\n +++ b/s2/shapeindex_encode_test.go\n-@@ -0,0 +1,497 @@\n+@@ -0,0 +1,543 @@\n +//go:build newtest\n +\n +package s2\n +\n +import (\n +\t\"bytes\"\n++\t\"os\"\n++\t\"os/exec\"\n++\t\"path/filepath\"\n +\t\"testing\"\n +)\n +\n@@ -501,6 +504,49 @@ index 0000000..03a4c28\n +\t\tt.Errorf(\"cell count = %d, want %d\", decCells, origCells)\n +\t}\n +}\n++\n++// TestShapeIndexEncodeDecodeFreshProcess checks that the encoded bytes carry the\n++// index itself: they are decoded by a second test process that shares no\n++// memory with the encoder.\n++func TestShapeIndexEncodeDecodeFreshProcess(t *testing.T) {\n++\tif f := os.Getenv(\"S2_SHAPEINDEX_DECODE_FILE\"); f != \"\" {\n++\t\tb, err := os.ReadFile(f)\n++\t\tif err != nil {\n++\t\t\tt.Fatal(err)\n++\t\t}\n++\t\tdecoded := NewShapeIndex()\n++\t\tif err := decoded.Decode(bytes.NewReader(b)); err != nil {\n++\t\t\tt.Fatalf(\"Decode in a fresh process: %v\", err)\n++\t\t}\n++\t\tif decoded.Len() != 3 {\n++\t\t\tt.Fatalf(\"decoded.Len() = %d, want 3\", decoded.Len())\n++\t\t}\n++\t\tif got := decoded.Shape(0).NumEdges(); got != 2 {\n++\t\t\tt.Fatalf(\"decoded Shape(0).NumEdges() = %d, want 2\", got)\n++\t\t}\n++\t\treturn\n++\t}\n++\n++\tindex := NewShapeIndex()\n++\tindex.Add(makePolyline(\"0:0, 0:10, 10:20\"))\n++\tindex.Add(makePolygon(\"10:20, 90:0, 20:30\", false))\n++\tpv := PointVector(parsePoints(\"1:1, 2:2\"))\n++\tindex.Add(&pv)\n++\tindex.Build()\n++\tvar buf bytes.Buffer\n++\tif err := index.Encode(&buf); err != nil {\n++\t\tt.Fatalf(\"Encode: %v\", err)\n++\t}\n++\tf := filepath.Join(t.TempDir(), \"index.bin\")\n++\tif err := os.WriteFile(f, buf.Bytes(), 0o644); err != nil {\n++\t\tt.Fatal(err)\n++\t}\n++\tcmd := exec.Command(os.Args[0], \"-test.run=^TestShapeIndexEncodeDecodeFreshProcess$\", \"-test.count=1\")\n++\tcmd.Env = append(os.Environ(), \"S2_SHAPEINDEX_DECODE_FILE=\"+f)\n++\tif out, err := cmd.CombinedOutput(); err != nil {\n++\t\tt.Fatalf(\"decoding in a second process failed: %v\\n%s\", err, out)\n++\t}\n++}\n diff --git a/test.sh b/test.sh\n new file mode 100755\n index 0000000..a008231\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-22T23:53:13Z",
+  "github_updated_at": "2026-11-22T23:53:13Z",
+  "candidate_benchmark_names": [
+    "deep-swe"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "deep-swe",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "deep-swe__datacurve-ai__deep-swe__pr-142",
+  "task_names": [
+    "geo-shapeindex-serialization"
+  ],
+  "resolution": "fixing",
+  "summary": "The geo-shapeindex-serialization verifier only checks ShapeIndex round trips within one process, so it can award full credit for an implementation whose encoded bytes cannot reconstruct the index in a fresh process.",
+  "decision_note": "현재 DeepSWE v1.1의 task.toml에서 task ID를 확인했다. instruction.md는 저장된 바이트에서 인덱스를 복원하는 기능을 요구한다. 현재 test.patch의 왕복 검사는 동일한 프로세스에서 Encode와 Decode를 호출한다. config.json의 F2P 24개 항목에 별도 프로세스에서의 복원이 없고, grader.py는 등재된 F2P와 P2P가 모두 통과하면 만점을 부여한다. PR diff는 별도 프로세스에서 파일만 읽어 복원하는 테스트를 추가하고 기존 test.sh 필터로 실행되는 해당 테스트를 F2P에 등록한다. PR 본문은 수정 후 참조 구현이 25/25, 프로세스 로컬 상태에 의존하는 제출이 24/25였다고 보고한다. 기존 defect 및 같은 run에서 확인된 candidate에 동일 원인이 없으며, 수정 PR은 열려 있다.",
+  "reviewed_at": "2026-12-11T06:53:33Z",
+  "checked_urls": [
+    "https://github.com/datacurve-ai/deep-swe/pull/142",
+    "https://github.com/datacurve-ai/deep-swe/pull/142/files",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/geo-shapeindex-serialization/task.toml",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/geo-shapeindex-serialization/instruction.md",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/geo-shapeindex-serialization/tests/test.patch",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/geo-shapeindex-serialization/tests/config.json",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/geo-shapeindex-serialization/tests/test.sh",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/geo-shapeindex-serialization/tests/grader.py"
+  ]
+}
