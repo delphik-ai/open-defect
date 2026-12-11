@@ -109,7 +109,7 @@ sql/          tables the site reads
 - Reporter badge: how many defects you reported were confirmed, and how many of those are fixed.
 
   ```markdown
-  [![Open Defect](https://posttrain.dev/api/reporters/<login>/badge.svg)](https://posttrain.dev/open-defect)
+  [![Open Defect](https://posttrain.dev/api/reporters/<login>/badge.svg)](https://posttrain.dev/open-defect/reporters/<login>)
   ```
 
 - Benchmark badge, for maintainers: found, fixing and fixed counts for one benchmark.
