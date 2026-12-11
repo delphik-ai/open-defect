@@ -20,6 +20,15 @@ test('caught-up repos first, then the backfill under way, then new repos in watc
   assert.equal(isBackfilling(states['b/known']), false)
 })
 
+test('a priority list orders the backfilling repos; caught-up repos and unlisted ones keep their place', () => {
+  const states = {
+    'b/known': { cursor: 't1', caught_up_at: 't1' },
+    'm/halfway': { cursor: 't0', caught_up_at: null },
+  }
+  assert.deepEqual(orderRepos(['q/new', 'm/halfway', 'b/known', 'a/new', 'c/new'], states, ['a/new', 'b/known', 'm/halfway']),
+    ['b/known', 'a/new', 'm/halfway', 'q/new', 'c/new'])
+})
+
 test('since: flags override the stored cursor; a new repo starts from its first thread', () => {
   assert.equal(repoSince({ cursor: 't1' }), 't1')
   assert.equal(repoSince(undefined), null)

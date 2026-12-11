@@ -28,11 +28,17 @@ export function isBackfilling(repoState) {
 
 // Caught-up repos first (small deltas, never starved), then the backfill already under way,
 // then new repos in watch-map order (the watch map lists new repos by priority).
-export function orderRepos(watchedRepos, repoStates) {
+// Caught-up repos first; then the repos still backfilling, which share the backfill budget in this
+// order: those in `priority` (e.g. most-cited benchmarks first) by their place there, then the rest,
+// the backfill under way before new repos in watch-map order.
+export function orderRepos(watchedRepos, repoStates, priority = []) {
   const caughtUp = watchedRepos.filter((repo) => !isBackfilling(repoStates[repo])).sort((a, b) => a.localeCompare(b))
   const started = watchedRepos.filter((repo) => isBackfilling(repoStates[repo]) && repoStates[repo]?.cursor)
   const fresh = watchedRepos.filter((repo) => !repoStates[repo]?.cursor)
-  return [...caughtUp, ...started, ...fresh]
+  const rank = new Map(priority.map((repo, i) => [repo, i]))
+  const backfilling = [...started, ...fresh]
+  const ranked = backfilling.filter((repo) => rank.has(repo)).sort((a, b) => rank.get(a) - rank.get(b))
+  return [...caughtUp, ...ranked, ...backfilling.filter((repo) => !rank.has(repo))]
 }
 
 // Returned `since` null means: fetch from the repo's first thread.

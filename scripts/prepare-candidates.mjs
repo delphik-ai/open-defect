@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { normalizeRepo, requireGithubSourceUrl } from './lib/artifact-keys.mjs'
+import { MAX_DIFF_CHARS, normalizeRepo, requireGithubSourceUrl } from './lib/artifact-keys.mjs'
 
 const root = process.cwd()
 
@@ -88,7 +88,6 @@ function normalizeCandidate(raw) {
 }
 
 // Candidates are committed to a public GitHub repo, which refuses files over 100 MB.
-const MAX_DIFF_CHARS = 10_000_000
 function cappedDiff(diff, sourceUrl) {
   if (typeof diff !== 'string' || diff.length <= MAX_DIFF_CHARS) return diff
   return `${diff.slice(0, MAX_DIFF_CHARS)}\n\n[Diff cut at ${MAX_DIFF_CHARS} characters. Full diff: ${sourceUrl}/files]`

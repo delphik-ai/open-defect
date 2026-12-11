@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { normalizeRepo } from './lib/artifact-keys.mjs'
+import { MAX_DIFF_CHARS, normalizeRepo } from './lib/artifact-keys.mjs'
 import { isBackfilling, nextRepoState, orderRepos, readRepoStates, repoSince } from './lib/fetch-state.mjs'
 
 const root = process.cwd()
@@ -26,6 +26,7 @@ function usage() {
     'The state file keeps one cursor per repo (scripts/lib/fetch-state.mjs). A watched repo is',
     'backfilled from its first thread until a run reaches its newest thread; backfilling repos',
     'share --backfill-limit threads per run (default 100). Caught-up repos are fetched in full.',
+    '--repo-order=<file>: a JSON list of repos; backfilling repos listed there go first, in that order.',
   ].join('\n'))
   process.exit(1)
 }
@@ -41,6 +42,7 @@ const metadataOnly = hasArg('--metadata-only')
 const threadLimit = Number(argValue('--limit') || 0)
 const maxPages = Number(argValue('--max-pages') || 10)
 const backfillLimit = Number(argValue('--backfill-limit') || 100)
+const repoOrderFile = argValue('--repo-order')
 const token = process.env.GITHUB_TOKEN
 
 if (!runId || !/^\d{6}_\d{6}$/.test(runId)) usage()
@@ -107,12 +109,43 @@ async function gh(url, opts = {}) {
   }
 }
 
+// A diff body up to just past MAX_DIFF_CHARS: prepare-candidates cuts there anyway, and reading
+// on through a diff of tens of MB is slow and is where GitHub tends to close the connection.
+async function readDiff(res) {
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let text = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return { text: text + decoder.decode(), capped: false }
+    text += decoder.decode(value, { stream: true })
+    if (text.length > MAX_DIFF_CHARS) {
+      await reader.cancel()
+      return { text: text.slice(0, MAX_DIFF_CHARS + 1), capped: true }
+    }
+  }
+}
+
+// gh() and its body. GitHub sometimes closes the connection partway through a large body; that is
+// retried like a failed request.
+async function ghRead(url, opts = {}, kind = 'json') {
+  for (let attempt = 1; ; attempt += 1) {
+    const res = await gh(url, opts)
+    try {
+      return { body: kind === 'json' ? await res.json() : (await readDiff(res)).text, headers: res.headers }
+    } catch (error) {
+      if (attempt >= 4) throw error
+      await sleep(2 ** attempt * 1000)
+    }
+  }
+}
+
 async function ghPaginate(url, pages, maxItems = Infinity) {
   let next = url
   const out = []
   for (let page = 0; next && page < pages && out.length < maxItems; page += 1) {
-    const res = await gh(next)
-    out.push(...await res.json())
+    const res = await ghRead(next)
+    out.push(...res.body)
     const link = res.headers.get('link') || ''
     const match = link.match(/<([^>]+)>;\s*rel="next"/)
     next = match ? match[1] : null
@@ -123,14 +156,16 @@ async function ghPaginate(url, pages, maxItems = Infinity) {
 
 // The web .diff is the same text the API gives and is not counted against the API rate limit.
 // Anything else goes the API way: a response that is not a diff (an HTML page for a number that is
-// not a PR, an error, a throttled response), and a diff over the API's 300-file cap, which the API
-// turns into the changed-file list below.
+// not a PR, an error, a throttled response); a diff over the API's 300-file cap, which the API turns
+// into the changed-file list below; and a diff near 10 MB, where the web .diff stops without saying so.
+const WEB_DIFF_CUTOFF = 9_000_000
+
 async function fetchWebDiff(repo, number) {
   try {
     const res = await fetch(`https://github.com/${repo}/pull/${number}.diff`, { redirect: 'follow' })
     if (!res.ok) return null
-    const text = await res.text()
-    if (!text.startsWith('diff --git')) return null
+    const { text } = await readDiff(res)
+    if (!text.startsWith('diff --git') || text.length >= WEB_DIFF_CUTOFF) return null
     return text.split('\ndiff --git ').length > 300 ? null : text
   } catch {
     return null
@@ -142,11 +177,13 @@ async function fetchDiff(repo, number) {
   const webDiff = await fetchWebDiff(repo, number)
   if (webDiff !== null) return webDiff
   try {
-    return await (await gh(`/repos/${repo}/pulls/${number}`, { headers: { Accept: 'application/vnd.github.v3.diff' } })).text()
+    return (await ghRead(`/repos/${repo}/pulls/${number}`, { headers: { Accept: 'application/vnd.github.v3.diff' } }, 'diff')).body
   } catch (error) {
     // 406: too many files for a diff; 422: GitHub cannot generate it (missing repository data);
-    // 5xx left after retries: GitHub cannot render it. The changed-file list is the fallback.
-    const status = String(error.message || '').match(/GitHub (406|422|5\d\d) /)?.[1]
+    // 5xx left after retries, or the connection closed mid-diff every time: GitHub cannot send it.
+    // The changed-file list is the fallback.
+    const message = `${error.message || ''} ${error.cause?.code || ''}`
+    const status = message.match(/GitHub (406|422|5\d\d) /)?.[1] || (/terminated|UND_ERR|ECONNRESET/.test(message) ? 'connection closed' : null)
     if (!status) throw error
     let files
     try {
@@ -170,8 +207,8 @@ async function fetchDiff(repo, number) {
 
 async function graphql(query, variables) {
   for (;;) {
-    const res = await gh('/graphql', { method: 'POST', body: JSON.stringify({ query, variables }) })
-    const json = await res.json()
+    const res = await ghRead('/graphql', { method: 'POST', body: JSON.stringify({ query, variables }) })
+    const json = res.body
     if (!json.errors?.some((error) => error.type === 'RATE_LIMITED')) return json
     const wait = Math.max(Number(res.headers.get('x-ratelimit-reset')) * 1000 - Date.now(), 0) + 5000
     console.log(`[fetch] GitHub GraphQL rate limit, waiting ${Math.ceil(wait / 1000)}s`)
@@ -222,6 +259,23 @@ async function fetchComments(repo, issues) {
   return comments
 }
 
+// fn over items, at most `limit` at a time, results in input order.
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length)
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next
+      next += 1
+      out[i] = await fn(items[i])
+    }
+  }))
+  return out
+}
+
+// PR diffs are fetched this many at a time; one at a time made the fetch the slow step.
+const DIFF_CONCURRENCY = 6
+
 async function buildThread(repo, issue, comments) {
   const sourceType = issue.pull_request ? 'github_pr' : 'github_issue'
   const linkedPrDiff = sourceType === 'github_pr' && !metadataOnly ? await fetchDiff(repo, issue.number) : null
@@ -254,7 +308,9 @@ const fetchedAt = new Date().toISOString()
 const nextStates = { ...repoStates }
 let backfillLeft = backfillLimit
 
-for (const repo of orderRepos(watched, repoStates)) {
+const repoOrder = repoOrderFile ? readJson(repoOrderFile).map(normalizeRepo) : []
+
+for (const repo of orderRepos(watched, repoStates, repoOrder)) {
   const since = repoSince(repoStates[repo], { sinceArg, fullBackfill })
   const backfilling = isBackfilling(repoStates[repo])
   let budget = threadLimit ? threadLimit - threads.length : Infinity
@@ -267,8 +323,8 @@ for (const repo of orderRepos(watched, repoStates)) {
   const { items: issues, reachedEnd } = await ghPaginate(`/repos/${repo}/issues?state=all${sinceParam}&sort=updated&direction=asc&per_page=100`, maxPages, budget)
   let newestUpdatedAt = null
   const comments = await fetchComments(repo, issues)
-  for (const issue of issues) {
-    const thread = await buildThread(repo, issue, comments.get(issue.number) || [])
+  const built = await mapLimit(issues, DIFF_CONCURRENCY, (issue) => buildThread(repo, issue, comments.get(issue.number) || []))
+  for (const thread of built) {
     threads.push(thread)
     if (!newestUpdatedAt || thread.github_updated_at > newestUpdatedAt) newestUpdatedAt = thread.github_updated_at
   }
