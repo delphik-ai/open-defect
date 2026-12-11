@@ -191,13 +191,14 @@ function validateCandidate(file) {
     'repo',
     'source_type',
     'title',
-    'body',
     'github_state',
     'github_created_at',
     'github_updated_at',
   ]) {
     requireString(file, item, field)
   }
+  // A thread's body is copied as GitHub has it, and many pull requests have none.
+  if (typeof item.body !== 'string') errors.push(`${rel(file)}: body must be a string (empty when the thread has none)`)
   requireArray(file, item, 'comments')
   requireArray(file, item, 'candidate_benchmark_names')
   if (item.linked_pr_diff !== null && typeof item.linked_pr_diff !== 'string') {
