@@ -22,7 +22,7 @@ This repository curates public upstream benchmark issues and PRs into reviewable
 
 ## Start Here
 
-- [docs/v5/back/codex-sync-runbook.md](docs/v5/back/codex-sync-runbook.md)
+- [docs/curation-rules.md](docs/curation-rules.md)
 
 ## Layout
 

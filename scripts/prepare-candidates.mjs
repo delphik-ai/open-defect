@@ -114,7 +114,9 @@ function reportedBenchmarks(raw, source) {
   const names = []
   const heading = new RegExp(`^###\\s+${source.benchmark_heading}\\s*\\n+([^\\n]+)`, 'm')
   const value = (raw.body || '').match(heading)?.[1]?.trim()
-  if (value && value !== '_No response_') names.push(value.toLowerCase())
+  // A pasted page URL (posttrain.dev/benchmarks/<slug>) counts as its last path segment.
+  const slug = value?.replace(/[?#].*$/, '').split('/').filter(Boolean).pop()
+  if (slug && value !== '_No response_') names.push(slug.toLowerCase())
   for (const label of raw.github_labels || []) {
     if (label.startsWith(source.benchmark_label_prefix)) names.push(label.slice(source.benchmark_label_prefix.length).trim().toLowerCase())
   }

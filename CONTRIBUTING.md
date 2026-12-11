@@ -13,7 +13,7 @@ Useful contributions:
 
 ## Curation Rules
 
-Use [docs/v5/back/codex-sync-runbook.md](docs/v5/back/codex-sync-runbook.md) as the curation guide.
+Use [docs/curation-rules.md](docs/curation-rules.md) as the curation guide.
 
 Short version:
 
