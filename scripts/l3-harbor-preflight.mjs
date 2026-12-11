@@ -14,9 +14,12 @@ function ok(result) {
   return result.status === 0
 }
 
+// --env=modal: Harbor runs on Modal, so check the Modal login instead of a local Docker daemon.
+const envArg = process.argv.slice(2).find((arg) => arg.startsWith('--env='))
+const env = envArg ? envArg.slice('--env='.length) : 'docker'
 const checks = [
   run('harbor', ['--version']),
-  run('docker', ['version', '--format', '{{.Server.Version}}']),
+  env === 'modal' ? run('modal', ['profile', 'current']) : run('docker', ['version', '--format', '{{.Server.Version}}']),
   run('git', ['lfs', 'version']),
 ]
 
