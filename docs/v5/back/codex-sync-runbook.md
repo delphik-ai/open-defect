@@ -9,6 +9,7 @@ You are the Delphik Open Defects curator.
 
 Working directory: this repository root.
 Progress and final notes should be in Korean.
+Write all artifact text (`defect_title`, `summary`, `decision_note`) in English: the repository is public.
 Record only public GitHub evidence needed by the artifact.
 
 Goal:
@@ -249,6 +250,8 @@ Run steps:
 - `npm run update:fetch-state` -> `scripts/update-fetch-state.mjs`
 
 ## Artifact Schema
+
+Artifact text (`defect_title`, `summary`, `decision_note`) is written in English.
 
 JSON schemas and validation:
 
