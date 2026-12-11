@@ -10,6 +10,7 @@
     {
       "url": "https://github.com/scaleapi/SWE-bench_Pro-os/issues/125#issuecomment-6453677543",
       "user": "AysajanE",
+      "author_association": "NONE",
       "created_at": "2026-10-27T21:11:45Z",
       "updated_at": "2026-10-27T21:11:45Z",
       "body": "@nagLio On openlibrary-58999808, where pass_to_pass is empty, a submission that breaks a pre-existing test still scored 1. I replayed both claims from this issue against SWE-bench Pro v2.0.0 at 66f92766, in the published task images, through Harbor 0.24.0, with each task's declared 1 CPU and 4096 MB.\n\nClaim 2 holds. The reference plus one removed check makes TestIsValid::test_event_type_values fail. output.json records that failure, and test.sh still prints RESULT: PASSED with reward 1, on both runs. The unmodified reference scores 1, and the empty submission scores 0. Whether that broken submission should fail is a contract question, because the task's instruction asks only for the date formatting change.\n\nClaim 1 is real but rare. The shipped parser truncates test names, so 14 pytest cases become 12 grader names, and it keeps the last status printed for each name. The issue's own regexes fail only the L case; the R case still renders as \"the user guide\". That submission scored 0 on 2 of 2 Harbor runs and on 30 of 30 direct runs. A submission whose only failure is the R problem case scored 1 in 2 of 70 direct runs, both times when its failing line printed before its passing twin. Through Harbor it scored 0 on 4 of 4 runs.\n\nThe direct runs used the image digest recorded in the archive's RUN.json and the task's own runner, parser, and test.sh, with only the test-surface reset block removed. They are labelled as direct runs, not receipts. The two Ansible Harbor receipts stay inconclusive because the engine could not inventory the tests from the pytest output path it saw.\n\nThe detailed receipts for those run results can be found here: \nhttps://northset.ai/acceptance/replays/swebench-pro-v2-125"
@@ -17,6 +18,7 @@
     {
       "url": "https://github.com/scaleapi/SWE-bench_Pro-os/issues/125#issuecomment-6454686297",
       "user": "nagLio",
+      "author_association": "NONE",
       "created_at": "2026-10-27T22:01:00Z",
       "updated_at": "2026-10-27T22:01:00Z",
       "body": "@AysajanE Thanks for replaying this in the published images. For context, the issue came from static analysis of parser.py, test.sh and the dataset; your runs are the first execution evidence, and they correct my claim 1 on frequency and on the R case.\n\n**Claim 1.** I accept that it is rare (2/70 direct, 0/4 Harbor), and that my R regex example does not break the R case. The mechanism is deterministic though:\n\n- `parser.py` truncates the parametrize ID at the first space, so distinct cases share one name, and the dict keeps the last status seen.\n- The `=== short test summary info ===` block cannot correct this: `alt_pytest_pattern` only runs `if not results:` (L82), so once the `[gwN]` progress lines match, the trailing FAILED lines are ignored.\n- Running the task's own `parser.py` on synthetic logs: when the failing twin prints before its passing twin, the failure becomes PASSED and the grader logic gives reward 1; in the reverse order reward is 0. Under xdist neither order is fixed.\n\nIt is not limited to this task. In `ansible-1ee70fc2` (`test/units/utils/test_isidentifier.py`), `parametrize(\"identifier\", [\"pass\", \"foo \", \" foo\", \"1234\", \"1234abc\", \"\", \"   \", \"foo bar\", ...])` gives two collision pairs among pass_to_pass cases in `config.json`: `\" foo\"` and `\"   \"` both truncate to `test/units/utils/test_isidentifier.py::test_invalid_identifier[`, and `\"foo \"` and `\"foo bar\"` both truncate to `test/units/utils/test_isidentifier.py::test_invalid_identifier[foo`.\n\nSuggested fix in `export_to_json()` (`parser.py:150`), compatible with the existing truncated names in `config.json` (worst status wins instead of last wins):\n\n```python\nrank = {TestStatus.PASSED: 0, TestStatus.SKIPPED: 1, TestStatus.FAILED: 2, TestStatus.ERROR: 3}\nby_name = {}\nfor result in results:\n    prev = by_name.get(result.name)\n    if prev is None or rank[result.status] > rank[prev.status]:\n        by_name[result.name] = result\nunique_results = by_name.values()\n```\n\nRunning this patched `parser.py` on the same synthetic logs, the reference still scores 1 and every order-dependent flip scores 0.\n\n**Claim 2.** Agreed that whether that submission should fail is a contract question. What the grader can observe: the broken test is in `selected_test_files_to_run`, output.json records the failure, and with empty pass_to_pass test.sh has no signal to act on it. Could the maintainers state the intended contract for tasks with empty pass_to_pass? Either way, 313/642 is a static exposure count, not a measured failure rate."
@@ -24,6 +26,7 @@
     {
       "url": "https://github.com/scaleapi/SWE-bench_Pro-os/issues/125#issuecomment-6456827197",
       "user": "AysajanE",
+      "author_association": "NONE",
       "created_at": "2026-10-28T00:04:56Z",
       "updated_at": "2026-10-28T00:04:56Z",
       "body": "@nagLio Thanks for checking the runs, and for correcting claim 1 against that evidence.\n\nWe tested the change you proposed on the runs we already kept, without rerunning any container. For each run we took the saved pytest output and scored it with that task’s own parser.py and the scoring block from its own test.sh, first as published and then with export_to_json replaced by the code in your comment.\n\nAs published, that re-scoring reproduces the recorded reward in all 187 runs (165 direct runs and 22 Harbor runs), so the method matches what the container did.\n\nWith the change, the two order-dependent false passes (the R-only submission, 2 of 70 direct runs) score 0. All 9 reference runs still score 1 (5 direct and 2 Harbor on ansible-fb144c44, and 2 Harbor on openlibrary-58999808). Every other wrong submission stays at 0.\n\nClaim 2 does not change: the Open Library submission that breaks TestIsValid::test_event_type_values still scores 1 on both Harbor runs, as expected, because that case is about the empty pass_to_pass contract, not name collisions.\n\nOne note for the maintainers: the change ranks SKIPPED above PASSED, so a required name whose colliding twin is skipped would now fail. None of our kept runs had a skip, so we have no measurement of that case. ansible-1ee70fc2 was not run."
@@ -31,6 +34,7 @@
     {
       "url": "https://github.com/scaleapi/SWE-bench_Pro-os/issues/125#issuecomment-6457290841",
       "user": "nagLio",
+      "author_association": "NONE",
       "created_at": "2026-10-28T00:24:30Z",
       "updated_at": "2026-10-28T00:24:30Z",
       "body": "Thanks for re-scoring the saved runs, that is a stronger check than my synthetic logs.\n\nOne correction to my own snippet, prompted by your skip note: ranking SKIPPED above PASSED can fail a reference run when a required name has a skipped twin. Ranking SKIPPED below PASSED avoids it and keeps FAILED/ERROR winning:\n\n```python\nrank = {TestStatus.SKIPPED: 0, TestStatus.PASSED: 1, TestStatus.FAILED: 2, TestStatus.ERROR: 3}\n```\n\nI have not run this variant. I also checked the dataset history for claim 2: all 313 empty `pass_to_pass` tasks in V2 were already empty in V1, so it is inherited rather than new in V2."
@@ -38,6 +42,7 @@
     {
       "url": "https://github.com/scaleapi/SWE-bench_Pro-os/issues/125#issuecomment-6458085805",
       "user": "AysajanE",
+      "author_association": "NONE",
       "created_at": "2026-10-28T01:20:06Z",
       "updated_at": "2026-10-28T01:20:06Z",
       "body": "We re-scored the same 187 kept runs with your revised ranking (SKIPPED below PASSED). The results match the first version exactly: the two order-dependent false passes score 0, all 9 reference runs still score 1, every other wrong submission stays at 0, and the Open Library claim 2 submission still scores 1. That is expected, because none of the kept runs has a skip, so the skipped-twin case is still unmeasured on our data."
@@ -47,6 +52,10 @@
   "github_state": "open",
   "github_created_at": "2026-10-23T21:35:21Z",
   "github_updated_at": "2026-10-28T01:20:06Z",
+  "github_author": "nagLio",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
   "candidate_benchmark_names": [
     "swebenchpro"
   ],
