@@ -44,6 +44,7 @@ export function defectRelativePath({ benchmarkName, scope, taskNames, defectKey 
   throw new Error(`Invalid defect scope: ${scope}`)
 }
 
-// A candidate keeps at most this much of a PR diff (GitHub refuses files over 100 MB, and a diff
-// this long is past what an audit reads). The fetch stops reading a diff just past it.
-export const MAX_DIFF_CHARS = 10_000_000
+// A candidate keeps at most this much of a PR diff, about 250k tokens: past what an audit reads at
+// once (the cut-off note links the full diff), and it keeps PRs that add large data files from
+// growing the public repository by megabytes each. The fetch stops reading a diff just past it.
+export const MAX_DIFF_CHARS = 1_000_000

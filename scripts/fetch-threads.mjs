@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs'
 import path from 'node:path'
 import { MAX_DIFF_CHARS, normalizeRepo } from './lib/artifact-keys.mjs'
 import { isBackfilling, nextRepoState, orderRepos, readRepoStates, repoSince } from './lib/fetch-state.mjs'
@@ -164,9 +164,11 @@ async function fetchWebDiff(repo, number) {
   try {
     const res = await fetch(`https://github.com/${repo}/pull/${number}.diff`, { redirect: 'follow' })
     if (!res.ok) return null
-    const { text } = await readDiff(res)
-    if (!text.startsWith('diff --git') || text.length >= WEB_DIFF_CUTOFF) return null
-    return text.split('\ndiff --git ').length > 300 ? null : text
+    const { text, capped } = await readDiff(res)
+    if (!text.startsWith('diff --git') || text.length >= WEB_DIFF_CUTOFF || text.split('\ndiff --git ').length > 300) return null
+    // Cut short, the diff may still have over 300 files further on: the PR itself says.
+    if (capped && (await ghRead(`/repos/${repo}/pulls/${number}`)).body.changed_files > 300) return null
+    return text
   } catch {
     return null
   }
@@ -335,7 +337,12 @@ for (const repo of orderRepos(watched, repoStates, repoOrder)) {
 
 const outDir = path.join(root, 'data', 'raw', runId)
 mkdirSync(outDir, { recursive: true })
-writeFileSync(path.join(outDir, 'threads.json'), `${JSON.stringify(threads, null, 2)}\n`)
+// One thread at a time: a whole batch as one string can pass the JS string limit.
+const threadsFd = openSync(path.join(outDir, 'threads.json'), 'w')
+writeSync(threadsFd, '[\n')
+threads.forEach((thread, i) => writeSync(threadsFd, `${JSON.stringify(thread)}${i < threads.length - 1 ? ',' : ''}\n`))
+writeSync(threadsFd, ']\n')
+closeSync(threadsFd)
 const sortedStates = Object.fromEntries(Object.entries(nextStates).sort(([a], [b]) => a.localeCompare(b)))
 writeFileSync(path.join(outDir, 'next-fetch-state.json'), `${JSON.stringify({ repos: sortedStates }, null, 2)}\n`)
 
