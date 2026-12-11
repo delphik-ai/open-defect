@@ -1,55 +1,140 @@
-# Delphik Open Defects
+# Open Defect
 
-Open defect ledger for agentic benchmarks. Defects are organized by task so they are easy to browse.
+An open record of defects in the benchmarks frontier labs report. It is public infrastructure that shows whether those benchmarks are actually maintained: what was reported, what is real, and what got fixed.
 
-The repository covers the benchmarks frontier labs report when they release models, including Terminal-Bench, τ-bench, GPQA Diamond, SWE-bench Verified, and Humanity's Last Exam. [posttrain.dev/benchmarks](https://posttrain.dev/benchmarks) lists them by how many labs report each one.
+- Browse: [posttrain.dev/benchmarks](https://posttrain.dev/benchmarks)
+- How it works: [posttrain.dev/open-defect](https://posttrain.dev/open-defect)
 
-This repository curates public upstream benchmark issues and PRs into reviewable JSON artifacts for continuous benchmark QA. It aligns with the reporting goals described in the [Agentic Benchmark Checklist (ABC)](https://arxiv.org/html/2507.02825): making benchmark defects transparent, traceable, and easier to interpret.
+## What it tracks
 
-## When to use
+- We watch the GitHub repositories of benchmarks that frontier labs cite when they release models. The list is [config/repo-watch-map.json](config/repo-watch-map.json).
+- A Codex agent judges every issue and pull request in those repositories against written rules ([docs/curation-rules.md](docs/curation-rules.md)): is it a real defect in the current version of the benchmark, which tasks does it affect, and is it fixed.
+- Every judged thread ends with one status:
+  - `confirmed`: a new defect in the current benchmark. It gets its own record in `defects/`.
+  - `duplicate_evidence`: same root cause as an existing defect. It is added to that defect's evidence and not counted again.
+  - `not_present`: the claim may have been true once, but the current benchmark no longer has the problem.
+  - `unverified`: looks like a defect, but the required check could not confirm it.
+  - `out_of_scope`: may be real, but belongs to another benchmark, split or version.
+  - `rejected`: not a benchmark defect.
+- Evidence level (`audit_level`) says how far the check went:
+  - `L1`: the thread itself (body, comments, linked PR) shows the defect.
+  - `L2`: the benchmark's source, data or fix diff was read.
+  - `L3`: the defect was reproduced by running the benchmark.
+- Resolution:
+  - `found`: no fix yet.
+  - `fixing`: a fix PR is open.
+  - `fixed`: a fix PR was merged, a fix commit landed, or there is other clear evidence the defect no longer exists. A closed issue alone does not count as fixed.
+- Counts on posttrain.dev and on the benchmark badge are per resolution: distinct affected tasks plus benchmark-level defects. Duplicate threads never add to a count.
 
-- You ran a benchmark and want to quickly check whether your model failed or the task is defective.
-- You are evaluating a new benchmark and want to understand its defect rate. Check the health badge at [posttrain.dev/benchmarks](https://posttrain.dev/benchmarks).
-- You found a defective task and want to report it. Use the `/report-defect` skill at [posttrain.dev/researchers](https://posttrain.dev/researchers).
+## Limits
 
-## What this tracks
-
-- which GitHub threads are real benchmark defects
-- which task rows they affect, when task-specific
-- whether each defect is currently found, fixing, or fixed
-- which duplicate/fix/evidence threads support a canonical defect
-- which benchmark seed/split/version they affect, such as SWE-bench Verified vs. SWE-bench Lite, or Terminal-Bench 2 vs. 2.1
-
-## Start Here
-
-- [docs/curation-rules.md](docs/curation-rules.md)
+- Judgments are made by an LLM (Codex) and can be wrong. Use the [correction form](https://github.com/delphik-ai/open-defect/issues/new?template=correction.yml) when you see one.
+- About 400 entries were imported from an earlier version of this ledger. Their evidence level was inferred, not recorded at the time. They carry a `migration` object with `"legacy_audit_level_inferred": true`.
+- Some entries marked `fixed`, most of them imported, do not link a fix PR or commit; they rest on other evidence that the defect is gone.
+- A watched repository is not a covered one. Many watched repositories are still being read from their oldest threads. A benchmark with no records may simply not have been read yet.
+- Only public GitHub threads are read. A defect reported only in a paper, a blog post or a private channel is not in the record until someone files it.
 
 ## Layout
 
 ```text
-config/       GitHub repos watched for each benchmark
-candidates/   GitHub issue/PR candidates and terminal audit decisions
-defects/      confirmed canonical defect artifacts
-data/         raw GitHub fetches and the per-repo fetch cursor
-scripts/      fetch, candidate, apply, validate and DB sync commands (see the runbook)
-docs/         curation runbook
+defects/      one JSON file per confirmed defect
+              defects/<benchmark>/tasks/<task>/      defect in one task
+              defects/<benchmark>/tasks/_multi-task/ defect in several tasks
+              defects/<benchmark>/common/            benchmark-level defect
+candidates/   every judged GitHub issue and PR with its status (pipeline output)
+config/       GitHub repositories watched for each benchmark
+scripts/      fetch threads, prepare candidates, apply decisions, validate, sync the database
+schemas/      JSON schemas for candidates and defects
+data/         per-repository fetch cursor
+docs/         judging rules the Codex agent runs with
+sql/          tables the site reads
 ```
 
-The public GUI is available at [posttrain.dev/benchmarks](https://posttrain.dev/benchmarks).
+## Reading a defect
 
-## Workflow
+[defects/scale-ai__swe-atlas-qna/tasks/task-6905333b74f22949d97baa22/scaleapi__swe-atlas__issue-10.json](defects/scale-ai__swe-atlas-qna/tasks/task-6905333b74f22949d97baa22/scaleapi__swe-atlas__issue-10.json):
 
-```text
-GitHub upstream thread
-→ Codex audits thread/source/task evidence
-→ candidates/ and defects/ artifacts are updated
-→ public GUI shows the results at posttrain.dev/benchmarks
+```json
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "scale-ai__swe-atlas-qna__scaleapi__swe-atlas__issue-10",
+  "benchmark_name": "scale-ai__swe-atlas-qna",
+  "scope": "task_specific",
+  "task_names": ["task-6905333b74f22949d97baa22"],
+  "resolution": "fixed",
+  "title": "Rubric for task-6905333b74f22949d97baa22 marks two desirable behaviors as negative",
+  "summary": "SWE-Atlas QnA task task-6905333b74f22949d97baa22 marked two desirable rubric behaviors as negative, reversing judge polarity until merged PR #12 rewrote them as actual negative behaviors.",
+  "canonical_source_url": "https://github.com/scaleapi/SWE-Atlas/issues/10",
+  "evidence_urls": [
+    "https://github.com/scaleapi/SWE-Atlas/issues/10",
+    "https://github.com/scaleapi/SWE-Atlas/issues/10#issuecomment-4995285591",
+    "https://github.com/scaleapi/SWE-Atlas/pull/12/files",
+    "https://github.com/scaleapi/SWE-Atlas/pull/12"
+  ],
+  "audit_level": "L2",
+  "first_reported_at": "2026-07-16T09:20:09Z",
+  "last_reviewed_at": "2026-07-17T00:06:57.153Z",
+  "decision_note": "L2 audit: issue #10 identifies swe-atlas-qna and task-6905333b74f22949d97baa22; maintainer comment says the rubrics were fixed; merged PR #12 diff changes data/qa/task-6905333b74f22949d97baa22/tests/rubrics.json. No existing QnA defect has this root cause.",
+  "reported_by": {
+    "login": "jinghan-he",
+    "association": "NONE",
+    "source_url": "https://github.com/scaleapi/SWE-Atlas/issues/10",
+    "reported_at": "2026-07-16T09:20:09Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "mohit-rag",
+      "source_url": "https://github.com/scaleapi/SWE-Atlas/pull/12",
+      "reported_at": "2026-07-16T18:26:21Z"
+    }
+  ]
+}
 ```
 
-## Corrections
+- `id`: `<benchmark>__<owner>__<repo>__<issue|pr>-<number>`.
+- `benchmark_name`: the benchmark's name on posttrain.dev, as in `posttrain.dev/benchmarks/<benchmark_name>`.
+- `scope`: `task_specific` lists the affected tasks in `task_names`. `benchmark_level` means a shared harness, grader or dataset problem, and `task_names` is empty.
+- `resolution`, `audit_level`: see above.
+- `title`, `summary`, `decision_note`: written by the judge. `decision_note` says what was checked.
+- `canonical_source_url`: the first thread that reported the defect. `evidence_urls`: that thread plus duplicates, fix PRs and source links.
+- `first_reported_at`: when the canonical thread was opened.
+- `reported_by`: the author of the canonical thread. This is who gets credit.
+- `corroborated_by`: authors of the other linked threads (duplicates, fix PRs). Shown, not counted.
+- Some records also have `defect_type_main` and `defect_type_sub`, and imported records have `migration`.
 
-Incorrect or missing entries can be reported through PRs. Codex verifies those PRs and then merges or closes them.
+## Credit
 
-## Contributing
+- The GitHub user who opened the canonical issue or PR for a defect gets the credit (`reported_by`).
+- Users who opened duplicate or fix threads are listed in `corroborated_by` and are not counted in the badge number.
+- Reporter badge: how many defects you reported were confirmed, and how many of those are fixed.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+  ```markdown
+  [![Open Defect](https://posttrain.dev/api/reporters/<login>/badge.svg)](https://posttrain.dev/open-defect)
+  ```
+
+- Benchmark badge, for maintainers: found, fixing and fixed counts for one benchmark.
+
+  ```markdown
+  [![Open Defect](https://posttrain.dev/api/benchmarks/<benchmark_name>/badge.svg)](https://posttrain.dev/benchmarks/<benchmark_name>)
+  ```
+
+## Reporting a defect
+
+- Open an issue on the benchmark's own GitHub repository, under your own account. If that repository is watched, the next scheduled run picks it up and judges it.
+- If the benchmark has no public issue tracker (no repository, issues turned off, or archived), use this repository's [defect report form](https://github.com/delphik-ai/open-defect/issues/new?template=report-defect.yml).
+- Optional check before you file: `npx skills add delphik-ai/delphik --skill report-defect`. It looks for the defect in Open Defect and in the upstream tracker, walks your own agent through Open Defect's judging criteria, and drafts the issue for you to file. Nothing is sent to Delphik. It is a self-check, not a judgment; official judging happens after the issue is filed.
+- A benchmark is missing: use the [benchmark request form](https://github.com/delphik-ai/open-defect/issues/new?template=benchmark-request.yml).
+- An entry is wrong: use the [correction form](https://github.com/delphik-ai/open-defect/issues/new?template=correction.yml).
+
+More in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Task Verification Bench
+
+Open Defect's data, after further filtering, feeds [Task Verification Bench](https://posttrain.dev/tvb): task defects that maintainers fixed are candidates for its labels.
+
+## License and citation
+
+- Code (`scripts/`, `schemas/`, `sql/`): Apache-2.0, see [LICENSE](LICENSE).
+- Fields written by Delphik (titles, summaries, decision notes and other judgment fields): CC BY 4.0, see [DATA_LICENSE.md](DATA_LICENSE.md).
+- Text copied from GitHub (issue and PR titles and bodies, comments, diffs in `candidates/`) stays under its original terms.
+- To cite Open Defect, use [CITATION.cff](CITATION.cff).
