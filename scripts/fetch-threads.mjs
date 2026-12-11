@@ -342,16 +342,27 @@ for (const repo of orderRepos(watched, repoStates, repoOrder)) {
 }
 
 // Report sources: repositories that take defect reports for benchmarks whose own repository does not
-// (config/report-sources.json). Only issues with the source's label are fetched, in full each run from
-// the source's cursor, outside the watch map and the backfill budget.
+// (config/report-sources.json), in full each run from the source's cursor, outside the watch map and
+// the backfill budget. A report is an issue with the source's label (the web form adds it) or with the
+// form's required headings in its body (the report-defect skill files through `gh issue create`, which
+// cannot add labels); correction and benchmark requests are not reports.
+function isReport(issue, source) {
+  const labels = (issue.labels || []).map((l) => l.name)
+  if (issue.pull_request || labels.some((l) => (source.exclude_labels || []).includes(l))) return false
+  if (labels.includes(source.label)) return true
+  const body = issue.body || ''
+  return (source.required_headings || []).length > 0
+    && source.required_headings.every((h) => new RegExp(`^###\\s+${h}\\s*$`, 'm').test(body))
+}
+
 const reportSources = readJson(reportSourcesPath, {})
-for (const [source, { label }] of Object.entries(reportSources)) {
-  const repo = normalizeRepo(source)
+for (const [sourceRepo, source] of Object.entries(reportSources)) {
+  const repo = normalizeRepo(sourceRepo)
   if (repoFilter && repo !== normalizeRepo(repoFilter)) continue
   const since = repoSince(repoStates[repo], { sinceArg, fullBackfill })
   const sinceParam = since ? `&since=${encodeURIComponent(since)}` : ''
-  const { items, reachedEnd } = await ghPaginate(`/repos/${repo}/issues?state=all&labels=${encodeURIComponent(label)}${sinceParam}&sort=updated&direction=asc&per_page=100`, maxPages)
-  const issues = items.filter((issue) => !issue.pull_request)
+  const { items, reachedEnd } = await ghPaginate(`/repos/${repo}/issues?state=all${sinceParam}&sort=updated&direction=asc&per_page=100`, maxPages)
+  const issues = items.filter((issue) => isReport(issue, source))
   const comments = await fetchComments(repo, issues)
   let newestUpdatedAt = null
   for (const issue of issues) {
