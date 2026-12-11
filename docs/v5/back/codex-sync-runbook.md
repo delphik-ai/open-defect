@@ -19,6 +19,13 @@ Follow this prompt, and use the sections below for details: Artifact Schema for 
 
 Run steps:
 
+0. Preflight.
+   - Start from the latest public repo: `git fetch origin main`, then `git switch --detach origin/main`. Starting from an older commit misses the previous run's cursor and judges the same threads again.
+   - `npm run validate` must pass. If unfinished candidates remain, resolve them before fetching.
+   - `gh auth status -h github.com` must succeed.
+   - `vercel whoami` must succeed.
+   - Even with unrelated changes in the tree, commit nothing outside `git add candidates defects` and `git add data/github-fetch-state.json`.
+
 1. Create a KST run_id.
    TZ=Asia/Seoul date +%y%m%d_%H%M%S
 
@@ -32,6 +39,11 @@ Run steps:
    `threads.json` is the source thread archive returned by the GitHub API for this run.
    Keep it as immutable input for replaying candidate generation or reviewing fetch results.
    Codex does not write decisions into this file.
+
+   The cursor is kept per repo (`repos` in `data/github-fetch-state.json`; rules in `scripts/lib/fetch-state.mjs`).
+   - A caught-up repo returns every thread updated since its cursor.
+   - A repo new to the watch map, or still backfilling, is read oldest first from its first thread; all backfilling repos together get 100 threads per run (`--backfill-limit`). The next run continues.
+   - `(continues next run)` in the log means the next run continues the repo; it is not a failure.
 
 3. Normalize raw threads into candidate artifacts.
    Command:
@@ -70,10 +82,11 @@ Run steps:
    - Pick one benchmark from candidate_benchmark_names that matches the thread/source/task evidence.
    - For multi-benchmark repos, verify current benchmark variant attribution from at least one of: benchmark name in title/body/comment, task id, dataset path, config, PR diff, or task table.
    - For the SWE-bench repo, distinguish Verified/Lite/Multimodal/Pro.
-   - For Terminal-Bench repos, distinguish TB1/TB2/TB2.1.
+   - For Terminal-Bench repos, tell the three task sets apart: TB1 (`terminal-bench-1`, terminal-bench-core), TB2 (`terminal-bench`: 2.0, and 2.1 which fixes the same 89 tasks), TB3/4 (`terminal-bench-3-4`: one continuous set released as 3.0, 4.0, 4.1).
    - For the Spider2 repo, distinguish Spider2-DBT from Spider2-Snow/Snowflake.
    - If a GitHub repo is shared by multiple benchmark variants, count only the current variant. Example: Spider2-Snow/Snowflake credential issues from `xlang-ai/spider2` are not `spider2-dbt` defects.
    - If the thread is outside the current benchmark seed/split/version, set terminal_status=out_of_scope.
+   - For a benchmark without imported Harbor tasks (DB `is_stub`, no task count on the list), the current variant is its latest public release. A thread about an older release counts only if the defect remains in the latest release.
    - If variant attribution cannot be proven, the candidate cannot end as confirmed or duplicate_evidence. Read more source/task evidence; if still unresolved, end as unverified or out_of_scope.
 
    4.2 Choose the required audit_level first.
@@ -88,6 +101,7 @@ Run steps:
 
    A task_specific candidate cannot end as confirmed or duplicate_evidence without non-empty `task_names`.
    Use current benchmark task names. If multiple tasks are affected, put every affected task in the array.
+   For a benchmark without imported Harbor tasks, use the upstream dataset's task/instance/question id as the task name.
 
    4.4 Compare with existing defects artifacts. This step decides canonical-vs-duplicate only.
    - For task_specific candidates, first inspect artifacts for the same benchmark and related `task_names`.
@@ -176,7 +190,7 @@ Run steps:
    Commands:
    git add candidates defects
    git commit -m "Update open defect artifacts <run_id>"
-   git push
+   git push origin HEAD:main
 
 9. Sync the DB from the public artifacts.
    Commands:
@@ -199,6 +213,7 @@ Run steps:
    - open_defect_artifacts
    - open_defect_artifact_tasks
    - open_benchmark_health
+   - benchmarks.last_synced_at: the health baseline of each benchmark whose watched repos are all caught up. It reads the committed fetch state, so it lands in the run after a backfill finishes.
 
 10. Update the GitHub fetch cursor only after both dev and prod DB sync succeed.
    If DB sync fails, do not run this step.
@@ -207,7 +222,7 @@ Run steps:
    npm run update:fetch-state -- --run=<run_id> --state-file=data/github-fetch-state.json
    git add data/github-fetch-state.json
    git commit -m "Update GitHub fetch cursor <run_id>"
-   git push
+   git push origin HEAD:main
 
 11. Write a short final note in Korean.
    - run_id
@@ -217,6 +232,7 @@ Run steps:
    - artifact commit/push status
    - DB sync status
    - fetch cursor commit/push status
+   - repos still backfilling (repos with `caught_up_at` null in `data/raw/<run_id>/next-fetch-state.json`)
    - important decisions and remaining risks
 ```
 
@@ -412,6 +428,19 @@ Rules:
 The mapping key is GitHub repo `owner/repo`. The script normalizes it to lowercase.
 The mapping value is an array of candidate benchmark names.
 Codex reads thread/source/task evidence and decides the final `benchmark_name`.
+
+Repos to watch:
+- The benchmark's official repo, and official repos that fix its tasks, graders or data (for example `harbor-framework/terminal-bench-2-1`).
+- Repos with issues turned off are watched too: the GitHub issues API still returns their pull requests.
+
+Repos not to watch:
+- General repos where the benchmark is a small part: model or eval-toolkit monorepos (for example `google-research/google-research`, `UKGovernmentBEIS/inspect_evals`, `Aider-AI/aider`).
+- Repos for another version line only. Map each line to its own row: `harbor-framework/terminal-bench` (TB3/4) to `terminal-bench-3-4`, not to the TB2 row `terminal-bench`.
+- Third-party variants, run tools and paper-artifact repos.
+
+Adding a repo needs nothing else: the next run starts its backfill, and its benchmarks get a health baseline once it is caught up.
+When a benchmark is added to a repo already watched, delete that repo's entry in `data/github-fetch-state.json` so its threads are judged again from the start.
+If a benchmark row is missing from the DB, `sync:db` reports it in `watched_benchmarks_missing_in_db`. Rows are made with `scripts/benchmark-citations/` in the post repo.
 
 ## Audit Levels
 

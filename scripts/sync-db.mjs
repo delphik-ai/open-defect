@@ -1,6 +1,8 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { normalizeRepo } from './lib/artifact-keys.mjs'
+import { benchmarkCaughtUp, readRepoStates } from './lib/fetch-state.mjs'
 
 const root = process.cwd()
 
@@ -11,6 +13,8 @@ function argValue(name) {
 }
 
 const defectsDir = argValue('--defects-dir') || 'defects'
+const stateFile = argValue('--state-file') || 'data/github-fetch-state.json'
+const watchMapPath = argValue('--watch-map') || 'config/repo-watch-map.json'
 const target = argValue('--target') || process.env.OPEN_DEFECT_SYNC_TARGET || null
 const envFile = argValue('--env-file') || (target ? `.env.${target}` : null)
 
@@ -144,6 +148,21 @@ try {
   }
   await insertRows('open_defect_artifact_tasks', taskRows)
 
+  // Health baseline: a benchmark is audited once every repo it is watched through has been
+  // fetched to the end (committed fetch state, so a newly onboarded repo counts from the run
+  // after its backfill finishes). The site shows "baseline pending" until then.
+  const watchMap = new Map(Object.entries(readJson(watchMapPath)).map(([repo, names]) => [normalizeRepo(repo), names]))
+  const caughtUp = benchmarkCaughtUp(watchMap, readRepoStates(existsSync(stateFile) ? readJson(stateFile) : {}))
+  const benchmarkRows = await request('GET', 'benchmarks', null, '?select=name,last_synced_at')
+  const known = new Map(benchmarkRows.map((row) => [row.name, row.last_synced_at]))
+  const missingBenchmarks = [...new Set([...watchMap.values()].flat())].filter((name) => !known.has(name)).sort()
+  let baselines = 0
+  for (const [name, at] of caughtUp) {
+    if (!known.has(name) || (known.get(name) && Date.parse(known.get(name)) >= Date.parse(at))) continue
+    await request('PATCH', 'benchmarks', { last_synced_at: at }, `?name=eq.${encodeURIComponent(name)}`)
+    baselines += 1
+  }
+
   await request('PATCH', 'open_defect_sync_runs', {
     status: 'completed',
     completed_at: new Date().toISOString(),
@@ -154,6 +173,8 @@ try {
     target,
     artifacts: artifactRows.length,
     task_links: taskRows.length,
+    benchmark_baselines_updated: baselines,
+    watched_benchmarks_missing_in_db: missingBenchmarks,
     summary,
   }, null, 2))
 } catch (error) {

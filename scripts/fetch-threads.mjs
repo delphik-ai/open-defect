@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { normalizeRepo } from './lib/artifact-keys.mjs'
+import { isBackfilling, nextRepoState, orderRepos, readRepoStates, repoSince } from './lib/fetch-state.mjs'
 
 const root = process.cwd()
 const apiBase = 'https://api.github.com'
@@ -21,6 +22,10 @@ function usage() {
     '  npm run fetch:threads -- --run=<YYMMDD_HHMMSS> --state-file=data/github-fetch-state.json',
     '  npm run fetch:threads -- --run=<YYMMDD_HHMMSS> --since=<ISO8601>',
     '  npm run fetch:threads -- --run=<YYMMDD_HHMMSS> --full-backfill',
+    '',
+    'The state file keeps one cursor per repo (scripts/lib/fetch-state.mjs). A watched repo is',
+    'backfilled from its first thread until a run reaches its newest thread; backfilling repos',
+    'share --backfill-limit threads per run (default 100). Caught-up repos are fetched in full.',
   ].join('\n'))
   process.exit(1)
 }
@@ -35,6 +40,7 @@ const skipPrDiff = hasArg('--skip-pr-diff')
 const metadataOnly = hasArg('--metadata-only')
 const threadLimit = Number(argValue('--limit') || 0)
 const maxPages = Number(argValue('--max-pages') || 10)
+const backfillLimit = Number(argValue('--backfill-limit') || 100)
 const token = process.env.GITHUB_TOKEN
 
 if (!runId || !/^\d{6}_\d{6}$/.test(runId)) usage()
@@ -56,14 +62,6 @@ function readWatchMap(file) {
   ]))
 }
 
-function fetchSince() {
-  if (fullBackfill) return null
-  if (sinceArg) return sinceArg
-  const state = readJson(stateFile, {})
-  if (state.last_synced_at) return state.last_synced_at
-  throw new Error(`Missing fetch cursor. Provide --since=<ISO8601>, --full-backfill, or an existing ${stateFile}.`)
-}
-
 async function gh(url, opts = {}) {
   const headers = {
     Accept: 'application/vnd.github+json',
@@ -79,17 +77,18 @@ async function gh(url, opts = {}) {
   return res
 }
 
-async function ghPaginate(url, pages) {
+async function ghPaginate(url, pages, maxItems = Infinity) {
   let next = url
   const out = []
-  for (let page = 0; next && page < pages; page += 1) {
+  for (let page = 0; next && page < pages && out.length < maxItems; page += 1) {
     const res = await gh(next)
     out.push(...await res.json())
     const link = res.headers.get('link') || ''
     const match = link.match(/<([^>]+)>;\s*rel="next"/)
     next = match ? match[1] : null
   }
-  return out
+  // reachedEnd: GitHub had nothing after the last item kept.
+  return { items: out.slice(0, maxItems), reachedEnd: !next && out.length <= maxItems }
 }
 
 async function fetchDiff(repo, number) {
@@ -98,7 +97,7 @@ async function fetchDiff(repo, number) {
     return await (await gh(`/repos/${repo}/pulls/${number}`, { headers: { Accept: 'application/vnd.github.v3.diff' } })).text()
   } catch (error) {
     if (!String(error.message || '').includes('GitHub 406')) throw error
-    const files = await ghPaginate(`/repos/${repo}/pulls/${number}/files?per_page=100`, 10)
+    const { items: files } = await ghPaginate(`/repos/${repo}/pulls/${number}/files?per_page=100`, 10)
     return [
       'Diff omitted by GitHub because it exceeded the maximum file count.',
       `Changed files fetched via pulls/{pull_number}/files: ${files.length}`,
@@ -114,7 +113,7 @@ async function fetchDiff(repo, number) {
 
 async function buildThread(repo, issue) {
   const sourceType = issue.pull_request ? 'github_pr' : 'github_issue'
-  const comments = metadataOnly ? [] : await ghPaginate(`/repos/${repo}/issues/${issue.number}/comments?per_page=100`, 5)
+  const comments = metadataOnly ? [] : (await ghPaginate(`/repos/${repo}/issues/${issue.number}/comments?per_page=100`, 5)).items
   const linkedPrDiff = sourceType === 'github_pr' && !metadataOnly ? await fetchDiff(repo, issue.number) : null
 
   return {
@@ -139,33 +138,44 @@ async function buildThread(repo, issue) {
 }
 
 const watchMap = readWatchMap(watchMapPath)
-const since = fetchSince()
-const repos = [...watchMap.keys()]
-  .filter((repo) => !repoFilter || repo === normalizeRepo(repoFilter))
-  .sort((a, b) => a.localeCompare(b))
+const state = readJson(stateFile, {})
+const repoStates = readRepoStates(state)
+const watched = [...watchMap.keys()].filter((repo) => !repoFilter || repo === normalizeRepo(repoFilter))
+if (!sinceArg && !fullBackfill && !state.repos) {
+  throw new Error(`Missing fetch state ${stateFile}. Provide --since=<ISO8601>, --full-backfill, or an existing state file.`)
+}
 
 const threads = []
-let newestUpdatedAt = since
 const fetchedAt = new Date().toISOString()
+const nextStates = { ...repoStates }
+let backfillLeft = backfillLimit
 
-for (const repo of repos) {
+for (const repo of orderRepos(watched, repoStates)) {
+  const since = repoSince(repoStates[repo], { sinceArg, fullBackfill })
+  const backfilling = isBackfilling(repoStates[repo])
+  let budget = threadLimit ? threadLimit - threads.length : Infinity
+  if (backfilling) budget = Math.min(budget, backfillLeft)
+  if (budget <= 0) {
+    console.log(`[fetch] ${repo} skipped (${backfilling ? 'backfill budget' : 'thread limit'} used up)`)
+    continue
+  }
   const sinceParam = since ? `&since=${encodeURIComponent(since)}` : ''
-  const issues = await ghPaginate(`/repos/${repo}/issues?state=all${sinceParam}&sort=updated&direction=asc&per_page=100`, maxPages)
-  let repoFetched = 0
+  const { items: issues, reachedEnd } = await ghPaginate(`/repos/${repo}/issues?state=all${sinceParam}&sort=updated&direction=asc&per_page=100`, maxPages, budget)
+  let newestUpdatedAt = null
   for (const issue of issues) {
     const thread = await buildThread(repo, issue)
     threads.push(thread)
-    repoFetched += 1
     if (!newestUpdatedAt || thread.github_updated_at > newestUpdatedAt) newestUpdatedAt = thread.github_updated_at
-    if (threadLimit && threads.length >= threadLimit) break
   }
-  console.log(`[fetch] ${repo} fetched=${repoFetched}`)
-  if (threadLimit && threads.length >= threadLimit) break
+  if (backfilling) backfillLeft -= issues.length
+  nextStates[repo] = nextRepoState(repoStates[repo], { newestUpdatedAt, reachedEnd, fetchedAt })
+  console.log(`[fetch] ${repo} fetched=${issues.length}${backfilling ? ' (backfill)' : ''}${reachedEnd ? '' : ' (continues next run)'}`)
 }
 
 const outDir = path.join(root, 'data', 'raw', runId)
 mkdirSync(outDir, { recursive: true })
 writeFileSync(path.join(outDir, 'threads.json'), `${JSON.stringify(threads, null, 2)}\n`)
-writeFileSync(path.join(outDir, 'next-fetch-state.json'), `${JSON.stringify({ last_synced_at: newestUpdatedAt || fetchedAt }, null, 2)}\n`)
+const sortedStates = Object.fromEntries(Object.entries(nextStates).sort(([a], [b]) => a.localeCompare(b)))
+writeFileSync(path.join(outDir, 'next-fetch-state.json'), `${JSON.stringify({ repos: sortedStates }, null, 2)}\n`)
 
 console.log(`Fetched ${threads.length} thread(s) into ${path.relative(root, path.join(outDir, 'threads.json'))}`)

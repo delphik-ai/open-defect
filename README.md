@@ -2,7 +2,7 @@
 
 Open defect ledger for agentic benchmarks. Defects are organized by task so they are easy to browse.
 
-The repository covers benchmark defect artifacts for Delphik-tracked agentic benchmarks, including BFCL, SWE-bench Verified, and Terminal-Bench.
+The repository covers the benchmarks frontier labs report when they release models, including Terminal-Bench, τ-bench, GPQA Diamond, SWE-bench Verified, and Humanity's Last Exam. [posttrain.dev/benchmarks](https://posttrain.dev/benchmarks) lists them by how many labs report each one.
 
 This repository curates public upstream benchmark issues and PRs into reviewable JSON artifacts for continuous benchmark QA. It aligns with the reporting goals described in the [Agentic Benchmark Checklist (ABC)](https://arxiv.org/html/2507.02825): making benchmark defects transparent, traceable, and easier to interpret.
 
@@ -27,8 +27,10 @@ This repository curates public upstream benchmark issues and PRs into reviewable
 ## Layout
 
 ```text
+config/       GitHub repos watched for each benchmark
 candidates/   GitHub issue/PR candidates and terminal audit decisions
 defects/      confirmed canonical defect artifacts
+data/         raw GitHub fetches and the per-repo fetch cursor
 docs/         curation runbook
 ```
 
