@@ -42,7 +42,7 @@ defects/      one JSON file per confirmed defect
               defects/<benchmark>/tasks/_multi-task/ defect in several tasks
               defects/<benchmark>/common/            benchmark-level defect
 candidates/   every judged GitHub issue and PR with its status (pipeline output)
-config/       GitHub repositories watched for each benchmark
+config/       GitHub repositories watched for each benchmark, and where reports filed here are read from
 scripts/      fetch threads, prepare candidates, apply decisions, validate, sync the database
 schemas/      JSON schemas for candidates and defects
 data/         per-repository fetch cursor
