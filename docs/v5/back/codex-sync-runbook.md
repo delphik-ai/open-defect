@@ -107,6 +107,7 @@ Run steps:
    - For task_specific candidates, first inspect artifacts for the same benchmark and related `task_names`.
    - For benchmark_level candidates, first inspect `defects/<benchmark_name>/common/` artifacts for the same benchmark.
    - If the same root cause already exists, the terminal_status candidate is duplicate_evidence.
+   - A candidate decided confirmed earlier in the same run counts as existing: link to its `linked_defect_id`.
    - If no same root cause exists, the terminal_status candidate is confirmed.
    - If ambiguous, open the existing canonical artifact's `canonical_source_url` and `evidence_urls`.
 

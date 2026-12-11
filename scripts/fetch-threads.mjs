@@ -62,6 +62,19 @@ function readWatchMap(file) {
   ]))
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// How long to wait before retrying a rate-limited response, or null if it is not one.
+function rateLimitWait(res) {
+  if (res.status !== 403 && res.status !== 429) return null
+  const retryAfter = Number(res.headers.get('retry-after'))
+  if (retryAfter > 0) return retryAfter * 1000
+  if (res.headers.get('x-ratelimit-remaining') !== '0') return null
+  return Math.max(Number(res.headers.get('x-ratelimit-reset')) * 1000 - Date.now(), 0) + 5000
+}
+
+// Threads are written only when the whole fetch ends, so a rate limit or a passing network or
+// server error is waited out instead of failing the run.
 async function gh(url, opts = {}) {
   const headers = {
     Accept: 'application/vnd.github+json',
@@ -69,12 +82,29 @@ async function gh(url, opts = {}) {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(opts.headers || {}),
   }
-  const res = await fetch(url.startsWith('http') ? url : `${apiBase}${url}`, { ...opts, headers })
-  if (!res.ok) {
+  for (let attempt = 1; ; attempt += 1) {
+    let res
+    try {
+      res = await fetch(url.startsWith('http') ? url : `${apiBase}${url}`, { ...opts, headers })
+    } catch (error) {
+      if (attempt >= 4) throw error
+      await sleep(2 ** attempt * 1000)
+      continue
+    }
+    if (res.ok) return res
+    const wait = rateLimitWait(res)
+    if (wait !== null) {
+      console.log(`[fetch] GitHub rate limit, waiting ${Math.ceil(wait / 1000)}s`)
+      await sleep(wait)
+      continue
+    }
+    if (res.status >= 500 && attempt < 4) {
+      await sleep(2 ** attempt * 1000)
+      continue
+    }
     const body = await res.text()
     throw new Error(`GitHub ${res.status} ${url}: ${body.slice(0, 500)}`)
   }
-  return res
 }
 
 async function ghPaginate(url, pages, maxItems = Infinity) {
@@ -96,7 +126,8 @@ async function fetchDiff(repo, number) {
   try {
     return await (await gh(`/repos/${repo}/pulls/${number}`, { headers: { Accept: 'application/vnd.github.v3.diff' } })).text()
   } catch (error) {
-    if (!String(error.message || '').includes('GitHub 406')) throw error
+    // 406: too many files for a diff; 5xx left after retries: GitHub cannot render this diff.
+    if (!/GitHub (406|5\d\d) /.test(String(error.message || ''))) throw error
     const { items: files } = await ghPaginate(`/repos/${repo}/pulls/${number}/files?per_page=100`, 10)
     return [
       'Diff omitted by GitHub because it exceeded the maximum file count.',
@@ -113,7 +144,7 @@ async function fetchDiff(repo, number) {
 
 async function buildThread(repo, issue) {
   const sourceType = issue.pull_request ? 'github_pr' : 'github_issue'
-  const comments = metadataOnly ? [] : (await ghPaginate(`/repos/${repo}/issues/${issue.number}/comments?per_page=100`, 5)).items
+  const comments = metadataOnly || issue.comments === 0 ? [] : (await ghPaginate(`/repos/${repo}/issues/${issue.number}/comments?per_page=100`, 5)).items
   const linkedPrDiff = sourceType === 'github_pr' && !metadataOnly ? await fetchDiff(repo, issue.number) : null
 
   return {

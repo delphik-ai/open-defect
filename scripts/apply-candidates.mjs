@@ -125,7 +125,11 @@ let created = 0
 let updated = 0
 let skipped = 0
 
-for (const { candidate } of candidates) {
+// Confirmed candidates first, so duplicate evidence can link to a defect confirmed in the same run.
+const confirmedFirst = [...candidates].sort((a, b) =>
+  Number(a.candidate.terminal_status !== 'confirmed') - Number(b.candidate.terminal_status !== 'confirmed'))
+
+for (const { candidate } of confirmedFirst) {
   if (!['confirmed', 'duplicate_evidence'].includes(candidate.terminal_status)) {
     skipped += 1
     continue

@@ -79,12 +79,19 @@ function normalizeCandidate(raw) {
     title: raw.title || '',
     body: raw.body || '',
     comments: Array.isArray(raw.comments) ? raw.comments : [],
-    linked_pr_diff: raw.linked_pr_diff ?? null,
+    linked_pr_diff: cappedDiff(raw.linked_pr_diff ?? null, sourceUrl),
     github_state: raw.github_state || raw.state || '',
     github_created_at: raw.github_created_at || raw.created_at,
     github_updated_at: raw.github_updated_at || raw.updated_at,
     candidate_benchmark_names: [...new Set(candidateBenchmarks.filter(Boolean))].sort(),
   }
+}
+
+// Candidates are committed to a public GitHub repo, which refuses files over 100 MB.
+const MAX_DIFF_CHARS = 10_000_000
+function cappedDiff(diff, sourceUrl) {
+  if (typeof diff !== 'string' || diff.length <= MAX_DIFF_CHARS) return diff
+  return `${diff.slice(0, MAX_DIFF_CHARS)}\n\n[Diff cut at ${MAX_DIFF_CHARS} characters. Full diff: ${sourceUrl}/files]`
 }
 
 const outDir = path.join(root, 'candidates', runId)
