@@ -1,0 +1,33 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mathvision__mathllm__math-v__issue-12",
+  "benchmark_name": "mathvision",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "MathVision’s numeric answer comparison accepts wrong multiple-choice values",
+  "summary": "MathVision's reference evaluator applies numeric equivalence to the text of the gold multiple-choice option. It rounds evaluated expressions to two decimal places, so distinct options can receive credit. On item 1048, the archived Qwen-VL-Max-CoT answer of 1/300 is marked correct because it rounds to the same value as the gold answer of 1/900.",
+  "canonical_source_url": "https://github.com/mathllm/MATH-V/issues/12",
+  "evidence_urls": [
+    "https://github.com/mathllm/MATH-V/issues/12",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/README.md#-evaluation",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/evaluation/evaluate.py#L9-L49",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/evaluation/utils.py#L86-L135",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/data/test.jsonl#L90",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/data/test.jsonl#L1048",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/data/test.jsonl#L1410",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/outputs/closed-source/Qwen/Qwen-VL-Max-CoT.jsonl#L1048",
+    "https://github.com/mathllm/MATH-V/pull/14",
+    "https://github.com/mathllm/MATH-V/commit/b8fffe39b0be80b550f4f534fc071c101225b4c5"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-11-02T16:13:08Z",
+  "last_reviewed_at": "2026-12-12T05:30:40Z",
+  "decision_note": "The official MathVision README identifies evaluation/evaluate.py as the scorer, and that scorer loads the full data/test.jsonl split. At 96ba562222af7a3206b6c3cdd0cd63df1e963971, evaluate() compares the extracted answer with both the gold letter and the gold option value. The is_equal() fallback evaluates both expressions and compares them after rounding to two decimals. On item 90 the same fallback interprets distinct ordering strings as subtraction, which produces equal values even before rounding. The defect is in the shared scoring rule. Issue #12 is open, and the merged PR #14 changes outer LaTeX delimiter stripping while leaving the numeric comparison intact. Existing MathVision reports on answer extraction and the Gemini runner have different root causes.\n\nL3 setup succeeded: the standalone Python container installed the pinned dependencies and loaded the official evaluator and test data. The command below runs the evaluator with answer extraction enabled on every wrong option and the gold option for each reported item. It accepted 4 of 4 wrong values on item 90, 3 of 4 on item 1048, and 1 of 4 on item 1410, for 8 of 12 against an expected 0. All three gold controls were accepted. Rescoring the unchanged archived Qwen-VL-Max-CoT response on item 1048 extracted 1/300 and again marked it correct. These results reproduce the report.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --workdir /audit --cpus 1 --memory 2048m python:3.11-slim bash -s <<'SH'\nset -eu\npython -m pip install -q latex2sympy2==1.9.1 antlr4-python3-runtime==4.7.2 sympy==1.12 numpy==1.26.4 fire==0.7.1 tqdm==4.67.1\npython - <<'PY'\nimport json\nfrom collections import Counter\nfrom pathlib import Path\nfrom urllib.request import urlopen\n\nrev = '96ba562222af7a3206b6c3cdd0cd63df1e963971'\nbase = f'https://raw.githubusercontent.com/mathllm/MATH-V/{rev}/'\noutput = 'outputs/closed-source/Qwen/Qwen-VL-Max-CoT.jsonl'\n\ndef read_public(path):\n    with urlopen(base + path) as response:\n        return response.read()\n\nfor path in ('evaluation/evaluate.py', 'evaluation/utils.py', 'data/test.jsonl'):\n    local = Path(path)\n    local.parent.mkdir(parents=True, exist_ok=True)\n    local.write_bytes(read_public(path))\n\nimport sys\nsys.path.insert(0, 'evaluation')\nfrom evaluate import evaluate, id_raw\n\nids = ('90', '1048', '1410')\nrows = []\ngold = {}\nfor item in ids:\n    example = id_raw[item]\n    gold[item] = example['answer']\n    for i, option in enumerate(example['options']):\n        choice = chr(65 + i)\n        rows.append(dict(id=item, choice=choice, response=r'\\boxed{' + option.strip('$') + '}'))\n\narchive = next(row for row in map(json.loads, read_public(output).splitlines()) if row['id'] == '1048')\nrows.append(dict(id='1048', choice='archived', response=archive['response']))\nanswers = Path('responses.jsonl')\nanswers.write_text(''.join(json.dumps(row) + '\\n' for row in rows))\nevaluate(str(answers), regen_answer=True)\n\nfalse_positives = Counter()\nwrong_attempts = Counter()\nfor row in map(json.loads, answers.read_text().splitlines()):\n    item, choice = row['id'], row['choice']\n    if choice == 'archived':\n        print('archived', item, repr(row['model_answer']), row['correct'])\n        assert row['model_answer'] == r'\\frac{1}{300}' and row['correct']\n    elif choice == gold[item]:\n        print('gold control', item, row['correct'])\n        assert row['correct']\n    else:\n        wrong_attempts[item] += 1\n        if row['correct']:\n            false_positives[item] += 1\n            print('wrong option accepted', item, choice, repr(row['model_answer']))\n\nprint([(item, false_positives[item], wrong_attempts[item]) for item in ids])\nassert all(false_positives[item] for item in ids)\nPY\nSH\n```",
+  "reported_by": {
+    "login": "damienen",
+    "association": "NONE",
+    "source_url": "https://github.com/mathllm/MATH-V/issues/12",
+    "reported_at": "2026-11-02T16:13:08Z"
+  }
+}

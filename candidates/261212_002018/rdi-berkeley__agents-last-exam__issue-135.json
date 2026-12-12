@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/rdi-berkeley/agents-last-exam/issues/135",
+  "repo": "rdi-berkeley/agents-last-exam",
+  "source_type": "github_issue",
+  "github_number": 135,
+  "title": "Investigate 3D building task specification and reference mismatch",
+  "body": "## Problem\n\n`engineering/2d_drawings_to_3d_building_model` asks for reconstruction using the supplied drawings and dimensions, but the visual reference used by the evaluator does not fully agree with those drawings. An agent following the materials may therefore face conflicting instructions or receive a misleading evaluation.\n\nA historical full-score submission explicitly chose the snapshot over conflicting drawing details. The existing records do not establish whether any particular lower-scoring submission was incorrectly penalized.\n\nThe floor-detection parser also mishandles valid OBJ whitespace. It can raise an evaluation error or fail to detect faces for geometry accepted by Blender. This has been reproduced at parser level; end-to-end verification is still required.\n\nThe visual judge receives independently framed renders without physical dimensions, and the Hall mezzanine plans are not supplied to any question. The effects of these evidence gaps on the complete score still need controlled testing.\n\n## Next steps\n\nInvestigation is in progress. Establish the intended source of truth, align the task materials and evaluation without exposing answer details, and test both valid and invalid variants along with retained real-agent submissions.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-27T01:37:08Z",
+  "github_updated_at": "2026-10-27T01:41:46Z",
+  "github_author": "rowingchenn",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agents-last-exam"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "agents-last-exam",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "agents-last-exam__rdi-berkeley__agents-last-exam__issue-135",
+  "task_names": [
+    "engineering/2d_drawings_to_3d_building_model"
+  ],
+  "resolution": "found",
+  "defect_title": "The 3D building evaluator aborts on tab-delimited OBJ vertex records",
+  "summary": "Blender's native geometry validator accepts OBJ vertex records that use a tab after v. The 3D building evaluator's floor detector requires a literal space, skips those vertices, and aborts on faces that reference them before the visual judge runs.",
+  "decision_note": "The ALE v1.1 task list and task card include engineering/2d_drawings_to_3d_building_model. The floor detector in the release is identical to the version on main. The open issue and public change history show no parser fix.\n\nStandalone container preflight verified Blender 4.5.1 startup on Linux amd64. The check covered engineering/2d_drawings_to_3d_building_model with two OBJ files that differed only in the separator after each vertex record's v token. Both passed the released native validator with zero surface distance in both directions. The released renderer's floor-planning code detected the floor at 0 mm and exited 0 for the space-delimited control. The tab-delimited variant exited 1 with ValueError: OBJ face references a missing vertex, matching the report. The unmodified renderer also raised the same exception for the tab-delimited variant. A separate full-render attempt for the space-delimited fixture terminated with signal 11, so the matched comparison stops before image rendering. The task runner raises on a nonzero renderer exit after successful native validation, before calling the visual judge. The drawing/reference mismatch and the score effects of render framing or view selection remain unverified.\n\nReproduce the validator and floor-planning comparison with:\n\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m ubuntu:22.04 bash -s <<'REPRO'\nset -eu\nexport DEBIAN_FRONTEND=noninteractive\napt-get update -qq\napt-get install -y -qq ca-certificates curl xz-utils libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libxkbcommon0 libxrandr2 libxcursor1 libxinerama1 libdbus-1-3 > /dev/null\nwork=$(mktemp -d)\ncd \"$work\"\ncurl -fsSL --retry 3 https://download.blender.org/release/Blender4.5/blender-4.5.1-linux-x64.tar.xz | tar -xJ\nblender=./blender-4.5.1-linux-x64/blender\n\"$blender\" --version | sed -n '1p'\nbase=https://raw.githubusercontent.com/rdi-berkeley/agents-last-exam/5e077cc254535f479e425ad3aaa4621dce62fc00/tasks/engineering/2d_drawings_to_3d_building_model/scripts\nfor script in detect_floors.py render_human_views.py validate_native.py; do\n  curl -fsSLO \"$base/$script\"\ndone\nprintf 'v 0 0 0\\nv 1000 0 0\\nv 0 1000 0\\nf 1 2 3\\n' > spaces.obj\nsed \"$(printf 's/^v /v\\t/')\" spaces.obj > tabs.obj\n\"$blender\" -b -t 1 --factory-startup --disable-autoexec --python-exit-code 1 --python-expr 'import bpy, os; bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.wm.obj_import(filepath=os.path.abspath(\"spaces.obj\"), forward_axis=\"Y\", up_axis=\"Z\"); bpy.ops.wm.save_as_mainfile(filepath=os.path.abspath(\"model.blend\"))'\nsed '/^# Plan view modes:/,$d' render_human_views.py > probe_floor_planning.py\nfor variant in spaces tabs; do\n  \"$blender\" -b -t 1 --factory-startup --disable-autoexec --python-exit-code 1 --python validate_native.py -- --obj \"$variant.obj\" --blend model.blend --report \"$variant.json\"\n  status=0\n  \"$blender\" -b -t 1 --factory-startup --disable-autoexec --python-exit-code 1 --python probe_floor_planning.py -- --obj \"$variant.obj\" --out \"$variant\" --units mm --source-up-axis Z --res 64 --samples 1 > \"$variant.log\" 2>&1 || status=$?\n  printf '%s render exit: %s\\n' \"$variant\" \"$status\"\n  awk '/DETECTED_FLOORS_MM|PLAN_CUTS_MM|Error:/' \"$variant.log\"\n  if [ \"$variant\" = spaces ]; then\n    test \"$status\" -eq 0\n    grep -F \"DETECTED_FLOORS_MM: [(0.0, 1.0)]\" \"$variant.log\"\n  else\n    test \"$status\" -eq 1\n    grep -F 'ValueError: OBJ face references a missing vertex' \"$variant.log\"\n  fi\ndone\nREPRO",
+  "reviewed_at": "2026-12-12T05:31:35.399Z",
+  "checked_urls": [
+    "https://github.com/rdi-berkeley/agents-last-exam/issues/135",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/5e077cc254535f479e425ad3aaa4621dce62fc00/selected_tasks/full.txt#L43",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/5e077cc254535f479e425ad3aaa4621dce62fc00/tasks/engineering/2d_drawings_to_3d_building_model/task_card.json#L1-L9",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/5e077cc254535f479e425ad3aaa4621dce62fc00/tasks/engineering/2d_drawings_to_3d_building_model/scripts/detect_floors.py#L13-L37",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/5e077cc254535f479e425ad3aaa4621dce62fc00/tasks/engineering/2d_drawings_to_3d_building_model/scripts/validate_native.py#L112-L142",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/5e077cc254535f479e425ad3aaa4621dce62fc00/tasks/engineering/2d_drawings_to_3d_building_model/scripts/render_human_views.py#L342-L359",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/5e077cc254535f479e425ad3aaa4621dce62fc00/tasks/engineering/2d_drawings_to_3d_building_model/main.py#L272-L300",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/5e077cc254535f479e425ad3aaa4621dce62fc00/tasks/engineering/2d_drawings_to_3d_building_model/main.py#L398-L454",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/5e077cc254535f479e425ad3aaa4621dce62fc00/tasks/engineering/2d_drawings_to_3d_building_model/scripts/score_outputs.py#L46-L95",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/5e077cc254535f479e425ad3aaa4621dce62fc00/releases/v1.1/assets.json"
+  ]
+}

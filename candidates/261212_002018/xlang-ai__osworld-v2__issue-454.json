@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld-V2/issues/454",
+  "repo": "xlang-ai/osworld-v2",
+  "source_type": "github_issue",
+  "github_number": 454,
+  "title": "get_vm_file_with_wildcard fails whenever anything else writes to the guest's stdout",
+  "body": "`get_vm_file_with_wildcard` parses the whole of the command's stdout as JSON:\n\nhttps://github.com/xlang-ai/OSWorld-V2/blob/main/desktop_env/evaluators/getters/file.py#L216\n\n```python\nmatched_paths = json.loads(result[\"output\"].strip())\n```\n\nThe snippet runs in the guest through the server's python, so anything that\nprints to stdout while the snippet's imports run lands in front of the JSON and\nthe parse fails. The failure is then swallowed into a warning and the getter\nreturns an empty list, so the task is graded as \"no files matched\" even though\nthe files exist.\n\nWe hit this with a guest where `pyautogui`'s import path emitted two\n`Xlib.xauth: warning, no xauthority details available` lines on stdout. The\nagent's own `ls` showed the four expected files; the getter reported none and\nthe task scored 0.0. Anything in the image that warns on import reproduces it —\na NumPy ABI notice does the same.\n\nSuggested fix, which is what we are running: take the last non-empty line\nrather than the whole buffer, since the payload is printed last.\n\n```python\nstdout_lines = [line for line in result[\"output\"].splitlines() if line.strip()]\nmatched_paths = json.loads(stdout_lines[-1]) if stdout_lines else []\n```\n\nHappy to open a PR if you would like it in this shape.\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld-V2/issues/454#issuecomment-5738434677",
+      "user": "CMGS",
+      "author_association": "NONE",
+      "created_at": "2026-09-19T01:58:11Z",
+      "updated_at": "2026-09-19T01:58:11Z",
+      "body": "A data point on the NumPy case this issue mentions, from a current image: it is real, but today it\nlands on **stderr**, so it does not reproduce this bug — and that distinction is itself the argument\nfor pinning the dependency rather than relying on the stream.\n\nWhat we see when `pyautogui` is imported through the in-guest server:\n\n```\nA module that was compiled using NumPy 1.x cannot be run in NumPy 2.5.3 as it may crash.\n...\n  File \".../pyautogui/__init__.py\", line 180, in <module>\n    import pyscreeze\n  File \".../pyscreeze/__init__.py\", line 27, in <module>\n    import cv2\nImportError: A module that was compiled using NumPy 1.x cannot be run in NumPy 2.5.3 ...\n```\n\nIt arrives inside the server's reply envelope as\n`{\"error\": \"...\", \"output\": \"\", \"returncode\": 0, \"status\": \"success\"}` — the command's stderr —\nwhile `get_vm_file_with_wildcard` parses `result[\"output\"]`. On a task that ran on that image we\nfound no \"Failed to parse glob results\" in the logs and a genuine partial score, not an empty match.\n\nWe would still pin numpy in the image, for this reason: which stream a library warns on is not a\nstable property. `python-xlib`'s xauth warning goes to stdout, this one goes to stderr, and the same\nimport can move between them across versions — so an image that is safe today can start reproducing\nthis issue after an unrelated upgrade. The last-non-empty-line fix above is the part that makes the\ngrader robust either way.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-18T05:59:11Z",
+  "github_updated_at": "2026-09-19T01:58:11Z",
+  "github_author": "CMGS",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "unverified",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-12T01:37:47Z",
+  "decision_note": "Benchmark is osworld (OSWorld V2, current release osworld-v2.1). The source claim holds: at the osworld-v2.1 tag, get_vm_file_with_wildcard runs the glob snippet through execute_python_command, which prepends the pyautogui import prefix, and then parses the whole stdout with json.loads (https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/evaluators/getters/file.py#L216); a parse failure is logged as a warning and the pattern yields an empty list. The v2.1 task hash manifest (https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.task_hashes.json) lists task_028.py with sha256 b1deacc7a2855cf73ed56cfc67b081aa821e5efaa98e24447762a7d0986354ca, which equals the public task_028.py at commit aecbb688 (https://github.com/xlang-ai/OSWorld-V2/blob/aecbb688761ff51e7a9ca41e41edc725240ce237/evaluation_examples/task_class/task_028.py#L139), which calls this getter, so task_028 is exposed. What is not shown is that the official v2.1 guest puts anything on stdout during that import. python-xlib 0.33 prints its xauth warning to stdout only when ~/.Xauthority exists but has no entries (https://github.com/python-xlib/python-xlib/blob/4e8bbf8fc4941e5da301a8b3db8d27e98de68666/Xlib/xauth.py#L94-L95). The pinned guest service unit (osworld-server a3cc3f0, https://github.com/xlang-ai/osworld-server/blob/a3cc3f0c64e463f020d1a44780307e9b46cbcab1/osworld_server.service) sets DISPLAY but not XAUTHORITY, and whether the official AMI ami-01017272139e01feb or the xlangai/v2-image qcow2 has an empty .Xauthority file in the guest user's home directory could not be checked without booting the guest. The reporter describes 'a guest', not the official image. Their follow-up comment says the NumPy warning on a current image goes to stderr, produced no 'Failed to parse glob results' log, and gave a genuine partial score. There is no maintainer response or fix. Evaluator or environment parser behavior without social proof requires an L3 reproduction on the official guest. That was not run: it needs the 14.9 GB v2.1 qcow2 under QEMU or the AWS AMI, and neither is available on this runner. Only source reading was done, so the status is unverified. Re-check by booting the osworld-v2.1 guest and running: curl -s -X POST -H 'Content-Type: application/json' http://<guest>:5000/execute -d '{\"command\":[\"python\",\"-c\",\"import pyautogui; import glob, json; print(json.dumps(glob.glob(\\\"<guest-home>/Downloads/*.json\\\")))\"],\"shell\":false}' and checking whether the output field holds anything besides the JSON line.",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/issues/454",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/evaluators/getters/file.py#L175-L220",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/controllers/python.py#L37-L40",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/controllers/python.py#L658-L668",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.task_hashes.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/aecbb688761ff51e7a9ca41e41edc725240ce237/evaluation_examples/task_class/task_028.py#L139",
+    "https://github.com/xlang-ai/osworld-server/blob/a3cc3f0c64e463f020d1a44780307e9b46cbcab1/osworld_server.service",
+    "https://github.com/python-xlib/python-xlib/blob/4e8bbf8fc4941e5da301a8b3db8d27e98de68666/Xlib/xauth.py#L94-L95"
+  ]
+}

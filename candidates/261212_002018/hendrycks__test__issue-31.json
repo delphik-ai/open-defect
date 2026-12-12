@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/hendrycks/test/issues/31",
+  "repo": "hendrycks/test",
+  "source_type": "github_issue",
+  "github_number": 31,
+  "title": "evaluate.py predicts \"A\" when the API returns no logprob for the option letters, so A-gold questions get credit",
+  "body": "In `evaluate.py`, `eval` collects the log probability of \" A\", \" B\", \" C\" and \" D\" from `top_logprobs[-1]`. If a letter is missing, it prints a warning and uses -100 for that letter. When none of the four letters comes back, all four scores are -100, and `np.argmax` returns the first index on a tie, so the prediction is \"A\". Every question whose gold answer is A is then scored correct without the model having answered, and the only trace is the warning lines.\n\nI have not seen a real API response that omits the letters: the script still calls `openai.Completion` with `logprobs=100`, which I could not run, and the repro below feeds it a response with none of them. Treating a fully missing result as wrong (or skipping and counting the item) would avoid the free credit.\n\n## Reproduction\n\nThe script stubs the `openai` module and `crop` (which downloads a tokenizer) and has the stub return top logprobs without any option letter. It then runs `evaluate.eval` on ten questions, four of which have gold answer A. Needs `numpy` and `pandas`; set `SRC` to a checkout of the repo.\n\n```python\nimport os, sys, types, argparse\nimport numpy as np, pandas as pd\nsrc = os.environ.get(\"SRC\", \"src\")\nsys.path.insert(0, src)\n# stub crop (GPT-2 BPE download) and openai\ncrop_mod = types.ModuleType(\"crop\"); crop_mod.crop = lambda s: s; sys.modules[\"crop\"] = crop_mod\noa = types.ModuleType(\"openai\")\nclass C:\n    @staticmethod\n    def create(**kw):\n        return {\"choices\": [{\"logprobs\": {\"top_logprobs\": [{\" the\": -1.0, \" foo\": -2.0}]}}]}\noa.Completion = C; sys.modules[\"openai\"] = oa\nimport evaluate\ngolds = [\"A\", \"B\", \"C\", \"D\", \"A\", \"B\", \"C\", \"D\", \"A\", \"A\"]\ntest = pd.DataFrame([[\"q\", \"a\", \"b\", \"c\", \"d\", g] for g in golds])\ndev = pd.DataFrame([[\"q\", \"a\", \"b\", \"c\", \"d\", \"A\"]])\ncors, acc, _ = evaluate.eval(argparse.Namespace(ntrain=1), \"x\", \"davinci\", dev, test)\nprint(f\"observed accuracy={acc:.3f}  expected (no valid logit -> wrong)=0.000\")\nif acc > 0:\n    print(\"REPRODUCED\"); sys.exit(1)\n```\n\nOutput on main (`4450500f923c49f1fb1dd3d99108a0bd9717b660`), after the warning lines:\n\n```\nAverage accuracy 0.400 - x\nobserved accuracy=0.400  expected (no valid logit -> wrong)=0.000\n```\n\nTen questions with gold A, B, C, D, A, B, C, D, A, A give 4 of 10 correct from the fallback alone.\n\n### Related\n\n#14 points out that the API returns at most 5 top logprobs, which makes it more likely that some option letters are missing from the response. This issue is about what evaluate.py does then: missing letters get -100, and when all four are missing np.argmax picks \"A\", so A-gold questions are scored correct.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-02T15:42:39Z",
+  "github_updated_at": "2026-11-02T15:42:39Z",
+  "github_author": "damienen",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mmlu"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L3",
+  "decision_note": "This is a repeat review of the same public report. The upstream README identifies the original MMLU release, and its current OpenAI evaluator uses the same scoring function for every test subject. The scoring function assigns -100 for each missing option, maps the first index of an all-way tie to A, and compares that prediction with the answer key. Issue #14 concerns rejection of the request before scoring. PR #13 adds a separate evaluator, and the current OpenAI scoring path still has the fallback.\n\nThe L3 review reused the prior direct container reproduction on the same evaluator revision and checked it against the public reproduction in issue #31. The prior container started and installed the pinned dependencies successfully. Harbor preflight was inapplicable. The test used ten synthetic rows and sampled zero dataset tasks. With all four option tokens missing, the evaluator emitted 40 warnings and credited the four A-keyed rows (0.400 accuracy), matching the public report. The B-only control credited the two B-keyed rows (0.200 accuracy). The test establishes the scoring behavior for an injected response. Live API occurrence and historical score impact remain unknown.\n\nReproduction command\n\n```sh\ncurl -fsSL https://raw.githubusercontent.com/hendrycks/test/4450500f923c49f1fb1dd3d99108a0bd9717b660/evaluate.py | docker run --rm -i --platform linux/amd64 python:3.11.11-slim sh -ec 'pip install --quiet numpy==2.1.3 pandas==2.2.3 && python -c \"$1\"' sh 'import argparse\nimport contextlib\nimport io\nimport sys\nfrom types import ModuleType, SimpleNamespace\n\nimport numpy as np\nimport pandas as pd\n\nsource = sys.stdin.read()\napi = ModuleType(\"openai\")\ncrop_module = ModuleType(\"crop\")\ncrop_module.crop = lambda prompt: prompt\nsys.modules.update(openai=api, crop=crop_module)\nevaluator = {\"__name__\": \"mmlu_evaluator\"}\nexec(compile(source, \"evaluate.py\", \"exec\"), evaluator)\n\ngolds = list(\"ABCDABCDAA\")\ntest = pd.DataFrame([[\"q\", \"a\", \"b\", \"c\", \"d\", gold] for gold in golds])\ndev = test.iloc[:1]\n\ndef score(top_logprobs):\n    api.Completion = SimpleNamespace(create=lambda **kwargs: {\n        \"choices\": [{\"logprobs\": {\"top_logprobs\": [top_logprobs]}}]\n    })\n    output = io.StringIO()\n    with contextlib.redirect_stdout(output):\n        correct, accuracy, probabilities = evaluator[\"eval\"](\n            argparse.Namespace(ntrain=1), \"synthetic\", \"davinci\", dev, test\n        )\n    warnings = output.getvalue().count(\"Artificially adding log prob\")\n    print(f\"accuracy={accuracy:.3f} correct={correct.tolist()} warnings={warnings}\")\n    return correct.tolist(), accuracy, probabilities, warnings\n\nmissing = score({\" the\": -1.0, \" foo\": -2.0})\nassert missing[0] == [gold == \"A\" for gold in golds]\nassert missing[1] == 0.4 and missing[3] == 40\nassert np.all(missing[2] == 0.25)\ncontrol = score({\" B\": -1.0})\nassert control[0] == [gold == \"B\" for gold in golds]\nassert control[1] == 0.2 and control[3] == 30\n'\n```",
+  "reviewed_at": "2026-12-12T05:29:33Z",
+  "checked_urls": [
+    "https://github.com/hendrycks/test/issues/31",
+    "https://github.com/hendrycks/test/issues/14",
+    "https://github.com/hendrycks/test/blob/4450500f923c49f1fb1dd3d99108a0bd9717b660/README.md#L1-L5",
+    "https://github.com/hendrycks/test/blob/4450500f923c49f1fb1dd3d99108a0bd9717b660/evaluate.py#L46-L101",
+    "https://github.com/hendrycks/test/blob/4450500f923c49f1fb1dd3d99108a0bd9717b660/evaluate.py#L103-L134",
+    "https://github.com/hendrycks/test/commit/461a38863ce51d29f657a92c6b90be501be53fc5",
+    "https://github.com/hendrycks/test/pull/13"
+  ],
+  "benchmark_name": "mmlu",
+  "scope": "benchmark_level",
+  "linked_defect_id": "mmlu__hendrycks__test__issue-31",
+  "task_names": [],
+  "resolution": "found",
+  "summary": "When a completion response omits all four answer-option log probabilities, the official MMLU OpenAI evaluator assigns each option −100. The resulting tie selects A, and the evaluator counts any A-keyed question as correct."
+}

@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/342",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 342,
+  "title": "fix(eval): report per-input TimeoutException as timeout instead of fail",
+  "body": "Fixes #335\n\n### Summary\n- Handled `TimeoutException` separately from `BaseException` inside `unsafe_execute()` (`evalplus/eval/__init__.py`) and propagated `_TIMEOUT` to `stat.value` (both when `fast_check=True` and when `fast_check=False` after finishing remaining inputs).\n- Previously, per-input `TimeoutException` fell into `except BaseException:` and left `stat.value = _SUCCESS`, causing `untrusted_check()` to report `\"fail\"` instead of `\"timeout\"`.\n- Added regression tests in `tests/test_per_input_timeout.py` covering `fast_check=False`, `fast_check=True`, wrong-answer `FAIL`, and valid `PASS`.\n\n### Verification\n- `black --check evalplus/eval/__init__.py tests/test_per_input_timeout.py` — passed.\n- `isort --profile black --check evalplus/eval/__init__.py tests/test_per_input_timeout.py` — passed.\n- `pytest tests/test_per_input_timeout.py tests/test_legacy_sanitizer.py tests/test_treesitter_sanitizer.py -v` — 12 passed.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evalplus/eval/__init__.py b/evalplus/eval/__init__.py\nindex ded48b87c4..7252aac62e 100644\n--- a/evalplus/eval/__init__.py\n+++ b/evalplus/eval/__init__.py\n@@ -39,6 +39,7 @@\n     _surface_Area,\r\n )\r\n from evalplus.eval.utils import (\r\n+    TimeoutException,\r\n     create_tempdir,\r\n     reliability_guard,\r\n     swallow_io,\r\n@@ -147,6 +148,7 @@ def unsafe_execute(\n                 exec(code, exec_globals)\r\n                 fn = exec_globals[entry_point]\r\n \r\n+            timed_out = False\r\n             for i, inp in enumerate(inputs):\r\n                 try:\r\n                     with time_limit(time_limits[i]):\r\n@@ -203,6 +205,13 @@ def unsafe_execute(\n                         assert np.allclose(out, exp, rtol=1e-07, atol=atol)\r\n                     else:\r\n                         assert exact_match\r\n+                except TimeoutException:\r\n+                    details[i] = False\r\n+                    progress.value += 1\r\n+                    timed_out = True\r\n+                    if fast_check:\r\n+                        raise\r\n+                    continue\r\n                 except BaseException:\r\n                     details[i] = False\r\n                     progress.value += 1\r\n@@ -213,7 +222,9 @@ def unsafe_execute(\n                 details[i] = True\r\n                 progress.value += 1\r\n \r\n-            stat.value = _SUCCESS\r\n+            stat.value = _TIMEOUT if timed_out else _SUCCESS\r\n+        except TimeoutException:\r\n+            stat.value = _TIMEOUT\r\n         except BaseException:\r\n             stat.value = _FAILED\r\n         # Needed for cleaning up.\r\ndiff --git a/tests/test_per_input_timeout.py b/tests/test_per_input_timeout.py\nnew file mode 100644\nindex 0000000000..dbd477afa6\n--- /dev/null\n+++ b/tests/test_per_input_timeout.py\n@@ -0,0 +1,92 @@\n+from evalplus.eval import FAIL, PASS, TIMEOUT, untrusted_check\n+\n+\n+def test_per_input_timeout_reports_timeout_fast_check_false(monkeypatch):\n+    monkeypatch.setenv(\"EVALPLUS_MAX_MEMORY_BYTES\", \"-1\")\n+    code = \"\"\"\n+import time\n+\n+def solve(x):\n+    if x == 1:\n+        time.sleep(2.0)\n+    return x * 2\n+\"\"\"\n+    stat, details = untrusted_check(\n+        dataset=\"humaneval\",\n+        code=code,\n+        inputs=[(1,), (2,)],\n+        entry_point=\"solve\",\n+        expected=[2, 4],\n+        atol=0.0,\n+        ref_time=[0.05, 0.05],\n+        fast_check=False,\n+        min_time_limit=0.2,\n+    )\n+    assert stat == TIMEOUT\n+    assert list(details) == [False, True]\n+\n+\n+def test_per_input_timeout_reports_timeout_fast_check_true(monkeypatch):\n+    monkeypatch.setenv(\"EVALPLUS_MAX_MEMORY_BYTES\", \"-1\")\n+    code = \"\"\"\n+import time\n+\n+def solve(x):\n+    time.sleep(2.0)\n+    return x * 2\n+\"\"\"\n+    stat, details = untrusted_check(\n+        dataset=\"humaneval\",\n+        code=code,\n+        inputs=[(1,), (2,)],\n+        entry_point=\"solve\",\n+        expected=[2, 4],\n+        atol=0.0,\n+        ref_time=[0.05, 0.05],\n+        fast_check=True,\n+        min_time_limit=0.2,\n+    )\n+    assert stat == TIMEOUT\n+    assert list(details) == [False]\n+\n+\n+def test_wrong_answer_still_reports_fail(monkeypatch):\n+    monkeypatch.setenv(\"EVALPLUS_MAX_MEMORY_BYTES\", \"-1\")\n+    code = \"\"\"\n+def solve(x):\n+    return x + 1\n+\"\"\"\n+    stat, details = untrusted_check(\n+        dataset=\"humaneval\",\n+        code=code,\n+        inputs=[(1,), (2,)],\n+        entry_point=\"solve\",\n+        expected=[2, 4],\n+        atol=0.0,\n+        ref_time=[0.05, 0.05],\n+        fast_check=False,\n+        min_time_limit=0.5,\n+    )\n+    assert stat == FAIL\n+    assert list(details) == [True, False]\n+\n+\n+def test_correct_fast_solution_reports_pass(monkeypatch):\n+    monkeypatch.setenv(\"EVALPLUS_MAX_MEMORY_BYTES\", \"-1\")\n+    code = \"\"\"\n+def solve(x):\n+    return x * 2\n+\"\"\"\n+    stat, details = untrusted_check(\n+        dataset=\"humaneval\",\n+        code=code,\n+        inputs=[(1,), (2,)],\n+        entry_point=\"solve\",\n+        expected=[2, 4],\n+        atol=0.0,\n+        ref_time=[0.05, 0.05],\n+        fast_check=False,\n+        min_time_limit=0.5,\n+    )\n+    assert stat == PASS\n+    assert list(details) == [True, True]\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-03T01:02:32Z",
+  "github_updated_at": "2026-12-03T01:02:32Z",
+  "github_author": "Gaurav06Poddar",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "evalplus",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "evalplus__evalplus__evalplus__issue-335",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "Open PR #342 proposes reporting per-input deadline violations as timeout in the shared HumanEval+ and MBPP+ evaluator, which reports them as fail in EvalPlus v0.3.1.",
+  "decision_note": "PR #342 explicitly fixes issue #335. EvalPlus v0.3.1 routes both HumanEval+ and MBPP+ through the same untrusted_check evaluator for base and plus inputs. Its input timer raises TimeoutException, which unsafe_execute handles as a generic failure. With fast checking enabled, the outer handler marks the worker failed. With fast checking disabled, the recorded failed input turns the worker's success status into fail. The open PR adds a dedicated timeout path and regression tests for both modes, with wrong-answer and correct-answer controls. The patch addresses the same shared evaluator defect as issue #335.",
+  "reviewed_at": "2026-12-12T05:36:33Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/342",
+    "https://github.com/evalplus/evalplus/issues/335",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/utils.py#L42-L52",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/__init__.py#L145-L281",
+    "https://github.com/evalplus/evalplus/blob/e897959f1e27bf408c2767a0cb35e6a885c26c79/evalplus/eval/__init__.py#L208-L229",
+    "https://github.com/evalplus/evalplus/blob/e897959f1e27bf408c2767a0cb35e6a885c26c79/tests/test_per_input_timeout.py"
+  ]
+}

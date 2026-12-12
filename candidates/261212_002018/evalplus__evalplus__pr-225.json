@@ -1,0 +1,99 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/225",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 225,
+  "title": "Don't limit memory in code evaluation",
+  "body": "In the bigcode harness they do not set memory limits when executing code: https://github.com/bigcode-project/bigcode-evaluation-harness/blob/0f3e95f0806e78a4f432056cdb1be93604a51d69/bigcode_eval/tasks/custom_metrics/execute.py#L69 . Setting a large memory and stack limit like evalplus does will lead to exceptions when the environment that we are executing in has hard limits that are lower than the 4GB limit. It would be better to just respect the existing environment hard limits.",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/evalplus/pull/225#issuecomment-2313653335",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-08-27T22:01:51Z",
+      "updated_at": "2024-08-27T22:01:51Z",
+      "body": "@edgan8 Thanks for bringing this up!\r\n\r\nThe reason I set a memory limit is to prevent one memory-demanding parallel execution kills another (it happened before).\r\n\r\nFor example, let's say we only have 16G RAM and employ 2 parallel workers:\r\n* Worker 1 allocates 15GB\r\n* Worker 2 tries to allocate >1 GB and it will just die :(\r\n\r\nBut I think we should make it user-configurable (and also document it) so that people can use it in their preferred ways."
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/pull/225#issuecomment-2313716932",
+      "user": "edgan8",
+      "author_association": "NONE",
+      "created_at": "2024-08-27T23:04:03Z",
+      "updated_at": "2024-08-27T23:04:03Z",
+      "body": "> @edgan8 Thanks for bringing this up!\r\n> \r\n> The reason I set a memory limit is to prevent one memory-demanding parallel execution kills another (it happened before).\r\n> \r\n> For example, let's say we only have 16G RAM and employ 2 parallel workers:\r\n> \r\n> * Worker 1 allocates 15GB\r\n> * Worker 2 tries to allocate >1 GB and it will just die :(\r\n> \r\n> But I think we should make it user-configurable (and also document it) so that people can use it in their preferred ways.\r\n\r\nGot it, thanks for the context! The specific issue I'm running into is I run this in a docker environment that already has a hard limit on stack size that is lower than 4GB. In that case, this code will crash trying to set the stack size higher than the os hard limit. If we make it configurable, that would solve the issue, or we could modify the resource limit code to first check if the existing limits are already below the requested ones before trying to set them."
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/pull/225#issuecomment-2316071774",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-08-28T19:10:38Z",
+      "updated_at": "2024-08-28T19:10:38Z",
+      "body": "@edgan8 Thanks for bringing this up!\r\n\r\nI think we can make the following updates:\r\n1. Make `maximum_memory_bytes` configurable through environment variables\r\n2. The default value is `min(4GB, system_max)`\r\n3. Users can set it to some bytes or do `-1` which turns it to None\r\n\r\nLet me know if you want to implement this. I can also take it over in the incoming days. Thanks again for the report!"
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/pull/225#issuecomment-2318146000",
+      "user": "edgan8",
+      "author_association": "NONE",
+      "created_at": "2024-08-29T15:27:20Z",
+      "updated_at": "2024-08-29T15:27:20Z",
+      "body": "> @edgan8 Thanks for bringing this up!\r\n> \r\n> I think we can make the following updates:\r\n> \r\n> 1. Make `maximum_memory_bytes` configurable through environment variables\r\n> 2. The default value is `min(4GB, system_max)`\r\n> 3. Users can set it to some bytes or do `-1` which turns it to None\r\n> \r\n> Let me know if you want to implement this. I can also take it over in the incoming days. Thanks again for the report!\r\n\r\nYes those updates make sense, for (2) I think we can use `resources` to check the current hard limit for a resource type to set an upper bound well. If you have the bandwidth would trust you to make the changes better! Thanks for the fast response, this code has been very useful."
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/pull/225#issuecomment-2327266413",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-09-03T19:28:21Z",
+      "updated_at": "2024-09-03T19:28:21Z",
+      "body": "Let me know if f0897c443b527e850b6fdb066da3bf50b8044f0a fixed the issue. :)"
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/pull/225#issuecomment-2327435878",
+      "user": "edgan8",
+      "author_association": "NONE",
+      "created_at": "2024-09-03T21:04:55Z",
+      "updated_at": "2024-09-03T21:04:55Z",
+      "body": "> Let me know if [f0897c4](https://github.com/evalplus/evalplus/commit/f0897c443b527e850b6fdb066da3bf50b8044f0a) fixed the issue. :)\r\n\r\nGot it thanks! In that case I can just set the environment variable to -1. It doesn't fix the issue though because the stack size could have hard limits that are smaller than the total memory size."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/evalplus/eval/__init__.py b/evalplus/eval/__init__.py\nindex 181bb70a72..974d4fb9a9 100644\n--- a/evalplus/eval/__init__.py\n+++ b/evalplus/eval/__init__.py\n@@ -127,8 +127,7 @@ def unsafe_execute(\n         rmdir = os.rmdir\r\n         chdir = os.chdir\r\n         # Disable functionalities that can make destructive changes to the test.\r\n-        # allow only 4GB memory usage\r\n-        maximum_memory_bytes = 4 * 1024 * 1024 * 1024\r\n+        maximum_memory_bytes = None\r\n         reliability_guard(maximum_memory_bytes=maximum_memory_bytes)\r\n         exec_globals = {}\r\n         try:\r\n",
+  "github_state": "closed",
+  "github_created_at": "2024-08-27T21:54:04Z",
+  "github_updated_at": "2024-09-03T21:04:56Z",
+  "github_author": "edgan8",
+  "github_author_association": "NONE",
+  "github_closed_at": "2024-09-03T19:28:21Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "evalplus",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "evalplus__evalplus__evalplus__pr-225",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "EvalPlus reports timeouts when Linux stack hard limits are below the evaluator memory cap",
+  "summary": "The shared HumanEval+ and MBPP+ evaluator in EvalPlus v0.3.1 applies its memory cap to the Linux stack without checking the inherited hard limit. When the cap exceeds that limit, the worker crashes before running the solution and the evaluator records a timeout with no test results.",
+  "decision_note": "EvalPlus v0.3.1 routes HumanEval+ and MBPP+ base and plus tests through the same untrusted_check worker, so the defect applies to the shared EvalPlus evaluator. PR #225 was closed without merging. Commit f0897c443b527e850b6fdb066da3bf50b8044f0a added a memory setting, but the default is capped by total physical memory and does not read the process's existing RLIMIT_STACK hard limit. The guard runs before the worker's exception handler. If setting RLIMIT_STACK raises, the worker exits with zero progress and the parent reports a timeout. The default branch retains the same Linux stack-limit call.\n\nHarbor preflight was inapplicable to the standalone Linux container run. The SHA-256 sample across the default HumanEval+ v0.1.10 and MBPP+ v0.2.0 datasets was Mbpp/635, HumanEval/14, HumanEval/155, HumanEval/52, and HumanEval/107. Each canonical solution passed its first base test with the inherited unlimited stack hard limit. With an 8 MiB stack hard limit and the same default 4 GiB evaluator cap, every worker raised ValueError: not allowed to raise maximum limit at the RLIMIT_STACK call, and every evaluator result was ('timeout', []). This reproduces the reported startup crash and shows how it is recorded.\n\nReproduction command:\ndocker run --rm -i --platform linux/amd64 python:3.11-slim sh -c 'python -m pip install --quiet --disable-pip-version-check '\\''evalplus==0.3.1'\\'' && exec python -' <<'PY'\nimport hashlib\nimport os\nimport resource\n\nfrom evalplus.data import get_human_eval_plus, get_mbpp_plus\nfrom evalplus.eval import query_maximum_memory_bytes, untrusted_check\nfrom evalplus.eval._special_oracle import MBPP_OUTPUT_NOT_NONE_TASKS\nfrom evalplus.gen.util import trusted_exec\n\nos.environ.pop(\"EVALPLUS_MAX_MEMORY_BYTES\", None)\nos.environ.pop(\"EVALPLUS_TIMEOUT_PER_TASK\", None)\ndatasets = [(\"humaneval\", get_human_eval_plus()), (\"mbpp\", get_mbpp_plus())]\nseed = \"evalplus__evalplus__evalplus__pr-225\"\nrows = [(task_id, name, task) for name, dataset in datasets for task_id, task in dataset.items()]\nsample = sorted(rows, key=lambda row: hashlib.sha256((seed + row[0]).encode()).digest())[:5]\nprint(\"Sample:\", [row[0] for row in sample], flush=True)\nchecks = []\nfor task_id, dataset, task in sample:\n    code = task[\"prompt\"] + task[\"canonical_solution\"]\n    inputs = task[\"base_input\"][:1]\n    entry = task[\"entry_point\"]\n    expected, runtimes = trusted_exec(\n        code, inputs, entry, record_time=True,\n        output_not_none=dataset == \"mbpp\" and entry in MBPP_OUTPUT_NOT_NONE_TASKS,\n    )\n    checks.append((task_id, (dataset, code, inputs, entry, expected, task[\"atol\"], runtimes)))\n\ncap = query_maximum_memory_bytes()\nlow = 8 * 1024 * 1024\nprint(\"Memory cap:\", cap, \"inherited stack:\", resource.getrlimit(resource.RLIMIT_STACK), flush=True)\nassert cap > low, cap\nfor task_id, args in checks:\n    control = untrusted_check(*args)\n    print(task_id, \"control:\", control, flush=True)\n    assert control == (\"pass\", [True]), control\n\nresource.setrlimit(resource.RLIMIT_STACK, (low, low))\nprint(\"Restricted stack:\", resource.getrlimit(resource.RLIMIT_STACK), flush=True)\nfor task_id, args in checks:\n    restricted = untrusted_check(*args)\n    print(task_id, \"restricted:\", restricted, flush=True)\n    assert restricted == (\"timeout\", []), restricted\nPY",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/225",
+    "https://github.com/evalplus/evalplus/pull/225#issuecomment-2327435878",
+    "https://github.com/evalplus/evalplus/blob/2d0366567783caef42481d7a18b38bc03e964498/evalplus/eval/__init__.py",
+    "https://github.com/evalplus/evalplus/commit/f0897c443b527e850b6fdb066da3bf50b8044f0a",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L83-L123",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L165-L180",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/__init__.py#L99-L147",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/__init__.py#L235-L281",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/utils.py#L115-L127",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/eval/utils.py#L115-L130",
+    "https://pypi.org/project/evalplus/0.3.1/",
+    "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz",
+    "https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/MbppPlus.jsonl.gz"
+  ],
+  "reviewed_at": "2026-12-11T15:49:04Z"
+}

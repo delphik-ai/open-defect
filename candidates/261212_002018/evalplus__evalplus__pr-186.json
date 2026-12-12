@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/186",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 186,
+  "title": "Fix: v0.1.10",
+  "body": "- Add some new utilities for fixing. \r\n- Thorough check of contract consistency (1, 28).\r\n- Contract fixes (99, 160).",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/evalplus/pull/186#issuecomment-2089248651",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-05-01T22:43:09Z",
+      "updated_at": "2024-05-01T22:43:25Z",
+      "body": "Closes #180, #181, #182, #185"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/.github/ISSUE_TEMPLATE/model_eval_request.yml b/.github/ISSUE_TEMPLATE/model_eval_request.yml\nindex 6c258736e2..b8ab94c048 100644\n--- a/.github/ISSUE_TEMPLATE/model_eval_request.yml\n+++ b/.github/ISSUE_TEMPLATE/model_eval_request.yml\n@@ -31,8 +31,8 @@ body:\n     id: decomtamination\n     attributes:\n       label: \"Decontamination\"\n-      description: How does the authors avoid contamination for their training data? \n-      placeholder: Please clarify the decontamination steps and quantify it, e.g., N-gram match of ground-truth code in the training dataset. \n+      description: How does the authors avoid contamination for their training data?\n+      placeholder: Please clarify the decontamination steps and quantify it, e.g., N-gram match of ground-truth code in the training dataset.\n     validations:\n       required: true\n   - type: dropdown\ndiff --git a/evalplus/data/humaneval.py b/evalplus/data/humaneval.py\nindex 4d968c8650..9e32b5885d 100644\n--- a/evalplus/data/humaneval.py\n+++ b/evalplus/data/humaneval.py\n@@ -11,7 +11,7 @@\n     stream_jsonl,\n )\n \n-HUMANEVAL_PLUS_VERSION = \"v0.1.9\"\n+HUMANEVAL_PLUS_VERSION = \"v0.1.10\"\n HUMANEVAL_OVERRIDE_PATH = os.environ.get(\"HUMANEVAL_OVERRIDE_PATH\", None)\n \n \ndiff --git a/tools/humaneval/fix_utils.py b/tools/humaneval/fix_utils.py\nnew file mode 100644\nindex 0000000000..928dd676c7\n--- /dev/null\n+++ b/tools/humaneval/fix_utils.py\n@@ -0,0 +1,54 @@\n+import json\n+from typing import Callable, List\n+\n+\n+def check_id(data: dict, task_id: str):\n+    assert data[task_id][\"task_id\"] == f\"HumanEval/{task_id}\"\n+\n+\n+def evolve(src_file: str, tgt_file: str, fix: Callable):\n+    with open(src_file) as f:\n+        data = [json.loads(line) for line in f.readlines() if line]\n+\n+    data = fix(data)\n+    with open(tgt_file, \"wb\") as f:\n+        for x in data:\n+            f.write((json.dumps(x) + \"\\n\").encode(\"utf-8\"))\n+\n+\n+def replay_contract(data: dict, tid: int) -> dict:\n+    code = data[tid][\"prompt\"] + data[tid][\"contract\"]\n+    exec(code)\n+    func = locals()[data[tid][\"entry_point\"]]\n+\n+    new_inputs = []\n+    for inputs in data[tid][\"plus_input\"]:\n+        try:\n+            func(*inputs)\n+            new_inputs.append(inputs)\n+        except Exception as e:\n+            assert str(e) == \"invalid inputs\"\n+\n+    before, after = len(data[tid][\"plus_input\"]), len(new_inputs)\n+    data[tid][\"plus_input\"] = new_inputs\n+    print(f\"HumanEval/{tid}: {before} -> {after}\")\n+\n+    return before - after\n+\n+\n+def debug_output(version: str, tasks: List[int]):\n+    with open(f\"HumanEvalPlus-{version}.jsonl\") as f:\n+        data = [json.loads(line) for line in f.readlines() if line]\n+\n+    data = {x[\"task_id\"]: x for x in data}\n+    for tid in tasks:\n+        title = f\"HumanEval/{tid}:\\n\"\n+        code = (\n+            data[f\"HumanEval/{tid}\"][\"prompt\"]\n+            + data[f\"HumanEval/{tid}\"][\"contract\"]\n+            + data[f\"HumanEval/{tid}\"][\"canonical_solution\"]\n+        )\n+        print(title)\n+        print(code)\n+        exec(code)\n+        print(\"====================================\")\ndiff --git a/tools/humaneval/fix_v019.py b/tools/humaneval/fix_v019.py\nnew file mode 100644\nindex 0000000000..6af3b3b527\n--- /dev/null\n+++ b/tools/humaneval/fix_v019.py\n@@ -0,0 +1,47 @@\n+from tools.humaneval.fix_utils import check_id, debug_output, evolve, replay_contract\n+\n+\n+def fix(data):\n+    # https://github.com/evalplus/evalplus/issues/180\n+    check_id(data, 1)\n+    replay_contract(data, 1)\n+\n+    # https://github.com/evalplus/evalplus/issues/181\n+    check_id(data, 28)\n+    replay_contract(data, 28)\n+\n+    # https://github.com/evalplus/evalplus/issues/182\n+    check_id(data, 99)\n+    data[99][\"contract\"] = data[99][\"contract\"].replace(\n+        \"float(value)\", \"value = float(value)\"\n+    )\n+    replay_contract(data, 99)\n+\n+    # https://github.com/evalplus/evalplus/issues/185\n+    check_id(data, 160)\n+    data[160][\"contract\"] = data[160][\"contract\"].replace(\n+        'operand[i-1] == 0 and operator[i] == \"//\"',\n+        'operand[i] == 0 and operator[i-1] == \"//\"',\n+    )\n+    replay_contract(data, 160)\n+\n+    return data\n+\n+\n+if __name__ == \"__main__\":\n+    TASK_INSPECT = [1, 28, 99, 160]\n+    SOURCE_VERSION = \"v0.1.9\"\n+    TARGET_VERSION = \"v0.1.10\"\n+\n+    evolve(\n+        f\"HumanEvalPlus-{SOURCE_VERSION}.jsonl\",\n+        f\"HumanEvalPlus-{TARGET_VERSION}.jsonl\",\n+        fix,\n+    )\n+    evolve(\n+        f\"HumanEvalPlus-Mini-{SOURCE_VERSION}.jsonl\",\n+        f\"HumanEvalPlus-Mini-{TARGET_VERSION}.jsonl\",\n+        fix,\n+    )\n+\n+    debug_output(TARGET_VERSION, TASK_INSPECT)\n",
+  "github_state": "closed",
+  "github_created_at": "2024-05-01T16:14:45Z",
+  "github_updated_at": "2024-05-01T22:43:25Z",
+  "github_author": "Kristoff-starling",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2024-05-01T22:42:37Z",
+  "github_merged_at": "2024-05-01T22:42:37Z",
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "Merged PR #186 targets HumanEval+ tasks HumanEval/1, HumanEval/28, HumanEval/99, and HumanEval/160. The EvalPlus v0.3.1 loader selects HumanEval+ v0.1.10, the latest published dataset release. Comparing the v0.1.9 and v0.1.10 release rows shows that the full plus suite removed 917 unbalanced-parenthesis inputs for HumanEval/1 and 139 non-list inputs for HumanEval/28. The current full, Mini, and NoExtreme assets have no such inputs in either the base or plus suites. All three current assets also assign the float conversion before the finiteness check in HumanEval/99 and pair the division operator with its right operand in HumanEval/160. The four reported defects are absent from the current release.",
+  "reviewed_at": "2026-12-11T15:42:54Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/186",
+    "https://github.com/evalplus/evalplus/pull/186#issuecomment-2089248651",
+    "https://github.com/evalplus/evalplus/issues/180",
+    "https://github.com/evalplus/evalplus/issues/181",
+    "https://github.com/evalplus/evalplus/issues/182",
+    "https://github.com/evalplus/evalplus/issues/185",
+    "https://github.com/evalplus/evalplus/commit/437e6936d3fad9487e891c24e4509b9561b95e3a",
+    "https://github.com/evalplus/evalplus/blob/437e6936d3fad9487e891c24e4509b9561b95e3a/tools/humaneval/fix_v019.py",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/humaneval.py",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/utils.py",
+    "https://github.com/evalplus/humanevalplus_release/releases/tag/v0.1.10",
+    "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.9/HumanEvalPlus.jsonl.gz",
+    "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.9/HumanEvalPlus-Mini.jsonl.gz",
+    "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz",
+    "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus-Mini.jsonl.gz",
+    "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus-NoExtreme.jsonl.gz"
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/574",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 574,
+  "title": "fix(evaluator): compare VS Code extension ids case-insensitively",
+  "body": "## Problem\r\n\r\n`is_extension_installed` compared the expected extension id against the output of `code --list-extensions` with a case-sensitive substring check.\r\n\r\nThe marketplace treats extension ids as case-insensitive, but `code --list-extensions` prints the casing from the extension's own manifest. So `code --install-extension mattn.lisp` succeeds and then lists the extension back as `mattn.Lisp`.\r\n\r\nThe result: an extension that really is installed gets scored as missing, failing the task through no fault of the agent.\r\n\r\n## The task this makes unpassable: `multi_apps/42f4d1c7-4521-4161-b646-0a8934e36081`\r\n\r\n> Configure VS Code to edit GIMP script-fu scripts effectively by installing lisp extension. Test by writing code to resize the image \"character.png\" to 128 * 128 as \"resized.png\".\r\n\r\nThe extension that satisfies this is `mattn.lisp`, whose manifest spells the name `Lisp`:\r\n\r\n```console\r\n$ code --install-extension mattn.lisp     # resolves and installs fine\r\n$ code --list-extensions | grep -i lisp\r\nmattn.Lisp\r\n```\r\n\r\nIts evaluator:\r\n\r\n```json\r\n\"func\": [\"is_extension_installed\", \"check_image_size\"],\r\n\"result\": [{\"type\": \"vm_command_line\",\r\n            \"command\": [\"code\", \"--list-extensions\", \"|\", \"grep\", \"-i\", \"lisp\"]}, ...],\r\n\"expected\": [{\"type\": \"rule\", \"rules\": {\"type\": \"contain\", \"expected\": \"lisp\"}}, ...]\r\n```\r\n\r\nThe getter is already case-insensitive, so the only case-sensitive comparison left is the metric's — and `\"lisp\" in \"mattn.Lisp\"` is `False`. `metric_conj` defaults to `and`, where a `0.0` short-circuits `DesktopEnv.evaluate`, so the task scores 0 however correctly the agent installs the extension and resizes the image. There is no way for an agent to pass it today. It is included in both `test_all.json` and `test_nogdrive.json`.\r\n\r\nWith this change the same run scores 1.0.\r\n\r\n## Fix\r\n\r\nCasefold both the actual output and the expected id before the `contain` / `not_contain` comparison.\r\n\r\n## Effect on the other tasks using this metric\r\n\r\nFive other tasks dispatch `is_extension_installed`. Each passes an expected string that already matches its getter's output exactly, so their scores do not change:\r\n\r\n| task | getter | expected |\r\n| --- | --- | --- |\r\n| `vs_code/eabc805a` | `code --list-extensions \\| grep ms-python.python` | `ms-python.python` |\r\n| `vs_code/4e60007a` | `code --list-extensions \\| grep njpwerner.autodocstring` | `njpwerner.autodocstring` |\r\n| `vs_code/0512bb38` | `code --list-extensions \\| grep undefined_publisher.test` | `undefined_publisher.test` |\r\n| `vs_code/5e2d93d8` | `ls /home/user/project/ \\| grep project.code-workspace` | `project.code-workspace` |\r\n| `vs_code/57242fad` | `ls /home/user/Desktop \\| grep test.py` | `test.py` |\r\n\r\nWorth flagging: the last two use this metric on `ls` output rather than an extension listing, so for them the comparison also becomes case-insensitive over filenames, which are case-sensitive on Linux. Nothing in the suite produces a differently-cased match, but if you would rather keep those two strict, the alternative is to scope the normalisation by getter type or split the filename tasks onto a separate metric — happy to rework it that way.\r\n\r\n`not_contain` is normalised on both sides too, so the two rule types stay exact complements. No task in the suite currently uses it.\r\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/desktop_env/evaluators/metrics/vscode.py b/desktop_env/evaluators/metrics/vscode.py\nindex 172498218..2177ae817 100644\n--- a/desktop_env/evaluators/metrics/vscode.py\n+++ b/desktop_env/evaluators/metrics/vscode.py\n@@ -243,12 +243,18 @@ def compare_answer(actual: str, rules: Dict, **options) -> float:\n \n \n def is_extension_installed(actual: str, rules: Dict, **options):\n+    # Extension ids are case-insensitive on the marketplace, but `code --list-extensions` prints the\n+    # casing from the extension's own manifest: `--install-extension mattn.lisp` installs an extension\n+    # that lists itself back as `mattn.Lisp`. Compare casefolded so an installed extension is not judged\n+    # missing over the spelling of its id.\n+    actual = actual.casefold()\n+    expected = rules['expected'].casefold()\n     if rules['type'] == 'contain':\n-        if rules['expected'] in actual:\n+        if expected in actual:\n             return 1.0\n         return 0.0\n     elif rules['type'] == 'not_contain':\n-        if rules['expected'] not in actual:\n+        if expected not in actual:\n             return 1.0\n         return 0.0\n     else:\n",
+  "github_state": "closed",
+  "github_created_at": "2026-08-20T10:19:46Z",
+  "github_updated_at": "2026-10-19T10:26:20Z",
+  "github_author": "keren-hai",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-10-19T10:26:20Z",
+  "github_merged_at": "2026-10-19T10:26:20Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-574",
+  "task_names": [
+    "42f4d1c7-4521-4161-b646-0a8934e36081"
+  ],
+  "resolution": "fixed",
+  "defect_title": "VS Code Lisp-extension task fails a correct run because is_extension_installed compares extension ids case-sensitively",
+  "summary": "In multi_apps task 42f4d1c7-4521-4161-b646-0a8934e36081 (install a Lisp extension in VS Code, then resize character.png to 128x128), the getter runs `code --list-extensions | grep -i lisp`, but the is_extension_installed metric checked `\"lisp\" in actual` case-sensitively. The extension that satisfies the task, mattn.lisp, lists itself as `mattn.Lisp`, so the metric returned 0.0 and, under the default `and` conjunction, the task scored 0 even when the agent did everything correctly. Fixed upstream by adding an opt-in `case_sensitive: false` rule to is_extension_installed and setting it on this task, with regression tests.",
+  "decision_note": "Benchmark: OSWorld (xlang-ai/OSWorld); the task 42f4d1c7-4521-4161-b646-0a8934e36081 is listed in evaluation_examples/test_all.json and test_nogdrive.json at current HEAD 10f830d8af0557c72c4a43b7a8a9e49fce09e3cd. L2 source read: before the fix, the task config (https://github.com/xlang-ai/osworld/blob/4f53d25733770f487bc5b4babd9b520f95328699/evaluation_examples/examples/multi_apps/42f4d1c7-4521-4161-b646-0a8934e36081.json) expects rule {type: contain, expected: \"lisp\"} against `code --list-extensions | grep -i lisp`, and is_extension_installed did a case-sensitive substring test, so `mattn.Lisp` scores 0. Social proof: maintainer merged PR #574 via merge commit 43ed0f801d5b3f595b4ad370cbf5f24c5c3b97a3 (PR #614), which scopes the case folding to an opt-in `case_sensitive: false` rule set on this task only (keeping filename checks strict) and adds tests/test_vscode_evaluator_boundaries.py asserting compare(\"mattn.Lisp\", {contain, lisp}) == 0 without the opt-in and == 1 with it. Current HEAD carries the fix, so resolution is fixed. Other is_extension_installed tasks use exact-case expected strings and are not affected. No existing osworld defect covers this root cause; PR #614 is the integration of the same fix and is follow-up evidence.",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/574",
+    "https://github.com/xlang-ai/OSWorld/pull/614",
+    "https://github.com/xlang-ai/osworld/commit/690fb857d5b66ade0bf3485cdf7c9d70c122a1aa",
+    "https://github.com/xlang-ai/osworld/commit/43ed0f801d5b3f595b4ad370cbf5f24c5c3b97a3",
+    "https://github.com/xlang-ai/osworld/blob/4f53d25733770f487bc5b4babd9b520f95328699/evaluation_examples/examples/multi_apps/42f4d1c7-4521-4161-b646-0a8934e36081.json",
+    "https://github.com/xlang-ai/osworld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/evaluation_examples/examples/multi_apps/42f4d1c7-4521-4161-b646-0a8934e36081.json",
+    "https://github.com/xlang-ai/osworld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/desktop_env/evaluators/metrics/vscode.py",
+    "https://github.com/xlang-ai/osworld/blob/43ed0f801d5b3f595b4ad370cbf5f24c5c3b97a3/tests/test_vscode_evaluator_boundaries.py",
+    "https://github.com/xlang-ai/osworld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/evaluation_examples/test_all.json"
+  ],
+  "reviewed_at": "2026-12-12T01:26:58Z"
+}

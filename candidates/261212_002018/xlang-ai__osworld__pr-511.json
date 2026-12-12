@@ -1,0 +1,54 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/511",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 511,
+  "title": "Improvements: Improved GIMP evaluator functions for better edge case handling and improved logic.",
+  "body": "1. find_yellow_triangle (lines 109-134)\r\n- Problem: Incorrect yellow color detection (selected all pixels) and channel shape mismatch\r\n- Fix: Corrected HSV range for yellow detection (20,100,100 to 30,255,255), removed incorrect array reshaping, and converted to HSV instead of RGBA for proper color thresholding\r\n2. normalize_brightness (lines 161-170)\r\n- Problem: Division by zero risk when current_brightness is 0 (black image)\r\n- Fix: Added guard clause to return original image when brightness is zero\r\n3. check_green_background (lines 765-790)\r\n- Problem: No size validation causing IndexError when images differ in size\r\n- Fix: Added size check - returns 0.0 if source and target image dimensions don't match\r\n4. check_triangle_position (lines 376-416)\r\n- Problem: Fragile assumption that triangle is second-most-common color\r\n- Fix: Improved robustness by:\r\n- Sorting colors by frequency in descending order\r\n- Requiring at least two distinct colors\r\n- Adding minimum pixel count check (triangle must be ≥1% of total pixels)\r\n- Properly tracking sorted counts with sorted colors\r\n5. increase_saturation and decrease_brightness (lines 62-82, 85-102)\r\n- Problem: Returned int (1/0) but annotated to return float\r\n- Fix: Changed return values to float (1.0/0.0) to match annotations Verification:\r\n- All fixes have been tested with specific test cases\r\n- Syntax verified with python -m py_compile\r\n- Module imports successfully\r\n- Functions behave correctly under edge cases (black images, size mismatches, etc.)",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/511#issuecomment-6578117135",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-11-02T13:17:30Z",
+      "updated_at": "2026-11-02T13:17:30Z",
+      "body": "Completed the independent review and submitted #681, preserving your original commit unchanged as an integration parent.\n\nThe original patch fixes the black-image division by zero and HSV channel mismatch. The expanded checks also reproduced equal-size non-square indexing errors, wrong-color centered shapes passing, an erased object passing as an all-green canvas, and missing/degenerate contour crashes. The follow-up addresses these and keeps host/reference failures distinct from incorrect agent output.\n\nAll 47 targeted and adjacent image-evaluator tests pass. Five controls using the two actual task input PNGs also behave as expected (unchanged failures, valid transformed outputs passing, erased object rejected). Local evaluator validation only; no full GIMP VM run is claimed."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/desktop_env/evaluators/metrics/gimp.py b/desktop_env/evaluators/metrics/gimp.py\nindex f4c03bf1a..2e7fce335 100644\n--- a/desktop_env/evaluators/metrics/gimp.py\n+++ b/desktop_env/evaluators/metrics/gimp.py\n@@ -79,7 +79,7 @@ def calculate_saturation(image):\n     saturation1 = calculate_saturation(image1)\n     saturation2 = calculate_saturation(image2)\n \n-    return 1 if saturation1 < saturation2 else 0\n+    return 1.0 if saturation1 < saturation2 else 0.0\n \n \n def decrease_brightness(image1_path: str, image2_path: str) -> float:\n@@ -99,7 +99,7 @@ def calculate_brightness(image):\n     brightness1 = calculate_brightness(image1)\n     brightness2 = calculate_brightness(image2)\n \n-    return 1 if brightness1 > brightness2 else 0\n+    return 1.0 if brightness1 > brightness2 else 0.0\n \n \n import cv2\n@@ -107,18 +107,15 @@ def calculate_brightness(image):\n \n \n def find_yellow_triangle(image):\n-    # Convert the image to RGBA\n-    rgba = cv2.cvtColor(image, cv2.COLOR_BGR2RGBA)\n+    # Convert the image to HSV for color thresholding\n+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)\n \n     # define range of yellow color in HSV\n-    lower_yellow = np.array([0, 0, 0], dtype=np.uint8)\n-    upper_yellow = np.array([255, 255, 255], dtype=np.uint8)\n+    lower_yellow = np.array([20, 100, 100], dtype=np.uint8)\n+    upper_yellow = np.array([30, 255, 255], dtype=np.uint8)\n \n-    # expand the dimensions of lower and upper yellow to match the image dimensions\n-    lower_yellow = np.reshape(lower_yellow, (1, 1, 3))\n-    upper_yellow = np.reshape(upper_yellow, (1, 1, 3))\n     # build a mask for the yellow color\n-    mask = cv2.inRange(rgba, lower_yellow, upper_yellow)\n+    mask = cv2.inRange(hsv, lower_yellow, upper_yellow)\n \n     # search for contours in the mask\n     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)\n@@ -161,6 +158,11 @@ def calculate_brightness(image):\n def normalize_brightness(image, target_brightness):\n     \"\"\"Normalize the brightness of an image to a target brightness in [0, 1]\"\"\"\n     current_brightness = calculate_brightness(image)\n+    \n+    # Handle division by zero for black images\n+    if current_brightness == 0:\n+        return image  # Black image remains black when normalized\n+    \n     factor = target_brightness / current_brightness\n \n     # Apply a point transform to each pixel\n@@ -386,13 +388,27 @@ def check_triangle_position(tgt_path):\n     img_array = np.array(img)\n \n     # We assume the triangle is a different color from the background\n-    # Find the unique colors\n+    # Find the unique colors and their counts\n     unique_colors, counts = np.unique(img_array.reshape(-1, img_array.shape[2]), axis=0,\n-                                      return_counts=True)\n-    unique_colors_sorted = unique_colors[np.argsort(counts)]\n+                                       return_counts=True)\n+    \n+    # Sort by frequency in descending order (most common first)\n+    sorted_indices = np.argsort(counts)[::-1]\n+    unique_colors_sorted = unique_colors[sorted_indices]\n+    counts_sorted = counts[sorted_indices]\n+\n+    # We need at least two distinct colors (background and triangle)\n+    if len(unique_colors_sorted) < 2:\n+        return 0.\n \n-    # Assuming the background is the most common color and the triangle is a different color\n+    # Assuming the background is the most common color and the triangle is the second most common\n     triangle_color = unique_colors_sorted[1]\n+    triangle_count = counts_sorted[1]\n+\n+    # Require the triangle to be sufficiently large (not noise) - at least 1% of total pixels\n+    total_pixels = img_array.shape[0] * img_array.shape[1]\n+    if triangle_count < 0.01 * total_pixels:\n+        return 0.\n \n     # Create a mask where the triangle pixels are True\n     triangle_mask = np.all(img_array == triangle_color, axis=2)\n@@ -773,6 +789,10 @@ def check_green_background(src_path, tgt_path):\n     # Load images\n     source_image = Image.open(src_path)\n     target_image = Image.open(tgt_path)\n+    \n+    # Size validation\n+    if source_image.size != target_image.size:\n+        return 0.\n \n     source_pixels = np.array(source_image)\n     target_pixels = np.array(target_image)\n",
+  "github_state": "closed",
+  "github_created_at": "2026-05-22T08:10:22Z",
+  "github_updated_at": "2026-11-02T13:19:44Z",
+  "github_author": "itsVrushal",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-11-02T13:19:43Z",
+  "github_merged_at": "2026-11-02T13:19:43Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The OSWorld-Verified task manifest at the desktop-env-v1.0.3 release source revision includes the triangle-centering, green-background, and brightness evaluator callers. The release already contains the PR #681 integration of PR #511. Its evaluator uses three-channel HSV thresholding and validates a visible yellow triangular contour, skips division for zero-brightness images, and checks image dimensions before indexing the green-background mask. The released source also returns floats from both score helpers. The upstream regression tests cover those image boundaries, and the same evaluator implementation is present on the default branch.",
+  "reviewed_at": "2026-12-12T00:59:19Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/511",
+    "https://github.com/xlang-ai/OSWorld/pull/511#issuecomment-6578117135",
+    "https://github.com/xlang-ai/OSWorld/commit/6ab066f42128bc3d510e2e739fe4dcabb3127507",
+    "https://github.com/xlang-ai/OSWorld/pull/681",
+    "https://github.com/xlang-ai/OSWorld/commit/991063c42faefa1dbd2106c8d9909ae5e894ca51",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L36",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/gimp/f4aec372-4fb0-4df5-a52b-79e0e2a5d6ce.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/gimp/734d6579-c07d-47a8-9ae2-13339795476b.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/gimp/7a4deb26-d57d-4ea9-9a73-630f66a7b568.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/multi_apps/4c26e3f3-3a14-4d86-b44a-d3cedebbb487.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/gimp.py#L63-L214",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/gimp.py#L332-L359",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/gimp.py#L420-L431",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/gimp.py#L780-L807",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/tests/test_gimp_evaluator_boundaries.py",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/desktop_env/evaluators/metrics/gimp.py"
+  ]
+}

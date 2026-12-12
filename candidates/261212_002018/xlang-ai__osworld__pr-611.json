@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/611",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 611,
+  "title": "Disable PyAutoGUI implicit pause in action subprocesses",
+  "body": "Fixes #610.\n\n`execute_python_command()` starts a fresh Python interpreter, so the server's `pyautogui.PAUSE = 0` setting does not reach the action process. Its default prefix currently leaves PyAutoGUI's 0.1-second implicit pause enabled, adding waiting independently of `DesktopEnv.step()`'s explicit pause.\n\nSet `PAUSE = 0` in the default action prefix before executing the command. This aligns the action process with the server's configuration while preserving explicit sleeps, custom prefixes, and action-level `PAUSE` overrides.\n\n### Validation\n\n- Added two headless regression tests that capture the actual controller payload and execute it in a fresh interpreter with a PyAutoGUI stub using the documented import defaults.\n- The default-pause test fails on the base revision (`0.1` instead of `0`); both tests pass with the fix, including the explicit-override case.\n- `python -m unittest discover -s tests -p test_python_controller.py -v` — 2 tests passed.\n- `git diff --check` — passed.\n\nNo full VM benchmark was run; this change removes implicit waiting and therefore changes action timing. The fix is scoped to the default `execute_python_command()` prefix.\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/611#issuecomment-6265330089",
+      "user": "aizyeee",
+      "author_association": "NONE",
+      "created_at": "2026-10-19T10:40:48Z",
+      "updated_at": "2026-10-19T10:40:48Z",
+      "body": "Thanks! actually, we are doing a project that is relevant to speed performance using OSWorld. So we find the small defect and we tend to make it faster by default. But it is more reasonable for you to make the function an optional choice."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/desktop_env/controllers/python.py b/desktop_env/controllers/python.py\nindex 25c7cd8d9..e567416a0 100644\n--- a/desktop_env/controllers/python.py\n+++ b/desktop_env/controllers/python.py\n@@ -26,9 +26,11 @@\n )\n \"\"\"\n \n+# Action subprocesses do not inherit the server's PyAutoGUI configuration.\n PYAUTOGUI_PKGS_PREFIX = (\n     \"import pyautogui; import time; import platform; \"\n     \"pyautogui.FAILSAFE = False; \"\n+    \"pyautogui.PAUSE = 0; \"\n     \"_osworld_shift_chars = '~!@#$%^&*()_+' + chr(123) + chr(125) + '|:\\\"<>?'; \"\n     \"_osworld_linux_shift_chars = '~!@#$%^&*()_+' + chr(123) + chr(125) + '|:\\\">?'; \"\n     \"pyautogui.isShiftCharacter = lambda character: character.isupper() or \"\ndiff --git a/tests/test_python_controller.py b/tests/test_python_controller.py\nnew file mode 100644\nindex 000000000..0121f75f7\n--- /dev/null\n+++ b/tests/test_python_controller.py\n@@ -0,0 +1,54 @@\n+import json\n+import subprocess\n+import sys\n+import tempfile\n+import unittest\n+from pathlib import Path\n+from unittest.mock import patch\n+\n+from desktop_env.controllers.python import PythonController\n+\n+\n+class PythonControllerSubprocessTest(unittest.TestCase):\n+    def run_action_subprocess(self, command):\n+        controller = PythonController(\"127.0.0.1\", 5000)\n+        with patch(\"desktop_env.controllers.python.requests.post\") as post:\n+            post.return_value.status_code = 200\n+            controller.execute_python_command(command)\n+\n+        post.assert_called_once()\n+        self.assertEqual(post.call_args.args[0], \"http://127.0.0.1:5000/execute\")\n+        payload = json.loads(post.call_args.kwargs[\"data\"])\n+        self.assertFalse(payload[\"shell\"])\n+        self.assertEqual(payload[\"command\"][:2], [\"python\", \"-c\"])\n+\n+        with tempfile.TemporaryDirectory() as tmpdir:\n+            # Model PyAutoGUI's fresh-import defaults without requiring a display.\n+            Path(tmpdir, \"pyautogui.py\").write_text(\n+                \"PAUSE = 0.1\\nFAILSAFE = True\\n\", encoding=\"utf-8\"\n+            )\n+            result = subprocess.run(\n+                [sys.executable, *payload[\"command\"][1:]],\n+                cwd=tmpdir,\n+                capture_output=True,\n+                text=True,\n+                check=True,\n+                timeout=10,\n+            )\n+        return json.loads(result.stdout)\n+\n+    def test_default_action_subprocess_disables_implicit_pause(self):\n+        settings = self.run_action_subprocess(\n+            \"import json; print(json.dumps([pyautogui.PAUSE, pyautogui.FAILSAFE]))\"\n+        )\n+        self.assertEqual(settings, [0, False])\n+\n+    def test_action_can_explicitly_override_pause(self):\n+        pause = self.run_action_subprocess(\n+            \"pyautogui.PAUSE = 0.25; print(pyautogui.PAUSE)\"\n+        )\n+        self.assertEqual(pause, 0.25)\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "open",
+  "github_created_at": "2026-10-18T09:37:41Z",
+  "github_updated_at": "2026-10-19T10:40:48Z",
+  "github_author": "aizyeee",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "PR #611 sets PyAutoGUI's pause to zero in each new action interpreter. The OSWorld V2.1 controller and its pinned guest server retain the reported process boundary. The server sets PAUSE to zero in its own process, and the default action prefix imports PyAutoGUI in a fresh interpreter with the library's 0.1-second per-call pause. DesktopEnv.step() applies a separate post-action wait. A maintainer's review verified the delay with real PyAutoGUI and reported that batched menu selection passed 10 of 10 trials at the legacy pause, failed all 10 at zero pause, and passed all 10 after restoring the pause. These trials used a synthetic GUI fixture. The evidence establishes a latency tradeoff, and draft PR #612 proposes a configurable pause with the legacy default. The reported timing behavior falls outside benchmark defect scope because the evidence establishes neither a violation of the OSWorld V2.1 evaluation protocol nor incorrect benchmark results.",
+  "reviewed_at": "2026-12-12T05:24:39Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/611",
+    "https://github.com/xlang-ai/OSWorld/issues/610",
+    "https://github.com/xlang-ai/OSWorld/blob/8f67da35305518533ea42e6c40011cabcab74492/desktop_env/controllers/python.py#L29-L38",
+    "https://github.com/xlang-ai/OSWorld/blob/8f67da35305518533ea42e6c40011cabcab74492/tests/test_python_controller.py",
+    "https://github.com/xlang-ai/OSWorld/pull/611#pullrequestreview-5569951347",
+    "https://github.com/xlang-ai/OSWorld/pull/612",
+    "https://github.com/xlang-ai/OSWorld/blob/a89e0d27d1f6d29893a045ee293ccf0c452482b6/desktop_env/controllers/python.py#L71-L94",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/controllers/python.py#L37-L45",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/controllers/python.py#L658-L674",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/desktop_env.py#L572-L590",
+    "https://github.com/xlang-ai/osworld-server/blob/a3cc3f0c64e463f020d1a44780307e9b46cbcab1/src/http_routes.py#L113-L140",
+    "https://github.com/xlang-ai/osworld-server/blob/a3cc3f0c64e463f020d1a44780307e9b46cbcab1/src/platform_runtime.py#L107"
+  ]
+}

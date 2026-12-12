@@ -1,0 +1,30 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld-v2__issue-506",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "A corrupt ext4 inode makes the OSWorld 2.1 Docker Ubuntu guest filesystem unwritable",
+  "summary": "The Ubuntu disk image pinned for OSWorld 2.1's Docker provider contains ext4 inode 1214912 with an invalid checksum. Looking up the affected VS Code TypeScript locale file aborts the filesystem journal and makes subsequent guest writes fail with a read-only filesystem error. Any task using this image can lose the ability to save work after that lookup.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld-V2/issues/506",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/issues/506",
+    "https://github.com/xlang-ai/OSWorld-V2/releases/tag/osworld-v2.1",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json#L51-L60",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/providers/docker/manager.py#L19",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/providers/docker/provider.py#L137-L146",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/508763d7dc71d747ede5e297fd59a531b5a65fb1/desktop_env/providers/docker/manager.py#L19",
+    "https://github.com/xlang-ai/OSWorld-V2/pull/491"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-11-26T07:05:11Z",
+  "last_reviewed_at": "2026-12-12T05:44:08Z",
+  "decision_note": "The latest public OSWorld 2.1 release manifest and Docker manager both pin the reported Ubuntu image revision. The default branch retains the same pin, and the open Docker routing PR leaves it in place. In an isolated QEMU run with a fresh copy-on-write overlay, Debian 6.1.0-58-cloud-amd64 mounted partition 3 of the pinned image with `rw,errors=remount-ro`. `stat` on the reported file failed with `Bad message` and the kernel logged `inode #1214912: comm stat: iget: checksum invalid`, journal abort, and `Remounting filesystem read-only`. The mount table in this guest still printed `rw` after the lookup. A following `touch` failed with `Read-only file system`, confirming the reported loss of write access. The ZIP entry's CRC32 was `e6c36ae5`, matching the report. The probe exercised the shared Docker guest image directly. No task IDs were sampled and no Harbor preflight applied.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 2 --memory 2048m debian:bookworm sh -s <<'REPRO'\nset -eu\nexport DEBIAN_FRONTEND=noninteractive\nIMAGE_URL=https://huggingface.co/datasets/xlangai/v2-image/resolve/6e16459a2feb5a8f1ed65babcfe7a2a6205d049d/osworld-v2-ubuntu-x86.qcow2.zip\nmkdir -p /audit\ncd /audit\napt-get update -qq\napt-get install -y -qq --no-install-recommends ca-certificates curl unzip qemu-system-x86 linux-image-cloud-amd64 busybox-static cpio kmod > packages.log 2>&1 || { tail -100 packages.log; exit 1; }\necho \"QEMU and guest kernel ready\"\ncurl -fL --retry 2 -sS \"$IMAGE_URL\" -o guest.zip &\ndownload=$!\nkernel=$(basename \"$(ls /boot/vmlinuz-* | head -1)\" | cut -d- -f2-)\nmkdir -p initramfs/bin \"initramfs/lib/modules/$kernel\"\ncp /bin/busybox initramfs/bin/busybox\ncp /lib/modules/\"$kernel\"/modules.* \"initramfs/lib/modules/$kernel/\"\nfor module in virtio_pci virtio_blk ext4; do\n  modprobe --show-depends -S \"$kernel\" \"$module\" | awk '$1 == \"insmod\" {print $2}'\ndone | sort -u | while read -r module_file; do\n  cp --parents \"$module_file\" initramfs\ndone\ncat > initramfs/init <<'GUEST'\n#!/bin/busybox sh\nexport PATH=/bin\n/bin/busybox --install -s /bin\nmkdir -p /proc /sys /dev /guest\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmount -t devtmpfs devtmpfs /dev\nmodprobe virtio_pci\nmodprobe virtio_blk\nmodprobe ext4\nfor seconds in 1 2 3 4 5; do\n  [ ! -b /dev/vda3 ] || break\n  sleep 1\ndone\nif mount -t ext4 -o rw,errors=remount-ro /dev/vda3 /guest; then\n  awk '$2 == \"/guest\" {print \"BEFORE\", $0}' /proc/mounts\n  stat /guest/usr/share/code/resources/app/extensions/node_modules/typescript/lib/pl/diagnosticMessages.generated.json\n  awk '$2 == \"/guest\" {print \"AFTER\", $0}' /proc/mounts\n  dmesg | grep -E '1214912|checksum|Remounting filesystem|Aborting journal' || :\n  touch /guest/.osworld-image-write-probe\nelse\n  ls -l /dev/vd*\n  dmesg | tail -30\nfi\npoweroff -f\nGUEST\nchmod +x initramfs/init\n(cd initramfs && find . -print0 | cpio --null -o -H newc --quiet | gzip -1) > audit-initrd.gz\nwait \"$download\"\nunzip -v guest.zip\nunzip -q guest.zip osworld-v2-ubuntu-x86.qcow2\nrm guest.zip\ntimeout 240 qemu-system-x86_64 -accel tcg -m 768 -smp 1 -nographic -no-reboot -snapshot -nic none -kernel \"/boot/vmlinuz-$kernel\" -initrd audit-initrd.gz -append 'console=ttyS0 quiet panic=-1' -drive 'if=virtio,format=qcow2,file=osworld-v2-ubuntu-x86.qcow2'\nREPRO\n```",
+  "reported_by": {
+    "login": "linussorg",
+    "association": "NONE",
+    "source_url": "https://github.com/xlang-ai/OSWorld-V2/issues/506",
+    "reported_at": "2026-11-26T07:05:11Z"
+  }
+}

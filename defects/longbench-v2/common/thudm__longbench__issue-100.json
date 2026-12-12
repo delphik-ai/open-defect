@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "longbench-v2__thudm__longbench__issue-100",
+  "benchmark_name": "longbench-v2",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "LongBench v2 silently excludes empty responses and failed requests from accuracy",
+  "summary": "The LongBench v2 prediction script skips questions when the API returns an empty string or exhausts its retries. The scorer divides by the number of saved predictions without checking coverage, so incomplete runs can report inflated accuracy.",
+  "canonical_source_url": "https://github.com/THUDM/LongBench/issues/100",
+  "evidence_urls": [
+    "https://github.com/THUDM/LongBench/issues/100",
+    "https://github.com/THUDM/LongBench/issues/100#issuecomment-2608888789",
+    "https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/README.md#L29-L89",
+    "https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/pred.py#L39-L56",
+    "https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/pred.py#L93-L112",
+    "https://github.com/THUDM/LongBench/blob/2e00731f8d0bff23dc4325161044d0ed8af94c1e/result.py#L3-L39",
+    "https://github.com/THUDM/LongBench/issues/144",
+    "https://github.com/THUDM/LongBench/pull/120",
+    "https://github.com/THUDM/LongBench/issues/146",
+    "https://github.com/THUDM/LongBench/pull/126"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2025-01-15T08:37:35Z",
+  "last_reviewed_at": "2026-12-12T00:20:24Z",
+  "decision_note": "The official LongBench v2 README identifies the 503-question benchmark and documents pred.py and result.py as its evaluation workflow. In the current source, query_llm returns the API response content directly and returns an empty string after five exceptions. get_pred skips empty strings before writing a prediction in direct mode and at either stage of chain-of-thought mode. result.py divides by the number of saved rows without checking dataset coverage. The upstream member's reply identifies the exception path, and issue #144 documents its effect on the denominator. Open PR #120 extends the skip to null responses and retains the same scoring behavior.\n\nThe Python 3.12 container test exited successfully. It ran the pinned prediction functions and scorer using four synthetic questions (one, two, three, omitted) and a stubbed API. With one wrong answer the scorer saved four rows and reported 75.0% overall accuracy. With an empty API response or five API exceptions on the same question, it saved three rows and reported 100.0%. Both direct mode and the chain-of-thought answer call produced these results, confirming that the harness silently omits the question from scoring.\n\ncurl -fsSL https://codeload.github.com/THUDM/LongBench/tar.gz/2e00731f8d0bff23dc4325161044d0ed8af94c1e | docker run --rm -i --network none python:3.12-slim python -c \"$(cat <<'PY'\nimport ast, contextlib, io, json, re, sys, tarfile\nfrom types import SimpleNamespace as NS\n\nwith tarfile.open(fileobj=sys.stdin.buffer, mode='r|*') as archive:\n    source = {m.name.rsplit('/', 1)[-1]: archive.extractfile(m).read()\n              for m in archive if m.isfile() and m.name.rsplit('/', 1)[-1] in ('pred.py', 'result.py')}\n\ndef score(mode, cot):\n    attempts = []\n    def create(**kw):\n        last = 'omitted' in kw['messages'][0]['content'] and kw['max_tokens'] == 128\n        if last:\n            attempts.append(mode)\n            if mode == 'failure':\n                raise RuntimeError('simulated API failure')\n        answer = ('The correct answer is (B)' if mode == 'wrong' else '') if last else 'The correct answer is (A)'\n        return NS(choices=[NS(message=NS(content=answer))])\n    env = dict(json=json, re=re, time=NS(sleep=lambda _: None), model_map={}, maxlen_map={'gpt-test': 999},\n               tiktoken=NS(encoding_for_model=lambda _: NS(encode=lambda *a, **k: [])),\n               OpenAI=lambda **kw: NS(chat=NS(completions=NS(create=create))),\n               tqdm=lambda rows: rows, URL='', API_KEY='',\n               template_0shot='$Q$', template_0shot_cot='$Q$', template_0shot_cot_ans='$Q$ $COT$')\n    tree = ast.parse(source['pred.py'])\n    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)\n                 and node.name in ('query_llm', 'extract_answer', 'get_pred')]\n    exec(compile(tree, 'pred.py', 'exec'), env)\n    rows = [dict(question=q, difficulty=d, length=l, answer='A', context='',\n                 **{f'choice_{c}': c for c in 'ABCD'})\n            for q,d,l in [('one','easy','short'),('two','hard','medium'),('three','hard','long'),('omitted','hard','long')]]\n    pred, result, log = io.StringIO(), io.StringIO(), io.StringIO()\n    with contextlib.redirect_stdout(log):\n        env['get_pred'](rows, NS(model='gpt-test', rag=0, no_context=False, cot=cot), pred)\n    import os\n    from unittest.mock import patch\n    with patch.object(os, 'listdir', return_value=['model.jsonl']):\n        exec(compile(source['result.py'], 'result.py', 'exec'),\n             dict(open=lambda path, *a, **kw: result if path == 'result.txt' else io.StringIO(pred.getvalue())))\n    overall = result.getvalue().splitlines()[1].split()[1]\n    count = len(pred.getvalue().splitlines())\n    print(cot, mode, count, len(attempts), overall)\n    assert (count, len(attempts), overall) == {'wrong': (4, 1, '75.0'), 'empty': (3, 1, '100.0'), 'failure': (3, 5, '100.0')}[mode]\n    if mode == 'failure':\n        assert 'Max tries. Failed.' in log.getvalue()\n\nfor cot in (False, True):\n    for mode in ('wrong', 'empty', 'failure'):\n        score(mode, cot)\nPY\n)\"",
+  "reported_by": {
+    "login": "junhuihe-hjh",
+    "association": "NONE",
+    "source_url": "https://github.com/THUDM/LongBench/issues/100",
+    "reported_at": "2025-01-15T08:37:35Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "shaurya416",
+      "source_url": "https://github.com/THUDM/LongBench/issues/144",
+      "reported_at": "2026-09-23T20:05:54Z"
+    },
+    {
+      "login": "viftode4",
+      "source_url": "https://github.com/THUDM/LongBench/issues/146",
+      "reported_at": "2026-12-10T01:29:17Z"
+    },
+    {
+      "login": "inkcherry",
+      "source_url": "https://github.com/THUDM/LongBench/pull/126",
+      "reported_at": "2025-05-06T10:42:20Z"
+    }
+  ]
+}

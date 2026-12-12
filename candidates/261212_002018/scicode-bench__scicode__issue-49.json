@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/scicode-bench/SciCode/issues/49",
+  "repo": "scicode-bench/scicode",
+  "source_type": "github_issue",
+  "github_number": 49,
+  "title": "Code extraction error for the previous substeps for specific questions 13, 62 and 76",
+  "body": "\nThe entire code is not being used for the previous code which causes a cascading issue in the next steps.\n\n```\nif self.previous_llm_code[prev_step] is None:\n                    if (\n                        (prob_id == \"13\" and prev_step == 5) or \n                        (prob_id == \"62\" and prev_step == 0) or \n                        (prob_id == \"76\" and prev_step == 2)\n                    ):\n                        prev_file_path = Path(\n                            \"../data\",\n                            f\"{prob_id}.{prev_step+1}.txt\"\n                        )\n                    else:\n                        prev_file_path = Path(\n                            self.output_dir,\n                            self._get_background_dir(),\n                            f\"{prob_id}.{prev_step + 1}.py\"\n                        )\n                    if prev_file_path.is_file():\n                        prev_file_content = prev_file_path.read_text(encoding='utf-8')\n                        func_name = extract_function_name(\n                            prob_data[\"sub_steps\"][prev_step][\"function_header\"]\n                        )\n                        function_code = get_function_from_code(\n                            prev_file_content, func_name\n                        )\n                        self.previous_llm_code[prev_step] = function_code\n                    else:\n                        raise Exception(f'Generating problem {prob_id} step {num_steps} ahead of step {prev_step + 1}.')\n```\n\n\nA simple fix to this is to not do any extraction from the `.txt` files and use the entire code as it is:\n\n```\nif self.previous_llm_code[prev_step] is None:\n                    if (\n                        (prob_id == \"13\" and prev_step == 5) or \n                        (prob_id == \"62\" and prev_step == 0) or \n                        (prob_id == \"76\" and prev_step == 2)\n                    ):\n                        prev_file_path = Path(\n                            \"../data\",\n                            f\"{prob_id}.{prev_step+1}.txt\"\n                        )\n                    else:\n                        prev_file_path = Path(\n                            self.output_dir,\n                            self._get_background_dir(),\n                            f\"{prob_id}.{prev_step + 1}.py\"\n                        )\n\n                    if prev_file_path.is_file():\n                        prev_file_content = prev_file_path.read_text(encoding='utf-8')\n                        \n                        if (\n                            (prob_id == \"13\" and prev_step == 5) or \n                            (prob_id == \"62\" and prev_step == 0) or \n                            (prob_id == \"76\" and prev_step == 2)\n                        ):\n                            # Use the entire .txt content for these special cases\n                            self.previous_llm_code[prev_step] = prev_file_content\n                        else:\n                            # Extract the function code for all other cases\n                            func_name = extract_function_name(\n                                prob_data[\"sub_steps\"][prev_step][\"function_header\"]\n                            )\n                            function_code = get_function_from_code(\n                                prev_file_content, func_name\n                            )\n                            self.previous_llm_code[prev_step] = function_code\n                    else:\n                        raise Exception(f'Generating problem {prob_id} step {num_steps} ahead of step {prev_step + 1}.')\n```\n\n",
+  "comments": [
+    {
+      "url": "https://github.com/scicode-bench/SciCode/issues/49#issuecomment-5217873826",
+      "user": "prann-ab",
+      "author_association": "NONE",
+      "created_at": "2026-08-07T13:48:05Z",
+      "updated_at": "2026-08-07T13:48:05Z",
+      "body": "#61 should cover the 13 and 62 halves of this.\n\nRoot cause is in `extract_function_name`: it matches `def ...(` before `class ...(`, and a class-based `function_header` includes its own first method, so `class Maxwell:` / `class EnlargedBlock:` resolve to `__init__`. `get_function_from_code` then returns just that method and the class is dropped from the code accumulated into every later sub-step — which is why the dependent steps fail regardless of what the model generates.\n\nTwo smaller issues in the same function, both fixed there: the class pattern requires a base-class paren so `class Foo:` never matches, and the patterns are unanchored so they can match docstring prose (some headers document a parameter as `env: class Block`, which yields `env` as the \"function name\").\n\n11 of 341 sub-step headers change, all genuine class headers; 330 are identical.\n\n76.3 is a plain function and already extracted correctly (987/1020 chars, unchanged by the patch) — if you are still seeing failures on that one it is likely a separate cause, and I would be glad to look if you have a repro."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2025-09-22T19:34:09Z",
+  "github_updated_at": "2026-08-07T13:48:05Z",
+  "github_author": "amaand-cerebras",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "scicode"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "scicode",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "scicode__scicode-bench__scicode__issue-49",
+  "task_names": [
+    "13",
+    "62"
+  ],
+  "resolution": "fixing",
+  "defect_title": "SciCode drops supplied class definitions from downstream steps in problems 13 and 62",
+  "summary": "SciCode's generation and Inspect runners resolve the class headers for supplied steps 13.6 and 62.1 to __init__. Single-symbol extraction injects a bare method into downstream code, dropping Maxwell in problem 13 and both Block and EnlargedBlock in problem 62. Dependent steps lose the class definitions they rely on.",
+  "decision_note": "The published SciCode1/SciCode test split identifies problems 13 and 62 by problem_id and supplies class headers with nested __init__ methods for steps 13.6 and 62.1. Both upstream runners pass the supplied reference through extract_function_name and get_function_from_code. The current parser matches def first and the AST extraction returns only the matching method. Step 76.3 is excluded from the affected tasks because its header and supplied code define the same top-level generate_dna function, which survives extraction. Issue #59 documents a minimal reproduction for 13.6. Open PR #61 changes the header match to return the top-level class, but its single-symbol extraction still omits Block from 62.1 when it selects EnlargedBlock.",
+  "reviewed_at": "2026-12-12T00:28:12Z",
+  "checked_urls": [
+    "https://github.com/scicode-bench/SciCode/issues/49",
+    "https://github.com/scicode-bench/SciCode/issues/49#issuecomment-5217873826",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/README.md#L10",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/inspect_ai/scicode.py#L393-L406",
+    "https://huggingface.co/datasets/SciCode1/SciCode/blob/4510f6a6aa27c43fad7b43da2c59602a86e88480/problems_test.jsonl",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/src/scicode/parse/parse.py#L17-L51",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/scripts/gencode.py#L69-L85",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/inspect_ai/scicode.py#L145-L172",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/inspect_ai/scicode.py#L54-L62",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/inspect_ai/scicode.py#L217-L245",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/data/13.6.txt",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/data/62.1.txt",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/data/76.3.txt",
+    "https://github.com/scicode-bench/scicode/issues/59",
+    "https://github.com/scicode-bench/scicode/pull/61",
+    "https://github.com/scicode-bench/scicode/commit/7e948eb12f17c49067f31e7f41b3eda159047034"
+  ]
+}

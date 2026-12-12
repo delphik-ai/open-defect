@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld-V2/issues/455",
+  "repo": "xlang-ai/osworld-v2",
+  "source_type": "github_issue",
+  "github_number": 455,
+  "title": "Tasks whose model calls all failed are recorded as zero-scoring successes",
+  "body": "A task whose model calls all failed is recorded as a zero-scoring **success**,\nwhich makes an API outage indistinguishable from a genuine zero in the results\na run leaves behind.\n\n`lib_results_logger.py` decides the status from whether a caller passed an\nerror message:\n\nhttps://github.com/xlang-ai/OSWorld-V2/blob/main/lib_results_logger.py#L49\n\n```python\n\"status\": \"error\" if error_message else \"success\",\n```\n\nand `log_task_completion` — documented as \"logging successful task completion\" —\npasses none. When the agent's provider starts refusing every request, the\nepisode still ends normally, the evaluator still runs, and it returns 0.0\nbecause nothing was done in the guest. The row written is\n`status: success, score: 0.0`, with the provider's error visible only inside the\ntask's own artifacts.\n\nWe ran into this twice in one week, from two different causes:\n\n- A configured usage ceiling on the agent's key tripped mid-campaign. 16 tasks\n  recorded `score=0.0` with `status: success`, having each produced a single\n  step. A mean over the result directory came out at 0.40 and looked like a\n  measurement.\n- Upstream rate limiting on a newer model ended tasks after 8–20 steps, against\n  baselines of 82 and 104 steps for those same tasks. Same shape: zeros, status\n  success.\n\nNeither is the benchmark's fault, but nothing in the recorded output says the\ntasks were never really attempted, and averaging them silently publishes an\ninfrastructure failure as a score.\n\nTwo suggestions, either of which would be enough:\n\n1. Give the row a third status — `void`, or `status: error` with the provider's\n   message — when the agent loop ended because its model calls failed rather\n   than because the task finished.\n2. Record the step count next to the score. A consumer can then see that a task\n   with a 100-step history produced 8 steps, which is the cheapest reliable\n   signal that a number is not a measurement. We ended up building this check\n   outside the harness and it is the only thing that caught both incidents; a\n   balance or quota check cannot, because a per-key ceiling is invisible in the\n   account's own counters.\n\nThe reason this matters more than an ordinary logging nit: the failure mode is\nsilent, it affects whole campaigns rather than single tasks, and the artifact it\nproduces is a plausible-looking published number.\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld-V2/issues/455#issuecomment-5734764189",
+      "user": "CMGS",
+      "author_association": "NONE",
+      "created_at": "2026-09-18T18:56:21Z",
+      "updated_at": "2026-09-18T18:56:21Z",
+      "body": "A second instance of this, with a different mechanism, which may be worth adding to the case: the first report here was an API usage limit, where the model returned an error status. This one returns **HTTP 200**.\n\nAn agent driving an OpenAI model over the Responses protocol through a proxy replayed the previous turn's items by reference (`{\"type\":\"item_reference\",\"id\":...}`). Those ids are server-side state that only resolves on the vendor's own stateful endpoint, so the upstream rejected every call from turn 2 onward. Because the proxy had already committed a 200 and opened the SSE stream, the rejection could only arrive in band:\n\n```\nevent: response.created\nevent: error\ndata: {\"code\":\"model_error_exception\",\"message\":\"Provider returned error\",...}\ndata: [DONE]\n```\n\nThe client SDK enqueued an error part but left `finishReason` unset, so the agent loop saw `finishReason: \"other\"` with zero token usage, retried three times in under a second, and ended the turn. Four tasks each made exactly one successful model call and then died at iteration 2. Every one had `run_status: \"completed\"`, `error_message: null`, a real score of 0.0, and two screenshots — indistinguishable from an agent that simply failed the task.\n\nWhat made it detectable afterwards was a field recording the abnormal turn end separately from the run status, so a zero carrying `abnormal_turn_end` can be excluded from a mean while an honest zero stays in. The general point for this issue: HTTP status is not a sufficient signal. A streaming protocol can carry a fatal error inside a 200 response, so the void/valid decision has to key on whether the turn ended for a reason the agent chose — token usage of zero across a whole task is another cheap signal, since no real task completes without spending output tokens.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-18T05:59:30Z",
+  "github_updated_at": "2026-09-18T18:56:21Z",
+  "github_author": "CMGS",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "L2 source read of lib_results_logger.py at commit 508763d7dc71d747ede5e297fd59a531b5a65fb1. The code matches the report: append_task_result sets status to error only when error_message is passed, and log_task_completion passes none, so a completed episode is logged as success with its evaluator score. The issue and its follow-up comment describe agent-side model provider failures (a usage ceiling on the API key, upstream rate limiting, and a proxy that returned an in-band SSE error) that ended episodes early. The evaluator then scored an untouched guest as 0.0, which is the correct score for that final state. The reporter states that neither failure is the benchmark's fault. The request is to add a void or error status or a step count to the run log so operators can exclude infrastructure failures from averages. No task, evaluator, or dataset produces a wrong score, so this is a run-bookkeeping feature request outside benchmark defect scope. The issue is open with no maintainer response, and no related PR exists in the repository.",
+  "reviewed_at": "2026-12-12T01:36:52Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/issues/455",
+    "https://github.com/xlang-ai/OSWorld-V2/issues/455#issuecomment-5734764189",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/508763d7dc71d747ede5e297fd59a531b5a65fb1/lib_results_logger.py"
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/517",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 517,
+  "title": "Pixel-blind CLI agent scores 77.9% on OSWorld test_all (vs 64.3% vision) — sharing a CLI baseline + intent-aware judge",
+  "body": "Hi OSWorld maintainers — thanks for the benchmark, we've built on it heavily.\n\nWhile studying GUI-vs-CLI interface effects for our paper (WeaveBench), we ran a controlled re-evaluation of OSWorld that surfaced something we think is worth sharing, and we're offering the implementation back if there's interest.\n\n### What we did\n\nA **fair GUI-vs-CLI counterfactual** on the unmodified OSWorld Docker+KVM stack — same VM, same `test_all.json` tasks, same model (`gpt-5.5`, medium thinking), same instruction wording, varying **only the agent's tool surface**:\n\n- **CLI agent** — a standard OpenClaw CLI coding agent that never observes pixels; acts only through `bash`, file read/write, process control, reaching the browser via Chrome DevTools Protocol when needed.\n- **Vision agent** — same model with OpenAI's native `computer_use_preview` (screenshot-only), scored by the unmodified native verifier, as a control.\n\n### What we found\n\nAcross 362 tasks (ten domains; we drop 8 `multi_apps` tasks needing live Google Drive OAuth, symmetrically for both agents):\n\n| | Pass rate |\n|---|---|\n| **CLI agent** (intent agent-as-judge) | **77.9%** |\n| Vision agent (native verifier) | 64.3% |\n\nThe pixel-blind CLI agent **beats** the same-model vision agent by **+13.6pp**, winning 8 of 10 domains — biggest gaps on structured-artifact families (`multi_apps` +26.2, `libreoffice_impress` +25.5), where a single command mutates the target file/preferences. It's also ~2× more efficient (13.5 vs 28.5 mean model interactions/task).\n\n### Why the judge matters here\n\nThe native getter often **can't read** an end-state reached via files/configs/CDP — so a CLI agent that genuinely produced the correct artifact gets scored 0 by the rigid GUI-state check. We scored the CLI runs with an **intent-oriented agent-as-judge**: an in-VM `gpt-5.5` judge given the task's ground-truth evaluator spec *plus* read-only access to the live VM and the agent's full trajectory. It credits **any** path that genuinely delivers the outcome with real evidence, but is deliberately skeptical — defaults to FAIL, requires ≥2 concrete VM observations, rejects fabricated/blocked/wrong completions. Every verdict was human-audited, so the 77.9% is a conservative lower bound.\n\nWe're aware an LLM-in-the-loop judge is a different philosophy from OSWorld's deterministic getters — that's exactly why we're opening an issue rather than a PR.\n\n### Implementation (open, ready to share)\n\n- Code: https://github.com/weavebench/WeaveBench/tree/main/experiments/osworld_hybrid\n- Project page / paper: https://weavebench.github.io\n\nIt records **both** `score_native` (your grader, unchanged) **and** `score_gold` (the intent judge) per task, so the two are always directly comparable.\n\nOne honest caveat on dependencies: the CLI agent binds the **OpenClaw runtime**, which ships as a large (~491 MB) tarball / external binary rather than a pip package — so the CLI-agent path isn't a drop-in lightweight addition. The **agent-as-judge** itself has no such dependency: it talks to the OSWorld VM over the native REST API and only needs an LLM endpoint.\n\n### Question\n\nWould either of these be useful to OSWorld?\n1. The **CLI agent baseline** (a non-pixel agent surface for interface-ablation studies)\n2. The **intent-aware agent-as-judge** as an optional scorer alongside the native getter\n\nHappy to open focused PRs for whichever you'd want. Either way, the data above might be useful context on what the native GUI-state getter does and doesn't capture.\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/517#issuecomment-4639836691",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-06-06T17:26:42Z",
+      "updated_at": "2026-06-06T17:28:18Z",
+      "body": "Good point, yes, around a large proportion of tasks can be solved via CLI in OSWorld 1.0 w/o vision, because indeed, many tasks are simple enough that intermediate steps we once thought required GUI involvement can now be cleverly handled by some complex code execution. But I need to also clarify for some points.\n\nFor baseline,`computer_use_preview` you used is not a good baseline TBH, if applied right, would be 77% for GUI as well, you can try running `mm_agents/gpt54_agent.py`. You can try `claude-46-opus` or later model, you will draw on-par conclusion on OSWorld (GUI ~80%, while CLI also ~80% as you showed). So yes, at least for OSWorld 1.0, we can not see\n\nFor grader, here I also need to admit some grader issues which leads to bias which you also pointed, and still some grader errors exist even we applied multiple rounds of fix. But one hand, I want to also challenge the accuracy of intent-oriented agent-as-judge since it is yet another model which may produce false negative/positive which also introduce some noise. On the other hand, since grader issues still exists here in OSWorld, you cannot compare OSWorld's grader w. you model-based grader as well. If you can look into the trajectories and help fixing graders in OSWorld, I think GUI solutions can be boosted even more than CLI one, in aspect of result number.\n\nSo can we draw the conclusion that you can do CLI to solve OSWorld or CLI even better, to some extent I agree, but 1) given the argument from the baselines and grader, I think we'd better fix that to make a real fair comparison; 2) Even it is (but I doubt), that's not the original intent of this benchmark, and still not the intent now. We still have cases where we need agents to just can use click and type with no other solutions. And we still want benchmark to be a signal to say something about some capabilities, depends on which angle people what it to talk."
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/517#issuecomment-4670271594",
+      "user": "eqq25331-boop",
+      "author_association": "NONE",
+      "created_at": "2026-06-10T12:39:21Z",
+      "updated_at": "2026-06-10T12:39:21Z",
+      "body": " I ran into the same problem earlier when reproducing the GUI baseline. I ran the official `mm_agents/gpt54_agent.py` directly (same `test_all.json`, default config, [MODEL]) and got **~6X%**, not ~77% — close to the `computer_use_preview` number.\n \n Two notes:\n 1. **Local VM, not AWS.** I'm on the unmodified local Docker+KVM stack, not the recommended AWS. Could this be the gap? Has ~77% been reproduced on the local VM, or is AWS effectively required for parity?\n 2. **Some failures are actually correct.** Hand-checking the scored-0 tasks (mostly `libreoffice_*` / `multi_apps`), several were genuinely completed but the deterministic getter still returned 0 — so part of the gap is grader false-negative.\n \n So an honest question: since getter errors persist even after multiple rounds of fixes, **how reliable is the hardcoded getter as ground truth, and is the residual false-negative rate known?** Not claiming a model-judge is better — just that if both are noisy in different ways, treating the deterministic one as the reference isn't obviously right."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-06-06T10:57:35Z",
+  "github_updated_at": "2026-06-27T08:50:52Z",
+  "github_author": "Wanli-Lee",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-27T08:50:52Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "unverified",
+  "audit_level": "L2",
+  "decision_note": "The report and experiment launcher tie the claim to OSWorld 1.0 and its test_all.json suite. The reported CLI score uses the WeaveBench intent judge, while the vision score uses the native verifier. An OSWorld maintainer acknowledges grader errors in general, and a follow-up reports suspected false negatives in LibreOffice and multi-app tasks. The released desktop-env-v1.0.3 evaluator selects getters and metrics from each task configuration. The thread and linked implementation do not identify an affected task ID, a completed end state to test against its native grader, or a shared faulty getter. The aggregate scores therefore do not establish a specific false negative or common root cause in the released suite.",
+  "reviewed_at": "2026-12-12T01:01:28Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/517",
+    "https://github.com/xlang-ai/OSWorld/issues/517#issuecomment-4639836691",
+    "https://github.com/xlang-ai/OSWorld/issues/517#issuecomment-4670271594",
+    "https://github.com/weavebench/WeaveBench/blob/acf203ae24386aa9bcc0da950c533c8c796dc38e/experiments/osworld_hybrid/README.md",
+    "https://github.com/weavebench/WeaveBench/blob/acf203ae24386aa9bcc0da950c533c8c796dc38e/experiments/osworld_hybrid/launchers/run_osworld_gpt55_cli_fair.sh",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L444-L485",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L533-L602"
+  ]
+}

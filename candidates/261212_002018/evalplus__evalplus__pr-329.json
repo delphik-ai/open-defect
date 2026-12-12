@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/329",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 329,
+  "title": "fix(eval): keep per-input float tolerance scoped to each comparison",
+  "body": "Closes #320.\n\n`atol` is mutated inside the per-input loop. Once a float expected output sets it to `1e-6`, every later integer output in the same task is compared with that relaxed tolerance, so verdicts depend on input order. Use a per-iteration `cur_atol` so each comparison keeps its own tolerance.\n\n## Tests\n\n`pytest -q tests/test_per_input_tolerance.py` → 17 passed.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evalplus/eval/__init__.py b/evalplus/eval/__init__.py\nindex ded48b87c4..b6a44a22c5 100644\n--- a/evalplus/eval/__init__.py\n+++ b/evalplus/eval/__init__.py\n@@ -192,15 +192,16 @@ def unsafe_execute(\n                     # ============== special oracles ================= #\r\n                     # ================================================ #\r\n \r\n-                    if atol == 0 and is_floats(exp):\r\n-                        atol = 1e-6  # enforce atol for float comparison\r\n-                    if not exact_match and atol != 0:\r\n+                    cur_atol = atol\r\n+                    if cur_atol == 0 and is_floats(exp):\r\n+                        cur_atol = 1e-6  # enforce atol for float comparison\r\n+                    if not exact_match and cur_atol != 0:\r\n                         # explicitly set rtol=1e-07\r\n                         # to match `np.testing.assert_allclose`'s default values\r\n                         assert type(out) == type(exp)\r\n                         if isinstance(exp, (list, tuple)):\r\n                             assert len(out) == len(exp)\r\n-                        assert np.allclose(out, exp, rtol=1e-07, atol=atol)\r\n+                        assert np.allclose(out, exp, rtol=1e-07, atol=cur_atol)\r\n                     else:\r\n                         assert exact_match\r\n                 except BaseException:\r\ndiff --git a/tests/test_per_input_tolerance.py b/tests/test_per_input_tolerance.py\nnew file mode 100644\nindex 0000000000..61c9d54164\n--- /dev/null\n+++ b/tests/test_per_input_tolerance.py\n@@ -0,0 +1,104 @@\n+from pathlib import Path\n+\n+import pytest\n+\n+import evalplus.eval as evaluator\n+\n+\n+@pytest.fixture(autouse=True)\n+def disable_memory_limit_on_test_child(monkeypatch):\n+    # The package provides this option for platforms that cannot set RLIMIT_AS.\n+    monkeypatch.setenv(\"EVALPLUS_MAX_MEMORY_BYTES\", \"-1\")\n+\n+\n+def run_case(code, inputs, expected, atol=0, dataset=\"humaneval\", fast_check=False):\n+    return evaluator.untrusted_check(\n+        dataset=dataset,\n+        code=code,\n+        inputs=inputs,\n+        entry_point=\"solve\",\n+        expected=expected,\n+        atol=atol,\n+        ref_time=[0.01] * len(inputs),\n+        min_time_limit=2,\n+        fast_check=fast_check,\n+    )\n+\n+\n+def test_imports_checkout_source():\n+    assert Path(evaluator.__file__).resolve() == (\n+        Path(__file__).resolve().parents[1] / \"evalplus/eval/__init__.py\"\n+    )\n+\n+\n+@pytest.mark.parametrize(\"dataset\", [\"humaneval\", \"mbpp\"])\n+@pytest.mark.parametrize(\"fast_check\", [False, True])\n+@pytest.mark.parametrize(\"values\", [[0.5, 10**9], [10**9, 0.5]])\n+def test_integer_verdict_does_not_depend_on_an_earlier_float(\n+    dataset, fast_check, values\n+):\n+    status, details = run_case(\n+        \"def solve(x): return x + 50 if isinstance(x, int) else x\",\n+        [(x,) for x in values],\n+        values,\n+        dataset=dataset,\n+        fast_check=fast_check,\n+    )\n+    assert status == evaluator.FAIL\n+    if not fast_check:\n+        assert details == [not isinstance(x, int) for x in values]\n+\n+\n+@pytest.mark.parametrize(\"constructor\", [\"list\", \"tuple\"])\n+def test_inferred_tolerance_does_not_leak_from_float_sequences(constructor):\n+    values = [[0.5], [10**9]] if constructor == \"list\" else [(0.5,), (10**9,)]\n+    status, details = run_case(\n+        f\"def solve(x): return {constructor}([x[0] + 50]) if isinstance(x[0], int) else x\",\n+        [(x,) for x in values],\n+        values,\n+    )\n+    assert status == evaluator.FAIL\n+    assert details == [True, False]\n+\n+\n+@pytest.mark.parametrize(\"values\", [[0.5, 10**9], [10**9, 0.5]])\n+def test_inferred_float_tolerance_is_preserved(values):\n+    status, details = run_case(\n+        \"def solve(x): return x + 2e-7 if isinstance(x, float) else x\",\n+        [(x,) for x in values],\n+        values,\n+    )\n+    assert status == evaluator.PASS\n+    assert details == [True, True]\n+\n+\n+@pytest.mark.parametrize(\"values\", [[0.5, 10**9], [10**9, 0.5]])\n+def test_explicit_tolerance_is_preserved(values):\n+    status, details = run_case(\n+        \"def solve(x): return x + 50 if isinstance(x, int) else x\",\n+        [(x,) for x in values],\n+        values,\n+        atol=1e-6,\n+    )\n+    assert status == evaluator.PASS\n+    assert details == [True, True]\n+\n+\n+def test_correct_mixed_outputs_still_pass():\n+    status, details = run_case(\n+        \"def solve(x): return x\",\n+        [(0.5,), (10**9,), ([0.5],), ([10**9],)],\n+        [0.5, 10**9, [0.5], [10**9]],\n+    )\n+    assert status == evaluator.PASS\n+    assert details == [True] * 4\n+\n+\n+def test_invalid_type_or_shape_still_fails():\n+    status, details = run_case(\n+        \"def solve(x): return [x]\",\n+        [(0.5,), (0.5,)],\n+        [0.5, [0.5, 0.5]],\n+    )\n+    assert status == evaluator.FAIL\n+    assert details == [False, False]\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-11T14:06:26Z",
+  "github_updated_at": "2026-11-11T14:06:26Z",
+  "github_author": "bosprimigenious",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "evalplus",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "evalplus__evalplus__evalplus__issue-320",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "PR #329 proposes a fix for the EvalPlus evaluator defect reported in #320. In EvalPlus v0.3.1, a float expected output can activate approximate comparison for later inputs in the same test list, allowing incorrect integer outputs to pass depending on input order.",
+  "decision_note": "The v0.3.1 evaluator routes HumanEval+ and MBPP+ through the same correctness checker. Its input loop overwrites the task-level atol when it encounters a float expected output, so later integer mismatches can reach numpy.allclose with relative tolerance even when the task specified zero tolerance. This is the same shared evaluator defect demonstrated in #320. PR #329 initializes cur_atol from the task setting on every iteration and adds regression tests for both dataset modes and both input orders. The PR is open and unmerged.",
+  "reviewed_at": "2026-12-12T05:32:01Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/329",
+    "https://github.com/evalplus/evalplus/issues/320",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L79-L124",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L166-L184",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/__init__.py#L150-L203",
+    "https://github.com/evalplus/evalplus/commit/7608d6f1274641ee6540fc81333ff860c7f32322",
+    "https://github.com/evalplus/evalplus/blob/7608d6f1274641ee6540fc81333ff860c7f32322/tests/test_per_input_tolerance.py"
+  ]
+}

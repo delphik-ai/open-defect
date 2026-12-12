@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__issue-200",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "OSWorld V2.1 Docker startup aborts when the runtime rejects Linux capabilities",
+  "summary": "The OSWorld V2.1 Docker provider always requests NET_ADMIN when creating a guest container. If the Docker runtime rejects Linux capability settings, the provider propagates the create error without retrying, blocking guest startup and any reset that restarts the VM before task setup.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/issues/200",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/200",
+    "https://github.com/xlang-ai/OSWorld/issues/200#issuecomment-2918451029",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/README.md#L208-L215",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/providers/docker/provider.py#L115-L171",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/desktop_env.py#L183-L206",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/desktop_env.py#L335-L349",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/providers/base.py",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/providers/volume.py",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/508763d7dc71d747ede5e297fd59a531b5a65fb1/desktop_env/providers/docker/provider.py#L115-L171",
+    "https://github.com/xlang-ai/OSWorld/pull/505",
+    "https://github.com/xlang-ai/OSWorld/pull/660",
+    "https://github.com/xlang-ai/OSWorld/commit/9c7538f1b456ba24be0de7984248fc17e6788dc9",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/docker/provider.py#L143-L185",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/tests/test_docker_provider_capabilities.py#L177-L263"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2025-05-28T09:11:10Z",
+  "last_reviewed_at": "2026-12-12T05:26:11Z",
+  "decision_note": "The OSWorld benchmark listing points to OSWorld-V2, whose active osworld-v2.1 manifest pins the Docker runtime image. The released Docker provider sends NET_ADMIN on every create and re-raises the rejection without a fallback. DesktopEnv calls this provider at initialization and when restarting the emulator during reset. The original OSWorld repository merged a fallback in PRs #505 and #660 and ships it in desktop-env-v1.0.3. The active OSWorld V2.1 release and audited default branch still use the unconditional capability request.\n\nA standalone Docker component reproduction ran the pinned V2.1 provider with the real Docker SDK and a simulated Docker HTTP transport. The control issued one create, reached start, and called the readiness hook. When the transport returned the reported HTTP 400 with \"invalid create request: linux capabilities setting is not supported\", the SDK raised the matching APIError after one create request. The provider neither retried nor reached start or readiness. The test isolates the reported startup failure at the Docker API boundary. It used no live daemon, guest boot, or benchmark tasks. Harbor preflight did not apply, and no task names were sampled.\n\nReproduction command\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.12-slim sh -ec 'pip -q install docker==7.1.0 filelock==3.20.3 psutil==7.2.1 && python -' <<'PY'\nimport json\nimport sys\nimport types\nfrom unittest.mock import Mock, patch\nfrom urllib.parse import urlsplit\nfrom urllib.request import urlopen\n\nimport docker\nimport requests\n\nrevision = \"3d778a3c9a34a079316f70df023b166700445792\"\nroot = f\"https://raw.githubusercontent.com/xlang-ai/OSWorld-V2/{revision}/\"\nfor name, path in (\n    (\"desktop_env.providers.base\", \"desktop_env/providers/base.py\"),\n    (\"desktop_env.providers.volume\", \"desktop_env/providers/volume.py\"),\n    (\"v2_docker_provider\", \"desktop_env/providers/docker/provider.py\"),\n):\n    module = types.ModuleType(name)\n    sys.modules[name] = module\n    with urlopen(root + path, timeout=30) as source:\n        exec(compile(source.read(), root + path, \"exec\"), module.__dict__)\n\nfrom v2_docker_provider import DockerProvider\n\nmessage = \"invalid create request: linux capabilities setting is not supported\"\n\nclass Transport(requests.adapters.BaseAdapter):\n    def __init__(self, reject):\n        self.reject = reject\n        self.calls = []\n\n    def send(self, request, **kwargs):\n        path = urlsplit(request.url).path\n        self.calls.append(path)\n        if path.endswith(\"/containers/create\"):\n            caps = json.loads(request.body)[\"HostConfig\"].get(\"CapAdd\")\n            assert caps == [\"NET_ADMIN\"], caps\n            status, payload = (400, {\"message\": message}) if self.reject else (201, {\"Id\": \"guest\"})\n        elif path.endswith(\"/guest/json\"):\n            status, payload = 200, {\"Id\": \"guest\", \"Config\": {}, \"HostConfig\": {}}\n        elif path.endswith(\"/guest/start\"):\n            status, payload = 204, {}\n        else:\n            raise AssertionError(path)\n        response = requests.Response()\n        response.status_code = status\n        response.url = request.url\n        response.request = request\n        response.headers[\"Content-Type\"] = \"application/json\"\n        response._content = json.dumps(payload).encode()\n        return response\n\n    def close(self):\n        pass\n\nfor reject in (False, True):\n    client = docker.DockerClient(base_url=\"http://docker.test:2375\", version=\"1.43\")\n    transport = Transport(reject)\n    client.api.mount(\"http://\", transport)\n    try:\n        with patch(\"docker.from_env\", return_value=client):\n            provider = DockerProvider(region=None)\n        provider._get_available_port = lambda start: start\n        provider._wait_for_vm_ready = Mock()\n        try:\n            provider.start_emulator(\"System.qcow2\", True, \"Ubuntu\")\n        except docker.errors.APIError as error:\n            assert reject and error.response.status_code == 400 and error.explanation == message\n            assert transport.calls == [\"/v1.43/containers/create\"], transport.calls\n            assert provider.container is None\n            provider._wait_for_vm_ready.assert_not_called()\n            print(f\"Rejected: one create, no start, no readiness: {error}\")\n        else:\n            assert not reject and transport.calls.count(\"/v1.43/containers/create\") == 1\n            assert \"/v1.43/containers/guest/start\" in transport.calls\n            provider._wait_for_vm_ready.assert_called_once()\n            print(\"Control: one create, start reached, readiness called\")\n    finally:\n        client.close()\nPY\n```",
+  "reported_by": {
+    "login": "CarlHuangNuc",
+    "association": "NONE",
+    "source_url": "https://github.com/xlang-ai/OSWorld/issues/200",
+    "reported_at": "2025-05-28T09:11:10Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "ringtail",
+      "source_url": "https://github.com/xlang-ai/OSWorld/pull/505",
+      "reported_at": "2026-05-15T08:12:49Z"
+    },
+    {
+      "login": "Timothyxxx",
+      "source_url": "https://github.com/xlang-ai/OSWorld/pull/660",
+      "reported_at": "2026-10-21T14:28:45Z"
+    }
+  ]
+}

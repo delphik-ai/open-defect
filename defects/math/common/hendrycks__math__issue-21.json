@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "math__hendrycks__math__issue-21",
+  "benchmark_name": "math",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "MATH answer scoring rejects correct percentages written with a bare percent sign",
+  "summary": "The shared MATH scorer removes LaTeX-escaped percent signs and preserves bare percent signs. It marks a prediction such as `50%` incorrect against the equivalent reference `50\\%`. Open PR #26 corrects the normalization.",
+  "canonical_source_url": "https://github.com/hendrycks/math/issues/21",
+  "evidence_urls": [
+    "https://github.com/hendrycks/math/issues/21",
+    "https://github.com/hendrycks/math/issues/21#issuecomment-1949896253",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/README.md#L1-L8",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/math_equivalence.py#L102-L104",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/math_equivalence.py#L138-L152",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/eval_math_gpt.py#L235-L244",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/evaluate_gpt3.py#L42-L49",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/evaluate_gpt3.py#L96-L108",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/dataset/util.py#L16-L41",
+    "https://github.com/hendrycks/math/pull/26",
+    "https://github.com/hendrycks/math/commit/3e59b838d4147cb62d5fc58f78194c2ff7b35354"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2024-02-17T07:58:58Z",
+  "last_reviewed_at": "2026-12-11T15:46:30Z",
+  "decision_note": "The official MATH repository documents the original dataset and both evaluation scripts call the same `is_equiv` scorer. Its percent normalization removes a backslash followed by `%` twice, leaving a bare `%` in model predictions. The shared scorer returns `False` for `50%` against both `50` and `50\\%`, matching issue #21. Open PR #26 changes the second replacement to remove a bare `%`.\n\nThe standalone Python 3.11 container started and loaded the pinned current scorer, the proposed scorer, and the public MATH archive successfully. Harbor preflight was inapplicable. The archive SHA-256 was `d9b88da85e6ffa3e1057ae675238d6e192574243bdc45ca7d00a1339fc4d0874`. Using the official answer extraction functions, the check found 15 of 5,000 test gold answers containing escaped percent signs and exercised all 15: `test/algebra/1820`, `test/algebra/2397`, `test/counting_and_probability/309`, `test/counting_and_probability/54`, `test/geometry/1032`, `test/geometry/586`, `test/prealgebra/1400`, `test/prealgebra/1409`, `test/prealgebra/1426`, `test/prealgebra/1440`, `test/prealgebra/1620`, `test/prealgebra/1928`, `test/prealgebra/1935`, `test/prealgebra/768`, `test/prealgebra/945`. The current scorer rejected every corresponding prediction with the same value and an unescaped percent sign. The PR scorer accepted all 15 and both issue examples. Both scorers accepted the unchanged gold strings and rejected `51%` against `50\\%`.\n\nReproduction:\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.11-slim python - <<'PY'\nimport ast\nimport hashlib\nimport io\nimport json\nimport urllib.request\nimport zipfile\n\nbase = \"https://raw.githubusercontent.com/hendrycks/math/\"\nhead = \"985bdc1696e88e8643f081a0ff4719da39f2ae2a\"\npatch = \"3e59b838d4147cb62d5fc58f78194c2ff7b35354\"\narchive_url = \"https://sail-moe.oss-cn-hangzhou.aliyuncs.com/open_data/math/MATH.zip\"\n\ndef fetch(url):\n    with urllib.request.urlopen(url, timeout=45) as response:\n        return response.read()\n\ndef load(revision, path, function=None):\n    url = f\"{base}{revision}/{path}\"\n    source = fetch(url)\n    if function is not None:\n        module = ast.parse(source, filename=url)\n        module.body = [node for node in module.body\n                       if isinstance(node, ast.FunctionDef) and node.name == function]\n        source = module\n    namespace = {}\n    exec(compile(source, url, \"exec\"), namespace)\n    return namespace\n\nscorer = \"modeling/math_equivalence.py\"\ncurrent = load(head, scorer)[\"is_equiv\"]\nproposed = load(patch, scorer)[\"is_equiv\"]\nlast_boxed = load(head, \"modeling/dataset/util.py\", \"last_boxed_only_string\")[\"last_boxed_only_string\"]\nremove_boxed = load(head, \"modeling/evaluate_gpt3.py\", \"remove_boxed\")[\"remove_boxed\"]\narchive = fetch(archive_url)\nprint(\"Dataset SHA-256:\", hashlib.sha256(archive).hexdigest(), flush=True)\neligible = {}\nrows = 0\nwith zipfile.ZipFile(io.BytesIO(archive)) as dataset:\n    for path in dataset.namelist():\n        if path.startswith(\"MATH/test/\") and path.endswith(\".json\"):\n            rows += 1\n            row = json.loads(dataset.read(path))\n            gold = remove_boxed(last_boxed(row[\"solution\"]))\n            if gold and r\"\\%\" in gold:\n                eligible[path[len(\"MATH/\"):-len(\".json\")]] = gold\nprint(f\"Test rows: {rows}; gold answers with escaped percent: {len(eligible)}\")\nassert rows == 5000 and len(eligible) == 15\nsample = sorted(eligible)\nexamples = [(\"issue #21\", \"50%\", \"50\"), (\"issue #21 comment\", \"50%\", r\"50\\%\")]\nexamples.extend((name, eligible[name].replace(r\"\\%\", \"%\"), eligible[name]) for name in sample)\nfor name, prediction, gold in examples:\n    assert current(gold, gold) and proposed(gold, gold)\n    before, after = current(prediction, gold), proposed(prediction, gold)\n    print(f\"{name}: {prediction!r} vs {gold!r}: current={before}, PR #26={after}\")\n    assert (before, after) == (False, True)\nassert not current(\"51%\", r\"50\\%\") and not proposed(\"51%\", r\"50\\%\")\nPY\n```",
+  "reported_by": {
+    "login": "sieu-n",
+    "association": "NONE",
+    "source_url": "https://github.com/hendrycks/math/issues/21",
+    "reported_at": "2024-02-17T07:58:58Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "fzyzcjy",
+      "source_url": "https://github.com/hendrycks/math/pull/26",
+      "reported_at": "2024-08-05T02:04:22Z"
+    }
+  ]
+}

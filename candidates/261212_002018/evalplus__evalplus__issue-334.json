@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/issues/334",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_issue",
+  "github_number": 334,
+  "title": "🐛 [TestRemoval] - HumanEval/32 reference fails the find_zero oracle on 6 plus inputs (and 0.3.1 fails every solution)",
+  "body": "### EvalPlus version\n\n0.3.1 (PyPI, latest release)\n\n### Output of running `ls ~/.cache/evalplus`\n\n`HumanEvalPlus-v0.1.10.jsonl  MbppPlus-v0.2.0.jsonl  sanitized-mbpp.json` (plus the ground-truth `.pkl` caches)\n\n### Task ID of the programming task\n\nHumanEval/32\n\n### Test input\n\nPlus inputs at indices 119, 177, 399, 616, 650 and 694 of `plus_input`. These are positions 219, 277, 499, 716, 750 and 794 in base+plus order. For example:\n\n```python\n[[9, -6, 20999, 2, 8, -4, -10, 26, 6, 5, -1, 8]]\n[[-1663750000, 10, 10, -1663750001, 26, -1663750001, -1, -1663750001, -1, 26]]\n[[-300, 21000, -630001, 9450000, -78840000, -8, -1186740000, 1935360000, -1663750000, 725760000, 9450000, -630000]]\n```\n\n### Description\n\nThere are two separate problems with HumanEval/32.\n\n**1. In the 0.3.1 release, every solution is graded FAIL, including the reference.**\n\nIn 0.3.1, the `find_zero` special oracle calls `continue` before `details[i] = True` and `progress.value += 1`. As a result:\n- `details` is truncated to length 0.\n- `untrusted_check` reports FAIL for every solution.\n\n`master` already fixes the bookkeeping, but the fix isn't in a PyPI release. Anyone using `pip install evalplus` currently scores HumanEval/32 as 0 for every model.\n\n**2. Even with the fix, the reference solution fails the oracle on 6 plus inputs.**\n\nThe oracle is `abs(_poly(*inp, out)) <= atol` with atol `1e-4`. The canonical bisection doesn't converge for large coefficients:\n\n| position (base+plus) | \\|poly(reference root)\\| |\n|---|---|\n| 219 | 2.3e-3 |\n| 277 | 1.1e8 |\n| 499 | 2.4e-3 |\n| 716 | 1.8e3 |\n| 750 | 2.8e20 |\n| 794 | 1.6e-3 |\n\nThe dataset is v0.1.10 on both PyPI and master.\n\n### Other context\n\nSuggested actions:\n- Cut a release with the bookkeeping fix.\n- Drop these 6 inputs, or regenerate them with a reference that meets the oracle.\n\nFound with https://github.com/su0xpj-bastion/evalaudit (`python scripts/diagnose.py humaneval:HumanEval/32:plus`).\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-17T18:17:31Z",
+  "github_updated_at": "2026-11-17T18:17:31Z",
+  "github_author": "su0xpj-bastion",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "humaneval-plus",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "humaneval-plus__evalplus__evalplus__issue-13",
+  "task_names": [
+    "HumanEval/32"
+  ],
+  "resolution": "found",
+  "summary": "On CPython 3.12.12, the HumanEval+ v0.1.10 reference solver exceeds the polynomial residual tolerance on all six plus inputs reported for HumanEval/32.",
+  "decision_note": "EvalPlus v0.3.1 loads the HumanEval+ v0.1.10 dataset by default. The published HumanEval/32 row uses Newton's method, and the evaluator requires an absolute polynomial residual of at most 1e-4. A linux/amd64 reproduction of the released row and oracle covered all 100 base and 788 plus inputs for HumanEval/32 on CPython 3.11.14 and 3.12.12. Harbor preflight was inapplicable to this standalone Python reproduction. All inputs passed the residual check on 3.11.14. All base inputs passed on 3.12.12, and seven plus inputs failed both the residual check and the task contract at zero-based indices 119, 177, 185, 399, 616, 650, and 694. The six reported indices are among those seven, extending the evidence for the numerical defect reported in issue #13. PR #201 introduced a separate regression that makes the released evaluator return FAIL even for valid solutions to this task. In v0.3.1 a valid root takes the continue branch before the evaluator records success. PR #241 restores the missing updates on the default branch after v0.3.1. The duplicate link follows the report's numerical finding. Reproduction:\nset -o pipefail\nrow=$(curl -fsSL https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz | gzip -dc | jq -c 'select(.task_id==\"HumanEval/32\")') || exit\ntest -n \"$row\" || exit 1\nfor image in python:3.11.14-slim python:3.12.12-slim; do\n  docker run --rm --platform linux/amd64 --network none --cpus 1 --memory 2048m \"$image\" python -c 'import gzip, json, math, sys\nd = json.loads(sys.argv[1])\nns = {}\nexec(d[\"prompt\"] + d[\"canonical_solution\"], ns)\ncontract = {}\nexec(d[\"prompt\"] + d[\"contract\"] + \"\\n    return x\\n\", contract)\ndef poly(xs, x):\n    return sum(coeff * math.pow(x, i) for i, coeff in enumerate(xs))\noriginal = [-36, 6, -1440, 1]\ndef contract_pass(xs):\n    try:\n        contract[\"find_zero\"](xs)\n        return True\n    except (AssertionError, ZeroDivisionError, OverflowError):\n        return False\nprint(\"original\", \"present\", [original] in (d[\"base_input\"] + d[\"plus_input\"]), \"residual\", abs(poly(original, ns[\"find_zero\"](original))), \"contract_pass\", contract_pass(original))\nprint(\"atol\", d[\"atol\"])\nfor split in (\"base_input\", \"plus_input\"):\n    failures = []\n    for i, (xs,) in enumerate(d[split]):\n        residual = abs(poly(xs, ns[\"find_zero\"](xs)))\n        if not residual <= d[\"atol\"]:\n            failures.append(i)\n            print(split, i, repr(residual), \"contract_pass\", contract_pass(xs))\n    print(split, \"failed\", len(failures), \"of\", len(d[split]))\n' \"$row\"\ndone",
+  "reviewed_at": "2026-12-12T05:34:53Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/issues/334",
+    "https://github.com/evalplus/evalplus/issues/13",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://pypi.org/project/evalplus/0.3.1/",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/humaneval.py#L14-L25",
+    "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/_special_oracle.py#L49-L55",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/__init__.py#L186-L212",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/__init__.py#L271-L281",
+    "https://github.com/evalplus/evalplus/pull/201",
+    "https://github.com/evalplus/evalplus/commit/899b2b31bbe8d6e12337b865a8aa03fcd57c1121",
+    "https://github.com/evalplus/evalplus/pull/241",
+    "https://github.com/evalplus/evalplus/commit/6eb1e199c2e370518e7bf3e8eee6322c2b23c89c"
+  ]
+}

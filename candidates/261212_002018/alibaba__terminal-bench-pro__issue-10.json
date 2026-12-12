@@ -1,0 +1,66 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/alibaba/terminal-bench-pro/issues/10",
+  "repo": "alibaba/terminal-bench-pro",
+  "source_type": "github_issue",
+  "github_number": 10,
+  "title": "Base-image registry times out from multiple networks, blocking 68/200 public tasks",
+  "body": "# Base-image registry times out from multiple networks, blocking 68/200 public tasks\n\nI'm running the public Terminal-Bench Pro tasks from a local clone of this repository with Harbor's oracle agent. Environment setup fails for tasks requiring:\n\n```text\nskylensage-registry.cn-hangzhou.cr.aliyuncs.com/instances/1124:t-bench-ubuntu-24-04\n```\n\nThe registry endpoint times out before TCP connection establishment. This reproduces outside Docker and without any model API calls.\n\n## Minimal reproduction\n\n```bash\ncurl --disable --noproxy '*' -4 -Iv \\\n  --connect-timeout 5 --max-time 8 \\\n  https://skylensage-registry.cn-hangzhou.cr.aliyuncs.com/v2/\n```\n\nObserved result:\n\n```text\ncurl: (28) Connection timeout after 5000 ms\n```\n\nDocker's manifest requests also fail with a TCP `i/o timeout` to the registry. The affected image can be checked directly with:\n\n```bash\ndocker pull skylensage-registry.cn-hangzhou.cr.aliyuncs.com/instances/1124:t-bench-ubuntu-24-04\n```\n\n## Impact\n\nIn my completed 200-task oracle run on November 3, 2026:\n\n- All **68 tasks** referencing this Ubuntu base failed during environment setup with the same registry connection timeout, before their reference solutions or verifiers ran.\n- **125 tasks passed** their original verifiers.\n- **Seven other tasks** had separate failures/errors; I am not attributing those to this registry issue.\n\nExamples of blocked Dockerfiles:\n\n- [`secure-postgres-schema-migration/environment/Dockerfile`](https://github.com/alibaba/terminal-bench-pro/blob/main/secure-postgres-schema-migration/environment/Dockerfile)\n- [`recover-git-history-secrets/environment/Dockerfile`](https://github.com/alibaba/terminal-bench-pro/blob/main/recover-git-history-secrets/environment/Dockerfile)\n\nThe Python base was available locally, which allowed other tasks to run. These results do **not** establish that the Python image is currently pullable from this registry, or that only 68 tasks would be affected on a fresh machine.\n\n## Checks performed\n\n- On November 3, the local resolver, Cloudflare DNS, and Google DNS all returned `120.26.27.123` for the registry hostname.\n- Direct connections to that address on TCP 443 timed out, before TLS or HTTP. No authentication response was received.\n- From the same host, Docker Hub and Alibaba's general Hangzhou registry accepted HTTPS connections and returned HTTP 401 responses; GHCR also responded.\n- The reproduction bypasses proxies, and no shell/daemon proxy was configured during those checks.\n- UCLA CS IT reports no outgoing HTTP/HTTPS blocking and independently reproduced the same curl timeout from a Spectrum residential connection, outside the UCLA network. This was reported back on November 4.\n\nThe independent reproduction suggests this is not limited to our campus network. It does not establish whether the cause is registry availability, destination access controls, or an upstream network/routing issue.\n\n## Expected behavior / request\n\nCould you check whether this registry instance is operational and publicly reachable, including any IP allowlists or regional access restrictions?\n\nIf access cannot be restored promptly, could you provide an officially supported alternative, such as:\n\n1. A Docker Hub/GHCR mirror of the original base images, with immutable digests identifying the equivalent environments;\n2. A downloadable image archive with its digest/checksum; or\n3. The Dockerfiles and dependency versions used to build the original base images, with documented rebuild instructions?\n\nIf another official image source already exists, please point me to it. I want to preserve the original task environments and unchanged verifiers, rather than substitute a plain Ubuntu image and risk changing benchmark behavior.\n\nEnvironment: Linux/Docker; Harbor 0.22.0; local clone of the 200-task public set. I can provide the full affected-task list and additional error logs if useful. For now, I'm continuing with tasks whose image dependencies are available locally or otherwise accessible.\n",
+  "comments": [
+    {
+      "url": "https://github.com/alibaba/terminal-bench-pro/issues/10#issuecomment-6677779886",
+      "user": "Sagankaur",
+      "author_association": "NONE",
+      "created_at": "2026-11-06T05:32:35Z",
+      "updated_at": "2026-11-06T05:32:35Z",
+      "body": "Same here. \nThe registry endpoint (`120.26.27.123:443`) times out from three unrelated networks: a university HPC cluster, a GitHub Actions `ubuntu-latest` runner, and a cloud VM in another region. Other registries (Docker Hub, GHCR) are reachable from all three.\n\nOn a fresh machine this blocks both custom bases, not only the Ubuntu one. At the v1.0 release (`321216e`):\n\n- `skylensage-registry.cn-hangzhou.cr.aliyuncs.com/instances/1124:t-bench-python-3-13`: 129 tasks\n- `skylensage-registry.cn-hangzhou.cr.aliyuncs.com/instances/1124:t-bench-ubuntu-24-04`: 69 tasks\n\n@yanquanxx  @yjnanan  could you publish these two images to a publicly reachable registry (for example Docker Hub, GHCR, or a public ACR namespace), or attach `docker save` exports together with their manifest digests? Pinned digests would let users verify they are running the intended environments.\n\n@alchien22  since you have the Python base cached, could you share the output of:\n\n    docker image inspect --format '{{json .RepoDigests}} {{.Id}}' skylensage-registry.cn-hangzhou.cr.aliyuncs.com/instances/1124:t-bench-python-3-13\n\nThat would let others check whether it matches `ghcr.io/laude-institute/t-bench/python-3-13`."
+    },
+    {
+      "url": "https://github.com/alibaba/terminal-bench-pro/issues/10#issuecomment-6755089436",
+      "user": "alchien22",
+      "author_association": "NONE",
+      "created_at": "2026-11-10T00:15:31Z",
+      "updated_at": "2026-11-10T00:15:31Z",
+      "body": "Thanks for also confirming in other networks. Here’s the requested output on my machine (`linux/amd64`):\n\n```text\n[] sha256:d0507a10d32d47e0e4704bf70ed25f75202cb468cd36b00a9e6f95aefd3bc193\n```\n\nThis image was recovered from an existing BuildKit cache and retagged, rather than freshly pulled from the unreachable registry, so `RepoDigests` is empty. The source manifest digest recorded during recovery was:\n\n```text\nsha256:18d34cc73a311cb821ad1168031c7ece07540c785eeb9ffa81e63c968c652daa\n```\n\n**I tested both GHCR bases in a separate copy of my 200-task checkout:**\n\n```text\nghcr.io/laude-institute/t-bench/python-3-13:20250620\nghcr.io/laude-institute/t-bench/ubuntu-24-04:20250624\n```\n\nThe full oracle sweep passed **192/200** tasks. After environment repairs and targeted reruns, **199/200 tasks now have passing oracle results**. This combines the full sweep and follow-ups; it is not a second complete sweep.\n\nThe environment repairs included:\n\n- Pinning pandas 2.3.3 for the ML-pipeline and SPRT tasks.\n- Restoring the canonical CoNLL dataset locally at a pinned revision.\n- Freezing compatible OPAM/Dune metadata for Coq.\n- Limiting BLAS threads for the one-CPU portfolio task.\n- Setting the deployment verifier’s missing `TEST_DIR`.\n- Avoiding an unread Flask log-pipe deadlock in the prime-server verifier.\n\nSix zero-reward tasks also failed in my original run, so these issues were not all introduced by the GHCR substitution. The remaining chess task exceeds its match-test timeouts in both environments.\n\n**All task instructions, oracle solutions, verifiers, and resource limits were preserved.**\n\nThe GHCR Python image’s six filesystem layers match the first six layers of my nine-layer recovered image. The recovered image additionally contains preinstalled packages, so oracle compatibility after repairs does not establish environment equivalence.\n\nCould the maintainers confirm whether these GHCR images are supported alternatives? Publishing the intended custom bases—or their Dockerfiles and pinned dependencies—would help users reproduce the original environments."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-05T00:19:29Z",
+  "github_updated_at": "2026-11-10T00:15:32Z",
+  "github_author": "alchien22",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-pro"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "terminal-bench-pro",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "terminal-bench-pro__alibaba__terminal-bench-pro__issue-10",
+  "task_names": [],
+  "resolution": "found",
+  "summary": "The shared Terminal-Bench Pro base-image registry times out before establishing a TCP connection from multiple reported networks, blocking uncached environment builds for tasks that depend on either custom base image. The public v1.0 release and current default branch each contain 197 such tasks.",
+  "decision_note": "This issue is the canonical report for the shared base-image registry failure and is linked to the existing defect on re-review. The v1.0 README identifies the 200-task public Terminal-Bench Pro set. Dockerfile inspection found 68 distinct tasks using the Ubuntu image and 129 using the Python image in both v1.0 and the current default branch. Sorting affected tasks by SHA-256 of the defect ID concatenated with the task name selected build-arm64-qemu-linux-with-custom-message, implement-mitm-attack-for-24bit-double-cipher, recover-multilayer-openssl-backup, jq-github-contributor-report, and solve-train-shunting-puzzle. The sampled Dockerfiles reference the same registry, so a direct connection probe tests their common dependency before image retrieval. Harbor preflight was inapplicable to this registry probe. The issue documents this equivalent reproduction command: curl --disable --noproxy '*' -4 -Iv --connect-timeout 5 --max-time 8 https://skylensage-registry.cn-hangzhou.cr.aliyuncs.com/v2/ . The reporter observed curl exit 28 after five seconds before TCP connection establishment and Docker manifest request timeouts. An independent commenter corroborated the TCP timeout from three unrelated networks while Docker Hub and GHCR remained reachable. These public results reproduce the claimed failure at the dependency used by all five samples. Issue #10 remains open, the published Dockerfiles still point to the registry, and the thread records the GHCR substitution as a community workaround pending maintainer confirmation.",
+  "reviewed_at": "2026-12-12T05:31:14Z",
+  "checked_urls": [
+    "https://github.com/alibaba/terminal-bench-pro/issues/10",
+    "https://github.com/alibaba/terminal-bench-pro/issues/10#issuecomment-6677779886",
+    "https://github.com/alibaba/terminal-bench-pro/issues/10#issuecomment-6755089436",
+    "https://github.com/alibaba/terminal-bench-pro/releases/tag/v1.0",
+    "https://github.com/alibaba/terminal-bench-pro/blob/321216e78aa4c824f7877f45e3414ea235d7dd5c/README.md",
+    "https://github.com/alibaba/terminal-bench-pro/commit/874af409da6aafebccbf3bc5bb41a2fa4d78784d",
+    "https://github.com/alibaba/terminal-bench-pro/blob/321216e78aa4c824f7877f45e3414ea235d7dd5c/build-arm64-qemu-linux-with-custom-message/environment/Dockerfile",
+    "https://github.com/alibaba/terminal-bench-pro/blob/321216e78aa4c824f7877f45e3414ea235d7dd5c/implement-mitm-attack-for-24bit-double-cipher/environment/Dockerfile",
+    "https://github.com/alibaba/terminal-bench-pro/blob/321216e78aa4c824f7877f45e3414ea235d7dd5c/recover-multilayer-openssl-backup/environment/Dockerfile",
+    "https://github.com/alibaba/terminal-bench-pro/blob/321216e78aa4c824f7877f45e3414ea235d7dd5c/jq-github-contributor-report/environment/Dockerfile",
+    "https://github.com/alibaba/terminal-bench-pro/blob/321216e78aa4c824f7877f45e3414ea235d7dd5c/solve-train-shunting-puzzle/environment/Dockerfile",
+    "https://github.com/alibaba/terminal-bench-pro/blob/874af409da6aafebccbf3bc5bb41a2fa4d78784d/build-arm64-qemu-linux-with-custom-message/environment/Dockerfile",
+    "https://github.com/alibaba/terminal-bench-pro/blob/874af409da6aafebccbf3bc5bb41a2fa4d78784d/implement-mitm-attack-for-24bit-double-cipher/environment/Dockerfile",
+    "https://github.com/alibaba/terminal-bench-pro/blob/874af409da6aafebccbf3bc5bb41a2fa4d78784d/recover-multilayer-openssl-backup/environment/Dockerfile",
+    "https://github.com/alibaba/terminal-bench-pro/blob/874af409da6aafebccbf3bc5bb41a2fa4d78784d/jq-github-contributor-report/environment/Dockerfile",
+    "https://github.com/alibaba/terminal-bench-pro/blob/874af409da6aafebccbf3bc5bb41a2fa4d78784d/solve-train-shunting-puzzle/environment/Dockerfile"
+  ]
+}

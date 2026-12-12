@@ -1,0 +1,32 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "agents-last-exam__rdi-berkeley__agents-last-exam__pr-130",
+  "benchmark_name": "agents-last-exam",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "ALE Linux workers abort before agent startup when the OOM score reset is denied",
+  "summary": "The shared ALE v1.1 Linux worker exits before starting the agent if the kernel denies resetting an inherited positive OOM score to zero. This blocks evaluation runs on affected hosts. PR #130 demonstrates a fallback that preserves the inherited score, but the PR closed without merging and the current worker still aborts.",
+  "canonical_source_url": "https://github.com/rdi-berkeley/agents-last-exam/pull/130",
+  "evidence_urls": [
+    "https://github.com/rdi-berkeley/agents-last-exam/pull/130",
+    "https://github.com/rdi-berkeley/agents-last-exam/pull/130#issuecomment-6426462359",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/docs/releases/v1.1.md",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/ale_run/executors/_sandbox_entry.py#L491-L532",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/ale_run/executors/local.py#L74-L88",
+    "https://github.com/rdi-berkeley/agents-last-exam/commit/851786d21216d3a9ec3789abf00b6bd43ab7beee",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/851786d21216d3a9ec3789abf00b6bd43ab7beee/ale_run/executors/_sandbox_entry.py#L529-L564",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/851786d21216d3a9ec3789abf00b6bd43ab7beee/tests/ale_run/test_sandbox_launcher.py#L175-L220",
+    "https://github.com/rdi-berkeley/agents-last-exam/pull/125"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-10-26T20:11:56Z",
+  "last_reviewed_at": "2026-12-12T05:29:08Z",
+  "decision_note": "The current 122-task ALE v1.1 release uses the shared Linux worker in the pinned source below. The worker writes zero to /proc/self/oom_score_adj before reading its launch gate and records a failed worker result if that write raises PermissionError. PR #130 changes that branch to log a warning and continue with the inherited score. Its regression fixture exercises the refused write. The PR was closed without merging and the failure branch is still present in current v1.1. PR #125 addresses a separate failure in the grading lifecycle after agent installation fails.\n\nThe Modal Linux container started successfully. Harbor preflight was inapplicable to this direct worker probe. No benchmark tasks were sampled because the probe targets the shared worker entry point. The probe injected a procfs PermissionError with an inherited score of 500. Current v1.1 exited 1 with `worker OOM score reset failed: [Errno 13] Permission denied` before invoking the solver. The PR revision logged that it kept the score of 500, reached the solver stub, and exited 0. This reproduces the worker failure and the proposed fallback under the reported permission condition.\n\nReproduction command:\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.12-slim python - <<'PY'\nimport io\nimport json\nimport sys\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom types import SimpleNamespace\nfrom unittest.mock import patch\nfrom urllib.request import urlopen\n\nfor label, revision in [\n    (\"current\", \"2e91edd3cd26baa35a38127c90c8e5241dfbe62f\"),\n    (\"pr\", \"851786d21216d3a9ec3789abf00b6bd43ab7beee\"),\n]:\n    url = f\"https://raw.githubusercontent.com/rdi-berkeley/agents-last-exam/{revision}/ale_run/executors/_sandbox_entry.py\"\n    source = urlopen(url).read()\n    entry = {\"__name__\": \"ale_worker_probe\"}\n    exec(compile(source, url, \"exec\"), entry)\n    with TemporaryDirectory() as work:\n        spec = Path(work) / \"spec.json\"\n        spec.write_text(json.dumps({\"work_dir\": work}))\n        original_write = Path.write_text\n        original_read = Path.read_text\n\n        def write(path, value, *args, **kwargs):\n            if str(path) == \"/proc/self/oom_score_adj\":\n                assert value == \"0\"\n                raise PermissionError(13, \"Permission denied\")\n            return original_write(path, value, *args, **kwargs)\n\n        def read(path, *args, **kwargs):\n            if str(path) == \"/proc/self/oom_score_adj\":\n                return \"500\\n\"\n            return original_read(path, *args, **kwargs)\n\n        entry[\"run\"] = lambda spec, env: {\"ok\": True, \"solver_called\": True}\n        secrets = SimpleNamespace(read_and_delete_secrets=lambda path: {})\n        with patch.object(Path, \"write_text\", write), patch.object(Path, \"read_text\", read), patch.object(sys, \"argv\", [\"entry\", str(spec), \"--worker\"]), patch.object(sys, \"stdin\", SimpleNamespace(buffer=io.BytesIO(b\"1\"))), patch.dict(sys.modules, {\"ale_run.executors._secrets\": secrets}):\n            status = entry[\"main\"]()\n\n        result = json.loads((Path(work) / \"_worker_result.json\").read_text())\n        print(label, \"exit\", status, \"error\", result.get(\"error\"), \"solver_called\", result.get(\"solver_called\", False))\n        if label == \"current\":\n            assert status == 1 and result[\"status\"] == \"failed\"\n            assert \"worker OOM score reset failed: [Errno 13] Permission denied\" == result[\"error\"]\n            assert \"solver_called\" not in result\n        else:\n            assert status == 0 and result == {\"ok\": True, \"solver_called\": True}\nPY\n```",
+  "reported_by": {
+    "login": "yiweny",
+    "association": "NONE",
+    "source_url": "https://github.com/rdi-berkeley/agents-last-exam/pull/130",
+    "reported_at": "2026-10-26T20:11:56Z"
+  }
+}

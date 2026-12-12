@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/649",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 649,
+  "title": "fix(evaluation): require the complete copied file path",
+  "body": "The file-search task 716a6079 accepts a path with an added .bak suffix or unrelated prefix because it uses substring matching.\n\nAdd a task-scoped exact clipboard path metric, allowing only trailing CR/LF, and put the clipboard observation in result and the host rule in expected. Preserve the legacy substring metric for other callers.\n\nValidation: 13 tests, 29 subtests passed across clipboard and existing OS-task matching tests; wrong suffixes/prefixes, additional lines, wrong case, missing/non-string values, correct path, and line endings are covered. git diff --check passed.\n\nRelated to #638. This evaluates the requested clipboard outcome, not the agent's discovery process or the authenticity of the guest service. No full VM benchmark was run.",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/649#issuecomment-6287979290",
+      "user": "chatgpt-codex-connector[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-10-20T09:35:47Z",
+      "updated_at": "2026-10-20T09:36:55Z",
+      "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"3ab97ec4bc1c310b09cd142e4eda65013f9807a6\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-20T09:36:54.630427Z\">2026-10-20T09:36:54.630427Z</relative-time> | `3ab97ec` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/desktop_env/evaluators/metrics/__init__.py b/desktop_env/evaluators/metrics/__init__.py\nindex f4d655d67..c96f8b151 100644\n--- a/desktop_env/evaluators/metrics/__init__.py\n+++ b/desktop_env/evaluators/metrics/__init__.py\n@@ -3,7 +3,8 @@\n     is_utc_0,\n     check_text_enlarged,\n     check_moved_jpgs,\n-    is_in_vm_clickboard\n+    is_in_vm_clickboard,\n+    check_clipboard_path\n )\n from .chrome import (\n     is_expected_tabs,\ndiff --git a/desktop_env/evaluators/metrics/basic_os.py b/desktop_env/evaluators/metrics/basic_os.py\nindex a42343306..99bed776b 100644\n--- a/desktop_env/evaluators/metrics/basic_os.py\n+++ b/desktop_env/evaluators/metrics/basic_os.py\n@@ -51,6 +51,13 @@ def check_moved_jpgs(directory_list, rule):\n         return 0\n \n \n+def check_clipboard_path(clipboard_text, rule):\n+    \"\"\"Compare the complete copied path, allowing terminal line endings only.\"\"\"\n+    if not isinstance(clipboard_text, str):\n+        return 0\n+    return int(clipboard_text.rstrip(\"\\r\\n\") == rule[\"expected\"])\n+\n+\n def is_in_vm_clickboard(config, terminal_output):\n     print(\"terminal_output: \")\n     print(terminal_output)\ndiff --git a/evaluation_examples/examples/multi_apps/716a6079-22da-47f1-ba73-c9d58f986a38.json b/evaluation_examples/examples/multi_apps/716a6079-22da-47f1-ba73-c9d58f986a38.json\nindex d5a054eb6..997ae05ee 100644\n--- a/evaluation_examples/examples/multi_apps/716a6079-22da-47f1-ba73-c9d58f986a38.json\n+++ b/evaluation_examples/examples/multi_apps/716a6079-22da-47f1-ba73-c9d58f986a38.json\n@@ -36,13 +36,13 @@\n     \"terminal\"\n   ],\n   \"evaluator\": {\n-    \"func\": \"is_in_vm_clickboard\",\n-    \"expected\": {\n+    \"func\": \"check_clipboard_path\",\n+    \"result\": {\n       \"type\": \"vm_command_line\",\n       \"command\": \"xsel --clipboard --output\",\n-      \"shell\": \"true\"\n+      \"shell\": true\n     },\n-    \"result\": {\n+    \"expected\": {\n       \"type\": \"rule\",\n       \"rules\": {\n         \"expected\": \"/home/user/Data3/List3/secret.docx\"\n@@ -52,4 +52,4 @@\n   \"proxy\": false,\n   \"fixed_ip\": false,\n   \"possibility_of_env_change\": \"low\"\n-}\n\\ No newline at end of file\n+}\ndiff --git a/tests/test_clipboard_path.py b/tests/test_clipboard_path.py\nnew file mode 100644\nindex 000000000..0ed9cce7c\n--- /dev/null\n+++ b/tests/test_clipboard_path.py\n@@ -0,0 +1,43 @@\n+import importlib.util\n+import json\n+from pathlib import Path\n+import unittest\n+\n+\n+ROOT = Path(__file__).resolve().parents[1]\n+spec = importlib.util.spec_from_file_location('basic_os', ROOT / 'desktop_env/evaluators/metrics/basic_os.py')\n+metric = importlib.util.module_from_spec(spec)\n+spec.loader.exec_module(metric)\n+PATH = '/home/user/Data3/List3/secret.docx'\n+RULE = {'expected': PATH}\n+\n+\n+class ClipboardPathTests(unittest.TestCase):\n+    def test_exact_path_and_line_endings_pass(self):\n+        for value in (PATH, PATH + '\\n', PATH + '\\r\\n'):\n+            with self.subTest(value=value):\n+                self.assertEqual(metric.check_clipboard_path(value, RULE), 1)\n+\n+    def test_other_paths_and_extra_text_fail(self):\n+        for value in (PATH + '.bak', '/backup' + PATH, PATH + '/file', PATH.upper(),\n+                      'Found: ' + PATH, PATH + '\\n/another/file', ' ' + PATH,\n+                      '', '\\n', None, [PATH], PATH.encode()):\n+            with self.subTest(value=value):\n+                self.assertEqual(metric.check_clipboard_path(value, RULE), 0)\n+\n+    def test_legacy_substring_metric_is_unchanged(self):\n+        self.assertEqual(metric.is_in_vm_clickboard(RULE, PATH + '.bak'), 1)\n+\n+    def test_task_passes_observation_then_host_rule(self):\n+        task = json.loads((ROOT / 'evaluation_examples/examples/multi_apps/716a6079-22da-47f1-ba73-c9d58f986a38.json').read_text())\n+        evaluator = task['evaluator']\n+        self.assertEqual(evaluator['result']['type'], 'vm_command_line')\n+        self.assertEqual(evaluator['expected']['type'], 'rule')\n+        self.assertIs(evaluator['result']['shell'], True)\n+        function = getattr(metric, evaluator['func'])\n+        self.assertEqual(function(PATH, evaluator['expected']['rules']), 1)\n+        self.assertEqual(function(PATH + '.bak', evaluator['expected']['rules']), 0)\n+\n+\n+if __name__ == '__main__':\n+    unittest.main()\n",
+  "github_state": "closed",
+  "github_created_at": "2026-10-20T09:35:39Z",
+  "github_updated_at": "2026-10-21T12:25:20Z",
+  "github_author": "Timothyxxx",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2026-10-21T12:25:20Z",
+  "github_merged_at": "2026-10-21T12:25:20Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #649 fixes the original OSWorld file-search task 716a6079-22da-47f1-ba73-c9d58f986a38. Its clipboard evaluator previously accepted a substring match, including paths with an extra suffix. The original OSWorld desktop-env 1.0.3 release retains the task and compares the complete clipboard path after stripping trailing CR and LF. OSWorld V2.1 enumerates 108 numbered Python tasks in its official task list and release hash manifest. The UUID-named JSON remains in the V2.1 source tree as a legacy example and is absent from both official manifests.",
+  "reviewed_at": "2026-12-12T05:26:11Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/649",
+    "https://github.com/xlang-ai/OSWorld/commit/5284441147ad533a688c805ca8d2f55493ee56d2",
+    "https://github.com/xlang-ai/OSWorld/blob/354b239dee50f6d74ec443906f1d5c2b1c9afcb1/desktop_env/evaluators/metrics/basic_os.py#L72-L82",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L254",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/multi_apps/716a6079-22da-47f1-ba73-c9d58f986a38.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/basic_os.py#L72-L76",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/test_v2.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.task_hashes.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/examples/multi_apps/716a6079-22da-47f1-ba73-c9d58f986a38.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/docs/MIGRATING_v2.1_FROM_OSWORLD_V1.md#L154-L166"
+  ]
+}

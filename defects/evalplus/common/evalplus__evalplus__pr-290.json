@@ -1,0 +1,32 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "evalplus__evalplus__evalplus__pr-290",
+  "benchmark_name": "evalplus",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "EvalPlus decoders leak stop strings through a shared mutable list",
+  "summary": "In EvalPlus v0.3.1, vLLM decoders for HumanEval+ and MBPP+ share a mutable stop-string list. Initializing a second decoder in the same process can change where the first decoder stops generating code.",
+  "canonical_source_url": "https://github.com/evalplus/evalplus/pull/290",
+  "evidence_urls": [
+    "https://github.com/evalplus/evalplus/pull/290",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/codegen.py#L188-L224",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/provider/__init__.py",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/provider/base.py#L18-L29",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/provider/utility.py#L3-L18",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/provider/vllm.py#L30-L68",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/provider/base.py#L19-L30",
+    "https://github.com/evalplus/evalplus/blob/0385a43e2fdd996b2cc5da22fec21532a7bb8201/evalplus/provider/base.py#L19-L30"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2025-10-24T19:04:41Z",
+  "last_reviewed_at": "2026-12-12T00:29:38Z",
+  "decision_note": "EvalPlus v0.3.1 routes both HumanEval+ and MBPP+ through the same decoder factory. The base decoder aliases the global EOS list, and vLLM appends dataset-specific strings in place before passing the resulting list to SamplingParams. The container started and loaded the pinned source successfully. The harness-level reproduction used synthetic HumanEval and MBPP decoder inputs, with no dataset task IDs sampled. It ran the released factory and vLLM adapter with a stub tokenizer and generation engine. With the released base decoder, constructing a HumanEval decoder added the HumanEval-only `\\ndef ` stop string to an already initialized MBPP decoder's generation request and mutated global EOS. The stub engine cut the synthetic completion before its helper function. With the base decoder from PR #290, the global list stayed unchanged, the stop string was absent from the MBPP request, and the stub returned the entire completion. The observed cross-decoder leak matches the PR claim. PR #290 is open.\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.12-slim python - <<'PY'\nimport sys\nfrom types import ModuleType, SimpleNamespace\nfrom urllib.request import urlopen\n\nrepo = \"https://raw.githubusercontent.com/evalplus/evalplus/\"\nrelease = \"e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2\"\nfix = \"0385a43e2fdd996b2cc5da22fec21532a7bb8201\"\n\ndef module(name, **attrs):\n    obj = ModuleType(name)\n    obj.__dict__.update(attrs)\n    sys.modules[name] = obj\n    return obj\n\ndef load(path, rev):\n    name = path[:-3].replace(\"/\", \".\")\n    obj = module(name)\n    with urlopen(repo + rev + \"/\" + path, timeout=20) as response:\n        exec(compile(response.read(), path, \"exec\"), obj.__dict__)\n    return obj\n\nreceived = []\nmarker = \"\\ndef \"\ncompletion = \"return value\\ndef helper():\\n    return 1\"\n\nclass Engine:\n    def __init__(self, **kwargs):\n        pass\n\n    def generate(self, prompts, params, **kwargs):\n        received.append(list(params.stop))\n        ends = [completion.find(s) for s in params.stop if s in completion]\n        text = completion[:min(ends, default=len(completion))]\n        return [SimpleNamespace(outputs=[SimpleNamespace(text=text)])]\n\nmodule(\"evalplus\", __path__=[])\nmodule(\"transformers\", AutoTokenizer=SimpleNamespace(\n    from_pretrained=lambda *a, **k: SimpleNamespace(chat_template=None)))\nmodule(\"vllm\", LLM=Engine, SamplingParams=SimpleNamespace)\n\nfor base_rev, leaked in [(release, True), (fix, False)]:\n    utility = load(\"evalplus/provider/utility.py\", release)\n    load(\"evalplus/provider/base.py\", base_rev)\n    factory = load(\"evalplus/provider/__init__.py\", release)\n    module(\"evalplus.provider\", __path__=[], make_model=factory.make_model)\n    load(\"evalplus/provider/vllm.py\", release)\n    original = list(utility.EOS)\n    mbpp = factory.make_model(\"fixture\", \"vllm\", \"mbpp\")\n    assert marker not in mbpp.eos\n    factory.make_model(\"fixture\", \"vllm\", \"humaneval\")\n    result = mbpp.codegen(\"fixture\", do_sample=False)[0]\n    assert (utility.EOS != original) is leaked\n    assert (marker in received[-1]) is leaked\n    assert result == (\"return value\" if leaked else completion)\n    print(base_rev, \"global EOS mutated:\", leaked,\n          \"HumanEval stop passed to MBPP:\", marker in received[-1],\n          \"MBPP generated text:\", repr(result))\nPY\n```",
+  "reported_by": {
+    "login": "m0radt",
+    "association": "CONTRIBUTOR",
+    "source_url": "https://github.com/evalplus/evalplus/pull/290",
+    "reported_at": "2025-10-24T19:04:41Z"
+  }
+}

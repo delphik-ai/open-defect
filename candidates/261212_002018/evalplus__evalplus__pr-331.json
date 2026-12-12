@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/331",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 331,
+  "title": "fix(mbpp): repair Mbpp/287 integer canonical oracle",
+  "body": "Fixes #308.\n\nMbpp/287's oracle used true division, so `plus_input` values such as `1000000` produced a float ground truth for an explicitly integer-valued task and were flagged as test removals. Add a small, idempotent repair tool that rewrites only `Mbpp/287`'s `canonical_solution` to the exact integer formula and writes a new dataset file; the original source is never overwritten.\n\nThis keeps the task and its tests intact while making the reference oracle consistent with the documented integer contract. It is complementary to the FP-hardening suite in #310.\n\n## Tests\n\n`pytest -q tests/test_square_sum_oracle_repair.py` → 14 passed.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tests/test_square_sum_oracle_repair.py b/tests/test_square_sum_oracle_repair.py\nnew file mode 100644\nindex 0000000000..d500cbc68d\n--- /dev/null\n+++ b/tests/test_square_sum_oracle_repair.py\n@@ -0,0 +1,84 @@\n+import copy\n+import json\n+import subprocess\n+import sys\n+from pathlib import Path\n+\n+import pytest\n+\n+from tools.mbpp.fix_square_sum import fix\n+\n+\n+@pytest.fixture\n+def data():\n+    return [\n+        {\"task_id\": \"Mbpp/other\", \"canonical_solution\": \"unchanged\"},\n+        {\n+            \"task_id\": \"Mbpp/287\",\n+            \"entry_point\": \"square_Sum\",\n+            \"canonical_solution\": \"def square_Sum(n): return 2*n*(n+1)*(2*n+1)/3\",\n+            \"prompt\": \"sum of squares of first n even natural numbers\",\n+            \"contract\": \"non-negative integer n\",\n+            \"base_input\": [[2], [3], [4]],\n+            \"plus_input\": [[0], [1], [1000000]],\n+            \"atol\": 0,\n+        },\n+    ]\n+\n+\n+def test_changes_only_the_requested_canonical_solution(data):\n+    original = copy.deepcopy(data)\n+    repaired = fix(data)\n+    assert repaired[0] == original[0]\n+    for key in original[1]:\n+        if key != \"canonical_solution\":\n+            assert repaired[1][key] == original[1][key]\n+    assert fix(copy.deepcopy(repaired)) == repaired\n+\n+\n+@pytest.mark.parametrize(\"n\", [0, 1, 2, 3, 4, 100, 999999, 1000000, 1000009])\n+def test_reference_agrees_with_direct_integer_summation(data, n):\n+    scope = {}\n+    exec(fix(data)[1][\"canonical_solution\"], scope)\n+    result = scope[\"square_Sum\"](n)\n+    assert isinstance(result, int)\n+    assert result == sum(even * even for even in range(2, 2 * n + 1, 2))\n+\n+\n+@pytest.mark.parametrize(\"problem\", [\"missing\", \"duplicate\", \"wrong_entry_point\"])\n+def test_refuses_unexpected_input(data, problem):\n+    if problem == \"missing\":\n+        data = data[:1]\n+    elif problem == \"duplicate\":\n+        data.append(copy.deepcopy(data[1]))\n+    else:\n+        data[1][\"entry_point\"] = \"different_problem\"\n+    original = copy.deepcopy(data)\n+    with pytest.raises(ValueError):\n+        fix(data)\n+    assert data == original\n+\n+\n+def test_cli_writes_new_dataset_and_preserves_source(data, tmp_path):\n+    script = Path(__file__).resolve().parents[1] / \"tools/mbpp/fix_square_sum.py\"\n+    source = tmp_path / \"source.jsonl\"\n+    destination = tmp_path / \"fixed.jsonl\"\n+    source.write_text(\"\".join(json.dumps(task) + \"\\n\" for task in data))\n+    original = source.read_bytes()\n+    subprocess.run(\n+        [sys.executable, str(script), str(source), str(destination)], check=True\n+    )\n+    assert source.read_bytes() == original\n+    assert [json.loads(line) for line in destination.read_text().splitlines()] == fix(\n+        data\n+    )\n+    result = subprocess.run(\n+        [sys.executable, str(script), str(source), str(source)], capture_output=True\n+    )\n+    assert result.returncode != 0\n+    assert source.read_bytes() == original\n+    result = subprocess.run(\n+        [sys.executable, str(script), str(source), str(destination)],\n+        capture_output=True,\n+    )\n+    assert result.returncode != 0\ndiff --git a/tools/mbpp/fix_square_sum.py b/tools/mbpp/fix_square_sum.py\nnew file mode 100644\nindex 0000000000..04d4882cfe\n--- /dev/null\n+++ b/tools/mbpp/fix_square_sum.py\n@@ -0,0 +1,36 @@\n+\"\"\"Repair Mbpp/287's integer oracle without changing its tests (issue #308).\"\"\"\n+\n+\n+def fix(data):\n+    tasks = [task for task in data if task[\"task_id\"] == \"Mbpp/287\"]\n+    if len(tasks) != 1 or tasks[0][\"entry_point\"] != \"square_Sum\":\n+        raise ValueError(\n+            \"Expected exactly one Mbpp/287 task with square_Sum entry point\"\n+        )\n+    tasks[0][\n+        \"canonical_solution\"\n+    ] = \"\"\"\n+def square_Sum(n):\n+    return 2 * n * (n + 1) * (2 * n + 1) // 3\n+\"\"\"\n+    return data\n+\n+\n+if __name__ == \"__main__\":\n+    import argparse\n+    import json\n+    from pathlib import Path\n+\n+    parser = argparse.ArgumentParser(description=__doc__)\n+    parser.add_argument(\"source\", type=Path)\n+    parser.add_argument(\"destination\", type=Path)\n+    args = parser.parse_args()\n+    if args.source.resolve() == args.destination.resolve():\n+        parser.error(\"Source and destination must differ\")\n+    with args.source.open() as source:\n+        data = [json.loads(line) for line in source if line.strip()]\n+    data = fix(data)\n+    # New output only: the official source/version is never overwritten.\n+    with args.destination.open(\"x\") as destination:\n+        for task in data:\n+            destination.write(json.dumps(task) + \"\\n\")\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-11T14:12:58Z",
+  "github_updated_at": "2026-11-11T14:13:09Z",
+  "github_author": "bosprimigenious",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "mbpp-plus",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "mbpp-plus__evalplus__evalplus__issue-308",
+  "task_names": [
+    "Mbpp/287"
+  ],
+  "resolution": "fixing",
+  "summary": "PR #331 proposes replacing the rounded floating-point reference for MBPP+ task Mbpp/287 with an exact integer formula.",
+  "decision_note": "EvalPlus v0.3.1 defaults to MBPP+ v0.2.0, the latest published MBPP+ dataset. Its Mbpp/287 row uses true division in square_Sum and includes 1000000 as a plus input. EvalPlus derives expected outputs from that reference. At this input the rounded float differs from the exact integer, and the evaluator rejects the integer at the type check before applying tolerance. This is the same oracle defect reported in issue #308. Open PR #331 targets that row, replaces true division with integer division, and adds regression tests that compare the repaired result with direct integer summation. Its repair tool writes a separate dataset file, and the published dataset still contains the original oracle.",
+  "reviewed_at": "2026-12-12T05:32:22Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/331",
+    "https://github.com/evalplus/evalplus/issues/308",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/mbppplus_release/releases/tag/v0.2.0",
+    "https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/MbppPlus.jsonl.gz",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/mbpp.py#L16-L31",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/utils.py#L14-L24",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L42-L70",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/__init__.py#L150-L209",
+    "https://github.com/evalplus/evalplus/blob/2b20b2c403ac3b43c5152b9df67271695c2eefe7/tools/mbpp/fix_square_sum.py",
+    "https://github.com/evalplus/evalplus/blob/2b20b2c403ac3b43c5152b9df67271695c2eefe7/tests/test_square_sum_oracle_repair.py"
+  ]
+}

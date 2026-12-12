@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/mathllm/MATH-V/issues/3",
+  "repo": "mathllm/math-v",
+  "source_type": "github_issue",
+  "github_number": 3,
+  "title": "Pattern match failed to capture `(A) A`",
+  "body": "Hi! I've got some problem when I check the evaluate policy.\r\nGenerate the answer without a newline, such as `(A) something` is a common pattern，however it will be interpreted as `asomething` by [evaluate](https://github.com/mathvision-cuhk/MATH-V/blob/main/evaluation/evaluate.py )\r\n\r\nexample(the extraction is expected to be `c` instead of `c60`):\r\n![image](https://github.com/mathvision-cuhk/MATH-V/assets/92617158/57722b00-1310-4e4e-97dc-bf8c11da4609)\r\n\r\nexperiment:\r\nin line 26~27, we have:\r\n```python\r\n                if model_answer.endswith(f\" {c}.\") or model_answer.endswith(f\" ({c}).\") or model_answer.startswith(f\"{c}\\n\") or model_answer.startswith(f\"({c})\\n\") or model_answer.startswith(f\"({c}) {c}\\n\"):\r\n                    model_answer = c\r\n```\r\nby change it into(remove the `\\n` in pattern)\r\n```python\r\n               if response.endswith(f\" {c}.\") or response.endswith(f\" ({c}).\") or response.startswith(f\"{c}\") or response.startswith(f\"({c})\"):\r\n                    model_answer = c\r\n```\r\n\r\nI got a doubled pass rate in llava-7b(7.24->16.12%)\r\n\r\nQuestion:\r\nThe pattern seems to be misleading when we try to extract a multiple choice answer, why should we except a newline between choice character and its content or at the end?\r\n\r\nThanks for any help!\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/mathllm/MATH-V/issues/3#issuecomment-2238580375",
+      "user": "mathvision-cuhk",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-07-19T07:51:10Z",
+      "updated_at": "2024-07-19T07:51:10Z",
+      "body": "Hello, thank you for your attention.\r\n\r\nDifferent prompts may influence the output of the model and the corresponding answer extraction. However, the variation in the results of our article is not as significant as you reported—a gap within 2%. Since the evaluation code for different models is the same, the assessment remains fair.\r\n\r\nRegarding the extraction issue, MATH-Vision has now been integrated in [open-compass/VLMEvalKit](https://github.com/open-compass/VLMEvalKit). This uses language models to extract answers, thereby avoiding the aforementioned problems. I hope this information is helpful to you."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2024-06-19T20:16:24Z",
+  "github_updated_at": "2024-07-19T07:51:10Z",
+  "github_author": "huiyeruzhou",
+  "github_author_association": "NONE",
+  "github_closed_at": "2024-07-19T07:51:10Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mathvision"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "mathvision",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "mathvision__mathllm__math-v__issue-3",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "MATH-Vision evaluator misgrades correct choice labels followed by option text on the same line",
+  "summary": "The reference evaluator can mark correct multiple-choice responses wrong when a parenthesized choice label and the option text appear on the same line. It joins the label and text into one answer string, so `(D) 75` becomes `d75` and fails grading.",
+  "decision_note": "The official MATH-Vision README directs users to evaluation/evaluate.py, which grades the full data/test.jsonl split. At the audited revision, the shortcut recognizes a parenthesized choice followed by a newline, while the fallback removes spaces and parentheses and joins a same-line choice to its text. For example, `(D) 75` becomes `d75` and scores incorrect on item 2447. The maintainer points to VLMEvalKit as an alternate evaluator. The upstream LaTeX delimiter fix leaves the choice shortcut intact. This is a shared evaluator defect.\n\nL3 preflight: the standalone Python container started and installed the pinned dependencies. The reproduction used the official evaluator directly. Of 52 archived LLaVA-v1.5-7B responses starting with the gold choice label and same-line text, the five selected by SHA-256 of defect ID plus item ID were 749, 2435, 664, 2447, and 1937. All five original responses scored incorrect. Changing only the space after `(D)` to a newline extracted `d` and scored correct for all five. This reproduces the reported parser failure. The reported aggregate score change was outside the sampled check.\n\nReproduction:\n```sh\ndocker run --rm -i --platform linux/amd64 -w /testbed python:3.11-slim python - <<'PY'\nimport hashlib\nimport json\nimport re\nimport subprocess\nimport sys\nfrom pathlib import Path\nfrom urllib.request import urlopen\n\nsubprocess.run([sys.executable, \"-m\", \"pip\", \"install\", \"-q\", \"latex2sympy2==1.9.1\", \"antlr4-python3-runtime==4.7.2\", \"sympy==1.12\", \"numpy==1.26.4\", \"fire==0.7.1\", \"tqdm==4.67.1\"], check=True)\nref = \"96ba562222af7a3206b6c3cdd0cd63df1e963971\"\npredictions = \"outputs/open-source/LLavA/LLaVA-v1.5-7B.jsonl\"\nfor path in (\"evaluation/evaluate.py\", \"evaluation/utils.py\", \"data/test.jsonl\", predictions):\n    target = Path(path)\n    target.parent.mkdir(parents=True, exist_ok=True)\n    target.write_bytes(urlopen(f\"https://raw.githubusercontent.com/mathllm/MATH-V/{ref}/{path}\").read())\n\nsys.path.insert(0, \"evaluation\")\nfrom evaluate import evaluate, id_raw, load_jsonl\n\nseed = \"mathvision__mathllm__math-v__issue-3\"\ndef has_gold_prefix(row):\n    gold = id_raw[row[\"id\"]]\n    return gold[\"options\"] and re.match(r\"\\(\" + gold[\"answer\"] + r\"\\) \\S\", row[\"response\"].strip())\n\neligible = [row for row in load_jsonl(predictions) if has_gold_prefix(row)]\nsample = sorted(eligible, key=lambda row: hashlib.sha256((seed + row[\"id\"]).encode()).hexdigest())[:5]\nprint(\"Eligible responses:\", len(eligible), flush=True)\nrows = []\nfor row in sample:\n    label = id_raw[row[\"id\"]][\"answer\"]\n    rows.append({\"id\": row[\"id\"], \"response\": row[\"response\"]})\n    rows.append({\"id\": row[\"id\"], \"response\": f\"({label})\\n{row['response'].strip()[4:]}\"})\nPath(\"answers.jsonl\").write_text(\"\".join(json.dumps(row) + \"\\n\" for row in rows))\nevaluate(\"answers.jsonl\", regen_answer=True)\nfor row in load_jsonl(\"answers.jsonl\"):\n    print(row)\nPY\n```",
+  "reviewed_at": "2026-12-11T15:45:23Z",
+  "checked_urls": [
+    "https://github.com/mathllm/MATH-V/issues/3",
+    "https://github.com/mathllm/MATH-V/issues/3#issuecomment-2238580375",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/README.md#-evaluation",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/evaluation/evaluate.py#L9-L49",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/evaluation/utils.py#L416-L443",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/data/test.jsonl",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/outputs/open-source/LLavA/LLaVA-v1.5-7B.jsonl",
+    "https://github.com/mathllm/MATH-V/commit/b8fffe39b0be80b550f4f534fc071c101225b4c5"
+  ]
+}

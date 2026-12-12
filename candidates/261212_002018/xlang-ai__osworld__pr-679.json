@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/679",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 679,
+  "title": "fix(tasks): invalidate stale ECS reference caches by checksum",
+  "body": "Follow up #676's review finding: changing the golden URL alone leaves an existing `supported_rate-gt.xlsx` cache valid because the cloud getter keys unpinned files by destination.\n\nAdd the SHA-256 of the reviewed golden workbook to the task's existing cloud_file configuration. The getter now replaces stale cache bytes, reuses a matching reference, and rejects a mismatched download before replacing the cache.\n\nValidation: all 8 ECS tests plus 6 cloud-file integrity tests pass (14 tests, 6 subtests). The new task-config tests exercise the production getter with a stale cache, corrected workbook bytes, repeated cache reuse, and wrong-download failure/temporary-file cleanup.",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/679#issuecomment-6574653480",
+      "user": "chatgpt-codex-connector[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-11-02T10:18:22Z",
+      "updated_at": "2026-11-02T10:18:53Z",
+      "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"57a033f4ff57d39b18f8e421ac70f879eb4dcb11\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-11-02T10:18:52.871055Z\">2026-11-02T10:18:52.871055Z</relative-time> | `57a033f` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/evaluation_examples/examples/multi_apps/881deb30-9549-4583-a841-8270c65f2a17.json b/evaluation_examples/examples/multi_apps/881deb30-9549-4583-a841-8270c65f2a17.json\nindex 9b0d76671..a3031906c 100644\n--- a/evaluation_examples/examples/multi_apps/881deb30-9549-4583-a841-8270c65f2a17.json\n+++ b/evaluation_examples/examples/multi_apps/881deb30-9549-4583-a841-8270c65f2a17.json\n@@ -136,7 +136,8 @@\n     \"expected\": {\n       \"type\": \"cloud_file\",\n       \"path\": \"https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/249d2aa77e3e3d0c0220405b251236c376044f2f/multi_apps/881deb30-9549-4583-a841-8270c65f2a17/supported_rate_gt.xlsx\",\n-      \"dest\": \"supported_rate-gt.xlsx\"\n+      \"dest\": \"supported_rate-gt.xlsx\",\n+      \"sha256\": \"02b7f5bb054f542d644ee318165cc6b9c79c9bee07b1370038edec2b1e5703be\"\n     },\n     \"options\": {\n       \"rules\": [\ndiff --git a/tests/test_ecs_reference_data.py b/tests/test_ecs_reference_data.py\nindex 72f3c1a03..3c18daf84 100644\n--- a/tests/test_ecs_reference_data.py\n+++ b/tests/test_ecs_reference_data.py\n@@ -1,11 +1,15 @@\n \"\"\"ECS reference data checked against the nine source PDFs' Total rows.\"\"\"\n import json\n+import hashlib\n from pathlib import Path\n import tempfile\n import unittest\n+from types import SimpleNamespace\n+from unittest.mock import Mock, patch\n \n from openpyxl import load_workbook\n from test_compare_table_preserve_cells import compare_table\n+from test_cloud_file_integrity import getters\n \n ROOT = Path(__file__).resolve().parents[1]\n FIXTURES = ROOT / 'tests/fixtures/ecs_rates'\n@@ -57,6 +61,35 @@ def test_full_precision_ratios_pass_real_task_metric(self):\n     def test_unmodified_template_fails(self):\n         self.assertEqual(compare_table(str(FIXTURES / 'supported_rate.xlsx'), str(GOLD), rules=self.rules), 0)\n \n+    def test_stale_reference_cache_is_replaced_and_then_reused(self):\n+        config = self.task['evaluator']['expected']\n+        content = GOLD.read_bytes()\n+        self.assertEqual(config['sha256'], hashlib.sha256(content).hexdigest())\n+        with tempfile.TemporaryDirectory() as tmp:\n+            env = SimpleNamespace(cache_dir=tmp)\n+            cached = Path(tmp) / config['dest']\n+            cached.write_bytes(b'old reference from previous task revision')\n+            response = Mock()\n+            response.iter_content.return_value = [content]\n+            with patch.object(getters.requests, 'get', return_value=response) as download:\n+                self.assertEqual(Path(getters.get_cloud_file(env, config)).read_bytes(), content)\n+                self.assertEqual(Path(getters.get_cloud_file(env, config)).read_bytes(), content)\n+            download.assert_called_once_with(config['path'], stream=True)\n+\n+    def test_wrong_reference_download_cannot_replace_cache(self):\n+        config = self.task['evaluator']['expected']\n+        with tempfile.TemporaryDirectory() as tmp:\n+            env = SimpleNamespace(cache_dir=tmp)\n+            cached = Path(tmp) / config['dest']\n+            cached.write_bytes(b'stale')\n+            response = Mock()\n+            response.iter_content.return_value = [b'wrong download']\n+            with patch.object(getters.requests, 'get', return_value=response):\n+                with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):\n+                    getters.get_cloud_file(env, config)\n+            self.assertEqual(cached.read_bytes(), b'stale')\n+            self.assertEqual(list(Path(tmp).glob('*.tmp.*')), [])\n+\n     def test_calendar_years_and_wrong_order_fail(self):\n         with tempfile.TemporaryDirectory() as tmp:\n             for value in ('2015', '2016/2017'):\n",
+  "github_state": "closed",
+  "github_created_at": "2026-11-02T10:18:12Z",
+  "github_updated_at": "2026-11-02T10:18:53Z",
+  "github_author": "Timothyxxx",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2026-11-02T10:18:47Z",
+  "github_merged_at": "2026-11-02T10:18:47Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "Before PR #679, the original OSWorld ECS spreadsheet task 881deb30-9549-4583-a841-8270c65f2a17 supplied a new reference URL with the same cache destination and no checksum. The cloud getter therefore reused an existing workbook at that destination without checking its contents, allowing the evaluator to grade against stale reference data. The merged change pins the workbook SHA-256 and adds regression tests for stale-cache replacement and download integrity. The desktop-env 1.0.3 release retains the fix and lists the task in the original OSWorld suite. The active OSWorld V2.1 release selects 108 tasks. The ECS UUID is absent from both its task list and its pinned task hash manifest, even though the tagged repository contains a legacy JSON for that UUID. The reported defect applies to the original OSWorld task set.",
+  "reviewed_at": "2026-12-12T05:30:05Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/679",
+    "https://github.com/xlang-ai/OSWorld/pull/676",
+    "https://github.com/xlang-ai/OSWorld/blob/7aa05590dca5bdd6daa2985e5943a9d214f97bf2/evaluation_examples/examples/multi_apps/881deb30-9549-4583-a841-8270c65f2a17.json#L129-L141",
+    "https://github.com/xlang-ai/OSWorld/blob/7aa05590dca5bdd6daa2985e5943a9d214f97bf2/desktop_env/evaluators/getters/file.py#L88-L124",
+    "https://github.com/xlang-ai/OSWorld/commit/57a033f4ff57d39b18f8e421ac70f879eb4dcb11",
+    "https://github.com/xlang-ai/OSWorld/blob/57a033f4ff57d39b18f8e421ac70f879eb4dcb11/tests/test_ecs_reference_data.py#L64-L91",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L247",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/multi_apps/881deb30-9549-4583-a841-8270c65f2a17.json#L129-L141",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/test_v2.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.task_hashes.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/examples/multi_apps/881deb30-9549-4583-a841-8270c65f2a17.json"
+  ]
+}

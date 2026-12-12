@@ -1,0 +1,54 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/328",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 328,
+  "title": "Read/write per-solution .py files as UTF-8",
+  "body": "`write_directory` and `load_solutions` (folder format) open the per-solution `.py` files without an encoding. `evalplus.codegen` writes the same files with `encoding=\"utf-8\"`, so on platforms whose default encoding is not UTF-8 (Windows cp1252) the directory format fails or is misread whenever a solution contains a non-ASCII character (e.g. a comment).\n\nRepro on unmodified code (Windows, `python -X utf8=0`, locale cp1252):\n\n```python\nsol = \"def f():\\n    # \\u2192 arrow\\n    return 1\\n\"\nwrite_directory(d, [{\"task_id\": \"HumanEval/0\", \"solution\": sol}])\n# UnicodeEncodeError: 'charmap' codec can't encode character '\\u2192'\n\n# a UTF-8 file written by codegen, read back:\n[s[\"solution\"] == sol for s in load_solutions(d2)]   # [False] (mojibake)\n```\n\nFix: pass `encoding=\"utf-8\"` in both places. Added `tests/test_data_utils.py` (fails before, passes after under `-X utf8=0`).\n\nAI assistance: this change was prepared with an AI coding assistant and reviewed/tested by me.\n",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/evalplus/pull/328#issuecomment-7397162414",
+      "user": "davrens101",
+      "author_association": "NONE",
+      "created_at": "2026-12-04T00:47:22Z",
+      "updated_at": "2026-12-04T00:47:22Z",
+      "body": "Closing to tidy up my open PRs. Happy to reopen if this is still useful."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/evalplus/data/utils.py b/evalplus/data/utils.py\nindex 2b5fab8735..a784a90bfb 100644\n--- a/evalplus/data/utils.py\n+++ b/evalplus/data/utils.py\n@@ -123,7 +123,7 @@ def load_solutions(sample_path: PathLike) -> Iterable[Dict]:\n             for solution_id in os.listdir(task_path):\n                 solution_path = os.path.join(task_path, solution_id)\n                 if os.path.isfile(solution_path) and solution_path.endswith(\".py\"):\n-                    with open(solution_path, \"r\") as f:\n+                    with open(solution_path, \"r\", encoding=\"utf-8\") as f:\n                         completion = f.read()\n                     yield {\n                         \"_identifier\": solution_path,\n@@ -144,7 +144,7 @@ def write_directory(directory: PathLike, data: Iterable[Dict]):\n         if task_id not in counters:\n             counters[task_id] = 0\n         sample_id = counters[task_id]\n-        with open(os.path.join(task_dir, f\"{sample_id}.py\"), \"w\") as f:\n+        with open(os.path.join(task_dir, f\"{sample_id}.py\"), \"w\", encoding=\"utf-8\") as f:\n             f.write(sample[\"solution\"])\n         counters[task_id] += 1\n \ndiff --git a/tests/test_data_utils.py b/tests/test_data_utils.py\nnew file mode 100644\nindex 0000000000..6f89eeb36a\n--- /dev/null\n+++ b/tests/test_data_utils.py\n@@ -0,0 +1,13 @@\n+from evalplus.data.utils import load_solutions, write_directory\n+\n+SOLUTION = \"def f():\\n    # \\u2192 non-ASCII comment\\n    return 1\\n\"\n+\n+\n+def test_solution_directory_roundtrip_is_utf8(tmp_path):\n+    write_directory(tmp_path, [{\"task_id\": \"HumanEval/0\", \"solution\": SOLUTION}])\n+    written = tmp_path / \"HumanEval_0\" / \"0.py\"\n+    assert written.read_text(encoding=\"utf-8\") == SOLUTION\n+\n+    (loaded,) = list(load_solutions(tmp_path))\n+    assert loaded[\"task_id\"] == \"HumanEval/0\"\n+    assert loaded[\"solution\"] == SOLUTION\n",
+  "github_state": "closed",
+  "github_created_at": "2026-11-10T07:06:50Z",
+  "github_updated_at": "2026-12-04T00:47:22Z",
+  "github_author": "davrens101",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-12-04T00:47:22Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "evalplus",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "evalplus__evalplus__evalplus__pr-328",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "EvalPlus rejects or corrupts non-ASCII Python solution files under non-UTF-8 locales",
+  "summary": "In EvalPlus v0.3.1, the directory-format reader and writer for HumanEval+ and MBPP+ use the locale encoding for per-solution Python files. Under CP1252, the writer can raise UnicodeEncodeError and the evaluator can misdecode UTF-8 files produced by EvalPlus code generation.",
+  "decision_note": "The v0.3.1 evaluator sends HumanEval+ and MBPP+ directory samples through the same load_solutions function. The sanitizer also uses that reader and writes directories through write_directory. Both functions omit the encoding on per-solution Python files, while codegen explicitly writes those files as UTF-8. This is a shared EvalPlus benchmark-level defect. The default branch retains both locale-dependent opens. PR #328 adds explicit UTF-8 reads and writes and was closed without merging.\n\nStandalone container preflight passed with CP1252 as Python's default text encoding and UTF-8 mode disabled. The reproduction used the thread's HumanEval/0 sample ID with a synthetic solution containing U+2192. On v0.3.1, write_directory raised UnicodeEncodeError for U+2192, and load_solutions returned U+00E2 U+2020 U+2019 for the same character in a UTF-8 input file. The PR revision wrote the exact UTF-8 bytes and loaded the original string. Both release failures match the report.\n\nReproduction command\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2g python:3.11-bookworm bash -s <<'SH'\nset -eu\napt-get update -qq\nDEBIAN_FRONTEND=noninteractive apt-get install -y -qq locales\nlocaledef -i en_US -f CP1252 en_US.CP1252\npython -m pip -q install appdirs==1.4.4 tempdir==0.7.1 wget==3.2\nLC_ALL=en_US.CP1252 python -X utf8=0 - <<'PY'\nimport locale\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom urllib.request import urlopen\n\nassert locale.getpreferredencoding(False).lower() == \"cp1252\"\nprint(\"preflight: CP1252 confirmed\")\nsolution = \"def f():\\n    # \\u2192 arrow\\n    return 1\\n\"\nsample = {\"task_id\": \"HumanEval/0\", \"solution\": solution}\nfor label, commit in (\n    (\"v0.3.1\", \"e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2\"),\n    (\"PR 328\", \"62950ca7bfbe893e61a2e602770b10fb6147e03a\"),\n):\n    url = f\"https://raw.githubusercontent.com/evalplus/evalplus/{commit}/evalplus/data/utils.py\"\n    ns = {}\n    with urlopen(url, timeout=30) as response:\n        exec(compile(response.read(), url, \"exec\"), ns)\n    with TemporaryDirectory() as write_dir, TemporaryDirectory() as read_dir:\n        try:\n            ns[\"write_directory\"](write_dir, [sample])\n        except UnicodeEncodeError as exc:\n            assert label == \"v0.3.1\" and exc.object[exc.start] == \"\\u2192\"\n            print(label, type(exc).__name__, exc.encoding)\n        else:\n            assert label == \"PR 328\"\n            assert (Path(write_dir) / \"HumanEval_0\" / \"0.py\").read_bytes() == solution.encode(\"utf-8\")\n            print(label, \"UTF-8 write passed\")\n        path = Path(read_dir) / \"HumanEval_0\" / \"0.py\"\n        path.parent.mkdir()\n        path.write_text(solution, encoding=\"utf-8\")\n        (loaded,) = ns[\"load_solutions\"](read_dir)\n        assert loaded[\"task_id\"] == sample[\"task_id\"]\n        assert (loaded[\"solution\"] == solution) == (label == \"PR 328\")\n        ascii_text = ascii(loaded[\"solution\"])\n        print(label, \"loaded\", ascii_text)\nPY\nSH",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/328",
+    "https://github.com/evalplus/evalplus/pull/328#issuecomment-7397162414",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/utils.py#L118-L149",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/codegen.py#L108-L123",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L167-L200",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/sanitize.py#L199-L235",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/data/utils.py#L118-L149",
+    "https://github.com/evalplus/evalplus/commit/62950ca7bfbe893e61a2e602770b10fb6147e03a"
+  ],
+  "reviewed_at": "2026-12-12T05:32:40Z"
+}

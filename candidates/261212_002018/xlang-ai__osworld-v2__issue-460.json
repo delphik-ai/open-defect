@@ -1,0 +1,63 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld-V2/issues/460",
+  "repo": "xlang-ai/osworld-v2",
+  "source_type": "github_issue",
+  "github_number": 460,
+  "title": "task_056: the replay render finds no melt on the v2.1 reference VM, so every graded run is an infrastructure error",
+  "body": "On the v2.1 reference VM, `task_056` can never be graded: every run that saves a project ends in `EvaluationInfrastructureError(\"Task056 replay infrastructure failed\")`.\n\n### What happens\n\n`evaluate()` re-renders the submitted `OSWorld.mlt` inside the guest through `_task056_render_mlt_on_vm` (`task_056.py`, release `osworld-v2.1`, line 278). The script looks for a renderer in a fixed list (line 293):\n\n```sh\nfor candidate in melt melt-7 /usr/bin/melt /usr/bin/melt-7 /snap/bin/melt /snap/bin/shotcut.melt /snap/shotcut/current/usr/bin/melt /var/lib/snapd/snap/bin/melt; do\n```\n\nand exits 127 when none is found (line 297), which maps to `renderer_dependency_unavailable` (line 328) and raises at line 948.\n\nThe v2.1 reference image (`xlangai/v2-image`, Ubuntu 22.04.3) ships Shotcut only as an AppImage:\n\n```\n/usr/local/bin/shotcut -> /opt/osworld-appimages/shotcut-26.2.26.AppImage\n```\n\nIts `melt` is inside the AppImage and is not on `PATH`. The image has no Shotcut snap, no `melt` package, and the task's setup installs none. None of the candidates exists, so the render exits 127 before it starts, for any project the agent saves.\n\nWe hit this on a guest built from the reference rootfs. On an Ubuntu 24.04 guest where Shotcut came from apt, `melt` was on `PATH` and the same task graded normally.\n\n### Suggested fix\n\nEither of these works. The first keeps the renderer the same version as the Shotcut that wrote the project:\n\n- Add the AppImage's own melt to the candidate list. The AppImage extracts to `usr/bin/melt` and ships a `source-me` for its environment. Alternatively, have setup run `--appimage-extract` once and point the candidate at the result.\n- Or install a `melt` in setup. Note that the jammy archive's MLT is several releases older than Shotcut 26.2.26's MLT 7.37, so newer filters may not load.\n\nWe verified the first option on the reference rootfs. With the AppImage extracted and a wrapper on `PATH` that exports the variables from its `source-me`, `melt --version` reports 7.37.0 and 676 filters load, 109 of them frei0r. A project using `qtext` and `frei0r.glow` rendered with the grader's exact consumer arguments to 1920x1080 h264.\n\nThe `task_*.py` files are distributed through the gated `xlangai/osworld_v2_tasks` dataset, so the change needs to land in the task release.\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld-V2/issues/460#issuecomment-5806597407",
+      "user": "CMGS",
+      "author_association": "NONE",
+      "created_at": "2026-09-24T02:52:07Z",
+      "updated_at": "2026-09-24T02:52:07Z",
+      "body": "`task_055` has the same renderer lookup and fails more quietly.\n\nIts replay script (`task_055.py`, release `osworld-v2.1`) uses the identical candidate list at line 517 and exits 127 at line 530 when none is found. Instead of raising `EvaluationInfrastructureError`, the grader logs:\n\n```\nTask055: replay render failed; score forced to 0\n```\n\n(line 1877) and returns 0.0. On the reference VM that makes every graded `task_055` run look like an agent failure. Two of our runs on the reference rootfs scored 0.0 this way, with the line above in the log. An Ubuntu 24.04 guest with apt's `melt` rendered and scored normally.\n\nThe fix for `task_056` applies here unchanged. Separately, a missing renderer should probably raise the infrastructure error that `task_056` raises, rather than force a zero.\n"
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld-V2/issues/460#issuecomment-6710693776",
+      "user": "boyu-neocognition",
+      "author_association": "NONE",
+      "created_at": "2026-11-07T17:30:50Z",
+      "updated_at": "2026-11-07T17:30:50Z",
+      "body": "same question"
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld-V2/issues/460#issuecomment-7198134584",
+      "user": "linussorg",
+      "author_association": "NONE",
+      "created_at": "2026-11-26T16:49:08Z",
+      "updated_at": "2026-11-26T16:49:08Z",
+      "body": "Fix for both 055 and 056 (falls back to the melt bundled in the Shotcut AppImage; verified on a fresh v2.1 guest): https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/241"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-24T02:37:37Z",
+  "github_updated_at": "2026-11-26T16:49:08Z",
+  "github_author": "CMGS",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "unverified",
+  "audit_level": "L2",
+  "decision_note": "Benchmark is osworld (OSWorld V2): tasks 055 and 056 are listed in evaluation_examples/test_v2.json at the osworld-v2.1 tag, and the v2.1 hash manifest pins task_055.py (79,051 bytes) and task_056.py (43,763 bytes) from the gated Hugging Face dataset xlangai/osworld_v2_tasks at commit 0a1aadad. The issue claims that the v2.1 graders re-render the saved Shotcut project in the guest by looking for melt in a fixed candidate list. It also claims that the v2.1 reference image ships Shotcut only as an AppImage under /opt/osworld-appimages, so the lookup exits 127. Per the claim, task_056 then raises EvaluationInfrastructureError and task_055 forces a score of 0. Neither half could be checked from public sources. The v2.1 task files return 403 without granted dataset access. The last public GitHub copies (commit aecbb688, before task sources moved to the gated dataset; 33,352 and 25,685 bytes) contain no replay render or melt lookup, so the code path was added later and is only in the gated files. The OSWorld-V2 repository at the v2.1 tag has no image build recipe that mentions the Shotcut AppImage or melt. The reference image (xlangai/v2-image, osworld-v2-ubuntu-x86.qcow2.zip) is public but was not booted or inspected. Supporting reports are from third parties only: the reporter, a follow-up comment on task_055, and an open, unmerged dataset PR (osworld_v2_tasks discussion #241) whose author describes the same failure and a fallback to the AppImage melt. No maintainer has responded, and no upstream fix has been merged. An evaluator/environment claim without social proof needs either the current grader source or an L3 run. No L3 run was made, because the run would need the gated grader and a booted v2.1 guest. The status is therefore unverified. To re-check with dataset access, boot the v2.1 image, run `command -v melt; ls /usr/bin/melt* /snap/bin 2>/dev/null; ls /opt/osworld-appimages`, and run Task056.evaluate and Task055.evaluate from osworld-v2.1 on any saved OSWorld.mlt.",
+  "reviewed_at": "2026-12-12T01:41:52Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/issues/460",
+    "https://github.com/xlang-ai/OSWorld-V2/issues/460#issuecomment-5806597407",
+    "https://github.com/xlang-ai/OSWorld-V2/issues/460#issuecomment-7198134584",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/test_v2.json#L57-L58",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.task_hashes.json#L219-L226",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/aecbb688761ff51e7a9ca41e41edc725240ce237/evaluation_examples/task_class/task_055.py",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/aecbb688761ff51e7a9ca41e41edc725240ce237/evaluation_examples/task_class/task_056.py",
+    "https://github.com/xlang-ai/OSWorld-V2/commit/99ae5e47509c6987e87ad28529a77d488104a4e4",
+    "https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/241",
+    "https://huggingface.co/datasets/xlangai/v2-image"
+  ]
+}

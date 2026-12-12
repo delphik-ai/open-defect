@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/596",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 596,
+  "title": "Published HuggingFace Ubuntu image predates #500: guest still leaks one X connection per screenshot and dies at ~220 screenshots",
+  "body": "## Summary\n\nThe Ubuntu VM image published on HuggingFace (`xlangai/ubuntu_osworld`, `Ubuntu.qcow2.zip`) was last modified **2025-08-18**. PR #500 (\"fix xserver connections leak\") merged **2026-05-07**. The published image therefore still ships the pre-#500 guest server, and anyone running it today hits the leak that #500 fixed: the guest dies after roughly **220 screenshots** with `Maximum number of clients reached`.\n\nThe code fix is already in `main`; this is about the artifact.\n\n## What we observed\n\nRunning long trajectories from the published image (apptainer/qemu provider, but the guest server is inside the image so the provider does not matter), every long run died at the same place:\n\n| env step at death | runs |\n|---|---|\n| 221 | 15 |\n| 222 | 9 |\n| 223 | 2 |\n\n29 of 29 long runs, all with `Can't connect to display ... Maximum number of clients reached` in the guest's `/execute` or `/screenshot` response, followed by `RemoteDisconnected` / `ConnectionResetError` from the server. Agents that batch several env steps per agent step (e.g. the gpt-5.x runner) reach this well inside a 120-agent-step budget.\n\n## Direct measurement\n\nInside the guest, counting established connections to the X socket (`ss -x state established | grep -c /tmp/.X11-unix/X`) while the harness takes screenshots:\n\n| screenshots | X connections, published image |\n|---|---|\n| 0 | 28 |\n| 50 | 76 |\n| 100 | 126 |\n| 150 | 176 |\n\n**+1 connection per screenshot.** X11's default client limit is 256, so the wall lands at ~228 screenshots — matching the deaths above.\n\nCause: `desktop_env/server/pyxcursor.py` calls `XOpenDisplay` on every cursor read and never `XCloseDisplay`; the `/screenshot` handler constructs a new `Xcursor()` per call. (#500 also closes the `display.Display()` opened in `/screen_size`, `/window_size` and `/start_recording`.)\n\n## Verification that #500 is the fix\n\nApplying #500's diff to the guest's `/home/user/server/{main.py,pyxcursor.py}` inside the published image and restarting `osworld.service`:\n\n| screenshots | X connections, patched |\n|---|---|\n| 0 | 24 |\n| 100 | 23 |\n| 200 | 23 |\n| 300 | 23 |\n\nFlat; 300/300 screenshots succeeded. #500's diff applies cleanly to the server files in the published image (5 hunks, no conflicts) — so a rebuild is a straight re-image with current `main`.\n\n## Suggested fix\n\nRebuild and republish the HuggingFace image with the current `desktop_env/server/` (which would also pick up #502 and #590). Until then, a note in the README that the published image predates #500 would save people the debugging: this failure mode looks like an unrelated environment crash (a network reset at an arbitrary-looking step), and it took us some time to trace it back to the image.\n\nHappy to share the in-guest measurement script if useful.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_01NXAHacDYAFgkLvqbaWBkfH\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/596#issuecomment-6574513479",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-11-02T10:11:14Z",
+      "updated_at": "2026-11-02T10:11:14Z",
+      "body": "Rechecked the published artifact metadata on 2026-11-02: `Ubuntu.qcow2.zip` still has file commit `9600484566f238a9ce57ea32c33567c6044e41d8` dated 2025-08-05, LFS SHA-256 `b795b6cd4c69b252c1b4f10150a347795555032501b60fd031751ed09b896712`, size 12,273,896,463 bytes. This confirms the published file still predates #500 (the API file-commit date differs from the date originally reported).\n\nMerged #678 adds the README notice and guest update/release acceptance steps. Also verified that the automatic recording updater only replaces recording routes/module; it does not install the screenshot/pyxcursor fixes, so its version check cannot close this issue.\n\nStill open for an image maintainer: rebuild, run ≥300 screenshot/connection-count checks, validate recording, restore the saved image and repeat, then publish checksum/source revision. This environment has no supported VM runtime/KVM or connected HF publishing capability; no new image has been built or published."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-09-22T14:20:44Z",
+  "github_updated_at": "2026-11-02T10:11:14Z",
+  "github_author": "ljang0",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-11-02T10:11:07Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-596",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "The published OSWorld Ubuntu guest image leaks one X11 connection per screenshot and fails after about 220 screenshots",
+  "summary": "The Ubuntu.qcow2.zip guest image that the OSWorld Docker provider downloads from Hugging Face predates the X11 connection leak fix in PR #500. Its guest server opens a new X display for every screenshot cursor read and never closes it. Long trajectories hit the X server client limit after about 220 screenshots and the guest server stops responding. The fix exists in the repository source, but the published image has not been rebuilt.",
+  "decision_note": "Benchmark: osworld (original xlang-ai/OSWorld harness, shared Ubuntu guest image). The Docker provider at HEAD 10f830d8af0557c72c4a43b7a8a9e49fce09e3cd downloads https://huggingface.co/datasets/xlangai/ubuntu_osworld/resolve/main/Ubuntu.qcow2.zip (desktop_env/providers/docker/manager.py line 19). Source read: at the parent of the #500 fix commit 8253399dfa8b3c1d5783a73c29a91f11f7c6d7c3, desktop_env/server/pyxcursor.py calls XOpenDisplay with no XCloseDisplay, and the /screenshot handler in desktop_env/server/main.py constructs a new Xcursor() per request. At HEAD, Xcursor has close() calling XCloseDisplay and the handler uses it as a context manager. The fix therefore exists only in source. Image check: the Hugging Face tree API (curl -s \"https://huggingface.co/api/datasets/xlangai/ubuntu_osworld/tree/main?expand=true\") still reports Ubuntu.qcow2.zip at file commit 9600484566f238a9ce57ea32c33567c6044e41d8 dated 2025-08-05, LFS SHA-256 b795b6cd4c69b252c1b4f10150a347795555032501b60fd031751ed09b896712, which predates the 2026-05-07 merge of #500. Social proof: maintainer Timothyxxx rechecked the same metadata, stated that the published file still predates #500, and noted that the recording updater does not install the screenshot fix. Merged PR #678 (commit d31be83612cde1b2eb02c9c256dec8758f6e4dd8) only adds a README and docs/guest-image-status.md notice; that document says it does not rebuild the image. The reporter measured one extra established X11 connection per screenshot inside the guest and 29 of 29 long runs dying at env steps 221-223 with \"Maximum number of clients reached\"; applying #500 to the guest kept counts flat over 300 screenshots. The guest image boot was not repeated in this audit. The image is shared by every task, so the scope is benchmark_level. No existing osworld artifact or same-run candidate covers this root cause. Issue #515 concerns update notifications in the same image, which is a different root cause. Resolution is found because the issue was closed after the docs-only change while the published image is unchanged.",
+  "reviewed_at": "2026-12-12T01:38:30Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/596",
+    "https://github.com/xlang-ai/OSWorld/issues/596#issuecomment-6574513479",
+    "https://github.com/xlang-ai/OSWorld/pull/500",
+    "https://github.com/xlang-ai/osworld/commit/8253399dfa8b3c1d5783a73c29a91f11f7c6d7c3",
+    "https://github.com/xlang-ai/osworld/blob/8253399dfa8b3c1d5783a73c29a91f11f7c6d7c3/desktop_env/server/pyxcursor.py",
+    "https://github.com/xlang-ai/osworld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/desktop_env/server/pyxcursor.py",
+    "https://github.com/xlang-ai/osworld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/desktop_env/server/main.py",
+    "https://github.com/xlang-ai/osworld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/desktop_env/providers/docker/manager.py",
+    "https://github.com/xlang-ai/OSWorld/pull/678",
+    "https://github.com/xlang-ai/osworld/commit/d31be83612cde1b2eb02c9c256dec8758f6e4dd8",
+    "https://github.com/xlang-ai/osworld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/docs/guest-image-status.md",
+    "https://huggingface.co/api/datasets/xlangai/ubuntu_osworld/tree/main?expand=true"
+  ]
+}

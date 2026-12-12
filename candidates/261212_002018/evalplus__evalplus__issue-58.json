@@ -1,0 +1,67 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/issues/58",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_issue",
+  "github_number": 58,
+  "title": "🤗 [REQUEST] - Gemini Pro",
+  "body": "### Model introduction\n\nGemini Pro by google: https://blog.google/technology/ai/google-gemini-ai/\n\n### Model URL\n\nhttps://cloud.google.com/blog/products/ai-machine-learning/gemini-support-on-vertex-ai\n\n### Data type\n\nNone of above: specify the details in the 'Other context' section\n\n### Additional instructions (Optional)\n\n_No response_\n\n### Author\n\nNo\n\n### Security\n\n- [ ] I confirm that the model is safe to run which does not contain any malicious code or content.\n\n### Integrity\n\n- [ ] I confirm that the model comes from unique and original work and does not contain any plagiarism.",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/evalplus/issues/58#issuecomment-1859499946",
+      "user": "UniverseFly",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2023-12-18T03:36:14Z",
+      "updated_at": "2023-12-18T04:30:23Z",
+      "body": "``````python\r\nimport vertexai\r\nimport asyncio\r\nimport tenacity\r\nimport os\r\nimport argparse\r\nimport time\r\nfrom evalplus.data import get_human_eval_plus, get_mbpp_plus, write_jsonl\r\nfrom google.api_core.exceptions import InternalServerError, ResourceExhausted\r\nfrom vertexai.preview.generative_models import GenerativeModel\r\nfrom typing import Sequence, Any, TypeVar, Iterable\r\n\r\n_T = TypeVar(\"_T\")\r\n\r\n\r\ndef chunked(seq: Sequence[_T], n: int) -> Iterable[Sequence[_T]]:\r\n    \"\"\"Yield successive n-sized chunks from seq.\"\"\"\r\n    return (seq[i : i + n] for i in range(0, len(seq), n))\r\n\r\n\r\ndef retry(errors: Any, max_attempts: int = 5):\r\n    return tenacity.retry(\r\n        retry=tenacity.retry_if_exception_type(errors),\r\n        wait=tenacity.wait_exponential(multiplier=1, min=5, max=20),\r\n        stop=tenacity.stop_after_attempt(max_attempts),\r\n        before_sleep=print,\r\n    )\r\n\r\n\r\nPROJECT_ID = os.getenv(\"GOOGLE_API_PROJECT_ID\")\r\nLOCATION = os.getenv(\"GOOGLE_API_LOCATION\", \"us-central1\")\r\n\r\n\r\n@retry((IndexError, ResourceExhausted, InternalServerError))\r\nasync def gemini_chat_completions_with_backoff(\r\n    model_name: str,\r\n    messages: list[dict[str, str]],\r\n):\r\n    assert model_name == \"gemini-pro\"\r\n    model = GenerativeModel(model_name)\r\n    contents = [\r\n        {\"role\": message[\"role\"], \"parts\": [{\"text\": message[\"content\"]}]}\r\n        for message in messages\r\n    ]\r\n    response = await model.generate_content_async(\r\n        contents,\r\n        generation_config={\r\n            \"temperature\": 0.0,\r\n            \"top_p\": 1.0,\r\n        },\r\n        safety_settings={0: 0, 1: 0, 2: 0, 3: 0, 4: 0},\r\n    )\r\n    candidate = response.candidates[0]\r\n    return candidate.text\r\n\r\n\r\nPROMPT_TEMPLATE = \"\"\"Please generate code to complete the following problem. \r\n```python\r\n{prompt}\r\n```\r\nEnclose your solution in triple backticks.\"\"\"\r\n\r\n\r\nasync def main():\r\n    parser = argparse.ArgumentParser()\r\n    parser.add_argument(\"--path\", type=str)\r\n    parser.add_argument(\"--dataset\", type=str, choices=[\"humaneval\", \"mbpp\"])\r\n    parser.add_argument(\r\n        \"--rpm\", type=int, default=45, help=\"Requests per minute to send to the API\"\r\n    )\r\n\r\n    vertexai.init(project=PROJECT_ID, location=LOCATION)\r\n\r\n    args = parser.parse_args()\r\n    problems = get_human_eval_plus() if args.dataset == \"humaneval\" else get_mbpp_plus()\r\n\r\n    batches = chunked(list(problems.values()), n=args.rpm)\r\n    for index, batch in enumerate(batches):\r\n        if index != 0:\r\n            print(\"Sleeping for 60 seconds\")\r\n            time.sleep(60)\r\n        print(f\"Batch {index}\")\r\n        tasks = list[Any]()\r\n        for problem in batch:\r\n            raw_prompt = problem[\"prompt\"].strip()\r\n            prompt = PROMPT_TEMPLATE.format(prompt=raw_prompt)\r\n            messages = [\r\n                {\"role\": \"user\", \"content\": prompt},\r\n            ]\r\n            tasks.append(gemini_chat_completions_with_backoff(\"gemini-pro\", messages))\r\n        task_results = await asyncio.gather(*tasks, return_exceptions=True)\r\n        results = list[dict]()\r\n        for problem, result in zip(batch, task_results):\r\n            if isinstance(result, Exception):\r\n                print(\"Error in processing\", problem[\"task_id\"])\r\n                completion = \":clown:\"\r\n            else:\r\n                completion = result\r\n            # extract the code\r\n            raw_prompt = problem[\"prompt\"].strip()\r\n            try:\r\n                completion = completion.split(\"```\")[1]\r\n                if completion.startswith(\"python\"):\r\n                    completion = completion[6:]\r\n                solution = f\"{raw_prompt}\\n{completion}\"\r\n                results.append({\"task_id\": problem[\"task_id\"], \"solution\": solution})\r\n            except IndexError:\r\n                results.append(\r\n                    {\"task_id\": problem[\"task_id\"], \"completion\": completion}\r\n                )\r\n        write_jsonl(args.path, results, append=True)\r\n\r\n\r\nasyncio.run(main())\r\n``````\r\n\r\nUnofficial results with the code above:\r\n```\r\nhumaneval (base tests)\r\npass@1: 0.634\r\nhumaneval+ (base + extra tests)\r\npass@1: 0.555\r\n```"
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/issues/58#issuecomment-1859517250",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2023-12-18T04:05:54Z",
+      "updated_at": "2023-12-18T04:05:54Z",
+      "body": "@UniverseFly Thanks! Would you also help evaluate the MBPP scores and I can update them soon."
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/issues/58#issuecomment-1859534113",
+      "user": "UniverseFly",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2023-12-18T04:31:29Z",
+      "updated_at": "2023-12-18T04:31:29Z",
+      "body": "@ganler Code updated above.\r\n```\r\nmbpp (base tests)\r\npass@1: 0.729\r\nmbpp+ (base + extra tests)\r\npass@1: 0.579\r\n```"
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/issues/58#issuecomment-1859549498",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2023-12-18T04:54:42Z",
+      "updated_at": "2023-12-18T04:54:42Z",
+      "body": "Thanks! The leaderboard is updated. "
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2023-12-13T19:57:36Z",
+  "github_updated_at": "2023-12-18T04:54:42Z",
+  "github_author": "UniverseFly",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2023-12-18T04:54:42Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "decision_note": "The thread requests a Gemini Pro leaderboard entry. A contributor posted evaluation results for HumanEval, HumanEval+, MBPP, and MBPP+, and a repository member confirmed that the leaderboard was updated. The thread reports no defect in the benchmark tasks, datasets, or evaluator.",
+  "reviewed_at": "2026-12-11T15:36:21Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/issues/58",
+    "https://github.com/evalplus/evalplus/issues/58#issuecomment-1859499946",
+    "https://github.com/evalplus/evalplus/issues/58#issuecomment-1859517250",
+    "https://github.com/evalplus/evalplus/issues/58#issuecomment-1859534113",
+    "https://github.com/evalplus/evalplus/issues/58#issuecomment-1859549498"
+  ]
+}

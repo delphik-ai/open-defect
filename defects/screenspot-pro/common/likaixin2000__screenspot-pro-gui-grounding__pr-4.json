@@ -1,0 +1,30 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "screenspot-pro__likaixin2000__screenspot-pro-gui-grounding__pr-4",
+  "benchmark_name": "screenspot-pro",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "ScreenSpot-Pro sends malformed Windows platform prompts to CogAgent24",
+  "summary": "ScreenSpot-Pro's shared CogAgent24 adapter ignores each screenshot's platform and appends a bare WIN token directly to the answer-format instruction. The official positive-grounding runner therefore sends a malformed platform field on Windows and Windows-specific input on macOS.",
+  "canonical_source_url": "https://github.com/likaixin2000/ScreenSpot-Pro-GUI-Grounding/pull/4",
+  "evidence_urls": [
+    "https://github.com/likaixin2000/ScreenSpot-Pro-GUI-Grounding/pull/4",
+    "https://github.com/likaixin2000/ScreenSpot-Pro-GUI-Grounding/pull/4#issuecomment-2601291075",
+    "https://github.com/likaixin2000/ScreenSpot-Pro-GUI-Grounding/pull/4/files",
+    "https://github.com/likaixin2000/ScreenSpot-Pro-GUI-Grounding/blob/0b9125d150399a8ba408731d6c671fa40b0b2941/run_ss_pro.sh",
+    "https://github.com/likaixin2000/ScreenSpot-Pro-GUI-Grounding/blob/0b9125d150399a8ba408731d6c671fa40b0b2941/eval_screenspot_pro_parallel.py#L52-L62",
+    "https://github.com/likaixin2000/ScreenSpot-Pro-GUI-Grounding/blob/0b9125d150399a8ba408731d6c671fa40b0b2941/models/cogagent24.py#L42-L61",
+    "https://github.com/likaixin2000/ScreenSpot-Pro-GUI-Grounding/blob/b761c916f52892db97daef8229026fd04d5754b8/models/cogagent24.py#L42-L60"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2025-01-20T04:07:15Z",
+  "last_reviewed_at": "2026-12-11T15:55:26Z",
+  "decision_note": "The official run_ss_pro.sh runs CogAgent24 on the released ScreenSpot-Pro annotations through the parallel evaluator. Its worker omits sample platform metadata at the adapter call. CogAgent24 expects a separate, case-sensitive platform line such as `(Platform: WIN)` or `(Platform: Mac)`. The direct container audit completed successfully. Harbor preflight was inapplicable to this prompt probe. A tokenizer capture recorded `WIN(Answer in Action-Operation format.)` for all five deterministically selected rows: stata_windows_40, powerpoint_windows_57, quartus_windows_38, illustrator_windows_13, and pycharm_macos_18. This reproduces the reported input-format defect at the tokenizer boundary. The probe stubs image loading and stops at the tokenizer call, so it measures prompt construction only. PR #4 is open and attempts to pass platform metadata through the serial evaluator. Its adapter currently fails Python parsing at line 52 and its diff leaves the official parallel worker unchanged.\n\nReproduction command:\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.12-slim python - <<'PY'\nimport ast\nimport hashlib\nimport json\nimport os\nfrom concurrent.futures import ThreadPoolExecutor\nfrom types import SimpleNamespace\nfrom urllib.request import urlopen\n\ndef read(url):\n    with urlopen(url, timeout=30) as response:\n        return response.read()\n\nrepo = \"https://raw.githubusercontent.com/likaixin2000/ScreenSpot-Pro-GUI-Grounding/\"\nhead = \"0b9125d150399a8ba408731d6c671fa40b0b2941/\"\nrevision = \"ad1a3ed1f5ead31cf29eeb142ec63b478ccc131f\"\ndataset = \"https://huggingface.co/datasets/likaixin/ScreenSpot-Pro\"\nentries = json.loads(read(\"https://huggingface.co/api/datasets/likaixin/ScreenSpot-Pro/tree/\" + revision + \"/annotations\"))\nfiles = [entry[\"path\"] for entry in entries if entry[\"path\"].endswith(\".json\")]\nwith ThreadPoolExecutor(max_workers=8) as pool:\n    annotations = list(pool.map(lambda path: json.loads(read(dataset + \"/resolve/\" + revision + \"/\" + path)), files))\nseed = \"screenspot-pro__likaixin2000__screenspot-pro-gui-grounding__pr-4\"\nrows = sorted((row for group in annotations for row in group),\n              key=lambda row: hashlib.sha256((seed + row[\"id\"]).encode()).hexdigest())[:5]\nassert len(rows) == 5\n\ndef load_definition(path, name, namespace):\n    nodes = ast.parse(read(repo + head + path)).body\n    definition = next(node for node in nodes if getattr(node, \"name\", \"\") == name)\n    exec(compile(ast.Module(body=[definition], type_ignores=[]), path, \"exec\"), namespace)\n    return namespace[name]\n\nclass CapturedPrompt(Exception):\n    pass\n\ndef capture(messages, **kwargs):\n    raise CapturedPrompt(messages[0][\"content\"])\n\nimage = SimpleNamespace(open=lambda path: SimpleNamespace(convert=lambda mode: object()))\nfixture_os = SimpleNamespace(path=SimpleNamespace(exists=lambda path: True, isfile=lambda path: True))\nadapter = load_definition(\"models/cogagent24.py\", \"CogAgent24Model\", {\"os\": fixture_os, \"Image\": image})()\nadapter.format_str = \"(Answer in Action-Operation format.)\"\nadapter.tokenizer = SimpleNamespace(apply_chat_template=capture)\nworker = load_definition(\"eval_screenspot_pro_parallel.py\", \"worker_function\", {\"os\": os, \"worker_model\": adapter})\nfor row in rows:\n    try:\n        worker(dict(row, screenspot_imgs=\"images\", gt_type=\"positive\", prompt_to_evaluate=row[\"instruction\"]))\n    except CapturedPrompt as error:\n        prompt = str(error)\n    else:\n        raise AssertionError(\"Tokenizer was bypassed\")\n    print(row[\"id\"], row[\"platform\"], repr(prompt.splitlines()[-1]))\n    assert prompt.splitlines()[-1] == \"WIN(Answer in Action-Operation format.)\"\n\npatch = \"b761c916f52892db97daef8229026fd04d5754b8/models/cogagent24.py\"\ntry:\n    ast.parse(read(repo + patch))\nexcept SyntaxError as error:\n    print(\"PR head:\", type(error).__name__, \"line\", error.lineno)\nelse:\n    raise AssertionError(\"Expected the submitted adapter to fail Python parsing\")\nPY\n```",
+  "reported_by": {
+    "login": "Linziyang1999",
+    "association": "NONE",
+    "source_url": "https://github.com/likaixin2000/ScreenSpot-Pro-GUI-Grounding/pull/4",
+    "reported_at": "2025-01-20T04:07:15Z"
+  }
+}

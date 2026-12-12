@@ -1,0 +1,79 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/issues/5",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_issue",
+  "github_number": 5,
+  "title": "[Proposal] Using larger time-limit for slow execution environment",
+  "body": "I generated [model outputs](https://github.com/evalplus/evalplus/files/11841987/samples.jsonl.txt) using [WizardLM/WizardCoder-15B-V1.0](https://huggingface.co/WizardLM/WizardCoder-15B-V1.0) and evaluated them using HumanEval+. When running on my laptop, I get a `pass@1` of ~0.4 on HumanEval+. If I run the exact same thing on the same `samples.jsonl` file, but on [runpod](https://www.runpod.io/), I get a score of ~0.23 with very high variance, i.e. the score changes every time I run `evalplus.evaluate`.\r\n\r\nI believe that this is due to runpod using a slower CPU which triggers the time limits in HumanEval+ that were also already in HumanEval. In [L#173 of `evalplus/eval/__init__.py`](https://github.com/evalplus/evalplus/blob/829272070656fc9b8eb353e858f8b918d534d66c/evalplus/eval/__init__.py#L173), a time limit for evaluating some code is defined. This minimum time limit is 50ms but may be higher depending on the problem. This time limit seems to be sufficient for HumanEval, but it is not for HumanEval+. The HumanEval score isn't impacted by this. It's really just the HumanEval+ score, probably because of the increased number of tests.\r\n\r\nWhen I modify this time limit from 50ms to 5 seconds and don't change anything else, I also get a `pass@1` of ~0.4 on runpod. I also confirmed in other ways that the problem is really due to the the limit, e.g. on my laptop I also get slightly lower `pass@1` if I create a high CPU load while running `evalplus.evaluate`. Not as much as when running it on runpod, but still noticable.\r\n\r\nI haven't tried out other time limits. I just increased the 0.05 in [L#173 of `evalplus/eval/__init__.py`](https://github.com/evalplus/evalplus/blob/829272070656fc9b8eb353e858f8b918d534d66c/evalplus/eval/__init__.py#L173) to 5 seconds to confirm my hypothesis. It haven't really looked at whether even more time might be required for some problems and there is also a bunch of other logic in the code that increases this minimum time, but it wasn't enough for HumanEval+ and I'm not sure whether it's worth to modify that instead of simply increasing the minimum time limit.\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/evalplus/issues/5#issuecomment-1603487649",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2023-06-23T00:52:48Z",
+      "updated_at": "2023-06-23T00:59:45Z",
+      "body": "Hi @tju01 thanks for the issue. The timeout policy of evalplus is set here: \r\n\r\nhttps://github.com/evalplus/evalplus/blob/4a46eb1e10934f1d164f622bfe26b8956f144567/evalplus/eval/__init__.py#L174\r\n\r\nThat is, $\\max(50ms, 2\\times T_{gt})$ where $T_{gt}$ is the testing time used by the reference/ground-truth solution (consistent with the Appendix A of our [arXiv paper](https://arxiv.org/pdf/2305.01210.pdf)).  In other words, I doubt if it is purely due to how small the lower bound is -- if \"runpod\" is slow then $T_{gt}$ could be much larger than 50ms too.  And if the LLM solution is of a 2x slower than the standard one -- it is judged as wrong.\r\n\r\nThat being said, I agree that a high variance is not acceptable and we will definitely improve our implementation if it helps. Nonetheless, I hope to more precisely understand the actual reason. One way you can help me is to log the \r\n\r\n1. Actual test runtime\r\n2. Reference time (or ground-truth testing time)\r\n3. Actual time-limit\r\n\r\n around here:\r\n\r\nhttps://github.com/evalplus/evalplus/blob/4a46eb1e10934f1d164f622bfe26b8956f144567/evalplus/eval/__init__.py#L129\r\n\r\nAnd try to get a minimal log by only debugging one specific LLM solution on one programming task that you found interesting."
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/issues/5#issuecomment-1603500780",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2023-06-23T01:14:00Z",
+      "updated_at": "2023-06-23T01:14:00Z",
+      "body": "@tju01 Would like to kindly try out this quick & temporary solution to see if it works for you? https://github.com/evalplus/evalplus/pull/6\r\n\r\nOr I can try that later when I can touch my test-bed.\r\n"
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/issues/5#issuecomment-1603508910",
+      "user": "tju01",
+      "author_association": "NONE",
+      "created_at": "2023-06-23T01:29:43Z",
+      "updated_at": "2023-06-23T01:29:43Z",
+      "body": "@ganler Yes, that works, even without the flag. Just increasing it to 100ms already gives me a `pass@1` of ~40 again.\r\n\r\nAs for your other comment above, I agree that if the CPU would be (consistently) slower then it would measure that in the beginning and increase the timeout to twice that amount. That being said, the minimum of 50ms means that even if a solution is more than 2 times as slow as the reference solution, it can still pass if the time is less than 50ms. So on a faster CPU, more solutions will pass because they will be below the 50ms.\r\n\r\nAt least I think that's basically the reason. I'm not completely sure. But I'm quite sure that the problem is the time limit and I don't just get increased variance (i.e. the mean would still be ~40), but I get consistently lower `pass@1` scores (still with high variance, but also way lower mean than 40).\r\n\r\nI can do the tests that you wrote about above tomorrow."
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/issues/5#issuecomment-1603516086",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2023-06-23T01:37:26Z",
+      "updated_at": "2023-06-23T01:38:09Z",
+      "body": "I see. I think you brought a fairly good point anyways -- we should be more conservative regarding the timeout -- it does no harm except the evaluation speed (but we shall just allow users to tweak it more). That being said, I have shipped #6 and hope it can at least work for your pipeline for now -- I think it is also unnecessary for you to double-check the timing details since either way using a more conservative timeout can alleviate that (but it is appreciated if you can!). \r\n\r\nIn the immediate next step (before I bump things into `v0.1.6`), I am thinking about following steps to improve EvalPlus:\r\n\r\n- A larger $T_\\min$ to 200 milliseconds.\r\n- Allow LLM samples to be at most K-times slower than the GT where K can be set to \"4\" wrt the previous \"2\". -- we make this configurable anyways so users could tune that according to their PC setup\r\n- Document this in our README as \"tips\" to use EvalPlus.\r\n\r\ncc: @brutalsavage @Kristoff-starling for alignments."
+    },
+    {
+      "url": "https://github.com/evalplus/evalplus/issues/5#issuecomment-1603594354",
+      "user": "brutalsavage",
+      "author_association": "COLLABORATOR",
+      "created_at": "2023-06-23T02:09:43Z",
+      "updated_at": "2023-06-23T02:09:43Z",
+      "body": "looks good to me "
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2023-06-23T00:36:01Z",
+  "github_updated_at": "2023-06-23T03:13:54Z",
+  "github_author": "tju01",
+  "github_author_association": "NONE",
+  "github_closed_at": "2023-06-23T03:13:54Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The reported pass@1 drop concerns HumanEval+ and was traced to the old evaluator's hard-coded 50 ms minimum per test input. The reporter recovered the original score with a 100 ms minimum, which merged PR #6 made the default and exposed as a CLI option. In EvalPlus v0.3.1, the latest published release, the HumanEval+ evaluation path passes a configurable minimum to the evaluator, which uses the greater of 1 second by default and four times the reference runtime. The reported 50 ms default is absent from the release.",
+  "reviewed_at": "2026-12-11T15:34:07Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/issues/5",
+    "https://github.com/evalplus/evalplus/issues/5#issuecomment-1603508910",
+    "https://github.com/evalplus/evalplus/blob/829272070656fc9b8eb353e858f8b918d534d66c/evalplus/eval/__init__.py#L173-L174",
+    "https://github.com/evalplus/evalplus/pull/6",
+    "https://github.com/evalplus/evalplus/commit/5a21571a09b150e09448bc4e7d56c5c4ac074e5b",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/config.py#L2-L3",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L110-L122",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/__init__.py#L232-L235"
+  ]
+}

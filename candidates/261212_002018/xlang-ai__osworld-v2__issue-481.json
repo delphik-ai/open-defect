@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld-V2/issues/481",
+  "repo": "xlang-ai/osworld-v2",
+  "source_type": "github_issue",
+  "github_number": 481,
+  "title": "task_050: a 20 ms tolerance on the sentence-end outro cut rejects cuts inside the following pause, and a ReaComp state carrying a preset name fails an exact 92-byte length check",
+  "body": "**Grader:** `evaluation_examples/task_class/task_050.py:343-357` (tolerance at `:346`, applied at `:353`), `:147` (ReaComp length) and `:105` (trailer skip)\n\n```python\ntolerance: float = 0.02,                                                           # :346\nabs(left_value - right_value) <= (1e-5 if index == 4 else tolerance)               # :353\nif value[:4] in {b\"qeer\", b\"mcer\"} or value == b\"\\x00\\x00\\x10\\x00\\x00\\x00\":         # :105\nif not data or len(data) != 92 or data[:8] != bytes.fromhex(\"efbeadde0df0adde\"):   # :147\n```\n\n**Instruction:** \"Cut the podcast immediately after he finishes this sentence and discard all subsequent material.\"\n\n**Failing input (medium 0.50, high 0.59, max 0.62):**\n- Outro edge: re-running `_task050_audible_mapping` on our saved projects, every segment edge matches the reference within tolerance except the last source end. Ours is 3496.15 s (medium, high) or 3496.25 s (max); the reference is 3496.5 s.\n- The speech energy falls to the noise floor between 3496.10 and 3496.15 s. The recognized word end of \"recoverable.\" is 3496.28-3496.30 s, and the next speech starts at about 3500.4 s.\n- ReaComp (high): the decoded parameters equal the expected tuple, but the blob is 107 bytes. Its last state line is `AFByb2dyYW0gMQAQAAAA`, which decodes to `\\x00Program 1\\x00\\x10\\x00\\x00\\x00`; the reference has the empty-name trailer. Replacing that one line flips the check to pass.\n\n**Expected vs actual:** any cut in the pause between the end of the sentence (about 3496.1 s) and the next phrase (about 3500.4 s) satisfies \"immediately after\". The grader accepts only 3496.5 ± 0.02 s, a point inside the silence that no listener can locate. Even a cut at the word-end timestamp fails. The mapping failure then also fails the strict-timeline and media-hash checks.\n\n**Why this is a grader defect:** the outro boundary is defined only semantically. A 20 ms window around one arbitrary point in the pause rejects correct edits. For ReaComp, the parser already skips an empty preset-name record (`:105`) but not a named one, so identical parameters fail only because REAPER stored a preset name.\n\n**Points lost:**\n- Outro edge: 0.106 at medium and max (the two mapping checks). At high it is 0.288, because the strict-contract and media-hash checks fail on the same edge and nothing else.\n- ReaComp: 0.061 at high.\n- Totals: 0.106 / 0.349 / 0.106.\n\n**Suggested fix:**\n- On the final outro edge, accept any source end inside the reference's post-sentence pause, or use about 0.5 s tolerance on that edge only.\n- In the ReaComp parser, drop a trailing preset-name record `\\x00<name>\\x00\\x10\\x00\\x00\\x00`, or compare only the first 92 bytes.\n\n**Note:** the reference timeline is shifted by 5.0101 s where the instruction says 5 s, so an exact 5.000 s shift already uses 10 ms of the 20 ms tolerance on every edge.\n\n**Related:** #453 is a different task_050 issue (asset exposure).\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld-V2/issues/481#issuecomment-6907914208",
+      "user": "tanay-memfold",
+      "author_association": "NONE",
+      "created_at": "2026-11-16T05:09:53Z",
+      "updated_at": "2026-11-16T05:09:53Z",
+      "body": "We reproduced both defects on osworld-v2.1, independently and with a different agent. The details below add to what is above.\n\n**Outro edge:** on `LGCW673-VENN.flac`, in 10 ms RMS windows, the voice is at -35 to -50 dBFS until 3496.05 s and at the noise floor (-66 to -76 dBFS) from 3496.11 s. Our transcriber put the sentence end at 3496.20 s, and the cut there fails against the reference's 3496.50 s at the 0.02 s tolerance. As above, that one edge also fails `strict_timeline_routing_and_media_contract` and `declared_media_sha256_matches_sources`, so it costs 9.5 of 33 points.\n\n**ReaComp:** we traced when REAPER writes the named trailer. In a clean guest (REAPER 7.64) we added ReaComp through the API, set a parameter, opened and closed its window and FX chain, swept its detector parameter and saved, and the state stayed plain (`AAAQAAAA`, 92 bytes). After the same project is **reopened and saved again**, it gains `AFByb2dyYW0gMQAQAAAA` (`\\0Program 1\\0\\x10\\0\\0\\0`, REAPER's default program name) and is 107 bytes. So any agent that saves, reopens to verify its work and saves again fails `bgm_reacomp_parameters_match_notes` with identical parameters. The suggested fix of dropping a trailing `\\0<name>\\0\\x10\\0\\0\\0` record before the length check covers this.\n\nTwo more task_050 checks have the same kind of problem, a post-fader-only sidechain send and a hand-drawn compressor curve compared at 1e-4 dB. They are in #499.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-22T06:55:23Z",
+  "github_updated_at": "2026-11-16T05:09:53Z",
+  "github_author": "CMGS",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld-v2__issue-481",
+  "task_names": [
+    "050"
+  ],
+  "resolution": "found",
+  "defect_title": "Task 050 rejects valid podcast outro cuts and equivalent ReaComp preset states",
+  "summary": "The OSWorld V2.1 task 050 grader requires the final podcast cut to fall within 20 ms of 3496.50 seconds, even though the instruction specifies a sentence ending and the next speech begins several seconds later. A cut in the intervening pause can also fail the dependent timeline and media checks. The grader separately rejects a ReaComp state with unchanged compressor parameters when reopening and resaving the project adds a preset name and the decoded state exceeds the 92-byte requirement.",
+  "decision_note": "The active osworld-v2.1 release lists task 050 in its official task table and pins task_050.py to the Hugging Face dataset revision 0a1aadad95aa79b00b3783e717d865089ab06e26. The public dataset tree metadata identifies the same 53,139-byte blob at the release revision, on main, and at the commit from merged dataset PR #151. Merged dataset PR #98 documents the 20 ms mapping bound, and #151 documents the effective-parameter and media checks. The pinned grader source requires gated access, so the exact comparisons were checked against the snippets and observations in issue #481. An independent reproduction on OSWorld V2.1 measured the noise floor from 3496.11 seconds and reported rejection of a 3496.20-second outro cut against the 3496.50-second reference. In REAPER 7.64, the same commenter reproduced the named preset trailer by reopening and resaving a project with unchanged parameters. The reported state then failed the 92-byte check. Issues #453 and #499 concern separate asset exposure, sidechain routing, and dynamics-curve checks. The two failures reported in #481 are recorded together for task 050. No public fix was found for either failure.",
+  "reviewed_at": "2026-12-12T05:27:32Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/issues/481",
+    "https://github.com/xlang-ai/OSWorld-V2/issues/481#issuecomment-6907914208",
+    "https://github.com/xlang-ai/OSWorld-V2/releases/tag/osworld-v2.1",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/test_v2.json#L52",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.task_hashes.json#L199-L202",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/task_class/README_v2.1.md",
+    "https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/98",
+    "https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/151",
+    "https://huggingface.co/api/datasets/xlangai/osworld_v2_tasks/tree/0a1aadad95aa79b00b3783e717d865089ab06e26",
+    "https://huggingface.co/api/datasets/xlangai/osworld_v2_tasks/tree/fb2dfeb3639b274a2e807884fa276716c5841896",
+    "https://huggingface.co/api/datasets/xlangai/osworld_v2_tasks/tree/main",
+    "https://github.com/xlang-ai/OSWorld-V2/issues/453",
+    "https://github.com/xlang-ai/OSWorld-V2/issues/499"
+  ]
+}

@@ -1,0 +1,58 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/issues/207",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_issue",
+  "github_number": 207,
+  "title": "Additional BOS token when using `make_chat_prompt`",
+  "body": "Hi,\r\n\r\nWhen using the `codegen/generate.py` script, I noticed this [snippet](https://github.com/evalplus/evalplus/blob/132361a616071c8f450275d55a0268425c1277c6/codegen/model.py#L73C24-L79):\r\n\r\n```python\r\n    prompt = tokenizer.apply_chat_template(\r\n        [\r\n            {\"role\": \"user\", \"content\": prompt},\r\n            {\"role\": \"assistant\", \"content\": response},\r\n        ],\r\n        tokenize=False,\r\n    ).split(_MAGIC_SPLITTER_)[0]\r\n    return prompt\r\n ```\r\n \r\nIntroduces a BOS token to the prompt (along with the necessary chat tokens), however when the model encodes the prompt later it also adds another BOS token. This causes two sequential BOS tokens to be used instead of one. This probably does not affect performance but thought it was worth flagging nonetheless. This affects HF and VLLM generation.\r\n\r\nSimple fix would be to remove the first BOS token from the string after applying the chat template. \r\n \r\n ```python\r\n    prompt = tokenizer.apply_chat_template(\r\n        [\r\n            {\"role\": \"user\", \"content\": prompt},\r\n            {\"role\": \"assistant\", \"content\": response},\r\n        ],\r\n        tokenize=False,\r\n    ).split(_MAGIC_SPLITTER_)[0]\r\n    prompt = prompt.removeprefix(tokenizer.bos_token)\r\n    return prompt\r\n ```\r\n\r\nHappy to make the PR if you want\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/evalplus/issues/207#issuecomment-2135713660",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-05-28T16:52:59Z",
+      "updated_at": "2024-05-28T16:52:59Z",
+      "body": "Thank you @gautierdag \r\n\r\nI am happy to accept your PR if you can try to fix it. :)"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2024-05-28T16:50:12Z",
+  "github_updated_at": "2024-05-28T16:53:01Z",
+  "github_author": "gautierdag",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "evalplus",
+  "scope": "benchmark_level",
+  "linked_defect_id": "evalplus__evalplus__evalplus__issue-207",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "EvalPlus Hugging Face generation can prepend a second BOS token to chat prompts",
+  "summary": "EvalPlus v0.3.1 renders chat templates to text, then encodes that text with the tokenizer's default special-token handling. When the template emits a beginning-of-sequence token and the tokenizer also prepends one, the Hugging Face backend passes two consecutive BOS tokens to the model. This generation path is shared by HumanEval+ and MBPP+.",
+  "decision_note": "The reported prompt-formatting code moved into make_raw_chat_prompt in v0.3.1. The helper renders a chat template to text and the Hugging Face decoder then calls encode with its default special-token handling. The v0.3.1 codegen entry point routes HumanEval+ and MBPP+ prompts through the same decoder, so the root cause belongs to the shared EvalPlus generation harness. The default branch still uses this encoding path.\n\nHarbor preflight was inapplicable to the standalone container reproduction. The tokenization check completed successfully with the public Mistral-7B-Instruct-v0.3 tokenizer. The five tasks selected by SHA-256 from the two default datasets were HumanEval/98, Mbpp/18, HumanEval/0, HumanEval/82, and Mbpp/244. On each task, the release's prompt helper followed by default Hugging Face encoding produced the prefix [1, 1, 3]. Disabling automatic special-token insertion produced [1, 3, 6687], with the template's BOS token preserved. This reproduces the reported duplicate BOS in the Hugging Face path. The vLLM path was reviewed in source and the reproduction covers Hugging Face tokenization through the model input boundary.\n\nReproduction command:\ndocker run --rm -i --platform linux/amd64 python:3.11.10-slim sh -c 'pip -q install transformers==4.45.2 sentencepiece==0.2.0 protobuf==5.28.2 Jinja2==3.1.4 && python -' <<'PY'\nimport gzip\nimport hashlib\nimport json\nfrom urllib.request import urlopen\n\nfrom transformers import AutoTokenizer\n\ncommit = \"e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2\"\nseed = \"evalplus__evalplus__evalplus__issue-207\"\nsource = \"https://raw.githubusercontent.com/evalplus/evalplus/\" + commit\nutility = {}\nexec(urlopen(source + \"/evalplus/provider/utility.py\").read(), utility)\nrows = []\nfor name, version in [(\"HumanEvalPlus\", \"v0.1.10\"), (\"MbppPlus\", \"v0.2.0\")]:\n    url = f\"https://github.com/evalplus/{name.lower()}_release/releases/download/{version}/{name}.jsonl.gz\"\n    rows.extend(map(json.loads, gzip.decompress(urlopen(url).read()).splitlines()))\nselected = sorted(rows, key=lambda row: hashlib.sha256((seed + row[\"task_id\"]).encode()).digest())[:5]\ntokenizer = AutoTokenizer.from_pretrained(\"mistralai/Mistral-7B-Instruct-v0.3\", revision=\"c170c708c41dac9275d15a8fff4eca08d52bab71\", use_fast=False)\nbos = tokenizer.bos_token_id\nfor row in selected:\n    prompt = utility[\"make_raw_chat_prompt\"](\n        row[\"prompt\"].strip() + \"\\n\",\n        \"Please provide a self-contained Python script that solves the following problem in a markdown code block:\",\n        \"Below is a Python script with a self-contained function that solves the problem and passes corresponding tests:\",\n        tokenizer,\n    )\n    observed = tokenizer.encode(prompt)\n    control = tokenizer.encode(prompt, add_special_tokens=False)\n    print(row[\"task_id\"], \"default\", observed[:3], \"control\", control[:3])\n    assert observed[:2] == [bos, bos] and control[0] == bos and control[1] != bos\n    assert observed == [bos] + control\nPY",
+  "reviewed_at": "2026-12-11T15:46:14Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/issues/207",
+    "https://github.com/evalplus/evalplus/issues/207#issuecomment-2135713660",
+    "https://github.com/evalplus/evalplus/blob/132361a616071c8f450275d55a0268425c1277c6/codegen/model.py#L56-L79",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/README.md#L21-L28",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/codegen.py#L39-L85",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/provider/utility.py#L25-L57",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/provider/hf.py#L58-L89",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/provider/vllm.py#L49-L66",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/provider/hf.py#L68-L75",
+    "https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.3/blob/c170c708c41dac9275d15a8fff4eca08d52bab71/tokenizer_config.json",
+    "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz",
+    "https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/MbppPlus.jsonl.gz"
+  ]
+}

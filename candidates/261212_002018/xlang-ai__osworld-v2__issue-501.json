@@ -1,0 +1,36 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld-V2/issues/501",
+  "repo": "xlang-ai/osworld-v2",
+  "source_type": "github_issue",
+  "github_number": 501,
+  "title": "task_097: setup quits Zotero 2 s after zotero.sqlite appears, before its tables exist, so the pre-loaded library is sometimes empty and the 0.25 Zotero bucket is lost",
+  "body": "**Setup:** `evaluation_examples/task_class/task_097.py` (tag `osworld-v2.1`, HF `0a1aadad`):\n- Lines 304-313 launch Zotero for the first time.\n- They wait for `~/Zotero/zotero.sqlite` to exist, sleep 2 s, and run `pkill -f zotero`.\n- `populate_zotero.py` (line 319) then inserts the 4 pre-loaded papers and the 3 same-surname/year twins (lines 53-66, 107-128).\n\n**The race:**\n- Zotero creates `zotero.sqlite` before it creates the tables.\n- On a loaded host the schema isn't finished 2 s after the file appears. `populate_zotero.py` then exits with `Zotero schema missing tables`, setup carries on, and the agent starts with an empty library.\n- The step's `pkill -f zotero` also matches its own `bash -c` command line, which contains \"zotero\". So it kills its own shell, the same pattern as HF PR #216, which doesn't cover 097, and the trailing `echo 'Zotero init done'` never runs.\n\n**Why it matters:**\n- The task's pre-loaded library and its disambiguation twins are missing, so the run doesn't test what the task describes.\n- The four \"zotero\"-source papers then have to come from elsewhere. Their arXiv copies can carry arXiv version dates (for example 2023 for the transformer paper), which fail the exact-year check.\n- The Zotero bucket is all-or-nothing (line 884), so one wrong year loses all 0.25.\n- In our failed run, Zotero scored 4/12 and the task 0.40.\n\n**How often:** on v2.1 guests on one shared host (2026-11-11 to 11-14), 2 of 5 runs with the unchanged setup logged `Zotero schema missing tables` and started empty.\n\n**Suggested fix** (setup only; instruction and evaluator unchanged):\n- **Wait for the window, then quit Zotero by exact name.** Wait up to 75 s for the `My Library - Zotero` window, then run `pkill -x zotero-bin` (with `-9` after 20 s).\n- **Check the schema after Zotero has quit.** Check read-only that `itemTypes`, `fields` and `libraries` are non-empty. The check has to run after Zotero quits: Zotero keeps `zotero.sqlite` under an exclusive lock while it runs, so a check made earlier gets \"database is locked\". We tried that first, and `populate_zotero.py` then failed with \"could not acquire Zotero DB lock after 30s\".\n- **Retry once.** Run the attempt a second time. If the schema is already there, the second run returns at once; if not, it relaunches Zotero and repeats. On a fresh guest the window can appear before the schema is complete, so the second attempt is often the one that passes.\n- **Timing:** each attempt stays under the guest server's 120 s execute timeout.\n\nWith this change, 7 of 7 runs logged `Inserted 7 entries`, and one was graded 1.0 (Zotero 12/12, BibTeX 12/12, citations 25/25, shorthand 18/18). The patched setup step, against `osworld-v2.1`:\n\n```python\nZOTERO_INIT_ATTEMPT = \"\\n\".join([\n    \"chk() { python3 -c 'import os,sqlite3,sys; \"\n    \"c=sqlite3.connect(\\\"file:\\\"+os.path.expanduser(\\\"~/Zotero/zotero.sqlite\\\")+\\\"?mode=ro\\\", uri=True, timeout=0); \"\n    \"sys.exit(0 if c.execute(\\\"select (select count(*) from itemTypes)>0 and (select count(*) from fields)>0 \"\n    \"and (select count(*) from libraries)>0\\\").fetchone()[0] else 1)' 2>/dev/null; }\",\n    \"if [ \\\"$RELAUNCH\\\" = 1 ]; then if chk; then echo 'DB schema ready'; exit 0; fi; \"\n    \"(setsid /home/user/zotero-app/zotero >/dev/null 2>&1 &); fi\",\n    \"for i in $(seq 1 75); do wmctrl -l 2>/dev/null | grep -q 'My Library - Zotero' \"\n    \"&& echo \\\"library window after ${i}s\\\" && break; sleep 1; done\",\n    \"sleep 3; pkill -x zotero-bin; for i in $(seq 1 20); do pgrep -x zotero-bin >/dev/null || break; sleep 1; done\",\n    \"pkill -9 -x zotero-bin 2>/dev/null; pkill -x zotero 2>/dev/null; sleep 1\",\n    \"if chk; then echo 'DB schema ready'; else echo 'DB schema not ready'; fi\",\n    \"\",\n])\n\n# in setup(), replacing the first-launch execute at lines 306-313:\nsetup_controller.launch([\"/home/user/zotero-app/zotero\"])\nsetup_controller.execute([\"bash\", \"-c\", ZOTERO_INIT_ATTEMPT])\nsetup_controller.execute([\"bash\", \"-c\", \"RELAUNCH=1; \" + ZOTERO_INIT_ATTEMPT])\n```\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-16T09:18:01Z",
+  "github_updated_at": "2026-11-16T09:18:01Z",
+  "github_author": "varun-memfold",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "unverified",
+  "audit_level": "L2",
+  "decision_note": "The OSWorld 2.1 release manifest pins the Hugging Face revision named in issue #501, and the release hash manifest lists task_097.py. The last public GitHub copy waits for zotero.sqlite to exist, sleeps two seconds, and then terminates Zotero before invoking the library seeder. Its rubric awards the 0.25 Zotero bucket only if all checks pass. Merged Hugging Face PR #196 says it preserved setup. Open PR #216 documents shell self-termination in six other tasks and does not cover task 097. Issue #501 reports missing schema tables in two of five unmodified runs. Confirming that timing failure requires observing the schema and seeder on the pinned guest. Downloads of the pinned task class and seeder returned HTTP 403 from the gated datasets, so the task setup could not be reproduced.",
+  "reviewed_at": "2026-12-12T05:34:52Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/issues/501",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.task_hashes.json#L387",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/aecbb688761ff51e7a9ca41e41edc725240ce237/evaluation_examples/task_class/task_097.py#L271-L286",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/aecbb688761ff51e7a9ca41e41edc725240ce237/evaluation_examples/task_class/task_097.py#L793-L814",
+    "https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/196",
+    "https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/216",
+    "https://huggingface.co/datasets/xlangai/osworld_v2_tasks/resolve/0a1aadad95aa79b00b3783e717d865089ab06e26/task_097.py",
+    "https://huggingface.co/datasets/xlangai/osworld_v2_assets_gated/resolve/384b3834faba5700a7b589e6cc181490c9808949/task_097/populate_zotero.py"
+  ]
+}

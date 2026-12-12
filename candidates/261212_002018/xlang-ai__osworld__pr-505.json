@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/505",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 505,
+  "title": "Fallback when Docker capabilities are unsupported",
+  "body": "**Branch**: `fix/issue-200-docker-cap-fallback`\r\n**Issue**: #200\r\n\r\n**Problem**: Some runtime environments do not support Linux capabilities (e.g. `CAP_SYS_ADMIN`), causing Docker container startup to fail.\r\n\r\n**Solution**: Added two-phase startup fallback: first attempt with `cap_add`, if capabilities unsupported error is detected, automatically retry without `cap_add`.\r\n\r\n**Files Changed**: `desktop_env/providers/docker/provider.py` (+38/-9)\r\n\r\n**Testing**: `test_docker_provider_capabilities.py` (75 lines) - covers normal startup, fallback startup, and non-capabilities errors. ✅",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/505#issuecomment-4458202433",
+      "user": "ringtail",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-15T08:23:37Z",
+      "updated_at": "2026-05-15T08:23:37Z",
+      "body": "In most cloud environments, especially in Serverless Kubernetes, container permissions are restricted by the cloud provider. Since NET_ADMIN is not a strict dependency for OSWorld, we can consider relaxing this restriction, but we should add corresponding entries to the logs."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/desktop_env/providers/docker/provider.py b/desktop_env/providers/docker/provider.py\nindex 3d5cd20ee..ffb301c5f 100644\n--- a/desktop_env/providers/docker/provider.py\n+++ b/desktop_env/providers/docker/provider.py\n@@ -22,6 +22,13 @@ class PortAllocationError(Exception):\n     pass\n \n \n+def _is_unsupported_capabilities_error(error: Exception) -> bool:\n+    error_message = str(error).lower()\n+    return \"capabilities\" in error_message and (\n+        \"not supported\" in error_message or \"invalid create request\" in error_message\n+    )\n+\n+\n class DockerProvider(Provider):\n     def __init__(self, region: str):\n         self.client = docker.from_env()\n@@ -106,25 +113,38 @@ def start_emulator(self, path_to_vm: str, headless: bool, os_type: str):\n                     self.environment[\"KVM\"] = \"N\"\n                     logger.warning(\"KVM device not found, running without hardware acceleration (will be slower)\")\n \n-                self.container = self.client.containers.run(\n-                    \"happysixd/osworld-docker\",\n-                    environment=self.environment,\n-                    cap_add=[\"NET_ADMIN\"],\n-                    devices=devices,\n-                    volumes={\n+                run_kwargs = {\n+                    \"environment\": self.environment,\n+                    \"cap_add\": [\"NET_ADMIN\"],\n+                    \"devices\": devices,\n+                    \"volumes\": {\n                         os.path.abspath(path_to_vm): {\n                             \"bind\": \"/System.qcow2\",\n                             \"mode\": \"ro\"\n                         }\n                     },\n-                    ports={\n+                    \"ports\": {\n                         8006: self.vnc_port,\n                         5000: self.server_port,\n                         9222: self.chromium_port,\n                         8080: self.vlc_port\n                     },\n-                    detach=True\n-                )\n+                    \"detach\": True\n+                }\n+                try:\n+                    self.container = self.client.containers.run(\n+                        \"happysixd/osworld-docker\",\n+                        **run_kwargs\n+                    )\n+                except docker.errors.APIError as e:\n+                    if not _is_unsupported_capabilities_error(e):\n+                        raise\n+                    logger.warning(\"Docker does not support Linux capabilities; retrying without cap_add.\")\n+                    run_kwargs.pop(\"cap_add\")\n+                    self.container = self.client.containers.run(\n+                        \"happysixd/osworld-docker\",\n+                        **run_kwargs\n+                    )\n \n             logger.info(f\"Started container with ports - VNC: {self.vnc_port}, \"\n                        f\"Server: {self.server_port}, Chrome: {self.chromium_port}, VLC: {self.vlc_port}\")\ndiff --git a/tests/test_docker_provider_capabilities.py b/tests/test_docker_provider_capabilities.py\nnew file mode 100644\nindex 000000000..62fdd99a9\n--- /dev/null\n+++ b/tests/test_docker_provider_capabilities.py\n@@ -0,0 +1,75 @@\n+import sys\n+import types\n+import unittest\n+from pathlib import Path\n+\n+\n+class _FakeAPIError(Exception):\n+    pass\n+\n+\n+class _FakeLock:\n+    def __init__(self, *_args, **_kwargs):\n+        pass\n+\n+    def __enter__(self):\n+        return self\n+\n+    def __exit__(self, *_args):\n+        return False\n+\n+\n+class _FakeContainers:\n+    def __init__(self):\n+        self.calls = []\n+\n+    def run(self, image, **kwargs):\n+        self.calls.append((image, kwargs))\n+        if len(self.calls) == 1:\n+            raise _FakeAPIError(\n+                '400 Client Error: Bad Request (\"invalid create request: linux capabilities setting is not supported\")'\n+            )\n+        return object()\n+\n+\n+def _install_docker_provider_stubs():\n+    docker_module = types.ModuleType(\"docker\")\n+    docker_module.errors = types.SimpleNamespace(APIError=_FakeAPIError)\n+    docker_module.from_env = lambda: None\n+    sys.modules.setdefault(\"docker\", docker_module)\n+\n+    psutil_module = types.ModuleType(\"psutil\")\n+    psutil_module.net_connections = lambda: []\n+    sys.modules.setdefault(\"psutil\", psutil_module)\n+\n+    filelock_module = types.ModuleType(\"filelock\")\n+    filelock_module.FileLock = _FakeLock\n+    sys.modules.setdefault(\"filelock\", filelock_module)\n+\n+\n+_install_docker_provider_stubs()\n+\n+from desktop_env.providers.docker.provider import DockerProvider  # noqa: E402\n+\n+\n+class DockerProviderCapabilitiesTest(unittest.TestCase):\n+    def test_start_emulator_retries_without_cap_add_when_unsupported(self):\n+        provider = object.__new__(DockerProvider)\n+        fake_containers = _FakeContainers()\n+        provider.client = types.SimpleNamespace(containers=fake_containers)\n+        provider.environment = {\"DISK_SIZE\": \"32G\"}\n+        provider.container = None\n+        provider.lock_file = Path(\"/tmp/osworld-test-docker-provider.lck\")\n+        provider._get_available_port = lambda start_port: start_port\n+        provider._wait_for_vm_ready = lambda: None\n+\n+        provider.start_emulator(\"/tmp/System.qcow2\", headless=True, os_type=\"Ubuntu\")\n+\n+        self.assertEqual(len(fake_containers.calls), 2)\n+        self.assertEqual(fake_containers.calls[0][1][\"cap_add\"], [\"NET_ADMIN\"])\n+        self.assertNotIn(\"cap_add\", fake_containers.calls[1][1])\n+        self.assertIsNotNone(provider.container)\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "closed",
+  "github_created_at": "2026-05-15T08:12:49Z",
+  "github_updated_at": "2026-10-22T10:46:50Z",
+  "github_author": "ringtail",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-10-22T10:46:50Z",
+  "github_merged_at": "2026-10-22T10:46:50Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-200",
+  "task_names": [],
+  "resolution": "found",
+  "summary": "PR #505 adds a retry without NET_ADMIN for the Docker container creation error reported in issue #200. The original OSWorld release ships the fallback after follow-up PR #660. The active OSWorld V2.1 provider still aborts startup when the runtime rejects its capability request.",
+  "decision_note": "The benchmark listing points to OSWorld-V2, whose active V2.1 release manifest pins the Docker runtime image. The released Docker provider unconditionally passes NET_ADMIN to containers.run and propagates the create error before guest readiness. Issue #200 reports HTTP 400 with the explanation 'invalid create request: linux capabilities setting is not supported'. PR #505 explicitly references that issue, and its diff and regression test show a retry without cap_add for the reported response. PR #660 hardened the fallback and preserved guest service networking in the original OSWorld repository. The original OSWorld desktop-env 1.0.3 release includes that fallback. The V2.1 release and its audited default branch still propagate the same rejection. This PR is fix evidence for the same shared startup defect reported in issue #200. The defect remains open in the active benchmark.",
+  "reviewed_at": "2026-12-12T00:58:25Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/505",
+    "https://github.com/xlang-ai/OSWorld/issues/200",
+    "https://posttrain.dev/benchmarks/osworld",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/providers/docker/provider.py#L115-L171",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/508763d7dc71d747ede5e297fd59a531b5a65fb1/desktop_env/providers/docker/provider.py#L115-L171",
+    "https://github.com/xlang-ai/OSWorld/commit/eb6930eeca37c052bd235cef0e52af002ee80ed8",
+    "https://github.com/xlang-ai/OSWorld/blob/eb6930eeca37c052bd235cef0e52af002ee80ed8/tests/test_docker_provider_capabilities.py#L57-L71",
+    "https://github.com/xlang-ai/OSWorld/pull/660",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/docker/provider.py#L143-L186"
+  ]
+}

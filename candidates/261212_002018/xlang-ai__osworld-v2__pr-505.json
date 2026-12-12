@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld-V2/pull/505",
+  "repo": "xlang-ai/osworld-v2",
+  "source_type": "github_pr",
+  "github_number": 505,
+  "title": "Reduce timeouts when the Responses agent types long ASCII text",
+  "body": "## Summary\n\nReduce the Responses agent's ASCII typing delay from 30 ms to 5 ms per character on both single-line and multiline paths. At 30 ms, the interval alone takes 150 seconds for 5,000 characters, exceeding the 90-second client timeout before accounting for application overhead.\n\nThe patch preserves the existing key-by-key behavior and explicit Enter presses for multiline input. The controller and guest timeout settings stay as configured. Very large inputs can still exceed those limits.\n\nFixes #468. The Unicode clipboard path is covered separately by #504.\n\n## Verification\n\n- `uv run --no-project --with pytest --with openai python -m pytest -q tests/test_gpt_response_ascii_typing.py` — 2 passed.\n- Both regression cases fail against the original adapter. They cover a 5,000-character single line and multiline input with quotes and trailing blank lines.\n- The reporter of #468 measured complete 5,000-character single-line and multiline delivery with a 5 ms delay in gedit.\n\n### OSWorld task VM verification\n\nTested commit `d23c7fd` on a real OSWorld-V2 Ubuntu task VM (Ubuntu 22.04.3 LTS, X11, gedit - Version 41.0). Each test used a fresh gedit buffer and one Responses `type` action through `DesktopEnv.step` and the existing controller with its original 90-second HTTP timeout.\n\n| Input | Trial | Controller request | Full action | Saved bytes | Byte-for-byte match |\n| --- | ---: | ---: | ---: | ---: | --- |\n| Single line | 1 | 33.55 s | 34.27 s | 5,000 / 5,000 | Exact |\n| Single line | 2 | 34.20 s | 34.87 s | 5,000 / 5,000 | Exact |\n| Multiline (51 LF) | 1 | 42.52 s | 43.13 s | 5,000 / 5,000 | Exact |\n| Multiline (51 LF) | 2 | 42.90 s | 43.45 s | 5,000 / 5,000 | Exact |\n\nEvery controller request returned HTTP 200 on its first attempt. Saved files were compared with the submitted payload in binary mode, including both trailing newlines in the multiline case. All four SHA-256 digests matched their respective inputs. Full-action timing includes the observation returned by `DesktopEnv.step` and excludes saving and reading the file.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/mm_agents/gpt_response_api.py b/mm_agents/gpt_response_api.py\nindex 6b9e2803..3461ec92 100644\n--- a/mm_agents/gpt_response_api.py\n+++ b/mm_agents/gpt_response_api.py\n@@ -10,6 +10,10 @@\n \n logger = logging.getLogger(\"desktopenv.agent\")\n \n+# At 30 ms per character, the delay alone exceeds the client's 90-second\n+# action timeout for a 5,000-character input. Keep a short inter-key delay.\n+ASCII_TYPE_INTERVAL_SECONDS = 0.005\n+\n OPERATOR_PROMPT = \"\"\"\n \n Here are some helpful tips:\n@@ -317,7 +321,9 @@ def _build_multiline_ascii_type_command(self, text: str) -> str:\n         lines = text.split(\"\\n\")\n         for index, line in enumerate(lines):\n             if line:\n-                commands.append(f\"pyautogui.typewrite({repr(line)}, interval=0.03)\")\n+                commands.append(\n+                    f\"pyautogui.typewrite({line!r}, interval={ASCII_TYPE_INTERVAL_SECONDS})\"\n+                )\n             if index < len(lines) - 1:\n                 commands.append(\"pyautogui.press('enter')\")\n         return \"\\n\".join(commands)\n@@ -412,7 +418,10 @@ def _convert_action_to_pyautogui(self, action_type: str, args: Dict[str, Any]) -\n                     return self._build_multiline_ascii_type_command(text)\n                 if strategy == \"clipboard\":\n                     return self._build_clipboard_paste_command(text)\n-                return f\"import pyautogui\\npyautogui.typewrite({repr(text)}, interval=0.03)\"\n+                return (\n+                    \"import pyautogui\\n\"\n+                    f\"pyautogui.typewrite({text!r}, interval={ASCII_TYPE_INTERVAL_SECONDS})\"\n+                )\n \n             if action_type == \"keypress\":\n                 keys = args.get(\"keys\")\ndiff --git a/tests/test_gpt_response_ascii_typing.py b/tests/test_gpt_response_ascii_typing.py\nnew file mode 100644\nindex 00000000..053fafec\n--- /dev/null\n+++ b/tests/test_gpt_response_ascii_typing.py\n@@ -0,0 +1,40 @@\n+import sys\n+from types import SimpleNamespace\n+\n+import pytest\n+\n+from mm_agents.gpt_response_api import GPTResponseAPIAgent\n+\n+\n+@pytest.mark.parametrize(\n+    \"text\",\n+    [\n+        pytest.param(\"a\" * 5_000, id=\"long-single-line\"),\n+        pytest.param(\n+            (\"print('quoted') # \" + \"a\" * 80 + \"\\n\") * 50 + \"\\n\",\n+            id=\"long-multiline-with-trailing-blank-line\",\n+        ),\n+    ],\n+)\n+def test_ascii_typing_preserves_text_and_uses_short_key_delay(monkeypatch, text):\n+    typed_parts = []\n+    intervals = []\n+\n+    def typewrite(part, *, interval):\n+        assert part and \"\\n\" not in part\n+        typed_parts.append(part)\n+        intervals.append(interval)\n+\n+    def press(key):\n+        assert key == \"enter\"\n+        typed_parts.append(\"\\n\")\n+\n+    monkeypatch.setitem(\n+        sys.modules, \"pyautogui\", SimpleNamespace(typewrite=typewrite, press=press)\n+    )\n+\n+    agent = GPTResponseAPIAgent.__new__(GPTResponseAPIAgent)\n+    exec(agent._convert_action_to_pyautogui(\"type\", {\"text\": text}), {})\n+\n+    assert \"\".join(typed_parts) == text\n+    assert intervals and all(delay == 0.005 for delay in intervals)\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-22T02:16:55Z",
+  "github_updated_at": "2026-11-22T02:27:26Z",
+  "github_author": "liangch97",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld-v2__issue-468",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The OSWorld V2.1 Responses agent can time out and leave long ASCII input incomplete because it waits 30 ms per keystroke. PR #505 proposes a 5 ms delay for both single-line and multiline input.",
+  "decision_note": "The active osworld-v2.1 release ships the Responses runner. Both ASCII typing paths use a 30 ms per-character delay, so a 5,000-character single-line action requires 150 seconds in delays alone. DesktopEnv sends the generated command to the controller's /execute endpoint with a 90-second request timeout. Issue #468 reports that gedit saved only 3,797 of the 5,000 characters with the original settings. PR #505 explicitly addresses that issue, reduces both intervals to 5 ms, and adds regression coverage for single-line and multiline typing. Its author reports four byte-exact 5,000-character trials on an OSWorld-V2 task VM with the original controller timeout. The PR is open and the released code still contains the 30 ms delay.",
+  "reviewed_at": "2026-12-12T05:35:20Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/pull/505",
+    "https://github.com/xlang-ai/OSWorld-V2/issues/468",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/scripts/python/run_multienv_gpt_response_api.py#L496-L532",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/mm_agents/gpt_response_api.py#L315-L323",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/mm_agents/gpt_response_api.py#L404-L415",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/desktop_env.py#L575-L587",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/controllers/python.py#L658-L678",
+    "https://github.com/xlang-ai/OSWorld-V2/commit/d23c7fd5861b6de971e18b5b980fe8ee298177c0",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/d23c7fd5861b6de971e18b5b980fe8ee298177c0/tests/test_gpt_response_ascii_typing.py"
+  ]
+}

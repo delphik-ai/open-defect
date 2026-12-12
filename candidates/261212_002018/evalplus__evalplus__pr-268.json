@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/268",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 268,
+  "title": "Improve flexibility for custom URLs and tokenizer loading",
+  "body": "This PR addresses two limitations in the current configuration:\r\n\r\n1.  **Optional SSL Certificate Verification:**\r\n    *   **Problem:** Connecting to custom model URLs currently requires strict SSL certificate validation, blocking evaluations if the endpoint uses self-signed or invalid certificates.\r\n    *   **Solution:** Introduced `verify_certificate` parameter (defaults to `True`). Setting it to `False` bypasses SSL verification, enabling evaluation against a wider range of deployed model endpoints.\r\n\r\n2.  **Configurable `use_fast` for Tokenizer:**\r\n    *   **Problem:** The tokenizer loading logic regarding the `use_fast` flag (defaulting to `False` based on internal checks like GGUF file presence). This lack of control led to loading exceptions for certain models, particularly when loaded from local paths (DeepSeek-AWQ). \r\n    *   **Solution:** Added a `use_fast_tokenizer` parameter (defaults to `False`). This externalizes control over the fast tokenizer, resolving loading issues by allowing users to specify the appropriate setting for their model.",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/evalplus/pull/268#issuecomment-2832884180",
+      "user": "aksakalmustafa",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-04-27T01:56:55Z",
+      "updated_at": "2025-04-27T01:56:55Z",
+      "body": "Closing this PR for now."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/evalplus/codegen.py b/evalplus/codegen.py\nindex 63c2270ca8..ec03b3157d 100644\n--- a/evalplus/codegen.py\n+++ b/evalplus/codegen.py\n@@ -127,6 +127,7 @@ def run_codegen(\n     backend: str = \"vllm\",\r\n     force_base_prompt: bool = False,\r\n     base_url: str = None,\r\n+    verify_certificate: bool = True,\r\n     tp: int = 1,\r\n     evalperf_type: str = None,  # For EvalPerf\r\n     jsonl_fmt: bool = True,\r\n@@ -137,7 +138,8 @@ def run_codegen(\n     enable_chunked_prefill: bool = False,\r\n     dtype: str = \"bfloat16\",\r\n     gptqmodel_backend: str = \"auto\",  # For GPTQModel\r\n-    gguf_file: Optional[str] = None\r\n+    gguf_file: Optional[str] = None,\r\n+    use_fast_tokenizer: bool = False\r\n ):\r\n     assert dataset in [\"humaneval\", \"mbpp\", \"evalperf\"], f\"Invalid dataset {dataset}\"\r\n     assert evalperf_type is None or evalperf_type in [\r\n@@ -230,6 +232,7 @@ def run_codegen(\n         force_base_prompt=force_base_prompt,\r\n         dataset=dataset,\r\n         base_url=base_url,\r\n+        verify_certificate=verify_certificate,\r\n         tp=tp,\r\n         instruction_prefix=instruction_prefix,\r\n         response_prefix=response_prefix,\r\n@@ -241,6 +244,7 @@ def run_codegen(\n         dtype=dtype,\r\n         gptqmodel_backend=gptqmodel_backend,\r\n         gguf_file=gguf_file,\r\n+        use_fast_tokenizer=use_fast_tokenizer\r\n     )\r\n \r\n     codegen(\r\ndiff --git a/evalplus/provider/__init__.py b/evalplus/provider/__init__.py\nindex 83f39dcfc2..6c0d5ce2b9 100644\n--- a/evalplus/provider/__init__.py\n+++ b/evalplus/provider/__init__.py\n@@ -20,12 +20,14 @@ def make_model(\n     enable_chunked_prefill=False,\n     # openai only\n     base_url=None,\n+    verify_certificate=True,\n     # hf only\n     attn_implementation=\"eager\",\n     device_map=None,\n     # gptqmodel only\n     gptqmodel_backend: str = 'auto',\n     gguf_file: str = None,\n+    use_fast_tokenizer: bool = False\n ) -> DecoderBase:\n     if backend == \"vllm\":\n         from evalplus.provider.vllm import VllmDecoder\n@@ -43,7 +45,8 @@ def make_model(\n             enable_prefix_caching=enable_prefix_caching,\n             enable_chunked_prefill=enable_chunked_prefill,\n             dtype=dtype,\n-            gguf_file=gguf_file\n+            gguf_file=gguf_file,\n+            use_fast_tokenizer= use_fast_tokenizer\n         )\n     elif backend == \"hf\":\n         from evalplus.provider.hf import HuggingFaceDecoder\n@@ -71,6 +74,7 @@ def make_model(\n             batch_size=batch_size,\n             temperature=temperature,\n             base_url=base_url,\n+            verify_certificate=verify_certificate,\n             instruction_prefix=instruction_prefix,\n             response_prefix=response_prefix,\n         )\ndiff --git a/evalplus/provider/openai.py b/evalplus/provider/openai.py\nindex 4131bebaea..87ef37aaae 100644\n--- a/evalplus/provider/openai.py\n+++ b/evalplus/provider/openai.py\n@@ -1,6 +1,7 @@\n import os\n from typing import List\n \n+import httpx\n import openai\n \n from evalplus.gen.util import openai_request\n@@ -9,9 +10,10 @@\n \n \n class OpenAIChatDecoder(DecoderBase):\n-    def __init__(self, name: str, base_url=None, **kwargs) -> None:\n+    def __init__(self, name: str, base_url=None, verify_certificate=True, **kwargs) -> None:\n         super().__init__(name, **kwargs)\n         self.base_url = base_url\n+        self.verify_certificate = verify_certificate\n \n     def codegen(\n         self, prompt: str, do_sample: bool = True, num_samples: int = 200\n@@ -29,7 +31,11 @@ def codegen(\n \n     def _codegen_api_batch(self, prompt: str, batch_size: int) -> List[str]:\n         client = openai.OpenAI(\n-            api_key=os.getenv(\"OPENAI_API_KEY\", \"none\"), base_url=self.base_url\n+            api_key=os.getenv(\"OPENAI_API_KEY\", \"none\"),\n+            base_url=self.base_url,\n+            http_client= httpx.Client(\n+                verify=self.verify_certificate\n+            )\n         )\n \n         ret = openai_request.make_auto_request(\ndiff --git a/evalplus/provider/vllm.py b/evalplus/provider/vllm.py\nindex 18a5b80129..d5a6534208 100644\n--- a/evalplus/provider/vllm.py\n+++ b/evalplus/provider/vllm.py\n@@ -20,6 +20,7 @@ def __init__(\n         enable_prefix_caching=False,\n         enable_chunked_prefill=False,\n         gguf_file: str = None,\n+        use_fast_tokenizer: bool = False,\n         **kwargs\n     ) -> None:\n         super().__init__(name, **kwargs)\n@@ -36,7 +37,7 @@ def __init__(\n         # gguf format embeds tokenizer and is not compatible with hf tokenizer `use_fast` param\n         tokenizer_kwargs = {}\n         if gguf_file is None:\n-            tokenizer_kwargs[\"use_fast\"] = False\n+            tokenizer_kwargs[\"use_fast\"] = use_fast_tokenizer\n         else:\n             tokenizer_kwargs[\"gguf_file\"] = gguf_file\n         self.tokenizer = AutoTokenizer.from_pretrained(self.name, **tokenizer_kwargs)\n",
+  "github_state": "closed",
+  "github_created_at": "2025-04-26T23:36:41Z",
+  "github_updated_at": "2025-04-28T00:50:17Z",
+  "github_author": "aksakalmustafa",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2025-04-27T01:56:55Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "evalplus",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "evalplus__evalplus__evalplus__pr-270",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "EvalPlus v0.3.1 forces use_fast=False in the vLLM decoder shared by HumanEval+ and MBPP+. For affected models, loading with that setting can return a boolean in place of a tokenizer, causing decoder initialization to fail before sample generation. The upstream fix removes the forced setting.",
+  "decision_note": "PR #268 reports tokenizer loading errors and proposes exposing a fast-tokenizer option. In the latest public release, v0.3.1, both HumanEval+ and MBPP+ route through the shared model factory. VllmDecoder hardcodes use_fast=False and reads chat_template during initialization. PR #270 documents that AutoTokenizer returns False with that setting for Llama 4 Scout, and the merged fix removes the forced setting after v0.3.1. This confirms the shared loader defect. The specific DeepSeek-AWQ configuration mentioned in PR #268 remains unverified. The separate TLS proposal adds an opt-in compatibility setting for custom endpoints with untrusted certificates, and PR #269 retains verification by default. The same forced slow-tokenizer setting is the root cause addressed by the canonical defect.",
+  "reviewed_at": "2026-12-12T00:20:08Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/268",
+    "https://github.com/evalplus/evalplus/pull/268#issuecomment-2832884180",
+    "https://github.com/evalplus/evalplus/commit/4677207bf09e0dc0c5f435d16ea63e9aa16e8c1f",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/codegen.py#L127-L203",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/provider/__init__.py#L23-L38",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/provider/vllm.py#L13-L40",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/provider/openai.py#L10-L15",
+    "https://github.com/evalplus/evalplus/pull/270",
+    "https://github.com/evalplus/evalplus/commit/472e211bc0bce9d20ce5e1f386319df0136c12e0",
+    "https://github.com/evalplus/evalplus/commit/13845c6f446f35cebbb123c5add72e841491c2c7"
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/757",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 757,
+  "title": "fix(multi_apps): drop \"LA\" Long Beach alias in 6f4073b8",
+  "body": "compare_conference_city_in_order lowercases and substring-matches, so the \"LA\" alias accepted Atlanta, Lake Tahoe, Las Vegas and Orlando for the two Long Beach rows (C16, C21). Remove the alias from the Linux task to match the Windows task, and add an offline regression test that scores workbooks built from both shipped task configs.\n\nFixes #743\n\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evaluation_examples/examples/multi_apps/6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a.json b/evaluation_examples/examples/multi_apps/6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a.json\nindex 80e553b5f..6158d1215 100644\n--- a/evaluation_examples/examples/multi_apps/6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a.json\n+++ b/evaluation_examples/examples/multi_apps/6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a.json\n@@ -96,8 +96,7 @@\n           \"Sydney\",\n           [\n             \"Los Angeles\",\n-            \"Long Beach\",\n-            \"LA\"\n+            \"Long Beach\"\n           ],\n           \"Vancouver\",\n           \"Stockholm\",\n@@ -108,8 +107,7 @@\n           \"New Orleans\",\n           [\n             \"Los Angeles\",\n-            \"Long Beach\",\n-            \"LA\"\n+            \"Long Beach\"\n           ],\n           \"Vancouver\"\n         ]\ndiff --git a/tests/test_conference_city_la_alias_743.py b/tests/test_conference_city_la_alias_743.py\nnew file mode 100644\nindex 000000000..1b51f1c9e\n--- /dev/null\n+++ b/tests/test_conference_city_la_alias_743.py\n@@ -0,0 +1,98 @@\n+\"\"\"Regression tests for #743 (multi_apps/6f4073b8, ML conference host cities).\n+\n+The Linux task accepted \"LA\" as an alias for Long Beach (NeurIPS 2017, ICML\n+2019). ``compare_conference_city_in_order`` lowercases both sides and does a\n+substring check, so \"la\" matched inside Atlanta, Lake Tahoe, Las Vegas and\n+Orlando, and those wrong answers scored 1.0. The tests build workbooks from the\n+task's own expected list, so they run offline against the shipped config.\n+\"\"\"\n+import json\n+from pathlib import Path\n+import sys\n+import tempfile\n+import types\n+import unittest\n+\n+from openpyxl import Workbook\n+\n+ROOT = Path(__file__).resolve().parents[1]\n+for name in (\"desktop_env\", \"desktop_env.evaluators\", \"desktop_env.evaluators.metrics\"):\n+    if name not in sys.modules:\n+        package = types.ModuleType(name)\n+        package.__path__ = [str(ROOT / name.replace(\".\", \"/\"))]\n+        sys.modules[name] = package\n+\n+from desktop_env.evaluators.metrics.table import compare_conference_city_in_order\n+\n+TASK_ID = \"6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a\"\n+TASK_CONFIGS = {\n+    \"linux\": ROOT / \"evaluation_examples\" / \"examples\" / \"multi_apps\" / f\"{TASK_ID}.json\",\n+    \"windows\": ROOT / \"evaluation_examples\" / \"examples_windows\" / \"multi_app\" / f\"{TASK_ID}.json\",\n+}\n+LONG_BEACH_ROWS = (16, 21)  # C16 = NeurIPS 2017, C21 = ICML 2019\n+\n+\n+def _expected_rules(platform):\n+    config = json.loads(TASK_CONFIGS[platform].read_text(encoding=\"utf-8\"))\n+    evaluator = config[\"evaluator\"]\n+    assert evaluator[\"func\"] == \"compare_conference_city_in_order\"\n+    return evaluator[\"expected\"][\"rules\"]\n+\n+\n+def _gold_cities(rules):\n+    return [entry if isinstance(entry, str) else entry[0] for entry in rules[\"expected\"]]\n+\n+\n+class ConferenceCityLaAliasTests(unittest.TestCase):\n+    def setUp(self):\n+        temporary = tempfile.TemporaryDirectory()\n+        self.addCleanup(temporary.cleanup)\n+        self.directory = Path(temporary.name)\n+\n+    def _score(self, rules, cities):\n+        workbook = Workbook()\n+        sheet = workbook.active\n+        sheet[\"C1\"] = \"City\"\n+        for row, city in enumerate(cities, start=2):\n+            sheet[f\"C{row}\"] = city\n+        path = self.directory / \"ConferenceCity.xlsx\"\n+        workbook.save(path)\n+        return compare_conference_city_in_order(str(path), rules)\n+\n+    def _score_with(self, rules, row, value):\n+        cities = _gold_cities(rules)\n+        cities[row - 2] = value\n+        return self._score(rules, cities)\n+\n+    def test_gold_answers_pass(self):\n+        for platform in TASK_CONFIGS:\n+            with self.subTest(platform=platform):\n+                rules = _expected_rules(platform)\n+                self.assertEqual(self._score(rules, _gold_cities(rules)), 1.0)\n+\n+    def test_other_cities_containing_la_fail_for_long_beach(self):\n+        for platform in TASK_CONFIGS:\n+            rules = _expected_rules(platform)\n+            for row in LONG_BEACH_ROWS:\n+                for wrong in (\"Atlanta\", \"Lake Tahoe\", \"Las Vegas\", \"Orlando\"):\n+                    with self.subTest(platform=platform, row=row, value=wrong):\n+                        self.assertEqual(self._score_with(rules, row, wrong), 0.0)\n+\n+    def test_valid_long_beach_spellings_still_pass(self):\n+        for platform in TASK_CONFIGS:\n+            rules = _expected_rules(platform)\n+            for row in LONG_BEACH_ROWS:\n+                for valid in (\"Long Beach\", \"Long Beach, CA\", \"long beach, California, USA\"):\n+                    with self.subTest(platform=platform, row=row, value=valid):\n+                        self.assertEqual(self._score_with(rules, row, valid), 1.0)\n+\n+    def test_linux_task_does_not_accept_bare_la_alias(self):\n+        rules = _expected_rules(\"linux\")\n+        for row in LONG_BEACH_ROWS:\n+            entry = rules[\"expected\"][row - 2]\n+            candidates = [entry] if isinstance(entry, str) else entry\n+            self.assertNotIn(\"la\", [c.strip().lower() for c in candidates])\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-10T17:27:40Z",
+  "github_updated_at": "2026-12-10T17:27:48Z",
+  "github_author": "jeetendragan",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-743",
+  "task_names": [
+    "6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a"
+  ],
+  "resolution": "fixing",
+  "summary": "PR #757 proposes removing the LA alias that lets unrelated cities earn full credit in the Linux OSWorld-Verified conference-city task.",
+  "decision_note": "The desktop-env 1.0.3 release manifest lists this OSWorld-Verified task under multi_apps. Its Linux configuration on the release and on main accepts LA for the Long Beach answers in C16 and C21. The grader lowercases each configured alias and checks for a substring match, so Atlanta, Lake Tahoe, Las Vegas, and Orlando can pass in those cells. Issue #743 reports full scores after these substitutions. PR #757 addresses the same alias in both rows and adds workbook regression tests for the four cities on Linux and Windows. The PR remains open and unmerged.",
+  "reviewed_at": "2026-12-12T05:40:05Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/757",
+    "https://github.com/xlang-ai/OSWorld/issues/743",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L36",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L257",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/multi_apps/6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a.json#L97-L113",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples_windows/multi_app/6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a.json#L90-L98",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/table.py#L946-L997",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/evaluation_examples/examples/multi_apps/6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a.json#L97-L113",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/desktop_env/evaluators/metrics/table.py#L946-L997",
+    "https://github.com/xlang-ai/OSWorld/commit/9b351024ee3cc7903a0bdd88b702f5aead4b8da9",
+    "https://github.com/xlang-ai/OSWorld/blob/9b351024ee3cc7903a0bdd88b702f5aead4b8da9/evaluation_examples/examples/multi_apps/6f4073b8-d8ea-4ade-8a18-c5d1d5d5aa9a.json#L97-L112",
+    "https://github.com/xlang-ai/OSWorld/blob/9b351024ee3cc7903a0bdd88b702f5aead4b8da9/tests/test_conference_city_la_alias_743.py"
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Yuliang-Liu/MultimodalOCR/pull/106",
+  "repo": "yuliang-liu/multimodalocr",
+  "source_type": "github_pr",
+  "github_number": 106,
+  "title": "Flag incomplete language results in OCRBench v2 scoring",
+  "body": "Fixes #102.\n\nReport an Overall Score for a language when each of its capability categories has at least one scored sample. If any are missing, print their names and keep reporting the available per-capability averages. A measured zero still counts as a result.\n\nI selected 13 unmodified predictions, one per capability, from the [included InternVL2.5-26B prediction file](https://github.com/Yuliang-Liu/MultimodalOCR/blob/5770b5c93855027207b3d6511f11d108853a18c3/OCRBench_v2/pred_folder/internvl2_5_26b.json). I ran the existing `eval_scripts/eval.py` on that subset, then ran the old and new `get_score.py` on its output. The scores below apply to those 13 records.\n\n| Input to the aggregation script | Before | After |\n| --- | --- | --- |\n| All eight English and five Chinese capabilities represented | English 0.250, Chinese 0.800 | English 0.250, Chinese 0.800 |\n| Remove English text spotting sample 9439, which scored zero | English 0.286, Chinese 0.800 | English incomplete, missing `text_spotting`. Chinese 0.800 |\n| Keep only the eight English records | Division by zero | English 0.250, Chinese incomplete |\n\nThe script also handles an empty input by listing the missing capabilities for both languages. Three regression tests cover an observed zero, an ignored sample and a language with no records. `python OCRBench_v2/eval_scripts/test_get_score.py -q` passed all three.\n\nThe human contributor is responsible for design and review. Codex handled execution.\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/Yuliang-Liu/MultimodalOCR/pull/106#issuecomment-7543510825",
+      "user": "99Franklin",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-12-09T07:18:03Z",
+      "updated_at": "2026-12-09T07:18:03Z",
+      "body": "Thanks a lot for your contribution and support!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/OCRBench_v2/eval_scripts/get_score.py b/OCRBench_v2/eval_scripts/get_score.py\nindex 25b71f6..faeea1e 100644\n--- a/OCRBench_v2/eval_scripts/get_score.py\n+++ b/OCRBench_v2/eval_scripts/get_score.py\n@@ -112,12 +112,17 @@ def main():\n     for key, score in cn_averages.items():\n         print(f\"{key}: {score:.3f} (Count: {len(cn_scores[key])})\")\n \n-    score_en_overall = sum(en_averages.values()) / len(en_averages)\n-    score_cn_overall = sum(cn_averages.values()) / len(cn_averages)\n-\n     print(\"\\nOverall Scores:\")\n-    print(f\"English Overall Score: {score_en_overall:.3f}\")\n-    print(f\"Chinese Overall Score: {score_cn_overall:.3f}\")\n+    for language, scores, averages in (\n+        (\"English\", en_scores, en_averages),\n+        (\"Chinese\", cn_scores, cn_averages),\n+    ):\n+        missing = [name for name in scores if name not in averages]\n+        if missing:\n+            print(f\"{language} results incomplete (missing capabilities: {', '.join(missing)})\")\n+        else:\n+            overall = sum(averages.values()) / len(averages)\n+            print(f\"{language} Overall Score: {overall:.3f}\")\n \n     print(\"End of Code!\")\n \ndiff --git a/OCRBench_v2/eval_scripts/test_get_score.py b/OCRBench_v2/eval_scripts/test_get_score.py\nnew file mode 100644\nindex 0000000..eb88310\n--- /dev/null\n+++ b/OCRBench_v2/eval_scripts/test_get_score.py\n@@ -0,0 +1,60 @@\n+import io\n+import json\n+import sys\n+import tempfile\n+import unittest\n+from contextlib import redirect_stdout\n+from pathlib import Path\n+from unittest.mock import patch\n+\n+import get_score\n+\n+\n+ENGLISH = [\n+    \"text recognition en\", \"text grounding en\", \"text spotting en\",\n+    \"key information extraction en\", \"table parsing en\", \"math QA en\",\n+    \"document classification en\", \"reasoning VQA en\",\n+]\n+CHINESE = [\n+    \"full-page OCR cn\", \"key information extraction cn\", \"table parsing cn\",\n+    \"cognition VQA cn\", \"reasoning VQA cn\",\n+]\n+\n+\n+def report(rows):\n+    with tempfile.TemporaryDirectory() as folder:\n+        path = Path(folder) / \"scores.json\"\n+        path.write_text(json.dumps(rows))\n+        output = io.StringIO()\n+        with patch.object(sys, \"argv\", [\"get_score.py\", \"--json_file\", str(path)]), redirect_stdout(output):\n+            get_score.main()\n+        return output.getvalue()\n+\n+\n+class OverallScoreTests(unittest.TestCase):\n+    def test_zero_is_a_score_for_a_present_capability(self):\n+        rows = [{\"type\": kind, \"score\": 1} for kind in ENGLISH + CHINESE]\n+        rows[0][\"score\"] = 0\n+        output = report(rows)\n+        self.assertIn(\"English Overall Score: 0.875\", output)\n+        self.assertIn(\"Chinese Overall Score: 1.000\", output)\n+\n+    def test_ignored_capability_leaves_other_language_complete(self):\n+        rows = [{\"type\": kind, \"score\": 1} for kind in ENGLISH + CHINESE]\n+        rows[0] = {\"type\": ENGLISH[0], \"ignore\": \"True\"}\n+        output = report(rows)\n+        self.assertIn(\"text_detection: 1.000 (Count: 1)\", output)\n+        self.assertIn(\"English results incomplete (missing capabilities: text_recognition)\", output)\n+        self.assertNotIn(\"English Overall Score:\", output)\n+        self.assertIn(\"Chinese Overall Score: 1.000\", output)\n+\n+    def test_absent_language_does_not_hide_complete_language(self):\n+        rows = [{\"type\": kind, \"score\": 1} for kind in ENGLISH]\n+        output = report(rows)\n+        self.assertIn(\"English Overall Score: 1.000\", output)\n+        self.assertIn(\"Chinese results incomplete\", output)\n+        self.assertNotIn(\"Chinese Overall Score:\", output)\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "closed",
+  "github_created_at": "2026-12-04T03:24:34Z",
+  "github_updated_at": "2026-12-09T07:18:03Z",
+  "github_author": "ningsiyuan1024",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-09T07:17:56Z",
+  "github_merged_at": "2026-12-09T07:17:56Z",
+  "candidate_benchmark_names": [
+    "ocrbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The upstream README identifies OCRBench v2 as the successor to the original OCRBench, and the v2 evaluation guide names get_score.py as the overall scorer. As reported in issue #102, the old scorer averaged only populated capabilities, so incomplete results could yield an inflated language score and a language with no scored capabilities caused division by zero. Merged PR #106 fixes the aggregation. The current scorer reports missing capabilities and withholds the overall score for an incomplete language while still scoring a complete language. The upstream regression tests cover a measured zero, an ignored capability, and an absent language.",
+  "reviewed_at": "2026-12-12T05:37:13Z",
+  "checked_urls": [
+    "https://github.com/Yuliang-Liu/MultimodalOCR/pull/106",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/issues/102",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/c84303246e6a1a467ade2983f61349b8e2a8851d/README.md#L75-L95",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/c84303246e6a1a467ade2983f61349b8e2a8851d/OCRBench_v2/README.md#L53-L64",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/b4140dd4d19f1a8eab917909db9be7d14a603d8e/OCRBench_v2/eval_scripts/get_score.py#L104-L120",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/commit/d4a6ca02f092c9e716c333f420712020f7b665ee",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/c84303246e6a1a467ade2983f61349b8e2a8851d/OCRBench_v2/eval_scripts/get_score.py#L115-L125",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/5a1bc495ad82cb8309980c6765237b0596af6aa1/OCRBench_v2/eval_scripts/test_get_score.py#L34-L56"
+  ]
+}

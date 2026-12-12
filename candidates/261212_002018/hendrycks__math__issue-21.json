@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/hendrycks/math/issues/21",
+  "repo": "hendrycks/math",
+  "source_type": "github_issue",
+  "github_number": 21,
+  "title": "typo in `_strip_string`?",
+  "body": "### Description\r\n\r\nThere appears to be a typo in the `_strip_string` function of the `math_equivalence.py` file, where an unnecessary escape character is used with the percent sign. The code uses `string.replace(\"\\%\", \"\")` when it seems to me that `string.replace(\"%\", \"\")` was intended. I'm not 100% certain whether this behavior is unintentional but currently `is_equiv(\"50%\", \"50\") == False`. The current code also throws a warning for python 3.11.\r\n\r\nhttps://github.com/hendrycks/math/blob/357963a7f5501a6c1708cf3f3fb0cdf525642761/modeling/math_equivalence.py#L104\r\n\r\n### Suggestion\r\n\r\n```\r\nstring = string.replace(\"\\%\", \"\")\r\n->\r\nstring = string.replace(\"%\", \"\")\r\n```",
+  "comments": [
+    {
+      "url": "https://github.com/hendrycks/math/issues/21#issuecomment-1949896253",
+      "user": "sieu-n",
+      "author_association": "NONE",
+      "created_at": "2024-02-17T08:15:43Z",
+      "updated_at": "2024-02-17T08:18:24Z",
+      "body": "Just did some research for 5 mins\r\n\r\nEverything in the data should be correctly normalized since they all seem to be formatted like `50\\%`.\r\n\r\nThe only difference due to this is when the model predicts `50%` instead of `50` or `50\\%` because `is_equiv(\"50\\\\%\", \"50%\") == False`. There are 51 `%` signs in the test set(~1%), and the results are only impacted if the model acts in a certain way.\r\n\r\nedit: typo"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2024-02-17T07:58:58Z",
+  "github_updated_at": "2025-09-17T17:36:05Z",
+  "github_author": "sieu-n",
+  "github_author_association": "NONE",
+  "github_closed_at": "2025-09-17T17:36:05Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "math"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "math",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "math__hendrycks__math__issue-21",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "MATH answer scoring rejects correct percentages written with a bare percent sign",
+  "summary": "The shared MATH scorer removes LaTeX-escaped percent signs and preserves bare percent signs. It marks a prediction such as `50%` incorrect against the equivalent reference `50\\%`. Open PR #26 corrects the normalization.",
+  "decision_note": "The official MATH repository documents the original dataset and both evaluation scripts call the same `is_equiv` scorer. Its percent normalization removes a backslash followed by `%` twice, leaving a bare `%` in model predictions. The shared scorer returns `False` for `50%` against both `50` and `50\\%`, matching issue #21. Open PR #26 changes the second replacement to remove a bare `%`.\n\nThe standalone Python 3.11 container started and loaded the pinned current scorer, the proposed scorer, and the public MATH archive successfully. Harbor preflight was inapplicable. The archive SHA-256 was `d9b88da85e6ffa3e1057ae675238d6e192574243bdc45ca7d00a1339fc4d0874`. Using the official answer extraction functions, the check found 15 of 5,000 test gold answers containing escaped percent signs and exercised all 15: `test/algebra/1820`, `test/algebra/2397`, `test/counting_and_probability/309`, `test/counting_and_probability/54`, `test/geometry/1032`, `test/geometry/586`, `test/prealgebra/1400`, `test/prealgebra/1409`, `test/prealgebra/1426`, `test/prealgebra/1440`, `test/prealgebra/1620`, `test/prealgebra/1928`, `test/prealgebra/1935`, `test/prealgebra/768`, `test/prealgebra/945`. The current scorer rejected every corresponding prediction with the same value and an unescaped percent sign. The PR scorer accepted all 15 and both issue examples. Both scorers accepted the unchanged gold strings and rejected `51%` against `50\\%`.\n\nReproduction:\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.11-slim python - <<'PY'\nimport ast\nimport hashlib\nimport io\nimport json\nimport urllib.request\nimport zipfile\n\nbase = \"https://raw.githubusercontent.com/hendrycks/math/\"\nhead = \"985bdc1696e88e8643f081a0ff4719da39f2ae2a\"\npatch = \"3e59b838d4147cb62d5fc58f78194c2ff7b35354\"\narchive_url = \"https://sail-moe.oss-cn-hangzhou.aliyuncs.com/open_data/math/MATH.zip\"\n\ndef fetch(url):\n    with urllib.request.urlopen(url, timeout=45) as response:\n        return response.read()\n\ndef load(revision, path, function=None):\n    url = f\"{base}{revision}/{path}\"\n    source = fetch(url)\n    if function is not None:\n        module = ast.parse(source, filename=url)\n        module.body = [node for node in module.body\n                       if isinstance(node, ast.FunctionDef) and node.name == function]\n        source = module\n    namespace = {}\n    exec(compile(source, url, \"exec\"), namespace)\n    return namespace\n\nscorer = \"modeling/math_equivalence.py\"\ncurrent = load(head, scorer)[\"is_equiv\"]\nproposed = load(patch, scorer)[\"is_equiv\"]\nlast_boxed = load(head, \"modeling/dataset/util.py\", \"last_boxed_only_string\")[\"last_boxed_only_string\"]\nremove_boxed = load(head, \"modeling/evaluate_gpt3.py\", \"remove_boxed\")[\"remove_boxed\"]\narchive = fetch(archive_url)\nprint(\"Dataset SHA-256:\", hashlib.sha256(archive).hexdigest(), flush=True)\neligible = {}\nrows = 0\nwith zipfile.ZipFile(io.BytesIO(archive)) as dataset:\n    for path in dataset.namelist():\n        if path.startswith(\"MATH/test/\") and path.endswith(\".json\"):\n            rows += 1\n            row = json.loads(dataset.read(path))\n            gold = remove_boxed(last_boxed(row[\"solution\"]))\n            if gold and r\"\\%\" in gold:\n                eligible[path[len(\"MATH/\"):-len(\".json\")]] = gold\nprint(f\"Test rows: {rows}; gold answers with escaped percent: {len(eligible)}\")\nassert rows == 5000 and len(eligible) == 15\nsample = sorted(eligible)\nexamples = [(\"issue #21\", \"50%\", \"50\"), (\"issue #21 comment\", \"50%\", r\"50\\%\")]\nexamples.extend((name, eligible[name].replace(r\"\\%\", \"%\"), eligible[name]) for name in sample)\nfor name, prediction, gold in examples:\n    assert current(gold, gold) and proposed(gold, gold)\n    before, after = current(prediction, gold), proposed(prediction, gold)\n    print(f\"{name}: {prediction!r} vs {gold!r}: current={before}, PR #26={after}\")\n    assert (before, after) == (False, True)\nassert not current(\"51%\", r\"50\\%\") and not proposed(\"51%\", r\"50\\%\")\nPY\n```",
+  "reviewed_at": "2026-12-11T15:39:16.694Z",
+  "checked_urls": [
+    "https://github.com/hendrycks/math/issues/21",
+    "https://github.com/hendrycks/math/issues/21#issuecomment-1949896253",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/README.md#L1-L8",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/math_equivalence.py#L102-L104",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/math_equivalence.py#L138-L152",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/eval_math_gpt.py#L235-L244",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/evaluate_gpt3.py#L42-L49",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/evaluate_gpt3.py#L96-L108",
+    "https://github.com/hendrycks/math/blob/985bdc1696e88e8643f081a0ff4719da39f2ae2a/modeling/dataset/util.py#L16-L41",
+    "https://github.com/hendrycks/math/pull/26",
+    "https://github.com/hendrycks/math/commit/3e59b838d4147cb62d5fc58f78194c2ff7b35354",
+    "https://sail-moe.oss-cn-hangzhou.aliyuncs.com/open_data/math/MATH.zip"
+  ]
+}

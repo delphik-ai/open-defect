@@ -1,0 +1,34 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/mathllm/MATH-V/pull/14",
+  "repo": "mathllm/math-v",
+  "source_type": "github_pr",
+  "github_number": 14,
+  "title": "Accept answers wrapped in one outer LaTeX math delimiter pair",
+  "body": "`find_math_answer` doesn't strip a LaTeX math wrapper around the whole answer, so `\\(8\\)` or `\\[8\\]` is graded wrong against `8`. This removes one matched outer `\\( \\)` or `\\[ \\]` pair when it wraps the entire extracted answer (a trailing period is ignored) and leaves embedded or unmatched delimiters alone. The existing expression and unit rules then run unchanged.\n\n- The 19 archived prediction files in this repo (57,760 responses): no correctness judgment changes.\n- New runs on the full 3,040-item test set: 194 more digital and 152 more Wild-photo answers are accepted (e.g. 8, −2, 24/5, (3, −4), 54°), and no previously accepted answer loses credit.\n\nPrepared with OpenAI Codex (GPT-6.2 Astra Ultra).\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evaluation/utils.py b/evaluation/utils.py\nindex 6265f22..c5bf7fa 100644\n--- a/evaluation/utils.py\n+++ b/evaluation/utils.py\n@@ -400,8 +400,21 @@ def _strip_string(string):\n \n \n \n+def _remove_outer_math_delimiters(s: str) -> str:\n+    body=s.strip()\n+    if body.endswith('.'):\n+        body=body[:-1].rstrip()\n+    ends=((r'\\(',r'\\)'),(r'\\[',r'\\]'))\n+    for left,right in ends:\n+        if body.startswith(left) and body.endswith(right):\n+            value=body[2:-2]\n+            if value.strip() and not any(token in value for pair in ends for token in pair):\n+                return value.strip()\n+    return s\n+\n+\n def find_math_answer(s: str) -> str:\n-    s = s.lower()\n+    s = _remove_outer_math_delimiters(s).lower()\n     if '{}' in s:\n         s = s.replace('{}', '')\n \n",
+  "github_state": "closed",
+  "github_created_at": "2026-11-28T09:40:37Z",
+  "github_updated_at": "2026-11-30T06:03:57Z",
+  "github_author": "yucheng-du",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-11-30T06:03:57Z",
+  "github_merged_at": "2026-11-30T06:03:57Z",
+  "candidate_benchmark_names": [
+    "mathvision"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L3",
+  "decision_note": "The official MATH-Vision evaluator loads the full 3,040-item test split and grades extracted model answers against the gold answer. Before PR #14, find_math_answer retained a matching outer LaTeX math delimiter pair. Merge commit 55bde0ee465bae2452420cc7d865e47009c0d84b adds removal of one outer \\(...\\) or \\[...\\] pair, including when a period follows the closing delimiter. The current evaluator retains the fix.\n\nThe standalone container setup succeeded. The reproduction uses the current public test split for both evaluator revisions and selects five of the 54 open-ended items with gold answers 8, -2, or 54 by SHA-256 of the defect key followed by the item ID. The sampled IDs were 1622, 2703, 203, 624, and 516. Before the merge, the evaluator rejected all 10 wrapped responses and accepted all five bare-answer controls. The current evaluator extracted the bare gold value and accepted all 15 responses. This reproduces the historical false negatives and verifies their absence for the reported outer-wrapper forms in the current evaluator.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --workdir /testbed --cpus 1 --memory 2048m python:3.11-slim bash -s <<'SH'\nset -eu\npython -m pip install -q latex2sympy2==1.9.1 antlr4-python3-runtime==4.7.2 sympy==1.12 numpy==1.26.4 fire==0.7.1 tqdm==4.67.1\npython - <<'PY'\nimport hashlib\nimport json\nimport subprocess\nimport sys\nfrom pathlib import Path\nfrom urllib.request import urlopen\n\nbefore = 'a1f5cc3add200c0cd080fad463e500f44ef1fb41'\ncurrent = '96ba562222af7a3206b6c3cdd0cd63df1e963971'\n\ndef download(rev, path):\n    base = f'https://raw.githubusercontent.com/mathllm/MATH-V/{rev}/'\n    with urlopen(base + path, timeout=45) as response:\n        return response.read()\n\ndata = download(current, 'data/test.jsonl')\nitems = [\n    row for row in map(json.loads, data.splitlines())\n    if not row['options'] and str(row['answer']) in {'8', '-2', '54'}\n]\nseed = 'mathvision__mathllm__math-v__pr-14'\nsample = sorted(\n    items, key=lambda row: hashlib.sha256((seed + str(row['id'])).encode()).hexdigest()\n)[:5]\nprint('Eligible items:', len(items), 'sample:', [(row['id'], row['answer']) for row in sample], flush=True)\nrows = []\nfor row in sample:\n    gold = str(row['answer'])\n    for form, response in (\n        ('plain', gold),\n        ('inline', r'\\(' + gold + r'\\)'),\n        ('display', r'\\[' + gold + r'\\].'),\n    ):\n        rows.append(dict(id=row['id'], form=form, response=response))\n\nfor rev in (before, current):\n    root = Path(rev)\n    (root / 'evaluation').mkdir(parents=True, exist_ok=True)\n    (root / 'data').mkdir(exist_ok=True)\n    (root / 'data/test.jsonl').write_bytes(data)\n    for path in ('evaluation/evaluate.py', 'evaluation/utils.py'):\n        (root / path).write_bytes(download(rev, path))\n    answers = root / 'responses.jsonl'\n    answers.write_text(''.join(json.dumps(row) + '\\n' for row in rows))\n    subprocess.run(\n        [sys.executable, '-B', '-c',\n         \"import sys; sys.path.insert(0, 'evaluation'); from evaluate import evaluate; evaluate('responses.jsonl', regen_answer=True)\"],\n        cwd=root, check=True,\n    )\n    results = list(map(json.loads, answers.read_text().splitlines()))\n    print(rev, [(row['id'], row['form'], row['model_answer'], row['correct']) for row in results], flush=True)\nPY\nSH\n```",
+  "checked_urls": [
+    "https://github.com/mathllm/MATH-V/pull/14",
+    "https://github.com/mathllm/MATH-V/commit/55bde0ee465bae2452420cc7d865e47009c0d84b",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/README.md",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/data/test.jsonl",
+    "https://github.com/mathllm/MATH-V/blob/a1f5cc3add200c0cd080fad463e500f44ef1fb41/evaluation/utils.py#L403",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/evaluation/utils.py#L403-L425",
+    "https://github.com/mathllm/MATH-V/blob/96ba562222af7a3206b6c3cdd0cd63df1e963971/evaluation/evaluate.py#L9-L49"
+  ],
+  "reviewed_at": "2026-12-12T05:36:47Z"
+}

@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld-V2/pull/503",
+  "repo": "xlang-ai/osworld-v2",
+  "source_type": "github_pr",
+  "github_number": 503,
+  "title": "fix(anthropic): remove obsolete prompt-caching beta header",
+  "body": "When the Claude agent uses the Anthropic-compatible API through Amazon Bedrock Mantle, model validation can succeed but the first prediction fails with HTTP 400:\n\n```text\nUnexpected value(s) `prompt-caching-2024-07-31`\nfor the `anthropic-beta` header.\n```\n\n`predict()` adds this obsolete beta flag when enabling prompt caching. [Anthropic's API reference](https://platform.claude.com/docs/en/api/typescript/beta/messages/create) marks the flag deprecated and explicitly says to remove it from requests.\n\nRemove the flag from prediction requests and its unused import. Keep the model-specific computer-use beta and the existing system/message `cache_control` settings. The observed rejection is from Mantle; this PR does not claim the direct Anthropic endpoint rejects the flag.\n\nValidation:\n\n- `python -m pytest -q tests/test_anthropic_prompt_caching.py` — 1 passed (Python 3.10.20, anthropic 0.86.0).\n- The same test fails on the unmodified code because the outgoing header contains the obsolete flag.\n- The test uses the real SDK with an offline HTTP mock and checks both the header and retained cache controls.\n- `git diff --check` passed. The full repository suite was not run.\n\nNo VM or paid model calls are needed for the regression test.",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld-V2/pull/503#issuecomment-7067967566",
+      "user": "chatgpt-codex-connector[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-11-21T19:21:59Z",
+      "updated_at": "2026-11-21T19:23:35Z",
+      "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"d55e42b3cea56951ee10ffaadb05c369ac30f464\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-11-21T19:23:34.746109Z\">2026-11-21T19:23:34.746109Z</relative-time> | `d55e42b` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mm_agents/anthropic/main.py b/mm_agents/anthropic/main.py\nindex a5ce5739d..154963a74 100644\n--- a/mm_agents/anthropic/main.py\n+++ b/mm_agents/anthropic/main.py\n@@ -20,7 +20,6 @@\n from .utils import (\n     BATCHED_ACTION_PROMPT,\n     CLAUDE_47_PROMPT_ADDITIONS,\n-    PROMPT_CACHING_BETA_FLAG,\n     APIProvider,\n     build_system_prompt,\n     get_claude_runtime_profile,\n@@ -641,7 +640,6 @@ def predict(self, task_instruction: str, obs: Dict = None, system: Any = None):\n             )\n \n         if enable_prompt_caching:\n-            betas.append(PROMPT_CACHING_BETA_FLAG)\n             _inject_prompt_caching(self.messages)\n             image_truncation_threshold = 10 if self.request_too_large_seen else 20\n             system[\"cache_control\"] = {\"type\": \"ephemeral\"}\ndiff --git a/tests/test_anthropic_prompt_caching.py b/tests/test_anthropic_prompt_caching.py\nnew file mode 100644\nindex 000000000..a6b0d5f46\n--- /dev/null\n+++ b/tests/test_anthropic_prompt_caching.py\n@@ -0,0 +1,53 @@\n+import io\n+import json\n+\n+import httpx\n+from anthropic import Anthropic\n+from PIL import Image\n+\n+from mm_agents.anthropic import main\n+\n+\n+def test_predict_keeps_cache_control_without_obsolete_beta(monkeypatch):\n+    requests = []\n+\n+    def handle_request(request):\n+        requests.append(request)\n+        return httpx.Response(\n+            200,\n+            json={\n+                \"id\": \"msg_test\",\n+                \"type\": \"message\",\n+                \"role\": \"assistant\",\n+                \"model\": \"claude-sonnet-4-6\",\n+                \"content\": [{\"type\": \"text\", \"text\": \"[DONE]\"}],\n+                \"stop_reason\": \"end_turn\",\n+                \"stop_sequence\": None,\n+                \"usage\": {\"input_tokens\": 1, \"output_tokens\": 1},\n+            },\n+        )\n+\n+    with httpx.Client(transport=httpx.MockTransport(handle_request)) as http_client:\n+        client = Anthropic(\n+            api_key=\"test-key\",\n+            base_url=\"https://example.test\",\n+            http_client=http_client,\n+            max_retries=0,\n+        )\n+        monkeypatch.setattr(main, \"Anthropic\", lambda **kwargs: client)\n+        monkeypatch.setattr(main, \"API_RETRY_TIMES\", 1)\n+        screenshot = io.BytesIO()\n+        Image.new(\"RGB\", (1280, 720), \"white\").save(screenshot, format=\"PNG\")\n+        agent = main.AnthropicAgent(model=\"claude-sonnet-4-6\", api_key=\"test-key\")\n+        _, actions = agent.predict(\n+            \"Complete the task\", {\"screenshot\": screenshot.getvalue()}\n+        )\n+\n+    assert actions[0][\"action_type\"] == \"DONE\"\n+    assert len(requests) == 1\n+    betas = requests[0].headers[\"anthropic-beta\"].split(\",\")\n+    assert agent.runtime_profile.computer_use_beta_flag in betas\n+    assert \"prompt-caching-2024-07-31\" not in betas\n+    body = json.loads(requests[0].content)\n+    assert body[\"system\"][0][\"cache_control\"] == {\"type\": \"ephemeral\"}\n+    assert body[\"messages\"][0][\"content\"][-1][\"cache_control\"] == {\"type\": \"ephemeral\"}\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-21T19:21:47Z",
+  "github_updated_at": "2026-11-21T19:23:35Z",
+  "github_author": "jc-244",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld-v2__pr-503",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "OSWorld V2.1's Claude agent sends a prompt-caching beta header that Bedrock Mantle rejects",
+  "summary": "The shared Claude agent in OSWorld V2.1 adds the obsolete prompt-caching-2024-07-31 value to the anthropic-beta header. When configured to use Amazon Bedrock Mantle's Anthropic-compatible endpoint, the agent's first prediction can fail with HTTP 400.",
+  "decision_note": "The active OSWorld V2.1 release documents the shared Claude runner. In the release code, the runner's Anthropic provider adds prompt-caching-2024-07-31 to the betas passed to client.beta.messages.create. The release-pinned Anthropic SDK reads ANTHROPIC_BASE_URL and serializes betas into the anthropic-beta header. PR #503 reports that Mantle rejects this value with HTTP 400. The open PR removes the obsolete value and adds an offline SDK regression test that checks the outgoing header, including the computer-use beta, and the system and message cache controls.",
+  "reviewed_at": "2026-12-12T05:35:37Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/pull/503",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/docs/PUBLIC_EVALUATION_GUIDELINE_v2.1.md#L303",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/scripts/python/run_multienv_claude.py#L179-L186",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/mm_agents/anthropic/main.py#L616-L647",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/mm_agents/anthropic/main.py#L709-L720",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/mm_agents/anthropic/utils.py#L35",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/uv.lock",
+    "https://github.com/anthropics/anthropic-sdk-python/blob/0e9e50124532ec6f110c36726f8267048111053d/src/anthropic/_client.py",
+    "https://github.com/anthropics/anthropic-sdk-python/blob/0e9e50124532ec6f110c36726f8267048111053d/src/anthropic/resources/beta/messages/messages.py",
+    "https://github.com/xlang-ai/OSWorld-V2/commit/d55e42b3cea56951ee10ffaadb05c369ac30f464",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/d55e42b3cea56951ee10ffaadb05c369ac30f464/tests/test_anthropic_prompt_caching.py"
+  ]
+}

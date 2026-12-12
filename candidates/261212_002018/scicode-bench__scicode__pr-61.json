@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/scicode-bench/SciCode/pull/61",
+  "repo": "scicode-bench/scicode",
+  "source_type": "github_pr",
+  "github_number": 61,
+  "title": "parse: prefer top-level class over nested def in extract_function_name",
+  "body": "Fixes the class-extraction defect reported in #59 and #49.\n\n## The bug\n\n`extract_function_name` tries `def ...(` before `class ...(`. A `function_header` for a class-based step contains the class line **and** its first method:\n\n```python\nclass Maxwell:\n    \"\"\" The base class for evolution of Maxwell's equations. \"\"\"\n    def __init__(self, n_grid, x_out):\n```\n\nso the `def` pattern wins and the name comes back as `__init__`. `get_function_from_code` then returns only that method — the class and all its other methods are dropped from the code accumulated into later sub-steps' prompts and test scripts. Any later sub-step that instantiates the class raises `NameError` no matter what the model generated.\n\nTwo related problems in the same function:\n\n- the class pattern `\\bclass\\s+(\\w+)\\s*\\(` requires a base-class paren, so `class Maxwell:` would not match even if it were tried first;\n- both patterns are unanchored `re.search`, so they match inside the header's docstring. Several headers document a parameter as `env: class Block`, which yields the \"function name\" `env`. I hit this with a first attempt that only reordered the two patterns — worth knowing if anyone tries the one-line version.\n\nAnchoring to a top-level definition line fixes all three: the first line at column 0 opening a `class` or `def` is by construction the signature the header declares.\n\n## Effect\n\nRan the patched `extract_function_name` over all **341** published sub-step headers:\n\n| | count |\n|---|---|\n| unchanged | 330 |\n| changed | 11 |\n\nAll 11 are genuine class headers that previously resolved to `__init__`: 13.6, 30.1, 30.2, 30.3, 46.1, 46.2, 62.1, 68.1, 68.2, 68.3, 68.4. No false positives.\n\nFraction of each skip-step's `eval/data/` reference file that survives extraction:\n\n| step | before | after |\n|---|---|---|\n| 13.6 | 1855/2098 (88%) — a bare `__init__` | 2016/2098 (96%) — `class Maxwell` |\n| 62.1 | 151/978 (15%) — a bare `__init__` | 493/978 (50%) — `class EnlargedBlock` |\n| 76.3 | 987/1020 (97%) | 987/1020 (97%), unchanged |\n\n## Caveats\n\n**This changes scores.** Sub-steps downstream of a class-based step were previously unwinnable, so SciCode numbers produced before and after this commit are not comparable. That seemed worth stating loudly rather than burying.\n\n**62.1 is only half fixed.** Its reference file defines two classes (`Block` and `EnlargedBlock`) and single-symbol extraction can only return one. Since `eval/data/*.txt` is curated reference code rather than model output, injecting those three files verbatim instead of extracting a symbol would fix it completely — but that is a design call for the harness, so I have left it out of this PR and will raise it on #59 instead.\n\nNo test in `tests/` exercises either function, so nothing there needed updating.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/src/scicode/parse/parse.py b/src/scicode/parse/parse.py\nindex 3403780..ac50b25 100644\n--- a/src/scicode/parse/parse.py\n+++ b/src/scicode/parse/parse.py\n@@ -14,18 +14,26 @@\n \n H5PY_FILE = \"eval/data/test_data.h5\"\n \n+# The first line at column 0 that opens a `class` or a `def`. Anchoring to the\n+# start of a line keeps docstring prose (several headers document a parameter as\n+# `env: class Block`) from being read as the definition, and taking whichever\n+# comes first keeps a class header from resolving to the `def` of its own first\n+# method. `class Foo:` is matched as well as `class Foo(Base):`.\n+_TOP_LEVEL_DEF = re.compile(\n+    r'^(?:class\\s+(\\w+)\\s*[(:]|def\\s+(\\w+)\\s*\\()', re.MULTILINE)\n+\n+\n def extract_function_name(function_header):\n-    pattern = r'\\bdef\\s+(\\w+)\\s*\\('\n-    match = re.search(pattern, function_header)\n+    \"\"\"Return the name of the class or function a step's header declares.\n+\n+    A class-based header carries its first method too, so the class must win;\n+    otherwise the caller extracts only that method and silently drops the rest\n+    of the class from the code accumulated into later sub-steps.\n+    \"\"\"\n+    match = _TOP_LEVEL_DEF.search(function_header)\n     if match:\n-        return match.group(1)\n-    else:\n-        pattern = r'\\bclass\\s+(\\w+)\\s*\\('\n-        match = re.search(pattern, function_header)\n-        if match:\n-            return match.group(1)\n-        else:\n-            raise ValueError('Function name or class name not found.')\n+        return match.group(1) or match.group(2)\n+    raise ValueError('Function name or class name not found.')\n \n def get_function_from_code(code_string, function_name):\n     \"\"\"\n",
+  "github_state": "open",
+  "github_created_at": "2026-08-07T13:47:40Z",
+  "github_updated_at": "2026-08-07T13:47:40Z",
+  "github_author": "prann-ab",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "scicode"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "scicode",
+  "scope": "task_specific",
+  "task_names": [
+    "13",
+    "62"
+  ],
+  "linked_defect_id": "scicode__scicode-bench__scicode__issue-49",
+  "resolution": "fixing",
+  "summary": "Open PR #61 is the proposed fix for the SciCode parser defect where extract_function_name resolves the class headers of supplied steps 13.6 and 62.1 to the nested __init__ method, so get_function_from_code injects a bare method and drops the class from downstream code. The PR anchors the match to the first top-level class or def, which restores Maxwell for 13.6 but still yields only EnlargedBlock (not Block) for 62.1.",
+  "decision_note": "Same root cause as the canonical defect from issue #49 (follow-up report in issue #59): at HEAD e3158ea, extract_function_name in src/scicode/parse/parse.py tries the def pattern before the class pattern, and the class pattern requires a base-class parenthesis. get_function_from_code walks the whole AST, so it returns the nested __init__ method alone. gencode.py and the Inspect runner apply this to the supplied reference files eval/data/13.6.txt and eval/data/62.1.txt. The published SciCode test split (problems_test.jsonl) has class headers for 13.6 (class Maxwell:) and 62.1 (class EnlargedBlock:), and tests for 13.8-13.14 instantiate Maxwell. PR #61 (head 7e948eb) replaces both patterns with one anchored regex, ^(?:class\\s+(\\w+)\\s*[(:]|def\\s+(\\w+)\\s*\\(), with re.MULTILINE. As of review the PR is open and unmerged, with no reviews or comments, so resolution is fixing. Problems 30, 46 and 68 also have class headers, but in a single continuous run gencode keeps the full model script in previous_llm_code. Header extraction only runs there on resumed runs, so those problems are not added to the affected task list.",
+  "reviewed_at": "2026-12-12T01:18:18Z",
+  "checked_urls": [
+    "https://github.com/scicode-bench/SciCode/pull/61",
+    "https://github.com/scicode-bench/scicode/commit/7e948eb12f17c49067f31e7f41b3eda159047034",
+    "https://github.com/scicode-bench/SciCode/issues/49",
+    "https://github.com/scicode-bench/SciCode/issues/59",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/src/scicode/parse/parse.py#L17-L51",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/scripts/gencode.py#L34-L101",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/inspect_ai/scicode.py#L140-L172",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/data/13.6.txt",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/data/62.1.txt",
+    "https://huggingface.co/datasets/SciCode1/SciCode/blob/4510f6a6aa27c43fad7b43da2c59602a86e88480/problems_test.jsonl"
+  ]
+}

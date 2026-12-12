@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/scicode-bench/SciCode/issues/59",
+  "repo": "scicode-bench/scicode",
+  "source_type": "github_issue",
+  "github_number": 59,
+  "title": "[Bug] Reference code for class-based skip-steps (13.6, 62.1) is silently truncated, failing all dependent sub-steps",
+  "body": "## Summary\n\nFor the three hard-coded \"skip\" sub-steps, the gold reference in `eval/data/{prob}.{step}.txt` is injected as the *previous code* for later sub-steps via these two calls (in both runners):\n\n```python\nfunc_name = extract_function_name(prob_data[\"sub_steps\"][prev_step][\"function_header\"])\nfunction_code = get_function_from_code(prev_file_content, func_name)\nself.previous_llm_code[prev_step] = function_code\n\n```\n\nFor the two skip-steps whose header defines a **class** — **13.6 (`class Maxwell`)** and **62.1 (`class Block` / `class EnlargedBlock`)** — this silently drops the class definition. As a result, every later sub-step that uses the class fails at evaluation time with `NameError`. 76.3 (a plain function) is unaffected.\n\nBoth entry points are affected, because they call the same two helpers with the same inputs:\n\n* `eval/scripts/gencode.py` (`Gencode.generate_response_with_steps`, ~L71–83)\n* `eval/inspect_ai/scicode.py` (`ScicodePromptingAssistant.prepare_final_prompt_with_steps`, ~L164–170)\n\n## Affected version\n\n`main` @ `e3158ea`; root cause in `src/scicode/parse/parse.py`.\n\n## Reproduction (MRE)\n\nTo isolate and demonstrate the parsing flaw, here is a Minimal Reproducible Example (MRE). From a fresh clone (`pip install -e .`), run the following script from the repo root:\n\n```python\nfrom datasets import load_dataset\nfrom scicode.parse.parse import extract_function_name, get_function_from_code\n\nds = load_dataset(\"SciCode1/SciCode\", split=\"test\")\nprob = next(p for p in ds if p[\"problem_id\"] == \"13\")\nheader = prob[\"sub_steps\"][5][\"function_header\"]          # sub-step 13.6 (a class)\n\nname = extract_function_name(header)\nprint(\"extract_function_name ->\", repr(name), \"(expected 'Maxwell')\")\n\nref = open(\"eval/data/13.6.txt\").read()                   # provided reference for skip-step 13.6\ninjected = get_function_from_code(ref, name)\nprint(\"injected first line ->\", repr(injected.splitlines()[0]))\nprint(\"injected has 'class Maxwell'? ->\", \"class Maxwell\" in injected)\n\n# what later sub-steps do: build a Maxwell instance\nsrc = prob[\"required_dependencies\"] + \"\\n\" + injected + \"\\nMaxwell(8, 5.0)\\n\"\ntry:\n    exec(src, {})\n    print(\"exec -> OK\")\nexcept Exception as e:\n    print(\"exec ->\", type(e).__name__ + \":\", e)\n\n```\n\n**Output:**\n\n```text\nextract_function_name -> '__init__' (expected 'Maxwell')\ninjected first line -> 'def __init__(self, n_grid, x_out):'\ninjected has 'class Maxwell'? -> False\nexec -> NameError: name 'Maxwell' is not defined\n\n```\n\n## Two root causes\n\n**1. `extract_function_name` matches `def` before `class`.**\n\n```python\ndef extract_function_name(function_header):\n    pattern = r'\\bdef\\s+(\\w+)\\s*\\('\n    match = re.search(pattern, function_header)   # matched first\n    if match:\n        return match.group(1)\n    else:                                          # class only as a fallback\n        pattern = r'\\bclass\\s+(\\w+)\\s*\\('\n        ...\n\n```\n\nThe headers for these steps are class skeletons that *contain* a method signature, e.g.:\n\n```python\nclass Maxwell:\n    def __init__(self, n_grid, x_out):\n        ...\n\n```\n\nso the inner `def __init__` is matched first and the function returns `'__init__'` instead of `'Maxwell'`. `get_function_from_code(content, '__init__')` then returns only the `__init__` method, stripped of its class.\n\n**2. `get_function_from_code(content, name)` returns a single named node, but the reference files can define several.**\n\n`eval/data/62.1.txt` defines **two** top-level classes (`class Block` and `class EnlargedBlock`). Even if root cause #1 is fixed so `extract_function_name` returns `'EnlargedBlock'`, `get_function_from_code(content, 'EnlargedBlock')` returns only that one class (493 of 978 chars) and still drops `class Block`.\n\n## Impact\n\nThe assembled evaluation file is `<dependencies> + <previous code> + <current step code>` followed by the step's test. When the injected previous code lacks the class, the test — which constructs the class — raises `NameError`. This is independent of the model's output: the dependent sub-steps are unconditionally failed, putting a hard ceiling on the score achievable on problems 13 and 62.\n\n* **Problem 13:** steps 8–15 each receive a `maxwell` instance (constructed in their test cases); under the bug only the Maxwell-independent steps (1–5, 7) can pass.\n* **Problem 62:** later steps construct `Block` / `EnlargedBlock`.\n* **Problem 76:** the skip-step is a function (`generate_dna`), extracted intact — unaffected.\n\n> **Note on False Positives / Benchmark Validity:** > Occasionally, some LLMs might still pass these steps if they hallucinate or redundantly generate the missing `class Maxwell` or `Block` inside their current step's response. However, this creates a severe fairness issue: models that strictly follow the instruction to *only* write the current step's code are heavily penalized with a `NameError`, while models that redundantly generate previous steps' code get an unfair advantage. This significantly compromises the validity of the benchmark scores for Problems 13 and 62.\n\n## Suggested fix\n\nThe reference files already contain exactly the code intended for injection, so re-extracting a single definition is both unnecessary and lossy. The current parsing logic strips out the class definition and causes a `NameError` in subsequent tests.\n\nAssuming the intention was to inject the full class definition from the gold reference (as suggested by the fallback regex for `class` in `extract_function_name`), modifying it to inject `prev_file_content` directly resolves this issue. In the skip-step branch of both runners, inject the file content directly:\n\n```diff\n- func_name = extract_function_name(prob_data[\"sub_steps\"][prev_step][\"function_header\"])\n- function_code = get_function_from_code(prev_file_content, func_name)\n- self.previous_llm_code[prev_step] = function_code\n+ self.previous_llm_code[prev_step] = prev_file_content\n\n```\n\nThis keeps both classes in 62.1 and the full class in 13.6, and fixes both runners.\n\n*(If you prefer to keep extraction elsewhere, `extract_function_name` can also be made to match whichever of `def`/`class` appears first — `re.search(r'\\b(?:def|class)\\s+(\\w+)', function_header)` — but that alone does **not** fix 62.1, which needs both classes.)*\n\nIf this approach looks good to you, I'd be happy to submit a PR with this fix!",
+  "comments": [
+    {
+      "url": "https://github.com/scicode-bench/SciCode/issues/59#issuecomment-5217873554",
+      "user": "prann-ab",
+      "author_association": "NONE",
+      "created_at": "2026-08-07T13:48:04Z",
+      "updated_at": "2026-08-07T13:48:04Z",
+      "body": "Opened #61 with a fix for the root cause.\n\n`extract_function_name` tries `def ...(` before `class ...(`, and a class-based `function_header` carries its own first method, so `class Maxwell:` resolves to `__init__` and `get_function_from_code` returns only that method. Anchoring the match to a top-level definition line fixes it. Over all 341 published sub-step headers, 11 change (13.6, 30.1, 30.2, 30.3, 46.1, 46.2, 62.1, 68.1, 68.2, 68.3, 68.4) and 330 are identical.\n\nReference-code recovery for the skip-steps:\n\n| step | before | after |\n|---|---|---|\n| 13.6 | 1855/2098 (88%) — a bare `__init__` | 2016/2098 (96%) — `class Maxwell` |\n| 62.1 | 151/978 (15%) — a bare `__init__` | 493/978 (50%) — `class EnlargedBlock` |\n| 76.3 | 987/1020 (97%) | unchanged |\n\n**On the remaining half of 62.1**, which is what this issue is really about: `eval/data/62.1.txt` defines *two* classes, `Block` and `EnlargedBlock`, so any single-symbol extraction necessarily drops one. Since `eval/data/*.txt` is curated reference code rather than model output, there is no reason to extract a symbol from it at all — injecting those three files verbatim would fix 62.1 completely and make 13.6 exact rather than 96%.\n\nThat is a behavioural choice for the harness rather than a parser bug, so I kept it out of #61. Happy to send it as a follow-up if you would like it — it is a small change at the two call sites (`eval/scripts/gencode.py` and `eval/inspect_ai/scicode.py`).\n\nWorth flagging either way: both changes move scores, since sub-steps downstream of a class-based step were previously unwinnable."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-06-30T13:48:31Z",
+  "github_updated_at": "2026-08-07T13:48:04Z",
+  "github_author": "41ow1ives",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "scicode"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "decision_note": "Issue #49 already records the same lossy extraction of supplied reference code in the official SciCode test split. The published rows for problems 13 and 62 have class headers with nested __init__ methods at steps 13.6 and 62.1. Both upstream runners pass the reference through the same parser, which matches __init__ first and returns that method without its class. Step 76.3 uses a top-level function and is unaffected by this class-loss mechanism. Issue #59 adds a minimal reproduction for 13.6 and explains why the open PR #61 is a partial fix. Its header change restores Maxwell but still extracts only EnlargedBlock from the two-class reference for 62.1, omitting Block.",
+  "reviewed_at": "2026-12-12T01:06:37Z",
+  "checked_urls": [
+    "https://github.com/scicode-bench/SciCode/issues/59",
+    "https://github.com/scicode-bench/SciCode/issues/59#issuecomment-5217873554",
+    "https://github.com/scicode-bench/SciCode/issues/49",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/README.md#L6-L14",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/inspect_ai/scicode.py#L393-L406",
+    "https://huggingface.co/datasets/SciCode1/SciCode/blob/4510f6a6aa27c43fad7b43da2c59602a86e88480/problems_test.jsonl",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/src/scicode/parse/parse.py#L17-L51",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/scripts/gencode.py#L69-L85",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/inspect_ai/scicode.py#L145-L172",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/data/13.6.txt",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/data/62.1.txt",
+    "https://github.com/scicode-bench/scicode/blob/e3158ea011d4235245a547460d3688d7ccbf9900/eval/data/76.3.txt",
+    "https://github.com/scicode-bench/scicode/pull/61",
+    "https://github.com/scicode-bench/scicode/commit/7e948eb12f17c49067f31e7f41b3eda159047034"
+  ],
+  "benchmark_name": "scicode",
+  "scope": "task_specific",
+  "linked_defect_id": "scicode__scicode-bench__scicode__issue-49",
+  "task_names": [
+    "13",
+    "62"
+  ],
+  "resolution": "fixing",
+  "summary": "Both SciCode runners drop the supplied classes from steps 13.6 and 62.1 when they extract a bare __init__ method for downstream code. The open parser fix still omits Block from the two-class reference for 62.1."
+}

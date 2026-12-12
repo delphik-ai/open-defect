@@ -1,0 +1,36 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "evalplus__evalplus__evalplus__pr-225",
+  "benchmark_name": "evalplus",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "EvalPlus reports timeouts when Linux stack hard limits are below the evaluator memory cap",
+  "summary": "The shared HumanEval+ and MBPP+ evaluator in EvalPlus v0.3.1 applies its memory cap to the Linux stack without checking the inherited hard limit. When the cap exceeds that limit, the worker crashes before running the solution and the evaluator records a timeout with no test results.",
+  "canonical_source_url": "https://github.com/evalplus/evalplus/pull/225",
+  "evidence_urls": [
+    "https://github.com/evalplus/evalplus/pull/225",
+    "https://github.com/evalplus/evalplus/pull/225#issuecomment-2327435878",
+    "https://github.com/evalplus/evalplus/blob/2d0366567783caef42481d7a18b38bc03e964498/evalplus/eval/__init__.py",
+    "https://github.com/evalplus/evalplus/commit/f0897c443b527e850b6fdb066da3bf50b8044f0a",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L83-L123",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L165-L180",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/__init__.py#L99-L147",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/__init__.py#L235-L281",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/utils.py#L115-L127",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/eval/utils.py#L115-L130",
+    "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz",
+    "https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/MbppPlus.jsonl.gz"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2024-08-27T21:54:04Z",
+  "last_reviewed_at": "2026-12-11T15:49:04Z",
+  "decision_note": "EvalPlus v0.3.1 routes HumanEval+ and MBPP+ base and plus tests through the same untrusted_check worker, so the defect applies to the shared EvalPlus evaluator. PR #225 was closed without merging. Commit f0897c443b527e850b6fdb066da3bf50b8044f0a added a memory setting, but the default is capped by total physical memory and does not read the process's existing RLIMIT_STACK hard limit. The guard runs before the worker's exception handler. If setting RLIMIT_STACK raises, the worker exits with zero progress and the parent reports a timeout. The default branch retains the same Linux stack-limit call.\n\nHarbor preflight was inapplicable to the standalone Linux container run. The SHA-256 sample across the default HumanEval+ v0.1.10 and MBPP+ v0.2.0 datasets was Mbpp/635, HumanEval/14, HumanEval/155, HumanEval/52, and HumanEval/107. Each canonical solution passed its first base test with the inherited unlimited stack hard limit. With an 8 MiB stack hard limit and the same default 4 GiB evaluator cap, every worker raised ValueError: not allowed to raise maximum limit at the RLIMIT_STACK call, and every evaluator result was ('timeout', []). This reproduces the reported startup crash and shows how it is recorded.\n\nReproduction command:\ndocker run --rm -i --platform linux/amd64 python:3.11-slim sh -c 'python -m pip install --quiet --disable-pip-version-check '\\''evalplus==0.3.1'\\'' && exec python -' <<'PY'\nimport hashlib\nimport os\nimport resource\n\nfrom evalplus.data import get_human_eval_plus, get_mbpp_plus\nfrom evalplus.eval import query_maximum_memory_bytes, untrusted_check\nfrom evalplus.eval._special_oracle import MBPP_OUTPUT_NOT_NONE_TASKS\nfrom evalplus.gen.util import trusted_exec\n\nos.environ.pop(\"EVALPLUS_MAX_MEMORY_BYTES\", None)\nos.environ.pop(\"EVALPLUS_TIMEOUT_PER_TASK\", None)\ndatasets = [(\"humaneval\", get_human_eval_plus()), (\"mbpp\", get_mbpp_plus())]\nseed = \"evalplus__evalplus__evalplus__pr-225\"\nrows = [(task_id, name, task) for name, dataset in datasets for task_id, task in dataset.items()]\nsample = sorted(rows, key=lambda row: hashlib.sha256((seed + row[0]).encode()).digest())[:5]\nprint(\"Sample:\", [row[0] for row in sample], flush=True)\nchecks = []\nfor task_id, dataset, task in sample:\n    code = task[\"prompt\"] + task[\"canonical_solution\"]\n    inputs = task[\"base_input\"][:1]\n    entry = task[\"entry_point\"]\n    expected, runtimes = trusted_exec(\n        code, inputs, entry, record_time=True,\n        output_not_none=dataset == \"mbpp\" and entry in MBPP_OUTPUT_NOT_NONE_TASKS,\n    )\n    checks.append((task_id, (dataset, code, inputs, entry, expected, task[\"atol\"], runtimes)))\n\ncap = query_maximum_memory_bytes()\nlow = 8 * 1024 * 1024\nprint(\"Memory cap:\", cap, \"inherited stack:\", resource.getrlimit(resource.RLIMIT_STACK), flush=True)\nassert cap > low, cap\nfor task_id, args in checks:\n    control = untrusted_check(*args)\n    print(task_id, \"control:\", control, flush=True)\n    assert control == (\"pass\", [True]), control\n\nresource.setrlimit(resource.RLIMIT_STACK, (low, low))\nprint(\"Restricted stack:\", resource.getrlimit(resource.RLIMIT_STACK), flush=True)\nfor task_id, args in checks:\n    restricted = untrusted_check(*args)\n    print(task_id, \"restricted:\", restricted, flush=True)\n    assert restricted == (\"timeout\", []), restricted\nPY",
+  "reported_by": {
+    "login": "edgan8",
+    "association": "NONE",
+    "source_url": "https://github.com/evalplus/evalplus/pull/225",
+    "reported_at": "2024-08-27T21:54:04Z"
+  }
+}

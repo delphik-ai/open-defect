@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__issue-375",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "OSWorld retries VMware startup indefinitely when the VMX path is missing",
+  "summary": "The OSWorld baseline runner's VMware example passes a VMX path outside the default provisioning directory. An explicit path bypasses automatic provisioning. If the file is missing, the VMware provider ignores the failed start command and retries indefinitely, blocking evaluation before any task runs.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/issues/375",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/375",
+    "https://github.com/xlang-ai/OSWorld/issues/375#issuecomment-3524590658",
+    "https://github.com/user-attachments/assets/0fd36993-5a60-4368-8c98-b41c73d4d459",
+    "https://github.com/xlang-ai/OSWorld/issues/119",
+    "https://github.com/xlang-ai/OSWorld/issues/119#issuecomment-3256146677",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/00b6468eb7ac1a5f690997c5d699ced079d0d6b3/README.md#L141-L153",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L34-L36",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L176-L187",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/run.py#L161-L175",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L175-L193",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L212-L215",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/base.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/vmware/manager.py#L43",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/vmware/provider.py#L30-L70",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/README.md#L176-L187",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/desktop_env/providers/vmware/provider.py#L30-L70"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2025-11-12T20:34:31Z",
+  "last_reviewed_at": "2026-12-12T00:33:23Z",
+  "decision_note": "The reporter saw repeated `Starting VM...` messages with zero running VMs and closed the issue after substituting the actual `.vmx` path. The OSWorld-Verified baseline runner in the desktop-env 1.0.3 release source forwards the README's explicit `Ubuntu/Ubuntu.vmx` path to DesktopEnv, which only provisions a VM when that argument is omitted. The VMware provider launches `vmrun start` without checking its exit status or reporting stderr and loops until `vmrun list` reports the requested VM. The release source and the default branch retain this behavior. The quickstart default-path change discussed in #119 enables automatic provisioning for that entry point, while the baseline example still supplies an explicit path.\n\nDirect container reproduction exercised the release provider with a stub `vmrun` that fails a start for a missing VMX and reports an existing one as started. The README path logged `Starting VM...` three times and still had zero running VMs at the seven-second cutoff. The existing VMX reached `VM is running.` and returned with one running VM. This matches the reported startup symptom and the effect of changing the path. Scope is the shared startup path before task selection, so no tasks were sampled. The container ran directly without Harbor, so Harbor preflight did not apply.\n\nReproduction command:\n```sh\ndocker run --rm -i -w /testbed python:3.12-slim python - <<'PY'\nimport logging\nimport time\nimport os\nfrom pathlib import Path\nimport subprocess\nimport sys\nimport types\nimport urllib.request\n\ncommit = \"9d6f711d234b84cbff1b5199211610baa03b000c\"\nroot = \"https://raw.githubusercontent.com/xlang-ai/OSWorld/\" + commit + \"/desktop_env/providers/\"\nbase = types.ModuleType(\"desktop_env.providers.base\")\nsys.modules[base.__name__] = base\ndef load(path, namespace):\n    with urllib.request.urlopen(root + path, timeout=20) as response:\n        exec(compile(response.read(), path, \"exec\"), namespace)\nload(\"base.py\", vars(base))\nprovider = {}\nload(\"vmware/provider.py\", provider)\nlogging.basicConfig(level=logging.INFO)\nvmrun = Path(\"vmrun\")\nvmrun.write_text(\"\"\"#!/bin/sh\ncase \"$3\" in\nlist) if [ -f running ]; then\n        echo 'Total running VMs: 1'; cat running\n      else\n        echo 'Total running VMs: 0'\n      fi ;;\nstart) if [ -f \"$4\" ]; then\n         printf '%s\\\\n' \"$4\" > running\n       else\n         echo 'VMX file not found' >&2; exit 1\n       fi ;;\nesac\n\"\"\")\nvmrun.chmod(0o755)\nos.environ[\"PATH\"] = os.getcwd() + \":\" + os.environ[\"PATH\"]\nos.environ[\"PYTHONUNBUFFERED\"] = \"1\"\nguest = Path(\"vmware_vm_data/Ubuntu0/Ubuntu0.vmx\")\nguest.parent.mkdir(parents=True, exist_ok=True)\nguest.touch()\ninstance = provider[\"VMwareProvider\"]()\ndef start(path, timeout):\n    pid = os.fork()\n    if pid == 0:\n        instance.start_emulator(os.path.abspath(path), True, \"Ubuntu\")\n        os._exit(0)\n    deadline = time.monotonic() + timeout\n    while time.monotonic() < deadline:\n        child, status = os.waitpid(pid, os.WNOHANG)\n        if child:\n            return os.waitstatus_to_exitcode(status)\n        time.sleep(0.1)\n    os.kill(pid, 9)\n    os.waitpid(pid, 0)\n    return 124\nbad = start(\"Ubuntu/Ubuntu.vmx\", 7)\nbefore = subprocess.check_output([\"vmrun\", \"-T\", \"ws\", \"list\"], text=True).strip()\nprint(\"README path:\", bad, before, flush=True)\ngood = start(guest, 7)\nafter = subprocess.check_output([\"vmrun\", \"-T\", \"ws\", \"list\"], text=True).splitlines()[0]\nprint(\"Existing VMX:\", good, after, flush=True)\nassert (bad, before, good, after) == (124, \"Total running VMs: 0\", 0, \"Total running VMs: 1\")\nPY\n```",
+  "reported_by": {
+    "login": "hoodiexxx",
+    "association": "NONE",
+    "source_url": "https://github.com/xlang-ai/OSWorld/issues/375",
+    "reported_at": "2025-11-12T20:34:31Z"
+  }
+}

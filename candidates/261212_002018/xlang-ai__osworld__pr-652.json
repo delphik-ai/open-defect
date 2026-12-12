@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/652",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 652,
+  "title": "fix(vlc): reject malformed fullscreen dimensions",
+  "body": "Related to #638. The fullscreen metric currently awards 1 when both evidence dictionaries contain zero dimensions; matching strings, booleans and infinities can also pass. Missing keys raise an exception.\n\nRequire positive integer pixel widths and heights from both getters before applying the existing equality check. Valid pixel geometry keeps its previous score. This is a narrow evidence-validation fix, not a complete fullscreen predicate: window position, visibility, fullscreen state and trustworthy evidence collection remain separate work.\n\nValidation: test_vlc_fullscreen_geometry.py passed (2 tests, 15 subtests), covering common resolutions, mismatched dimensions, zero/negative/missing dimensions, booleans, strings, floats and infinity. git diff --check passed. No guest/server protocol change or full VM benchmark.\n\nThis should not close #638; matching positive dimensions alone still do not establish visible VLC fullscreen mode.",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/652#issuecomment-6288176718",
+      "user": "chatgpt-codex-connector[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-10-20T09:47:29Z",
+      "updated_at": "2026-10-20T09:48:10Z",
+      "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"64e255644a0db95b68b1c41d0d6f4013b6f51448\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-10-20T09:48:09.463295Z\">2026-10-20T09:48:09.463295Z</relative-time> | `64e2556` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/desktop_env/evaluators/metrics/vlc.py b/desktop_env/evaluators/metrics/vlc.py\nindex 5c37deded..635fe80e7 100644\n--- a/desktop_env/evaluators/metrics/vlc.py\n+++ b/desktop_env/evaluators/metrics/vlc.py\n@@ -179,14 +179,18 @@ def is_vlc_recordings_folder(actual_config_path: str, rule: Dict[str, str]) -> f\n \n \n def is_vlc_fullscreen(actual_window_size, screen_size):\n-    if screen_size is None or actual_window_size is None:\n-        # if the screen size is not available, means that the window is not fullscreen\n-        return 0\n-\n-    if actual_window_size['width'] == screen_size['width'] and actual_window_size['height'] == screen_size['height']:\n-        return 1\n-    else:\n-        return 0\n+    # Both getters return integer pixel dimensions. Matching invalid values\n+    # (notably 0 x 0) are not evidence of fullscreen. This preserves the\n+    # existing geometry-only check; it does not authenticate guest evidence or\n+    # establish window visibility, position, or the fullscreen state flag.\n+    for size in (actual_window_size, screen_size):\n+        if not isinstance(size, dict):\n+            return 0\n+        if any(type(size.get(axis)) is not int or size[axis] <= 0\n+               for axis in (\"width\", \"height\")):\n+            return 0\n+    return int(all(actual_window_size[axis] == screen_size[axis]\n+                   for axis in (\"width\", \"height\")))\n \n \n def compare_images(image1_path, image2_path, **options):\ndiff --git a/tests/test_vlc_fullscreen_geometry.py b/tests/test_vlc_fullscreen_geometry.py\nnew file mode 100644\nindex 000000000..eac011896\n--- /dev/null\n+++ b/tests/test_vlc_fullscreen_geometry.py\n@@ -0,0 +1,38 @@\n+\"\"\"Do not award fullscreen credit for matching malformed guest dimensions.\"\"\"\n+import ast\n+from pathlib import Path\n+import unittest\n+\n+ROOT = Path(__file__).resolve().parents[1]\n+tree = ast.parse((ROOT / \"desktop_env/evaluators/metrics/vlc.py\").read_text())\n+function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)\n+                and node.name == \"is_vlc_fullscreen\")\n+namespace = {}\n+exec(compile(ast.Module(body=[function], type_ignores=[]), \"vlc_metric\", \"exec\"), namespace)\n+score = namespace[\"is_vlc_fullscreen\"]\n+\n+\n+class FullscreenGeometryTest(unittest.TestCase):\n+    def test_normal_pixel_geometry_keeps_existing_scores(self):\n+        for width, height in ((1920, 1080), (1280, 720), (3840, 2160)):\n+            with self.subTest(width=width, height=height):\n+                screen = {\"width\": width, \"height\": height}\n+                self.assertEqual(score(screen, screen), 1)\n+                self.assertEqual(score({\"width\": width - 1, \"height\": height}, screen), 0)\n+                self.assertEqual(score({\"width\": width, \"height\": height - 1}, screen), 0)\n+\n+    def test_matching_invalid_geometry_never_passes(self):\n+        for invalid in (None, {}, [], \"1920x1080\", {\"width\": 1920},\n+                        {\"width\": 0, \"height\": 0}, {\"width\": -1, \"height\": 1080},\n+                        {\"width\": 1920, \"height\": 0}, {\"width\": True, \"height\": True},\n+                        {\"width\": \"1920\", \"height\": \"1080\"},\n+                        {\"width\": 1920.0, \"height\": 1080.0},\n+                        {\"width\": float(\"inf\"), \"height\": float(\"inf\")}):\n+            with self.subTest(invalid=invalid):\n+                self.assertEqual(score(invalid, invalid), 0)\n+                self.assertEqual(score(invalid, {\"width\": 1920, \"height\": 1080}), 0)\n+                self.assertEqual(score({\"width\": 1920, \"height\": 1080}, invalid), 0)\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "closed",
+  "github_created_at": "2026-10-20T09:47:19Z",
+  "github_updated_at": "2026-10-21T12:25:33Z",
+  "github_author": "Timothyxxx",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2026-10-21T12:25:33Z",
+  "github_merged_at": "2026-10-21T12:25:33Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "OSWorld PR #652 fixed the original VLC fullscreen grader, which awarded full credit for matching malformed dimensions and could raise an exception when a dimension was missing. The merged change requires positive integer dimensions before comparing them and remains in desktop-env 1.0.3. The original OSWorld task 8d9fd4e2-6fdb-46b0-b9b9-02f06495c62f calls this metric. The active OSWorld V2.1 release pins 108 numbered task classes. Its evaluation list and task hash manifest exclude the original VLC task, whose JSON survives in the legacy examples.",
+  "reviewed_at": "2026-12-12T05:26:04Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/652",
+    "https://github.com/xlang-ai/OSWorld/commit/00bb8ca172df1c504bdbd10bf6cb3cc4dc1b8485",
+    "https://github.com/xlang-ai/OSWorld/commit/64e255644a0db95b68b1c41d0d6f4013b6f51448",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/vlc.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/vlc/8d9fd4e2-6fdb-46b0-b9b9-02f06495c62f.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/test_v2.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.task_hashes.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/examples/vlc/8d9fd4e2-6fdb-46b0-b9b9-02f06495c62f.json"
+  ]
+}

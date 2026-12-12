@@ -1,0 +1,57 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld-V2/issues/428",
+  "repo": "xlang-ai/osworld-v2",
+  "source_type": "github_issue",
+  "github_number": 428,
+  "title": "Task 082 cannot reach its guest service with the Docker provider",
+  "body": "## Summary\n\nTask 082 cannot complete setup or evaluation with the current Docker provider because its task service listens on port 3000 inside the QEMU guest, while the outer Docker container does not publish that port to the evaluator host.\n\n```text\nhost-side setup / evaluator\n        localhost:3000\n              X\nDocker container -> QEMU guest service :3000\n```\n\nRunning the evaluator on the host does not make the guest port reachable automatically.\n\n## Reproduction\n\n1. Run the current upstream code with the Docker provider and gated Task 082.\n2. Let Task 082 start its service inside the QEMU guest on port 3000.\n3. Observe the host-side setup or evaluation request to `localhost:3000`.\n\nThe request cannot reach the guest service because `DockerProvider.start_emulator()` publishes only ports `8006`, `5000`, `9222`, and `8080`.\n\n## Expected behavior\n\nTask 082's host-side setup and evaluator should receive a host-reachable endpoint for the guest service. Multiple Docker environments should remain able to run concurrently, and the task service should not be exposed beyond the evaluator host.\n\n## Actual behavior\n\nPort 3000 is not published, so Task 082 is non-functional in the documented local Docker/QEMU configuration.\n\n## Root cause\n\nThere is no public provider/runtime contract for a task to resolve a guest service to its evaluator-host endpoint. Task 082 therefore assumes that host `localhost:3000` and guest `localhost:3000` are the same network endpoint, which is not true through the outer Docker/QEMU boundary.\n\n## Coordinated fix\n\nThis requires changes on both sides:\n\n- Public repository: dynamically map guest port 3000 to a host port bound to `127.0.0.1`, and expose the mapping through `Provider`, `DesktopEnv`, and `SetupController`.\n- Gated Task 082: keep the browser-facing guest URL at `localhost:3000`, but resolve all host-side setup and evaluator requests through the new runtime API.\n\nPublic code: #429  \nGated task: https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/55\n\nThe gated task change depends on the public runtime API and should be merged/released after the public change.\n\n## Validation\n\nUsing the original Task 082 assets and cached release QEMU image:\n\n- Deliberately occupied host port 3000.\n- Verified Docker mapped guest 3000 to `127.0.0.1:3001`.\n- Verified the host endpoint and guest `localhost:3000` health checks both returned HTTP 200.\n- Verified Task 082 setup completed.\n- Verified the original evaluator returned 0.0 for the initial state and 1.0 for a completed task state using the real model-backed checks.\n- Verified the QEMU container was removed after the run.\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld-V2/issues/428#issuecomment-7210634317",
+      "user": "linussorg",
+      "author_association": "NONE",
+      "created_at": "2026-11-27T05:26:18Z",
+      "updated_at": "2026-11-27T05:26:18Z",
+      "body": "PR #429 is necessary but not sufficient on the Docker provider. The guest's controller sees the evaluator host as `172.17.0.1` (the host's Docker bridge, NATed through the provider container). Task 082's setup installs Docker inside the guest, whose default bridge is also `172.17.0.1/16`, so once `dockerd` starts the guest routes its replies to its own bridge and every later request fails with \"Connection reset by peer\" (about 3 minutes into setup, then all retries).\n\nGiving the guest's Docker another subnet before it starts fixes it. We did this with one step at the start of the install command:\n`mkdir -p /etc/docker && echo '{\"bip\": \"10.213.0.1/24\"}' > /etc/docker/daemon.json`\nWith that and #429, setup completes in about 2 minutes and the task grades normally (verified on the v2.1 image).\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-07-29T07:42:06Z",
+  "github_updated_at": "2026-11-27T05:26:18Z",
+  "github_author": "Nativu5",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld-v2__issue-428",
+  "task_names": [
+    "082"
+  ],
+  "resolution": "fixing",
+  "defect_title": "Docker provider does not publish guest port 3000, so Task 082 setup and evaluation cannot reach its service",
+  "summary": "OSWorld V2.1 Task 082 runs a task service on guest port 3000 and calls it from the evaluator host during setup and grading. The Docker provider publishes only guest ports 8006, 5000, 9222 and 8080 and reports the VM address as localhost, so host-side requests to port 3000 never reach the guest and the task cannot be set up or graded with the documented Docker provider.",
+  "decision_note": "Benchmark attribution: the active osworld-v2.1 release lists task 082 in evaluation_examples/test_v2.json and pins task_082.py in its task hash manifest. Upstream documentation written and merged by a repository collaborator in PR #418 states that V2 task services listen on guest ports 3000 and 8000 and must be reachable from the evaluator host (AWS security group rules). At the osworld-v2.1 tag, DockerProvider.start_emulator publishes only container ports 8006, 5000, 9222 and 8080, and get_ip_address returns localhost plus those mapped ports, which DesktopEnv uses as vm_ip. A host-side request to localhost:3000 therefore cannot reach the guest service. The coordinated task fix (Hugging Face osworld_v2_tasks discussion #55) states that Task 082 builds three host-side setup/evaluator calls from _host_aws_base_url and must resolve them through the runtime API added by GitHub PR #429. A second user independently reported on 2026-11-27 that Task 082 setup fails under the Docker provider on the v2.1 image. That user also found that #429 alone is insufficient because the Docker daemon the task installs in the guest takes 172.17.0.1/16, colliding with the outer Docker bridge address the guest uses to reach the host. The gated task_082.py source was not readable without dataset access, so the task-side linkage rests on the public HF fix description and the two independent runs. No L3 run was made: it needs the KVM-backed QEMU guest image and the gated task, which the Modal runner does not provide. The audit relies on the provider source plus the maintainer-documented port requirement. No existing osworld artifact covers this root cause; the only other confirmed osworld-v2 candidate in this run (issue #423) concerns a stale AWS image. Resolution is fixing: GitHub PR #429 and HF discussion #55 are open and unmerged.",
+  "reviewed_at": "2026-12-12T01:16:22Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/issues/428",
+    "https://github.com/xlang-ai/OSWorld-V2/issues/428#issuecomment-7210634317",
+    "https://github.com/xlang-ai/OSWorld-V2/pull/429",
+    "https://github.com/xlang-ai/OSWorld-V2/pull/418",
+    "https://huggingface.co/datasets/xlangai/osworld_v2_tasks/discussions/55",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/providers/docker/provider.py#L115-L175",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/desktop_env.py#L185-L198",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/providers/aws/AWS_GUIDELINE.md#L13-L23",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/README.md#L217",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/test_v2.json#L84",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.task_hashes.json#L327-L330"
+  ]
+}

@@ -1,0 +1,74 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Yuliang-Liu/MultimodalOCR/issues/91",
+  "repo": "yuliang-liu/multimodalocr",
+  "source_type": "github_issue",
+  "github_number": 91,
+  "title": "MDPbench QWEN inference",
+  "body": "**Summary.** In the MDPBench evaluation scripts, the Qwen inference path downscales every input image to **1 megapixel** before inference, while (a) the benchmark's own images are far larger (KO subset median ≈ **24.5 MP**) and (b) the other models are **not** subject to the same 1 MP cap. Because MDPBench specifically targets *photographed / real-world* documents where fine text matters, this 1 MP downscale removes most of the readable signal for Qwen and, in our reproduction, accounts for the large majority of Qwen's low score. We think this makes the Qwen rows an apples-to-oranges comparison and would like to raise it.\n\n**Where.** `scripts/batch_process_qwen3-vl-instruct.py`:\n\n    parser.add_argument(\"--max_pixels\", type=int, default=1048576, ...)  # 1 MP\n\n    def resize_image(image, max_pixels):\n        if max_pixels <= 0:\n            return image\n        ...\n        scale = (max_pixels / pixels) ** 0.5\n        return image.resize(new_size, Image.Resampling.LANCZOS)\n\nWith the default, any page over 1 MP is shrunk. For the KO subset (median 24.5 MP) this is a **~24× reduction in pixels (~4.9× per side)**, which destroys small CJK glyphs.\n\n**This cap is unique to the Qwen script.** Grepping all `scripts/batch_process_*.py`:\n- **Only** `batch_process_qwen3-vl-instruct.py` hard-caps at 1 MP.\n- Doubao caps at ~35 MP (its API limit — leaves normal pages untouched).\n- Claude resizes to Anthropic's API image limit (unavoidable for that closed API).\n- The specialized OCR systems (e.g. PaddleOCR-VL via the `doc_parser` pipeline, dots, etc.) run at native/full resolution.\n\nSo among the open models, Qwen3-VL is the one artificially limited — even though Qwen3-VL natively supports dynamic high-resolution inputs well above 1 MP.\n\n**Impact (our independent reproduction).** Running the *provided* Qwen script (1 MP, greedy, `max_new_tokens=2048`) we reproduce the leaderboard-level KO score (~52–55). Removing only the resolution cap (native resolution, everything else equal) raises the same model on the same KO subset by roughly **+25–30 points**. Resolution is the dominant factor, not the model. (Official rows for reference: Qwen3-VL-Instruct-8B KO 61.9 / JP 59.9; Qwen3.5-Instruct-9B KO 60.3 / JP 55.7.)\n\n**Why it matters.** The leaderboard is read as a model-capability ranking, but for Qwen the number largely reflects the 1 MP harness setting rather than the model. On a benchmark whose whole premise is high-resolution photographed documents, capping one model's input to 1 MP is the single most outcome-determining knob.\n\n**Request.** Please align Qwen's inference with the others — either\n1. set `--max_pixels 0` (disable the cap) / use Qwen3-VL's native dynamic resolution, or\n2. document a single explicit, uniform resolution policy applied to all models,\n\nand, if feasible, re-run the Qwen rows without the 1 MP cap. We're happy to share our reproduction scripts and the per-resolution numbers.\n\nThanks for the benchmark and for considering this.",
+  "comments": [
+    {
+      "url": "https://github.com/Yuliang-Liu/MultimodalOCR/issues/91#issuecomment-4852397652",
+      "user": "echo840",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-07-01T08:57:40Z",
+      "updated_at": "2026-07-01T09:01:25Z",
+      "body": "Thank you for your suggestion. We agree that input resolution can have a significant impact on model performance.\n\nHowever, we did not intentionally impose any resolution constraints during evaluation. Our experiments were conducted using the official inference code and default settings provided by the Qwen3-VL team. In addition, we were unable to find the following line in our current version of `scripts/batch_process_qwen3-vl-instruct.py`:\n\n```python\nparser.add_argument(\"--max_pixels\", type=int, default=1048576, ...)\n```\n\nCould you please share the inference code and evaluation results used in your reproduction? We would be happy to investigate further and attempt to reproduce your findings on our side.\n\nThank you again for your careful analysis and for bringing this to our attention.\n"
+    },
+    {
+      "url": "https://github.com/Yuliang-Liu/MultimodalOCR/issues/91#issuecomment-4873982834",
+      "user": "olccihyeon",
+      "author_association": "NONE",
+      "created_at": "2026-07-03T07:47:36Z",
+      "updated_at": "2026-07-03T07:47:36Z",
+      "body": "@echo840 Thank you for checking — and you are right, this was my mistake.\n\nAfter re-checking our fork's git history, the `--max_pixels 1048576` / `resize_image()` code had been **added by our own local patch** while adapting the script to our environment, and I mistakenly attributed it to your repository. Your script performs no resizing — the effective resolution is the Qwen processor default (essentially native). Apologies for the incorrect report, and thank you for taking the time to look into it.\n\nIf I may, one practical question about evaluation on the private set:\n\nWe are building an OCR model fine-tuned from a Qwen base. Like other Qwen-family VL models, we find it performs significantly better when served with **vLLM** than when run through plain `transformers.generate()` (long dense pages are much less prone to repetition collapse). Since the README says to provide the model's inference code and weight links for private evaluation:\n\n1. Is it acceptable for the submitted inference code to be **vLLM-based** (i.e., you would evaluate our model with our vLLM inference script, the same way specialized models are evaluated with their own official inference code)?\n2. Concretely, we would provide: (a) a Hugging Face link to the weights, (b) a single self-contained script — it launches a vLLM server with a pinned vLLM version, runs inference with fixed decoding parameters (including `enable_thinking=False`, since the base is a hybrid-thinking model), and writes one `.md` per image — and (c) a one-line run command like:\n   `python our_infer.py --model <hf_repo> --input_dir <images> --output_dir <out>`\n   Would that be run as-is on your side, or do you prefer a different format (e.g., Docker image, specific GPU/vLLM version constraints)?\n\nThanks again, and sorry once more for the earlier misattribution."
+    },
+    {
+      "url": "https://github.com/Yuliang-Liu/MultimodalOCR/issues/91#issuecomment-4874114166",
+      "user": "echo840",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-07-03T08:03:20Z",
+      "updated_at": "2026-07-03T08:07:07Z",
+      "body": "Hello,\n\nWe accept vLLM-based inference code for evaluation. In fact, many models, such as PaddleOCR-VL, are deployed and evaluated using vLLM.  We would be happy to evaluate your model using the inference code you provide, and we warmly welcome your submission and benchmark results. You can refer to this example script: [batch_paddleocr_doc_parser.py](https://github.com/Yuliang-Liu/MultimodalOCR/blob/main/MDPBench/scripts/batch_paddleocr_doc_parser.py?utm_source=chatgpt.com)\n\nThank you for your interest in the benchmark."
+    },
+    {
+      "url": "https://github.com/Yuliang-Liu/MultimodalOCR/issues/91#issuecomment-4874217388",
+      "user": "olccihyeon",
+      "author_association": "NONE",
+      "created_at": "2026-07-03T08:16:08Z",
+      "updated_at": "2026-07-03T08:16:08Z",
+      "body": "One small question about the private set: **where are private-set results published?**\n\nWe can see the \"Private\" column in the README leaderboard table on GitHub. Could you kindly confirm:\n\n1. Is that column the canonical place where private-set results appear?\n2. When a new model is evaluated on the private set (via the submission process described in the README), would it be added to that same table — or is there a separate page (e.g., a Hugging Face leaderboard) we should be looking at?"
+    },
+    {
+      "url": "https://github.com/Yuliang-Liu/MultimodalOCR/issues/91#issuecomment-4874537444",
+      "user": "echo840",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-07-03T08:58:56Z",
+      "updated_at": "2026-07-03T08:58:56Z",
+      "body": "We will update the results in both the github README and huggingface leaderboard of MDPBench:\n\n\n\n* [MDPBench GitHub Repository](https://github.com/Yuliang-Liu/MultimodalOCR/tree/main/MDPBench?utm_source=chatgpt.com)\n\n* [MDPBench Hugging Face Leaderboard](https://huggingface.co/datasets/Delores-Lin/MDPBench?leaderboard_task_id=overall&utm_source=chatgpt.com)"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-07-01T08:14:35Z",
+  "github_updated_at": "2026-07-04T09:07:46Z",
+  "github_author": "olccihyeon",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-07-04T09:07:46Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "ocrbench"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "The repository README identifies MDPBench as a separate benchmark from OCRBench and OCRBench v2. Issue #91 concerns the MDPBench Qwen3-VL inference script, so it falls outside OCRBench. The reporter traced the 1-megapixel cap to a patch in their own fork and withdrew the upstream claim. The checked upstream script passes the RGB image directly to the Qwen processor and has no --max_pixels option.",
+  "reviewed_at": "2026-12-12T01:06:22Z",
+  "checked_urls": [
+    "https://github.com/Yuliang-Liu/MultimodalOCR/issues/91",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/issues/91#issuecomment-4852397652",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/issues/91#issuecomment-4873982834",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/c84303246e6a1a467ade2983f61349b8e2a8851d/README.md#L1",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/c84303246e6a1a467ade2983f61349b8e2a8851d/MDPBench/scripts/batch_process_qwen3-vl-instruct.py#L35-L75",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/c84303246e6a1a467ade2983f61349b8e2a8851d/MDPBench/scripts/batch_process_qwen3-vl-instruct.py#L128-L142"
+  ]
+}

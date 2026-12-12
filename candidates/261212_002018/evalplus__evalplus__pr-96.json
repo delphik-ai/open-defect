@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/96",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 96,
+  "title": "feat: simplify `eval_results.json`",
+  "body": "Implement #95 \r\nnew format of `eval_results.json` is like:\r\n<img width=\"960\" alt=\"image\" src=\"https://github.com/evalplus/evalplus/assets/78358442/b0673e8d-8841-4267-b92d-b4276d2398c9\">\r\n\r\n(set `--test_details` to fetch all failed test cases)\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/evalplus/pull/96#issuecomment-1937584271",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-02-11T11:10:55Z",
+      "updated_at": "2024-02-11T11:10:55Z",
+      "body": "Closes #95"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/evalplus/evaluate.py b/evalplus/evaluate.py\nindex 1dedad50ae..6d8053a6c3 100644\n--- a/evalplus/evaluate.py\n+++ b/evalplus/evaluate.py\n@@ -22,9 +22,12 @@\n     get_mbpp_plus_hash,\n     load_solutions,\n )\n+from evalplus.data.mbpp import mbpp_serialize_inputs\n from evalplus.data.utils import CACHE_DIR\n from evalplus.eval import (\n+    FAILED,\n     SUCCESS,\n+    TIMEOUT,\n     compatible_eval_result,\n     estimate_pass_at_k,\n     untrusted_check,\n@@ -36,6 +39,10 @@\n # 2nd item (optional): the detailed pass/fail boolean for each input\n Result = Tuple[str, List[bool]]\n \n+PASS = \"pass\"\n+FAIL = \"fail\"\n+STATUSMAP = {SUCCESS: PASS, FAILED: FAIL, TIMEOUT: TIMEOUT}\n+\n \n def get_groundtruth(problems, hashcode, tasks_only_output_not_none):\n     cache_file = os.path.join(CACHE_DIR, f\"{hashcode}.pkl\")\n@@ -90,6 +97,7 @@ def check_correctness(\n         \"completion_id\": completion_id,\n         \"task_id\": problem[\"task_id\"],\n         \"_identifier\": identifier,\n+        \"solution\": solution,\n     }\n     ret[\"base\"] = untrusted_check(\n         dataset,\n@@ -218,13 +226,65 @@ def stucking_checker():\n         # sort the results for each problem by completion_id\n         for task_id, task_results in eval_results.items():\n             task_results.sort(key=lambda x: x[\"completion_id\"])\n-            results[\"eval\"][task_id] = {\n-                \"nfiles\": len(task_results),\n-                \"base\": [x[\"base\"] for x in task_results],\n-                \"plus\": (\n-                    [x[\"plus\"] for x in task_results] if not flags.base_only else []\n-                ),\n-            }\n+            results[\"eval\"][task_id] = []\n+            for res in task_results:\n+                base_status = STATUSMAP[res[\"base\"][0]]\n+                plus_status = STATUSMAP[res[\"plus\"][0]] if not flags.base_only else None\n+\n+                # Collect all failed tests when flags.test_details is True, otherwise collect the first failed test\n+                if flags.test_details:\n+                    base_fail_tests = (\n+                        [\n+                            problems[task_id][\"base_input\"][i]\n+                            for i in range(len(res[\"base\"][1]))\n+                            if not res[\"base\"][1][i]\n+                        ]\n+                        if base_status == FAIL\n+                        else None,\n+                    )\n+                    plus_fail_tests = (\n+                        [\n+                            problems[task_id][\"plus_input\"][i]\n+                            for i in range(len(res[\"plus\"][1]))\n+                            if not res[\"plus\"][1][i]\n+                        ]\n+                        if plus_status == FAIL\n+                        else None,\n+                    )\n+                else:\n+                    base_fail_tests = (\n+                        problems[task_id][\"base_input\"][len(res[\"base\"][1])]\n+                        if base_status == FAIL\n+                        else None\n+                    )\n+                    plus_fail_tests = (\n+                        problems[task_id][\"plus_input\"][len(res[\"plus\"][1])]\n+                        if plus_status == FAIL\n+                        else None\n+                    )\n+\n+                if flags.dataset == \"mbpp\":\n+                    base_fail_tests = (\n+                        mbpp_serialize_inputs(task_id, base_fail_tests)\n+                        if base_fail_tests\n+                        else None\n+                    )\n+                    plus_fail_tests = (\n+                        mbpp_serialize_inputs(task_id, plus_fail_tests)\n+                        if plus_fail_tests\n+                        else None\n+                    )\n+\n+                results[\"eval\"][task_id].append(\n+                    {\n+                        \"task_id\": task_id,\n+                        \"solution\": res[\"solution\"],\n+                        \"base_status\": base_status,\n+                        \"plus_status\": plus_status,\n+                        \"base_fail_tests\": base_fail_tests,\n+                        \"plus_fail_tests\": plus_fail_tests,\n+                    }\n+                )\n \n     if os.path.isfile(result_path) and flags.i_just_wanna_run:\n         decision = \"\"\n@@ -245,19 +305,19 @@ def stucking_checker():\n             json.dump(results, f)\n \n     # Calculate pass@k.\n-    total = np.array([r[\"nfiles\"] for r in results[\"eval\"].values()])\n+    total = np.array([len(r) for r in results[\"eval\"].values()])\n     base_correct = []\n     new_correct = []\n \n     for res in results[\"eval\"].values():\n-        bc = sum([r[0] == SUCCESS for r in res[\"base\"]])\n+        bc = sum([r[\"base_status\"] == PASS for r in res])\n         base_correct.append(bc)\n-        if res[\"plus\"]:\n+        if not flags.base_only:\n             new_correct.append(\n                 sum(\n                     [\n-                        res[\"plus\"][i][0] == res[\"base\"][i][0] == SUCCESS\n-                        for i in range(len(res[\"plus\"]))\n+                        res[i][\"base_status\"] == res[i][\"plus_status\"] == PASS\n+                        for i in range(len(res))\n                     ]\n                 )\n             )\n",
+  "github_state": "closed",
+  "github_created_at": "2024-02-09T03:08:29Z",
+  "github_updated_at": "2024-02-11T11:10:57Z",
+  "github_author": "soryxie",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2024-02-11T11:10:21Z",
+  "github_merged_at": "2024-02-11T11:10:21Z",
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Issue #95 requests a more readable result format for the shared EvalPlus evaluator used by HumanEval+ and MBPP+. PR #96 replaces the per-task arrays with per-solution status records and failing inputs. The old and new code both compute pass@k from the same per-solution pass criteria. EvalPlus v0.3.1 retains the per-solution format. The MBPP+ serialization regression introduced by the change is reported separately in issue #98.",
+  "reviewed_at": "2026-12-11T15:37:52Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/96",
+    "https://github.com/evalplus/evalplus/issues/95",
+    "https://github.com/evalplus/evalplus/blob/3d1aa126253646b02dc33ef97c99e33c2585803f/evalplus/evaluate.py#L218-L263",
+    "https://github.com/evalplus/evalplus/commit/1034038fa964aaa85ac6c5cb1da3bad8583eff85",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L249-L321",
+    "https://github.com/evalplus/evalplus/issues/98"
+  ]
+}

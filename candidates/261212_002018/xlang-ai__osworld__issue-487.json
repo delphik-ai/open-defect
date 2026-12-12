@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/487",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 487,
+  "title": "[Bug] Non-deterministic test_suite.py causes flaky scoring in check_python_file_by_test_suite tasks",
+  "body": "### Summary\n\nTwo tasks evaluated by `check_python_file_by_test_suite` (`desktop_env/evaluators/metrics/vscode.py`) produce non-deterministic scores because the downloaded `test_suite.py` files depend on **uninitialized global Python `random` state**. The same submitted code can receive different scores across runs, even when no agent activity has modified the source files. This affects benchmark reproducibility for the `multi_apps` subset.\n\n### Reproduction\n\nTask: `evaluation_examples/examples/multi_apps/9219480b-3aed-47fc-8bac-d2cffc5849f7.json` (the \"fix tetris rotate crash\" task).\n\nThe downloaded `test_suite.py` calls:\n\n```python\ndef test():\n    game = Tetris(BOARD_HEIGHT, BOARD_WIDTH)        # __init__: random.choice(shapes)\n    game.new_block()                                # random.choice(shapes) again\n    while game.block.x > 0: game.move(-1, 0)\n    game.rotate()\n    if game.intersect(): return False\n    while game.block.x + len(game.block.shape[0]) < game.width:\n        game.move(1, 0)\n    game.rotate()\n    if game.intersect(): return False\n    return True\n```\n\nThe first random shape determines the entire test outcome. With the **original buggy `tetris.py` (no fix applied, no agent activity)**, calling `check_python_file_by_test_suite` 30 times produces:\n\n```\n[False, False, False, True, False, True, False, True, False, True,\n True,  False, True,  True,  False, False, False, False, False, False,\n False, False, False, True,  False, False, True,  False, True,  False]\nTrue: 10 / 30   (~33%)\n```\n\nA second independent verification (60 calls, fresh process) yielded `28 True / 32 False` (~47%). Both are consistent with the expected ~3/7 = 42.9% pass rate from the per-shape table below.\n\n### Per-shape determinism check\n\nForcing each tetromino as the first block (bypassing the random draw) gives a stable answer per shape on the buggy code, vs. on the same code with the standard \"revert rotation on intersect\" fix applied to `Tetris.rotate()`:\n\n| Shape | Buggy | Fixed |\n|---|---|---|\n| **I** | False | True |\n| J | True | True |\n| L | True | True |\n| O | True | True |\n| **S** | False | True |\n| **T** | False | True |\n| **Z** | False | True |\n\nSo 3/7 tetrominoes silently award a passing score to broken code, and the test only ever evaluates **one** randomly chosen shape per run. The remaining 4/7 correctly fail on the buggy code and pass on the fixed code.\n\n### Cache files are not being mutated\n\nVerified that `test_suite.py`, `tetris.py`, `block.py`, `settings.py`, and `main.py` under `cache/9219480b-.../` are byte-identical (md5sum) before and after batches of 100+ evaluator invocations. The flakiness lives entirely inside the unseeded `random` calls in the test fixture, not in any external state.\n\n### Root cause\n\n`check_python_file_by_test_suite` (`desktop_env/evaluators/metrics/vscode.py:260`) imports the test module via `importlib`, but never seeds the Python `random` module. When the loaded test code subsequently calls `random.choice` / `random.randint`, the result depends on global process state (a time-based default seed), so the score varies between worker processes and across runs.\n\nA grep for `random.seed` / `np.random.seed` across the entire repo returns **zero matches**. There is also no multi-run / averaging mechanism in `lib_run_single.py` — every `run_single_example_*` calls `env.evaluate()` exactly once and writes that single value to `result.txt`, so a single noisy evaluation directly determines the reported score.\n\n### Affected samples\n\nTasks currently using `check_python_file_by_test_suite`:\n\n1. **`multi_apps/9219480b-3aed-47fc-8bac-d2cffc5849f7`** (tetris rotate fix) — **confirmed flaky**, ~33–47% false-positive rate on unfixed code (per the 30-run and 60-run reproductions above).\n\n2. **`multi_apps/26150609-0da3-4a7d-8868-0faf9c5f01bb`** (snake fix) — **same risk pattern**: `food.py` initializes food via `random.randint`, and `test_suite.py` instantiates `Food()` without seeding. The current buggy version happens to return `False` deterministically (the bug prevents the snake from ever reaching the food, masking the randomness), but **any partial fix would re-expose the same non-determinism** because the test still depends on the random spawn position.\n\n3. The Windows variant `evaluation_examples/examples_windows/multi_app/26150609-0da3-4a7d-8868-0faf9c5f01bb.json` uses the same evaluator and likely has the same issue.\n\nThese are the only three tasks in `evaluation_examples/` whose `evaluator.func` is `check_python_file_by_test_suite`. More broadly, **any future task** whose `test_suite.py` imports user-supplied code that uses unseeded RNG will hit the same bug.\n\n### Proposed fix\n\nThe cleanest fix is **at the source**: update the affected `test.py` files in the `xlangai/ubuntu_osworld_file_cache` Hugging Face dataset so they no longer depend on global `random` state. Two minimal options:\n\n1. **Seed locally in `test()`** — add `random.seed(0)` at the top of `test()` in each affected `test.py`. Zero-cost, fully deterministic.\n2. **Enumerate inputs deterministically** — for tetris, iterate the test over all 7 tetrominoes (constructing each `Block(shapes[i])` directly instead of going through `random.choice`) and require all 7 to pass; for snake, fix the food position via a constructor argument or a `random.seed` call. This additionally enables partial-credit scoring (e.g. `passed / 7` for tetris) which would distinguish fully-fixed from partially-fixed submissions.\n\nOption 2 is preferable for tetris because it converts the test from \"random sampling\" to \"exhaustive coverage\", which is what the test seems to have intended.\n\nHappy to send a community PR to the Hugging Face dataset with either variant if maintainers agree on the approach.\n\n### Environment\n\n- Provider: docker\n- Python: 3.12\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/487#issuecomment-4428673579",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-05-12T08:26:04Z",
+      "updated_at": "2026-05-12T08:26:04Z",
+      "body": "Hi, thanks for pointing out the issue!\nFeel free to drop the PR on hf for this fix!"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-04-11T13:34:40Z",
+  "github_updated_at": "2026-10-19T11:03:38Z",
+  "github_author": "KosmoCHE",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-10-19T11:03:38Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "The report concerns random-dependent grading in the original OSWorld Tetris and Snake tasks 9219480b-3aed-47fc-8bac-d2cffc5849f7 and 26150609-0da3-4a7d-8868-0faf9c5f01bb. The active OSWorld V2.1 release pins a separate 108-task dataset. Both UUIDs are absent from its evaluation split and task hash manifest. The original OSWorld task list contains both UUIDs, and the original repository addressed the grading defect in PR #619.",
+  "reviewed_at": "2026-12-12T00:51:31Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/487",
+    "https://github.com/xlang-ai/OSWorld/issues/487#issuecomment-4428673579",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.task_hashes.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/test_v2.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json",
+    "https://github.com/xlang-ai/OSWorld/pull/619",
+    "https://github.com/xlang-ai/OSWorld/commit/8193d2f187dd3ea4d4248b8dd2014bca32b5be07"
+  ]
+}

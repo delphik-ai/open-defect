@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/issues/309",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_issue",
+  "github_number": 309,
+  "title": "Question: should Mbpp/284's plus tests discriminate == from `is` independently of string interning?",
+  "body": "**This is a coverage question, not a bug report.** While auditing reward-scoring false positives we ran into a discriminability property of Mbpp/284 (\"checks whether all items in the list are equal to the given element\", `check_element`) that we would like the maintainers' view on.\n\n## Observed phenomenon\n\nAn identity-based implementation that violates the documented \"equal\" semantics:\n\n```python\ndef check_element(list1, element):\n    return all(v is element for v in list1)\n```\n\nbehaves differently depending on how the test inputs are constructed (observed on CPython 3.13, evalplus 0.3.1, MBPP+ v0.2.0):\n\n- **Through evalplus's own path** (inputs deserialized from `MbppPlus.jsonl`), the implementation is caught — but by exactly **one** test out of 106: `base_input[2]` = `(['green', 'green', 'green', 'green'], 'green')`, where the JSON-loaded equal strings are distinct objects, so `is` returns False against expected True. **None of the 103 plus tests discriminate**: every non-empty all-equal plus case uses single-character strings (`['a', 'a', ...], 'a'`), which CPython interns even when JSON-loaded, so `is` passes them; the remaining expected-True plus cases have empty lists, where `all()` is vacuously True for both implementations.\n- **Through a source-literal path** (executing the documentation's assert as code, as the original-format MBPP tests and many RL reward harnesses do), CPython constant-folding makes the four `'green'` literals one object, so the identity implementation passes everything — we first noticed this when the same program passed our doc-assert-style runner and then failed when the identical test-3 values were fed via `json.loads`.\n\nMinimal repro:\n\n```python\nimport json\ndef check_element(list1, element):\n    return all(v is element for v in list1)  # identity, violates \"equal\"\nlst, el = json.loads('[[\"green\", \"green\", \"green\", \"green\"], \"green\"]')\nprint(check_element(lst, el))                                   # False (json path)\nprint(check_element([\"green\", \"green\", \"green\", \"green\"], \"green\"))  # True (literal path)\n```\n\n## The question\n\nWhether Mbpp/284 distinguishes `==` from `is` currently rests on a single base test and on CPython string-interning behavior rather than on the task's semantics. Would you consider adding one or two plus cases that discriminate the two robustly regardless of construction path — e.g. repeated equal *mutable* elements such as `([[1], [1]], [1])`, which are distinct-but-equal objects on both the JSON path and the source-literal path? (Immutable literals — multi-character strings, large ints, tuples — are merged into one object by CPython's compile-time constant folding on the literal path, so only mutable elements discriminate on both.) Or is this considered out of scope for the plus suite (in which case, is the reliance on `base_input[2]` as the sole discriminator intentional)?\n\nContext: we hit this during a test-suite false-positive audit (<https://arxiv.org/abs/2607.11022>); happy to share the enumeration script.\n\nDistinct from #306: that PR defends against a program returning an object whose `__eq__` is overridden to always pass (an adversarial return value). The case here is the opposite direction — a plausible `is`-based implementation that is *falsified* on some inputs and *passes* on others purely because of CPython interning/constant-folding of the test inputs, so the discrimination depends on how the inputs are constructed rather than on the implementation being wrong. A `type()` guard on the output does not address it (output is a `bool` either way); it is a question about the plus inputs' discriminating power, not about output-type deception.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-07-14T12:07:10Z",
+  "github_updated_at": "2026-07-14T12:07:10Z",
+  "github_author": "toffee-desuwa",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "mbpp-plus",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "mbpp-plus__evalplus__evalplus__issue-309",
+  "task_names": [
+    "Mbpp/284"
+  ],
+  "resolution": "found",
+  "defect_title": "MBPP+ Mbpp/284 accepts identity comparisons in its published source-format tests",
+  "summary": "The MBPP+ v0.2.0 original-format tests accept an identity-based implementation of Mbpp/284, which requires value equality. CPython reuses the equal string literals in the only base case that distinguishes identity from equality in the standard JSON evaluator. All 103 added tests also pass the identity-based implementation.",
+  "decision_note": "The latest public MBPP+ release, v0.2.0, ships both the standard JSON dataset and the original-format test export. The export generator renders the combined base and plus inputs as Python literals. The L3 CPython 3.13 container run completed for Mbpp/284. It matched the reported JSON-versus-literal behavior. Against the reference solution, the identity implementation failed JSON base_input[2] and passed the other two base cases and all 103 plus cases. EvalPlus v0.3.1 requires both tiers to pass. The published original-format test passed the same incorrect implementation because CPython reuses the equal string literals in the third base case. PR #310 selects existing inputs and leaves the release tests as published. Reproduction command:\n\ndocker run --rm -i --platform linux/amd64 python:3.13-slim sh -c 'pip -q install numpy && python -u -' <<'PY'\nimport gzip\nimport json\nfrom urllib.request import urlopen\n\nroot = \"https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/\"\n\ndef rows(asset):\n    with urlopen(root + asset, timeout=60) as response, gzip.open(response, \"rt\") as dataset:\n        yield from map(json.loads, dataset)\n\ntask = next(row for row in rows(\"MbppPlus.jsonl.gz\") if row[\"task_id\"] == \"Mbpp/284\")\nexport = next(row for row in rows(\"MbppPlus-OriginFmt.jsonl.gz\") if row[\"task_id\"] == 284)\nreference_scope = {}\nexec(task[\"prompt\"] + task[\"canonical_solution\"], reference_scope)\nreference = reference_scope[task[\"entry_point\"]]\n\ndef check_element(items, element):\n    return all(item is element for item in items)\n\nfor tier in (\"base_input\", \"plus_input\"):\n    tests = task[tier]\n    mismatches = [i for i, args in enumerate(tests) if check_element(*args) != reference(*args)]\n    print(tier, len(tests), \"mismatches:\", mismatches)\nexec(export[\"test\"], {\"check_element\": check_element})\nprint(\"OriginFmt: published test passed\")\nPY",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/issues/309",
+    "https://github.com/evalplus/mbppplus_release/releases/tag/v0.2.0",
+    "https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/MbppPlus.jsonl.gz",
+    "https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/MbppPlus-OriginFmt.jsonl.gz",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/mbpp.py#L16-L26",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/mbpp.py#L181-L188",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L303-L314",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/tools/mbpp/to_original_fmt.py#L28-L37",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/tools/mbpp/to_original_fmt.py#L209-L232",
+    "https://github.com/evalplus/evalplus/pull/310",
+    "https://github.com/evalplus/evalplus/blob/e2cee0c1c78ae43e15b7bc7a387a0a87c102d9db/tools/mbpp/fp_hardening/suite.py"
+  ],
+  "reviewed_at": "2026-12-12T01:09:56Z"
+}
