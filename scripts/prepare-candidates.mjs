@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { MAX_DIFF_CHARS, normalizeRepo, requireGithubSourceUrl } from './lib/artifact-keys.mjs'
 
@@ -45,7 +45,39 @@ function inputFiles(target) {
     .sort()
 }
 
+// fetch-threads.mjs writes one thread per line ("[", then each thread and a comma, then "]"), so a
+// batch whose diffs add up past the longest string Node can hold (about 512 MB) is read line by line.
+function* threadsByLine(file) {
+  const fd = openSync(file, 'r')
+  const chunk = Buffer.alloc(64 * 1024 * 1024)
+  let rest = Buffer.alloc(0)
+  try {
+    for (let n; (n = readSync(fd, chunk, 0, chunk.length, null)) > 0;) {
+      const buf = Buffer.concat([rest, chunk.subarray(0, n)])
+      let start = 0
+      for (let i; (i = buf.indexOf(10, start)) !== -1; start = i + 1) {
+        const line = buf.toString('utf8', start, i)
+        if (line && line !== '[' && line !== ']') yield JSON.parse(line.endsWith(',') ? line.slice(0, -1) : line)
+      }
+      rest = Buffer.from(buf.subarray(start))
+    }
+    const line = rest.toString('utf8').trim()
+    if (line && line !== ']') yield JSON.parse(line.endsWith(',') ? line.slice(0, -1) : line)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function startsWithThreadLines(file) {
+  const fd = openSync(file, 'r')
+  const head = Buffer.alloc(3)
+  readSync(fd, head, 0, 3, 0)
+  closeSync(fd)
+  return head.toString() === '[\n{'
+}
+
 function candidateItemsFromFile(file) {
+  if (startsWithThreadLines(file)) return threadsByLine(file)
   const json = readJson(file)
   if (Array.isArray(json)) return json
   if (Array.isArray(json.threads)) return json.threads
