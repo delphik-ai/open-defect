@@ -1,0 +1,63 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/benchflow-ai/skillsbench/issues/788",
+  "repo": "benchflow-ai/skillsbench",
+  "source_type": "github_issue",
+  "github_number": 788,
+  "title": "Daytona backend hangs after launching OpenCode ACP process",
+  "body": "## Summary\n\nWhen running SkillsBench with the Daytona backend and the `opencode` agent, the trial can hang after the Daytona sandbox is created and OpenCode is installed/launched. No local ACP trajectory is written, and `agent/opencode.txt` remains empty.\n\nThis came up while testing an open-model OpenCode + BenchFlow + Daytona runner based on `experiments/scripts/run_opencode_daytona_ablation.py`. The same task/model setup works through the Docker backend, but the Daytona run does not progress to a recorded ACP trajectory.\n\n## Repro\n\nFrom a SkillsBench checkout with `DAYTONA_API_KEY` set:\n\n```bash\nuv run python experiments/scripts/open_model_scipts/run_opencode_bench_daytona_open_models.py run \\\n  --target kimi \\\n  --task court-form-filling \\\n  --condition without-skills \\\n  --concurrency 1 \\\n  --rebuild-task-mirrors\n```\n\nThe wrapper eventually calls:\n\n```bash\nuv run bench run <staged-task>/court-form-filling \\\n  --agent opencode \\\n  --model kimi/kimi-k2.6 \\\n  --backend daytona \\\n  --jobs-dir <jobs-dir> \\\n  --sandbox-user agent\n```\n\n## Observed behavior\n\n- Daytona sandbox is created successfully and reaches `STARTED`.\n- BenchFlow writes `config.json`.\n- OpenCode installation command completes successfully.\n- `which opencode` succeeds in the sandbox.\n- Remote process list shows OpenCode ACP is running, e.g. `node /usr/bin/opencode acp` and the `opencode-ai` child process.\n- Locally, `agent/install-stdout.txt` is written, but `agent/opencode.txt` remains `0 bytes`.\n- The `trajectory/` directory exists, but no `trajectory/acp_trajectory.jsonl` appears.\n- No `result.json` is produced.\n- The local `bench run` process stays alive with no stdout/stderr progress.\n\nDaytona SDK process/session inspection showed the normal setup commands finishing. The hang appears to happen after agent launch, around the live ACP stdio/SSH or PTY transport waiting for the first OpenCode ACP response.\n\n## Expected behavior\n\nThe Daytona backend should either:\n\n1. complete ACP initialization and begin writing `trajectory/acp_trajectory.jsonl`, or\n2. fail with a bounded timeout and a diagnostic that includes whether the remote OpenCode ACP process produced stdout/stderr, whether the SSH/PTTY transport is connected, and where it was waiting.\n\n## Notes\n\nThis is not an API-key/model latency issue: the model call has not started yet, because no ACP trajectory events are recorded. It also does not look like initial Daytona auth failure, because the sandbox is created and setup commands execute.\n\nPotential areas to inspect:\n\n- `benchflow._acp_run.connect_acp` for Daytona non-Docker transport\n- `benchflow.process.DaytonaProcess` / `DaytonaPtyProcess` live stdout handling\n- OpenCode ACP startup behavior under Daytona SSH/PTY\n- whether a timeout should wrap ACP initialize/session setup so this does not hang silently\n",
+  "comments": [
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/788#issuecomment-4376984262",
+      "user": "HHHHHejia",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-05T06:29:32Z",
+      "updated_at": "2026-05-05T06:29:32Z",
+      "body": "Additional note from follow-up debugging: there may also be an apt mirror/network component here, especially during sandbox/container setup before the agent actually starts producing an ACP trajectory.\n\nIn a later Docker reproduction with `citation-check`, `apt-get update` inside Ubuntu 24.04 containers could hang or fail against the default Ubuntu mirrors (`archive.ubuntu.com` / `security.ubuntu.com`) from this GCP VM, while a regional mirror worked much better. This makes the setup phase look like a model/agent hang even though the model has not started yet.\n\nPotential mitigation: make the Ubuntu apt mirror configurable for Daytona/Docker task setup, and prefer a nearby or known-good mirror instead of the defaults. Candidate mirrors to try:\n\n```text\nhttp://us-central1.gce.archive.ubuntu.com/ubuntu/\nhttp://us.archive.ubuntu.com/ubuntu/\nhttp://mirrors.kernel.org/ubuntu/\nhttp://mirrors.edge.kernel.org/ubuntu/\nhttp://mirrors.aliyun.com/ubuntu/\nhttp://mirrors.tuna.tsinghua.edu.cn/ubuntu/\n```\n\nFor GCP specifically, the regional form below is useful when the VM region can be detected:\n\n```text\nhttp://<region>.gce.archive.ubuntu.com/ubuntu/\n# e.g. http://us-central1.gce.archive.ubuntu.com/ubuntu/\n```\n\nOne practical diagnostic would be to log which setup phase is currently running (`apt-get update`, NodeSource setup, `npm install -g opencode-ai`, ACP initialize, etc.) and surface the selected apt sources in the job artifacts. That would make it much easier to distinguish an apt mirror hang from an OpenCode ACP handshake hang.\n"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/788#issuecomment-4382893146",
+      "user": "HHHHHejia",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-05T20:45:56Z",
+      "updated_at": "2026-05-05T20:45:56Z",
+      "body": "Follow-up with the mitigation we are using locally now. The most robust version is not just “pick one better mirror”, but to make apt source selection dynamic and bounded.\n\nRecommended setup-phase mitigation:\n\n1. Build a candidate Ubuntu mirror list.\n   - Prefer a detected GCP regional mirror first, e.g. `http://<region>.gce.archive.ubuntu.com/ubuntu/`.\n   - Add fallbacks such as:\n\n```text\nhttp://us.archive.ubuntu.com/ubuntu/\nhttp://mirrors.edge.kernel.org/ubuntu/\nhttp://mirrors.kernel.org/ubuntu/\nhttp://mirrors.tuna.tsinghua.edu.cn/ubuntu/\nhttp://mirrors.aliyun.com/ubuntu/\n```\n\n2. Probe/sort candidates on the host before staging the task.\n   - Probe `<mirror>/dists/noble/InRelease` with a short timeout.\n   - Put responsive/low-latency mirrors first, but keep fallbacks available.\n\n3. Inject a small apt wrapper into staged Dockerfiles / Daytona task images.\n   - Write an apt config with `Acquire::ForceIPv4`, retry count, and HTTP/HTTPS timeouts.\n   - Install a helper like `/usr/local/bin/skillsbench-apt-set-mirror` that rewrites both deb822 `ubuntu.sources` and legacy `sources.list`.\n   - Install a `/usr/local/bin/apt-get` wrapper that intercepts only `apt-get update`. For each mirror, it:\n     - rewrites apt sources to that mirror,\n     - runs real `/usr/bin/apt-get update` under a wall-clock timeout,\n     - rejects partial-success output such as `Failed to fetch`, `Some index files failed`, `Could not resolve`, `Connection failed`, etc.,\n     - moves to the next mirror if the current one fails or hangs.\n\nThis prevents setup from silently spending many minutes on a bad/default Ubuntu mirror. It also makes the failure mode explicit in logs with lines like:\n\n```text\nSkillsBench apt: trying http://us-central1.gce.archive.ubuntu.com/ubuntu/\nSkillsBench apt: using http://us-central1.gce.archive.ubuntu.com/ubuntu/\n```\n\nIn our local open-model runners, the same mechanism is now used for both the Docker backend and the Daytona backend task staging. This should reduce false attribution of setup hangs to OpenCode ACP/model behavior, because apt mirror failures become bounded and visible before the agent starts.\n"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/788#issuecomment-4469563112",
+      "user": "devin-ai-integration[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-17T06:13:56Z",
+      "updated_at": "2026-05-17T06:13:56Z",
+      "body": "This is a benchflow-side transport issue — the hang occurs during ACP stdio/SSH initialization after agent install, not during task execution.\n\nThe fix needs to be in benchflow: a bounded timeout wrapping ACP `connect`/`initialize` for the Daytona non-Docker transport, with diagnostics on whether the remote process produced stdout/stderr and whether the SSH/PTY transport connected.\n\nTracking for a fix in [benchflow-ai/benchflow](https://github.com/benchflow-ai/benchflow). Related to #776 (same family of ACP hang issues)."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-05-05T05:44:56Z",
+  "github_updated_at": "2026-05-17T06:13:56Z",
+  "github_author": "HHHHHejia",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "skillsbench"
+  ],
+  "terminal_status": "unverified",
+  "audit_level": "L2",
+  "decision_note": "SkillsBench v1.1 contains court-form-filling and the Daytona OpenCode runner. The reported stall follows agent launch and concerns the shared BenchFlow transport before task execution. The v1.1 lockfile selects BenchFlow 0.6.3, which puts separate 60-second limits on ACP initialize and session/new after the transport connects. The transport connection call sits outside those limits, and an empty agent log alone cannot identify where the run stopped. BenchFlow PR #958 fixes a separately documented PTY parsing failure on fix-build-agentops. Neither that PR nor the linked integration test plan verifies the reported OpenCode startup stall. L3 was required to distinguish a live Daytona transport stall from a bounded handshake failure. The Daytona credential check could not pass, so no sandbox was launched and no stall or timeout was observed. The reported sample is court-form-filling. From the SkillsBench v1.1 checkout, with Daytona and Kimi configured, the reproduction command is `uv run python experiments/scripts/open_model_scripts/run_opencode_bench_daytona_open_models.py run --target kimi --task court-form-filling --condition without-skills --concurrency 1 --rebuild-task-mirrors`.",
+  "reviewed_at": "2026-12-12T07:07:14Z",
+  "checked_urls": [
+    "https://github.com/benchflow-ai/skillsbench/issues/788",
+    "https://github.com/benchflow-ai/skillsbench/issues/788#issuecomment-4469563112",
+    "https://github.com/benchflow-ai/skillsbench/issues/776#issuecomment-4469563145",
+    "https://github.com/benchflow-ai/skillsbench/blob/b63b7b2850226b6aa4fb5929a8c1ac7bc4d9a6af/tasks/court-form-filling/task.md",
+    "https://github.com/benchflow-ai/skillsbench/blob/b63b7b2850226b6aa4fb5929a8c1ac7bc4d9a6af/uv.lock#L255-L257",
+    "https://github.com/benchflow-ai/skillsbench/blob/b63b7b2850226b6aa4fb5929a8c1ac7bc4d9a6af/experiments/scripts/open_model_scripts/run_opencode_bench_daytona_open_models.py#L446-L453",
+    "https://github.com/benchflow-ai/benchflow/blob/99baefb602674bbd31139fd2f1a22c3ed45752f9/src/benchflow/acp/runtime.py#L473-L524",
+    "https://github.com/benchflow-ai/benchflow/blob/99baefb602674bbd31139fd2f1a22c3ed45752f9/src/benchflow/acp/container_transport.py#L37-L69",
+    "https://github.com/benchflow-ai/benchflow/blob/99baefb602674bbd31139fd2f1a22c3ed45752f9/src/benchflow/sandbox/process.py#L589-L613",
+    "https://github.com/benchflow-ai/benchflow/issues/253",
+    "https://github.com/benchflow-ai/benchflow/pull/958"
+  ]
+}

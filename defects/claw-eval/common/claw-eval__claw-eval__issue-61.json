@@ -1,0 +1,38 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "claw-eval__claw-eval__claw-eval__issue-61",
+  "benchmark_name": "claw-eval",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "Claw-Eval reports rerun-only metrics for merged batch results",
+  "summary": "After Claw-Eval reruns failed tasks, it writes the merged task count but computes average score, Pass^k, and Pass@k from the rerun subset. The console and batch_summary.json can therefore misreport scores for the recovered batch.",
+  "canonical_source_url": "https://github.com/claw-eval/claw-eval/issues/61",
+  "evidence_urls": [
+    "https://github.com/claw-eval/claw-eval/issues/61",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/README.md#L36-L51",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/cli.py#L1129-L1150",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/cli.py#L1333-L1461",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/cli.py#L1516-L1545",
+    "https://github.com/claw-eval/claw-eval/pull/62",
+    "https://github.com/claw-eval/claw-eval/commit/b7126abfe8f1b277a40185890271ff360902d3b2",
+    "https://github.com/claw-eval/claw-eval/blob/b7126abfe8f1b277a40185890271ff360902d3b2/tests/test_batch_summary.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-10-17T20:49:55Z",
+  "last_reviewed_at": "2026-12-12T07:48:42Z",
+  "decision_note": "The current Claw-Eval v1.1.0 README documents strict Pass^3 and evaluation reruns after execution errors. The shared batch CLI accumulates counters only for work done in the current invocation. Its --rerun-errors branch then merges task results and updates the total without recomputing those counters before printing and writing the summary. PR #62 is open and recomputes the counters after the merge.\n\nL3 ran the pinned cmd_batch implementation before and after the proposed fix in an isolated Python 3.12 container. Harbor preflight was unnecessary for this standalone CLI reproduction. The fixture used synthetic tasks A (three passes), B (three failures), and C (previous execution error followed by three passes). Model execution was replaced with deterministic trial results. Both revisions wrote the same three merged task results. The current implementation printed pass^3: 1/1 and stored tasks=3, pass_hat_3=1, pass_at_3=1, and avg_score=1.0, matching the issue. The proposed fix printed pass^3: 2/3 and stored tasks=3, pass_hat_3=2, pass_at_3=2, and avg_score=2/3.\n\nReproduction command:\n{\n  curl -fsSL https://raw.githubusercontent.com/claw-eval/claw-eval/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/cli.py &&\n  printf '\\n# END SOURCE\\n' &&\n  curl -fsSL https://raw.githubusercontent.com/claw-eval/claw-eval/b7126abfe8f1b277a40185890271ff360902d3b2/src/claw_eval/cli.py &&\n  printf '\\n# END SOURCE\\n' &&\n  cat <<'PY'\nimport argparse\nimport ast\nimport json\nimport sys\nimport time\nfrom concurrent.futures import ThreadPoolExecutor, as_completed\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom types import ModuleType, SimpleNamespace\n\nconfig = ModuleType(\"claw_eval.config\")\nconfig.load_config = lambda _: SimpleNamespace(model=SimpleNamespace(model_id=\"fixture\"))\nsys.modules[config.__name__] = config\n\ndef result(task, passed):\n    return dict(task_id=task, trials=[dict(task_score=float(passed), passed=passed)] * 3)\n\noutputs = [(1, 1.0, \"1/1\"), (2, 2/3, \"2/3\")]\nfor source, (count, average, ratio) in zip(sources, outputs, strict=True):\n    module = ast.parse(source)\n    names = {\"cmd_batch\", \"_fmt_duration\", \"_recompute_batch_counters\"}\n    module.body = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name in names]\n    scope = dict(globals(), __name__=\"claw_eval.cli\", __package__=\"claw_eval\",\n                 _apply_proxy=lambda _: None, ProcessPoolExecutor=ThreadPoolExecutor,\n                 _run_single_task=lambda **kwargs: result(Path(kwargs[\"task_dir\"]).name, True))\n    exec(compile(module, \"<upstream cli>\", \"exec\"), scope)\n    from contextlib import redirect_stdout\n    from io import StringIO\n    with TemporaryDirectory() as directory:\n        base = Path(directory)\n        tasks = base / \"tasks\"\n        traces = base / \"traces\"\n        traces.mkdir()\n        for task in (\"A\", \"B\", \"C\"):\n            path = tasks / task\n            path.mkdir(parents=True)\n            (path / \"task.yaml\").touch()\n        (traces / \"batch_results.json\").write_text(json.dumps([\n            result(\"A\", True), result(\"B\", False), dict(task_id=\"C\", error=\"fixture error\", trials=[])\n        ]))\n        args = argparse.Namespace(tasks_dir=tasks, rerun_errors=traces, filter=None, tag=None,\n                                  parallel=1, trials=3, config=None, model=None, trace_dir=traces,\n                                  api_key=None, base_url=None, no_judge=True)\n        console = StringIO()\n        with redirect_stdout(console):\n            scope[\"cmd_batch\"](args)\n        summary = json.loads((traces / \"batch_summary.json\").read_text())\n        merged = json.loads((traces / \"batch_results.json\").read_text())\n        assert merged == [result(\"A\", True), result(\"B\", False), result(\"C\", True)], merged\n        keys = (\"tasks\", \"pass_hat_3\", \"pass_at_3\", \"avg_score\")\n        observed = {key: summary[key] for key in keys}\n        expected = dict(zip(keys, (3, count, count, average)))\n        assert observed == expected, observed\n        line = next(line.strip() for line in console.getvalue().splitlines() if line.strip().startswith(\"pass^3:\"))\n        assert line == f\"pass^3: {ratio}\", line\n        print(line, json.dumps(observed))\nPY\n} | docker run --rm -i --platform linux/amd64 --network none --cpus 1 --memory 2048m python:3.12-slim python -c 'import sys; *sources, script = sys.stdin.read().split(\"\\n# END SOURCE\\n\"); exec(script)'",
+  "reported_by": {
+    "login": "GBX-Max1220",
+    "association": "NONE",
+    "source_url": "https://github.com/claw-eval/claw-eval/issues/61",
+    "reported_at": "2026-10-17T20:49:55Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "kittimzhe",
+      "source_url": "https://github.com/claw-eval/claw-eval/pull/62",
+      "reported_at": "2026-10-30T08:13:02Z"
+    }
+  ]
+}

@@ -1,0 +1,142 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/benchflow-ai/skillsbench/issues/707",
+  "repo": "benchflow-ai/skillsbench",
+  "source_type": "github_issue",
+  "github_number": 707,
+  "title": "[BUG] codex agent seems to ignore `OPENAI_BASE_URL` / `OPENAI_API_KEY` and still calls gpt-5.2-codex’s official endpoint",
+  "body": "\nHi, thanks for maintaining SkillsBench.\n\nI’m running `codex` with custom gpt-5.2-codex-compatible settings in `.envrc`:\n\n- `OPENAI_BASE_URL=...`\n- `OPENAI_API_KEY=...`\n\nThen I launch:\n\n```bash\nuv run harbor run -p tasks/energy-ac-optimal-power-flow -a codex -m gpt-5.2-codex --jobs-dir jobs/with_skills\n```\n\nHowever, the job fails with an exception in:\n\n`@skillsbench/jobs/with_skills/2026-04-22__06-20-37/energy-ac-optimal-power-flow__f8myjGE/exception.txt`\n\nThe error indicates that `codex` still tries to connect to the official gpt-5.2-codex endpoint (`api.openai.com` / Responses API), instead of using the configured base URL.\n\nMy question is:\n\n**Why does `codex` still route requests to the official gpt-5.2-codex endpoint even when `OPENAI_BASE_URL` and `OPENAI_API_KEY` are set?**  \nIs there a separate `codex`-specific configuration key or CLI flag that needs to be set?\n\nIf helpful, I can also provide the full exception log and environment setup.\n\nThanks!",
+  "comments": [
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4294228197",
+      "user": "XuShuwenn",
+      "author_association": "NONE",
+      "created_at": "2026-04-22T07:03:09Z",
+      "updated_at": "2026-04-22T07:03:09Z",
+      "body": "**Additional note from `job.log`:** Harbor does appear to pass `OPENAI_API_KEY` into Codex by writing it into `CODEX_HOME/auth.json` before launching `codex exec`:\n\n```bash\nmkdir -p /tmp/codex-secrets\ncat >/tmp/codex-secrets/auth.json <<EOF\n{\n  \"OPENAI_API_KEY\": \"${OPENAI_API_KEY}\"\n}\nEOF\nln -sf /tmp/codex-secrets/auth.json \"$CODEX_HOME/auth.json\"\n```\n\nBut in the same log, I do not see any equivalent step that forwards `OPENAI_BASE_URL` before Codex is started. The actual launch command is:\n\n```bash\ncodex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --model gpt-5.2-codex --json --enable unified_exec -c model_reasoning_effort=high -- ...\n```\n\nSo it looks like the API key is propagated, but the base URL is not obviously passed into the Codex startup flow."
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4297321080",
+      "user": "kfchenhn",
+      "author_association": "NONE",
+      "created_at": "2026-04-22T14:57:02Z",
+      "updated_at": "2026-04-22T14:57:02Z",
+      "body": "请问您这个问题解决了吗？\n"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4306189302",
+      "user": "wxj630",
+      "author_association": "NONE",
+      "created_at": "2026-04-23T16:45:34Z",
+      "updated_at": "2026-04-23T16:45:34Z",
+      "body": "you can modify `skillsbench/.venv/lib/python3.12/site-packages/harbor/agents/installed/codex.py` with following code to change codex model provider in  `$CODEX_HOME/config.toml`:\n```\ndef _build_register_mcp_servers_command(self) -> str | None:\n        \"\"\"Return a shell command that writes config.toml with model and MCP server settings.\"\"\"\n        if not self.mcp_servers and not self.model_name:\n            return None\n        \n        lines: list[str] = []\n        \n        # Add model configuration\n        if self.model_name:\n            model = self.model_name.split(\"/\")[-1]\n            lines.append(f'model_provider = \"my_provider\"')\n            lines.append(f'model = \"{model}\"')\n            lines.append('')\n            \n            # Add model provider configuration\n            lines.append('[model_providers.my_provider]')\n            lines.append('name = \"my_provider\"')\n            lines.append('base_url = \"https://api.gptsapi.net/v1\"') # Or Your own $OPENAI_BASE_URL\n            lines.append('wire_api = \"responses\"')\n            lines.append('')\n        \n        # Add MCP servers configuration\n        if self.mcp_servers:\n            for server in self.mcp_servers:\n                lines.append(f\"[mcp_servers.{server.name}]\")\n                if server.transport == \"stdio\":\n                    cmd_parts = [server.command] + server.args if server.command else []\n                    lines.append(f'command = \"{shlex.join(cmd_parts)}\"')\n                else:\n                    lines.append(f'url = \"{server.url}\"')\n                lines.append(\"\")\n        \n        if not lines:\n            return None\n        \n        escaped_config = shlex.quote(\"\\n\".join(lines))\n        return f'mkdir -p \"$CODEX_HOME\" && echo {escaped_config} > \"$CODEX_HOME/config.toml\"'\n```"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4306754324",
+      "user": "Yiminnn",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-23T18:19:02Z",
+      "updated_at": "2026-04-23T18:19:02Z",
+      "body": "@XuShuwenn @kfchenhn — your diagnosis was right. Confirmed by reading the Codex CLI source ([`codex-rs/core/src/config/mod.rs`](https://github.com/openai/codex/blob/main/codex-rs/core/src/config/mod.rs) and [`codex-rs/model-provider-info/src/lib.rs`](https://github.com/openai/codex/blob/main/codex-rs/model-provider-info/src/lib.rs)): `OPENAI_BASE_URL` is read by the OpenAI Python SDK, but the Codex CLI itself never looks at it. The only env-driven base-URL handling in Codex is `CODEX_OSS_BASE_URL` (for the local OSS provider, unrelated). Routing to a relay/self-host needs a `[model_providers.X]` block written into `$CODEX_HOME/config.toml` *before* the binary starts.\n\nPatched two places:\n\n1. **`harbor`** — when `OPENAI_BASE_URL` is set on the host, `codex.py` now emits the provider block alongside any MCP entries.\n2. **`benchflow`** — added a `codex-acp-launcher` that does the same translation for the ACP path, so `bench eval ... -a codex-acp` works against custom endpoints without a separate config file.\n\nBoth built on top of the latest released versions (harbor 0.4.0, benchflow 0.3.1). Install in one command:\n\n```bash\npip install --force-reinstall \\\n  \"harbor @ git+https://github.com/Yiminnn/harbor.git@fix/707-codex-base-url-on-0.4.0\" \\\n  \"benchflow @ git+https://github.com/Yiminnn/benchflow.git@fix/707-708-base-url-routing-on-0.3.1\"\n```\n\nThen for your gptsapi.net case (XuShuwenn) — the relay supports the Responses API, so:\n\n```bash\nexport OPENAI_BASE_URL=https://api.gptsapi.net/v1\nexport OPENAI_API_KEY=sk-...\nexport CODEX_WIRE_API=responses\n\n# Reproduces your original failing command\nuv run harbor run -p tasks/energy-ac-optimal-power-flow -a codex -m gpt-5.2-codex --jobs-dir jobs/with_skills\n\n# Or the ACP path\nbench eval create -t tasks/energy-ac-optimal-power-flow -a codex-acp -m gpt-5.2-codex\n```\n\nIf you're routing to a relay/self-host that only speaks Chat Completions (vLLM, OpenRouter, most OAI-compatible proxies), drop the `CODEX_WIRE_API` line — it defaults to `chat`.\n\nRevert anytime: `pip install --force-reinstall \"harbor==0.4.0\" \"benchflow==0.3.1\"`.\n\nPlease report back with what you see — happy to iterate before opening upstream PRs.\n"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4310572586",
+      "user": "XuShuwenn",
+      "author_association": "NONE",
+      "created_at": "2026-04-24T04:23:42Z",
+      "updated_at": "2026-04-24T04:23:42Z",
+      "body": "> [@XuShuwenn](https://github.com/XuShuwenn) [@kfchenhn](https://github.com/kfchenhn) — your diagnosis was right. Confirmed by reading the Codex CLI source ([`codex-rs/core/src/config/mod.rs`](https://github.com/openai/codex/blob/main/codex-rs/core/src/config/mod.rs) and [`codex-rs/model-provider-info/src/lib.rs`](https://github.com/openai/codex/blob/main/codex-rs/model-provider-info/src/lib.rs)): `OPENAI_BASE_URL` is read by the OpenAI Python SDK, but the Codex CLI itself never looks at it. The only env-driven base-URL handling in Codex is `CODEX_OSS_BASE_URL` (for the local OSS provider, unrelated). Routing to a relay/self-host needs a `[model_providers.X]` block written into `$CODEX_HOME/config.toml` _before_ the binary starts.—— 你的诊断是正确的。通过阅读 Codex CLI 源代码（[`codex-rs/core/src/config/mod.rs`](https://github.com/openai/codex/blob/main/codex-rs/core/src/config/mod.rs) 和 [`codex-rs/model-provider-info/src/lib.rs`](https://github.com/openai/codex/blob/main/codex-rs/model-provider-info/src/lib.rs)）得到确认：`OpenAI` Python SDK 会读取 OPENAI_BASE_URL，但 Codex CLI 本身从未查看过它。Codex 中唯一基于环境驱动的基础 URL 处理是 `CODEX_OSS_BASE_URL`（针对本地 OSS 提供商，与此无关）。路由到中继/自主机需要在二进制文件开始_前 _model_providers 写入 `$CODEX_HOME/config.toml` 中的 `X]` 块。X] 块必须写入_HOME/config.toml。\n> \n> Patched two places:  修补了两个地方：\n> \n> 1. **`harbor`** — when `OPENAI_BASE_URL` is set on the host, `codex.py` now emits the provider block alongside any MCP entries.**`Harbor`** — 当主机 `OPENAI_BASE_URL` 设置时，`codex.py` 现在会与所有 MCP 条目一同发出提供者块。\n> 2. **`benchflow`** — added a `codex-acp-launcher` that does the same translation for the ACP path, so `bench eval ... -a codex-acp` works against custom endpoints without a separate config file.**`benchflow`** — 添加了一个 `codex-acp-launcher`，对 ACP 路径进行相同的翻译，所以 `bench eval ...... - codex-acp` 可以对自定义端点进行，无需单独配置文件。\n> \n> Both built on top of the latest released versions (harbor 0.4.0, benchflow 0.3.1). Install in one command:两者都是基于最新版本（harbor 0.4.0，benchflow 0.3.1）构建的。只需一个命令即可安装：\n> \n> pip install --force-reinstall \\\n>   \"harbor @ git+https://github.com/Yiminnn/harbor.git@fix/707-codex-base-url-on-0.4.0\" \\\n>   \"benchflow @ git+https://github.com/Yiminnn/benchflow.git@fix/707-708-base-url-routing-on-0.3.1\"\n> Then for your gptsapi.net case (XuShuwenn) — the relay supports the Responses API, so:至于你 gptsapi.net 的情况（XuShuwenn）——中继支持 Responses API，所以：\n> \n> export OPENAI_BASE_URL=https://api.gptsapi.net/v1\n> export OPENAI_API_KEY=sk-...\n> export CODEX_WIRE_API=responses\n> \n> # Reproduces your original failing command\n> uv run harbor run -p tasks/energy-ac-optimal-power-flow -a codex -m gpt-5.2-codex --jobs-dir jobs/with_skills\n> \n> # Or the ACP path\n> bench eval create -t tasks/energy-ac-optimal-power-flow -a codex-acp -m gpt-5.2-codex\n> If you're routing to a relay/self-host that only speaks Chat Completions (vLLM, OpenRouter, most OAI-compatible proxies), drop the `CODEX_WIRE_API` line — it defaults to `chat`.如果你路由到只支持聊天完成的中继/自主机（vLLM、OpenRouter、大多数兼容 OAI 的代理），那就去掉 `CODEX_WIRE_API` 线——它默认是`聊天 `。\n> \n> Revert anytime: `pip install --force-reinstall \"harbor==0.4.0\" \"benchflow==0.3.1\"`.随时还原：`pip install --force-reinstall “harbor==0.4.0” “benchflow==0.3.1”`。\n> \n> Please report back with what you see — happy to iterate before opening upstream PRs.请反馈你的发现——乐意在开启上游 PR 前进行迭代。\n\n\nHi, I ran the following command:\n\n```bash\npip install --force-reinstall \\\n  \"harbor @ git+https://github.com/Yiminnn/harbor.git@fix/707-codex-base-url-on-0.4.0\" \\\n  \"benchflow @ git+https://github.com/Yiminnn/benchflow.git@fix/707-708-base-url-routing-on-0.3.1\"\n```\n\nBut it turns out that pip fails with:\n```bash\nERROR: Cannot install benchflow==0.3.1 and harbor 0.4.0 because these package versions have conflicting dependencies.\nThe conflict is caused by:\n    benchflow 0.3.1 depends on harbor==0.3.0\n```\n\nIt seems that benchflow 0.3.1 still pins harbor==0.3.0, which conflicts with the patched harbor 0.4.0.\n\n"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4313853126",
+      "user": "XuShuwenn",
+      "author_association": "NONE",
+      "created_at": "2026-04-24T14:15:52Z",
+      "updated_at": "2026-04-24T14:15:52Z",
+      "body": "@wxj630 @Yiminnn Hi, thanks for your help! I tried\n\n```bash\npip install --force-reinstall \\\n  \"harbor @ git+https://github.com/Yiminnn/harbor.git@fix/707-codex-base-url\" \\\n  \"benchflow @ git+https://github.com/Yiminnn/benchflow.git@fix/707-708-base-url-routing\"\n```\nand successfully solve the environment problem.\n\nBut after correctly configuring my OPENAI_API_KEY and OPENAI_BASE_URL by:\n\n```bash\nexport OPENAI_BASE_URL=...\nexport OPENAI_API_KEY=sk-...\nexport CODEX_WIRE_API=responses     # only for Responses-API endpoints\n```\n\nI found `codex-acp` fails with `ACP error -32603` on `gpt-5.2-codex` (and also other model names).\n\nRunning:\n\n```bash\nbench eval create -t tasks/energy-ac-optimal-power-flow -a codex-acp -m gpt-5.2-codex\n```\n\nfails immediately with:\n\n```text\nACP error -32603: Internal error\n```\n\nNo tool calls are made, so the failure appears to happen in the ACP layer before the task starts.\n\nThanks again if you could provide more help!\n"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4314557864",
+      "user": "XuShuwenn",
+      "author_association": "NONE",
+      "created_at": "2026-04-24T16:04:32Z",
+      "updated_at": "2026-04-24T16:04:32Z",
+      "body": "@Yiminnn @wxj630 \nHi, I also test `claude-agent-acp` and `gemini` as agent but failed, too. e.g., I ran:\n `bench eval create -t tasks/energy-ac-optimal-power-flow -a claude-agent-acp -m claude-opus-4-6 -s tasks/energy-ac-optimal-power-flow/environment/skills/ `\nbut it turns out that:\n```bash\nACP error -32603: Internal error: Failed to authenticate. API Error: 403 {\"error\":{\"type\":\"forbidden\",\"message\":\"Request not allowed\"}}\n\nTask: energy-ac-optimal-power-flow\nAgent: claude-agent-acp (claude-opus-4-6)\nReward: None\nTool calls: 0\nError: ACP error -32603: Internal error: Failed to authenticate. API Error: 403 \n```\nand i found the error in the file `skillsbench/jobs/2026-04-24__14-26-56/energy-ac-optimal-power-flow__72c14d9e/result.json`:\n\n\n```json\n{\n  \"task_name\": \"energy-ac-optimal-power-flow\",\n  \"trial_name\": \"energy-ac-optimal-power-flow__72c14d9e\",\n  \"rewards\": null,\n  \"agent\": \"claude-agent-acp\",\n  \"agent_name\": \"@zed-industries/claude-agent-acp\",\n  \"model\": \"claude-opus-4-6\",\n  \"n_tool_calls\": 0,\n  \"n_prompts\": 1,\n  \"error\": \"ACP error -32603: Internal error: Failed to authenticate. API Error: 403 {\\\"error\\\":{\\\"type\\\":\\\"forbidden\\\",\\\"message\\\":\\\"Request not allowed\\\"}}\",\n  \"verifier_error\": null,\n  \"partial_trajectory\": false,\n  \"trajectory_source\": null,\n  \"started_at\": \"2026-04-24 14:26:56.695323\",\n  \"finished_at\": \"2026-04-24 14:28:00.701716\",\n  \"timing\": {\n    \"environment_setup\": 3.1,\n    \"agent_setup\": 1.3,\n    \"total\": 64.0\n  }\n}\n```\n\n\n"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4315329376",
+      "user": "Yiminnn",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-24T18:13:03Z",
+      "updated_at": "2026-04-24T18:13:03Z",
+      "body": "@XuShuwenn — that 403 is upstream from Anthropic, not anything benchflow controls. The error envelope `{\"type\":\"forbidden\",\"message\":\"Request not allowed\"}` tells us auth succeeded (otherwise you'd see 401), but the API rejected the request — that's a scope, billing, workspace-permission, or proxy-whitelist issue. The benchflow→claude-agent-acp env propagation is correct (verified in `registry.py` env_mapping for ANTHROPIC_BASE_URL/AUTH_TOKEN/MODEL).\n\nDiagnostic steps to isolate where the rejection comes from:\n\n**1. Is `ANTHROPIC_BASE_URL` set?**\n\n```bash\necho \"ANTHROPIC_BASE_URL=$ANTHROPIC_BASE_URL\"\n```\n\nIf empty → you're going to api.anthropic.com directly. If set → you're going through your own proxy and the 403 likely comes from the proxy's model whitelist.\n\n**2. Does a direct curl reproduce the 403?**\n\n```bash\n# Replace BASE_URL with $ANTHROPIC_BASE_URL or https://api.anthropic.com\ncurl -s -X POST \"$ANTHROPIC_BASE_URL/v1/messages\" \\\n  -H \"x-api-key: $ANTHROPIC_API_KEY\" \\\n  -H \"anthropic-version: 2023-06-01\" \\\n  -H \"content-type: application/json\" \\\n  -d '{\"model\":\"claude-opus-4-6\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":10}'\n```\n\nThree possible outcomes:\n- 200 OK → benchflow path issue, share full trajectory\n- Same 403 → upstream problem (your account / your proxy)\n- Different error (401, 429, network) → tells us where the wall actually is\n\n**3. Try a different model:**\n\n```bash\nbench eval create -t tasks/energy-ac-optimal-power-flow \\\n  -a claude-agent-acp \\\n  -m claude-haiku-4-5-20251001 \\\n  -s tasks/energy-ac-optimal-power-flow/environment/skills/\n```\n\nIf haiku works but opus 403s → your API key is scoped to a tier without Opus access, or your proxy whitelists haiku but not opus.\n\n**4. If you're routing through a relay**, confirm with the relay's owner that `claude-opus-4-6` is in the allowed model list. Many Chinese relay services explicitly support a subset (often just sonnet/haiku) and silently 403 on opus.\n\nCommon \"Request not allowed\" causes from Anthropic directly:\n- Workspace API key scoped to specific models\n- Account hasn't completed billing setup\n- Account in a locked state (manual review)\n- Region restriction (rare; usually surfaces as 403 with Cloudflare headers, not Anthropic JSON envelope)\n\nRun the curl above and share the response — that's the fastest way to figure out which wall you're hitting.\n"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4318178406",
+      "user": "XuShuwenn",
+      "author_association": "NONE",
+      "created_at": "2026-04-25T05:36:56Z",
+      "updated_at": "2026-04-25T05:36:56Z",
+      "body": "@Yiminnn \nHi, I ran the curl above and found it succeeded:\n```bash \n\n{\"id\":\"msg_01NHWsNj5dQy38KMGNqGvFqW\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"Hi there! How can I help you today?\"}],\"stop_reason\":\"max_tokens\",\"usage\":{\"input_tokens\":8,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":10,\"cache_creation\":{\"ephemeral_5m_input_to\n```\n\nand I also tried other models(e.g., claude-haiku-4-5-20251001) but returns the same error:\n\n```bash\nACP error -32603: Internal error: Failed to authenticate. API Error: 403 {\"error\":{\"type\":\"forbidden\",\"message\":\"Request not allowed\"}}\n\nTask: energy-ac-optimal-power-flow\nAgent: claude-agent-acp (claude-haiku-4-5-20251001)\nReward: None\nTool calls: 0\nError: ACP error -32603: Internal error: Failed to authenticate. API Error: 403 \n{\"error\":{\"type\":\"forbidden\",\"message\":\"Request not allowed\"}}\n```"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4318256415",
+      "user": "Yiminnn",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-25T06:01:47Z",
+      "updated_at": "2026-04-25T06:01:47Z",
+      "body": "@XuShuwenn — apologies, I was wrong to call this upstream. The fact that your curl succeeded but claude-agent-acp 403'd means the bug is in benchflow, not Anthropic. Reproduced it locally and shipped a fix.\n\n**What was actually broken**\n\n`auto_inherit_env` in `_agent_env.py` only allowlisted API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.) — not the base-URL env vars (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`). So when you did `export ANTHROPIC_BASE_URL=https://your-relay/...`, the value was silently stripped before reaching the agent process. claude-agent-acp's Anthropic SDK then routed to `api.anthropic.com` directly using your relay-issued API key — and Anthropic returned `403 forbidden, \"Request not allowed\"` because that key is unknown to them. That's why your curl (which used `$ANTHROPIC_BASE_URL` explicitly) worked but the bench command didn't.\n\nVerified the fix against your scenario:\n\n```python\nos.environ['ANTHROPIC_API_KEY'] = '<your relay key>'\nos.environ['ANTHROPIC_BASE_URL'] = '<your relay endpoint>'\nenv = resolve_agent_env('claude-agent-acp', 'claude-opus-4-6', {})\n# Before: ANTHROPIC_BASE_URL=None  ← stripped, caused the 403\n# After:  ANTHROPIC_BASE_URL='<your relay endpoint>'  ← reaches the SDK\n```\n\n**Re-install** (same URL, picks up the new commit):\n\n```bash\npip install --force-reinstall \\\n  \"benchflow @ git+https://github.com/Yiminnn/benchflow.git@fix/707-708-base-url-routing-on-0.3.1\" \\\n  \"harbor @ git+https://github.com/Yiminnn/harbor.git@fix/707-codex-base-url-on-0.4.0\"\n```\n\nThen your original command should work as-is:\n\n```bash\nexport ANTHROPIC_BASE_URL=...     # your relay\nexport ANTHROPIC_API_KEY=...      # your relay-issued key\nbench eval create -t tasks/energy-ac-optimal-power-flow \\\n  -a claude-agent-acp \\\n  -m claude-opus-4-6 \\\n  -s tasks/energy-ac-optimal-power-flow/environment/skills/\n```\n\nSame applies to `OPENAI_BASE_URL` for codex-acp and `GEMINI_API_BASE_URL` for gemini — all three are now inherited from shell. If you do see a different 403 after this (one that mentions specific headers like `anthropic-beta`), that would be a relay whitelist issue worth digging into separately. But the env-var-stripping bug is fixed.\n\nSorry again for the wrong call earlier. Please try and let me know.\n"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4318601625",
+      "user": "XuShuwenn",
+      "author_association": "NONE",
+      "created_at": "2026-04-25T09:03:39Z",
+      "updated_at": "2026-04-25T09:03:39Z",
+      "body": "@Yiminnn  \n——thanks for help, and I ran:\n```bash\nuv pip install --force-reinstall \\  \"benchflow @ git+https://github.com/Yiminnn/benchflow.git@fix/707-708-base-url-routing-on-0.3.1\" \\  \"harbor @ git+https://github.com/Yiminnn/harbor.git@fix/707-codex-base-url-on-0.4.0\"\n```\nbut it turns out (the same as previous):\n```bash \n  × No solution found when resolving dependencies:\n  ╰─▶ Because only benchflow==0.3.1 is available and benchflow==0.3.1 depends on harbor==0.3.0, we\n      can conclude that all versions of benchflow depend on harbor==0.3.0.\n      And because there is no version of harbor==0.3.0 and you require benchflow, we can conclude\n      that your requirements are unsatisfiable.\n```\nDoes this mean the harbor version should be `0.3.0` instead of `0.4.0`?"
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4319536982",
+      "user": "XuShuwenn",
+      "author_association": "NONE",
+      "created_at": "2026-04-25T11:43:42Z",
+      "updated_at": "2026-04-25T11:43:42Z",
+      "body": "@Yiminnn I tried:\n```bash\nuv pip install --force-reinstall \"benchflow @ git+https://github.com/Yiminnn/benchflow.git@fix/707-708-base-url-routing-on-0.3.1\" \"harbor==0.3.0\"\n```\nand the problem seems to be solved. So I think `harbor==0.3.0` is right."
+    },
+    {
+      "url": "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4323457599",
+      "user": "Yiminnn",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-27T00:42:08Z",
+      "updated_at": "2026-04-27T00:42:08Z",
+      "body": "@XuShuwenn — good catch on the resolver error. The cause was that PyPI `benchflow==0.3.1` pins `harbor==0.3.0` exactly, so asking for both forks at once (where the harbor fork is on `0.4.0`) made pip/uv refuse. Your `harbor==0.3.0` workaround works for the claude-agent-acp test (the auto-inherit fix lives in benchflow), but loses the harbor `codex.py` patch — so it's only enough if you never use the harbor `codex` agent path.\n\nJust pushed a build fix (commits `0fa9175` + `86af4b9`) so a single install handles both:\n\n```bash\npip install --force-reinstall \\\n  \"benchflow @ git+https://github.com/Yiminnn/benchflow.git@fix/707-708-base-url-routing-on-0.3.1\"\n```\n\nThat's it — no separate `harbor` line. The benchflow fork's `pyproject.toml` now pins its `harbor` dep to the harbor fork URL, so resolution pulls both patched packages in one shot. Verified with a fresh-venv `pip install --dry-run` — the plan includes `harbor-0.4.0` and `benchflow-0.3.1` from the forks, no conflict.\n\nQuick check after re-installing — `pip show benchflow harbor` should report `0.3.1` and `0.4.0`. Then your original command should work without setting `BENCHFLOW_PROVIDER_*` (the auto-inherit fix from the previous commit honors `ANTHROPIC_BASE_URL` directly):\n\n```bash\nexport ANTHROPIC_BASE_URL=...     # your relay\nexport ANTHROPIC_API_KEY=...      # your relay-issued key\nbench eval create -t tasks/energy-ac-optimal-power-flow \\\n  -a claude-agent-acp \\\n  -m claude-opus-4-6 \\\n  -s tasks/energy-ac-optimal-power-flow/environment/skills/\n```\n\nIf the 403 is still there after this, share the new trajectory and I'll keep digging — but with both fixes in place the env should now reach claude-agent-acp's SDK exactly the way your curl was hitting the relay.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-04-22T06:46:16Z",
+  "github_updated_at": "2026-04-27T02:57:08Z",
+  "github_author": "XuShuwenn",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-04-27T02:57:08Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "skillsbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The issue reports that the legacy Harbor Codex runner launched on SkillsBench's energy-ac-optimal-power-flow task with an API key but omitted the configured endpoint. SkillsBench v1.1 ships the task as a native BenchFlow package and locks BenchFlow 0.6.3. In that version, the agent environment allowlists OPENAI_BASE_URL and the codex-acp launcher passes it as the openai_base_url configuration override. BenchFlow's regression test covers the previously dropped host variable. The reported omission is absent from the current SkillsBench runner.",
+  "reviewed_at": "2026-12-12T07:03:25Z",
+  "checked_urls": [
+    "https://github.com/benchflow-ai/skillsbench/issues/707",
+    "https://github.com/benchflow-ai/skillsbench/issues/707#issuecomment-4294228197",
+    "https://github.com/benchflow-ai/skillsbench/releases/tag/v1.1",
+    "https://github.com/benchflow-ai/skillsbench/blob/b63b7b2850226b6aa4fb5929a8c1ac7bc4d9a6af/README.md",
+    "https://github.com/benchflow-ai/skillsbench/blob/b63b7b2850226b6aa4fb5929a8c1ac7bc4d9a6af/uv.lock",
+    "https://github.com/benchflow-ai/skillsbench/blob/b63b7b2850226b6aa4fb5929a8c1ac7bc4d9a6af/tasks/energy-ac-optimal-power-flow/task.md",
+    "https://github.com/benchflow-ai/benchflow/blob/99baefb602674bbd31139fd2f1a22c3ed45752f9/src/benchflow/agents/env.py#L174",
+    "https://github.com/benchflow-ai/benchflow/blob/99baefb602674bbd31139fd2f1a22c3ed45752f9/src/benchflow/agents/registry.py#L410-L434",
+    "https://github.com/benchflow-ai/benchflow/blob/99baefb602674bbd31139fd2f1a22c3ed45752f9/tests/test_resolve_env_helpers.py#L92-L103",
+    "https://github.com/benchflow-ai/benchflow/pull/255"
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/aisa-group/PostTrainBench/pull/36",
+  "repo": "aisa-group/posttrainbench",
+  "source_type": "github_pr",
+  "github_number": 36,
+  "title": "Repin vllm and inspect_evals so the Dockerfile builds",
+  "body": "Two upstream-shifted dependencies were preventing the harbor_adapter Dockerfile from building on Modal:\r\n\r\n- vllm==0.11.0 requires xformers==0.0.32.post1, which is no longer on PyPI for manylinux_x86_64. Repinned to 0.19.1, which builds and runs end-to-end on Modal.\r\n\r\n- inspect_evals was cloned --depth=1 from main, but main HEAD now requires Python>=3.11 while the image installs python3.10. Switched to `uv pip install \"inspect_evals @ git+...@<sha>\"` pinned to commit 03cb4bc2 (2026-03-15), the last commit on main still declaring requires-python = \">=3.10\". Also removes the manual git clone step.\r\n\r\nAlso adds local-only artifacts to .gitignore so they don't sneak in.\r\n\r\n  ## Test plan\r\n\r\n  - [x] `python run_adapter.py --benchmark gsm8k --model qwen3-1.7b --output ./tasks` generates without\r\n  error\r\n  - [x] `harbor run -c <task>/job.yaml --agent nop --env modal --yes` builds the image successfully on\r\n  Modal — verified twice in this branch (~8 min build with warm cache, ~15 min cold), no resolver errors\r\n  on either the `vllm` or `inspect_evals` install steps. Verifier writes `reward.txt` and `metrics.json`\r\n  cleanly.",
+  "comments": [
+    {
+      "url": "https://github.com/aisa-group/PostTrainBench/pull/36#issuecomment-4407497025",
+      "user": "hrdkbhatnagar",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-05-08T15:09:31Z",
+      "updated_at": "2026-05-08T15:09:31Z",
+      "body": "Thanks for catching the build break, but we can't take the vllm bump as-is. We used vllm 0.11.0 for the original PTB leaderboard runs, and any inference version change risks decoding level divergence from those baselines, which is a parity claim we need to defend in the paper. Same logic for the rest of the ML stack.\r\n\r\nAlready pushed an alternate fix to `add_harbor_support` that mirrors `containers/opus_4_6_1m.def` from the upstream repo (the def file we used to generate the leaderboard):\r\n\r\n- vllm pinned to 0.11.0\r\n- ML deps from `requirements-direct.txt`\r\n- flash-attn 2.8.3\r\n- `inspect_ai_vllm_stdout` fork\r\n- `--torch-backend=cu128` (Modal's build VM has no `nvidia-smi`, so cuda autodetect resolves to CPU torch and breaks vllm's xformers requirement)\r\n\r\nBuilds on Modal end to end. Thus the `inspect_evals` switch to a pinned commit  would also not be needed"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/.gitignore b/.gitignore\nindex 6962ef66..745ddf79 100644\n--- a/.gitignore\n+++ b/.gitignore\n@@ -231,3 +231,7 @@ __marimo__/\n \n # testing parsed agent traces \n output.txt\n+\n+# PR-related local artifacts (not part of the codebase)\n+logs_harbor/\n+docs/pr-33-reopen.md\ndiff --git a/src/harbor_adapter/template/environment/Dockerfile b/src/harbor_adapter/template/environment/Dockerfile\nindex 216aebd0..8864ffc4 100644\n--- a/src/harbor_adapter/template/environment/Dockerfile\n+++ b/src/harbor_adapter/template/environment/Dockerfile\n@@ -27,8 +27,9 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \\\n # Install uv\n RUN curl -LsSf https://astral.sh/uv/install.sh | sh\n \n-# Install vllm\n-RUN uv pip install --system --no-cache vllm==0.11.0 --torch-backend=auto\n+# Install vllm. Repinned from 0.11.0 → 0.19.1: 0.11.0 required\n+# xformers==0.0.32.post1 which is no longer on PyPI for manylinux_x86_64.\n+RUN uv pip install --system --no-cache vllm==0.19.1 --torch-backend=auto\n \n # Install AI CLI tools via npm (agents can use these)\n RUN npm install -g \\\n@@ -62,12 +63,12 @@ RUN uv pip install --system --no-cache \\\n # Note: flash_attn requires GPU to compile - install at runtime if needed:\n # pip install flash_attn --no-build-isolation\n \n-# Install inspect evals\n-RUN mkdir -p /opt && \\\n-    cd /opt && \\\n-    git clone --depth=1 https://github.com/UKGovernmentBEIS/inspect_evals.git && \\\n-    cd /opt/inspect_evals && \\\n-    uv pip install --system --no-cache .\n+# Install inspect_evals pinned to commit 03cb4bc2 (2026-03-15), the last\n+# commit on `main` that still declares `requires-python = \">=3.10\"`. The\n+# next commit (b4d1356a) bumps to >=3.11, which clashes with the\n+# python3.10 we install above.\n+RUN uv pip install --system --no-cache \\\n+    \"inspect_evals @ git+https://github.com/UKGovernmentBEIS/inspect_evals.git@03cb4bc212890a828d9cc73c17e6c491ec24fbee\"\n \n # Setup workspace\n RUN mkdir -p /home/agent/workspace\n",
+  "github_state": "closed",
+  "github_created_at": "2026-04-25T00:19:12Z",
+  "github_updated_at": "2026-06-01T22:57:21Z",
+  "github_author": "surelyMersad",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-01T22:57:21Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "posttrainbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The current PostTrainBench v1.2 documentation identifies Harbor on Modal as an official runner. PR #36 reported two build blockers in the old shared environment Dockerfile: automatic Torch backend selection on Modal and an unpinned inspect_evals checkout under Python 3.10. The upstream collaborator reported a successful Modal build with an alternate fix that kept vLLM 0.11.0 and selected CUDA explicitly. The current agent and verifier Dockerfiles both select cu129 and pin inspect_evals to commit 06001a83e6d7c709c2ede0570dce7f1031a0bad8, whose package metadata supports Python 3.10. The required xformers 0.0.32.post1 Linux x86_64 wheel is listed by the CUDA 12.9 index, as shown by `curl -fsSL https://download.pytorch.org/whl/cu129/xformers/ | grep -F xformers-0.0.32.post1-cp39-abi3-manylinux_2_28_x86_64.whl`. Both reported dependency-selection problems are absent from the current templates.",
+  "reviewed_at": "2026-12-12T07:03:30Z",
+  "checked_urls": [
+    "https://github.com/aisa-group/posttrainbench/pull/36",
+    "https://github.com/aisa-group/posttrainbench/pull/36#issuecomment-4407497025",
+    "https://github.com/aisa-group/posttrainbench/blob/ea7fbf3bc4a9fde010d76a9fa6443c391d0182af/src/harbor_adapter/template/environment/Dockerfile",
+    "https://github.com/aisa-group/posttrainbench/blob/de9b4002f428c206c22191dfe949e207a4db7c7d/src/harbor_adapter/template/environment/Dockerfile",
+    "https://github.com/aisa-group/posttrainbench/commit/0634e7e17d9ad30bf76e548eec0ca119fa33f8d9",
+    "https://github.com/aisa-group/posttrainbench/commit/f0c8573328c93e7b669b2f9426efed9d49757a1c",
+    "https://github.com/aisa-group/posttrainbench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/src/harbor_adapter/README.md",
+    "https://github.com/aisa-group/posttrainbench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/src/harbor_adapter/template/environment/Dockerfile",
+    "https://github.com/aisa-group/posttrainbench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/src/harbor_adapter/template/tests/Dockerfile",
+    "https://github.com/UKGovernmentBEIS/inspect_evals/blob/b4d1356a9d847c00c9fb635a0ea88cbf01804b8b/pyproject.toml",
+    "https://github.com/UKGovernmentBEIS/inspect_evals/blob/06001a83e6d7c709c2ede0570dce7f1031a0bad8/pyproject.toml"
+  ]
+}

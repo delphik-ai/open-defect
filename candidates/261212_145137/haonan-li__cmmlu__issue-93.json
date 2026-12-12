@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/haonan-li/CMMLU/issues/93",
+  "repo": "haonan-li/cmmlu",
+  "source_type": "github_issue",
+  "github_number": 93,
+  "title": "extract_choice returns the reply's first character when it is A-D, skipping the answer-marker parsing",
+  "body": "`extract_choice` in `src/mp_utils.py` returns the first character of the reply as the answer whenever it is an ASCII A, B, C or D, before any of the Chinese answer-marker parsing runs. A chat reply that starts with \"According to...\" or \"A项...\" is therefore read as answering A, whatever it concludes later. This can mis-score in either direction. Models scored by option probability, and base models that reply with a bare letter, are not affected.\n\n## Reproduction\n\nRequirements: `numpy==2.1.3 pandas==2.2.3`. Run from a checkout of the repo.\n\n```python\nimport os, sys\nsys.path.insert(0, os.path.join(os.environ.get(\"SRC\", \"src\"), \"src\"))\nfrom mp_utils import extract_choice\ncases = [(\"B\", \"According to my analysis, the correct answer is B.\"),\n         (\"C\", \"A项描述有误，经过分析正确答案是C。\")]\nbad = 0\nfor gold, r in cases:\n    p = extract_choice(r)\n    print(f\"gold={gold} pred={p} expected={gold} resp={r!r}\")\n    bad += p != gold\nif bad:\n    print(\"REPRODUCED\"); sys.exit(1)\n```\n\n## Expected\n\n```\ngold=B pred=B expected=B resp='According to my analysis, the correct answer is B.'\ngold=C pred=C expected=C resp='A项描述有误，经过分析正确答案是C。'\n```\n\n## Actual\n\n```\ngold=B pred=A expected=B resp='According to my analysis, the correct answer is B.'\ngold=C pred=A expected=C resp='A项描述有误，经过分析正确答案是C。'\nREPRODUCED\n```\n\nOn public item 0 of `data/test/elementary_mathematics.csv` (gold D), a reply written for that item, `A项6场不足43分，28+2x至少43，所以至少胜8场。答案是D。`, is extracted as A and scores 0, where the same reply without the leading \"A\" scores 100. A reply that ends in A but starts with \"D项...\" is extracted as D and scores 100 instead of 0. These replies were constructed for the check; I have not looked at how often real model outputs start this way.\n\n## Version\n\nhaonan-li/CMMLU at `d6e7b716d8ac` (`main` when checked on 2026-10-28), Python 3.13. Still reproduces there.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-02T15:53:45Z",
+  "github_updated_at": "2026-11-02T15:53:45Z",
+  "github_author": "damienen",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "cmmlu"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "cmmlu",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "cmmlu__haonan-li__cmmlu__issue-93",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "CMMLU's shared scorer mistakes leading A–D letters for final answers",
+  "summary": "CMMLU's shared scorer treats the first character of a generated reply as the selected option whenever it is A, B, C, or D. A leading letter in an explanation can therefore override an explicit answer later in the reply and cause either a false correct or a false incorrect score.",
+  "decision_note": "The issue names the shared scorer in the official CMMLU repository. The same path is present in the current upstream revision. The early return in extract_choice precedes the answer-marker regexes, and get_results uses the extracted letter to compute accuracy across subjects. The early return is distinct from the random fallback when no answer can be extracted and from model-specific accuracy calculations that exclude some replies. The issue is open, and the upstream code still contains the early return.\n\nHarbor preflight was inapplicable to this standalone container run. L3 reproduced the report using the two parser examples and the public elementary_mathematics test item 0 (gold D). Both parser examples returned A. On item 0, a constructed reply with final answer D scored 0% with a leading A and 100% after removing that letter. A constructed reply with final answer A scored 100% with a leading D and 0% after removing that letter. The command exited 0 after all assertions passed. The examples establish that the shared scorer can mis-score in both directions.\n\nTo reproduce, run the following command.\n\n```sh\ndocker run --rm --platform linux/amd64 -i python:3.13-slim sh -c 'pip -q install numpy==2.1.3 pandas==2.2.3 && python -' <<'PY'\nimport contextlib\nimport csv\nimport io\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom urllib.request import urlopen\nimport sys\n\nbase = \"https://raw.githubusercontent.com/haonan-li/CMMLU/d6e7b716d8ac694f38969a6c0407437d1fded799/\"\nwith TemporaryDirectory() as work:\n    root = Path(work)\n    for name in (\"mp_utils.py\", \"categories.py\"):\n        (root / name).write_bytes(urlopen(base + \"src/\" + name).read())\n    sys.path.insert(0, work)\n    from mp_utils import extract_choice, get_results\n    for reply, expected in (\n        (\"According to my analysis, the correct answer is B.\", \"A\"),\n        (\"A项描述有误，经过分析正确答案是C。\", \"A\"),\n    ):\n        pred = extract_choice(reply)\n        print(f\"Parser prediction: {pred}\")\n        assert pred == expected\n    subject = \"elementary_mathematics\"\n    data = urlopen(base + \"data/test/\" + subject + \".csv\").read().decode(\"utf-8\")\n    row = next(csv.reader(io.StringIO(data.split(\"\\n\", 1)[1])))\n    assert row[0] == \"0\" and row[-1] == \"D\"\n    for reply, expected_pred, expected_score in (\n        (\"A项6场不足43分，28+2x至少43，所以至少胜8场。答案是D。\", \"A\", 0),\n        (\"项6场不足43分，28+2x至少43，所以至少胜8场。答案是D。\", \"D\", 100),\n        (\"D项不正确，答案是A。\", \"D\", 100),\n        (\"项不正确，答案是A。\", \"A\", 0),\n    ):\n        result = root / (\"results_\" + subject + \".csv\")\n        with result.open(\"w\", encoding=\"utf-8\", newline=\"\") as out:\n            csv.writer(out).writerow(row + [reply])\n        pred = extract_choice(reply)\n        with contextlib.redirect_stdout(io.StringIO()):\n            score = get_results(work)[subject]\n        print(f\"item={row[0]} gold={row[-1]} pred={pred} score={score:g} reply={reply}\")\n        assert (pred, score) == (expected_pred, expected_score)\nPY\n```",
+  "checked_urls": [
+    "https://github.com/haonan-li/CMMLU/issues/93",
+    "https://github.com/haonan-li/CMMLU/blob/d6e7b716d8ac694f38969a6c0407437d1fded799/README_EN.md#L144-L163",
+    "https://github.com/haonan-li/CMMLU/blob/d6e7b716d8ac694f38969a6c0407437d1fded799/src/mp_utils.py#L114-L138",
+    "https://github.com/haonan-li/CMMLU/blob/d6e7b716d8ac694f38969a6c0407437d1fded799/src/mp_utils.py#L181-L198",
+    "https://github.com/haonan-li/CMMLU/blob/d6e7b716d8ac694f38969a6c0407437d1fded799/src/categories.py",
+    "https://github.com/haonan-li/CMMLU/blob/d6e7b716d8ac694f38969a6c0407437d1fded799/data/test/elementary_mathematics.csv#L1-L2"
+  ],
+  "reviewed_at": "2026-12-12T07:47:51Z"
+}

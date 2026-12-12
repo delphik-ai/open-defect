@@ -1,0 +1,67 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/pull/204",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_pr",
+  "github_number": 204,
+  "title": "[harness] Retry Anthropic rate-limit errors with backoff",
+  "body": "## Summary\n\nLong `lab_core.harness.run` runs abort with `anthropic.RateLimitError` (429 `AccountRateLimitExceeded`) when requests hit the account frequency limit, which can waste a long agent run.\n\n- `AnthropicAdapter.chat` now retries 429s up to 3 times (4 attempts total) with exponential backoff: 10s → 20s → 40s, capped at 60s.\n- If the response carries a `retry-after` header, that delay is used instead.\n- Each retry prints a one-line notice; after the retries are exhausted the original error is re-raised.\n- Only rate-limit errors are retried; other errors still propagate immediately. This matches the existing retry behavior in the xAI and Baseten adapters.\n\n## Test plan\n\n- [x] Mocked adapter test: two consecutive 429s then success → returns normally after 3 attempts.\n- [x] Mocked adapter test: persistent 429 → raises `RateLimitError` after 4 attempts.\n- [x] Import check passes.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "comments": [
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/204#issuecomment-6386290416",
+      "user": "chatgpt-codex-connector[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-10-24T15:54:15Z",
+      "updated_at": "2026-10-24T15:59:57Z",
+      "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"8ecc4d1eca638bf380e1a5d18a36172d4bb4a48d\",\"has_any_findings\":true,\"has_unresolved_findings\":true,\"status\":\"failed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n## Codex Review Summary\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ⚠️ **Failed** <relative-time datetime=\"2026-10-24T15:59:56.195434Z\">2026-10-24T15:59:56.195434Z</relative-time><br/>We couldn’t complete this review. Comment `@codex review` to try again. | `8ecc4d1` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>"
+    },
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/204#issuecomment-6386432042",
+      "user": "syzykf02",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-10-24T16:07:27Z",
+      "updated_at": "2026-10-24T16:07:27Z",
+      "body": "@calvinqi when you have a moment — this is a small change to the Anthropic adapter: retry 429 rate-limit errors with exponential backoff, mirroring the existing retry behavior in the xAI and Baseten adapters. Happy to adjust anything. Thanks!"
+    },
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/204#issuecomment-6386874369",
+      "user": "syzykf02",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-10-24T16:46:54Z",
+      "updated_at": "2026-10-24T16:49:02Z",
+      "body": "@codex review"
+    },
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/204#issuecomment-6422883296",
+      "user": "calvinqi",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-10-26T17:29:09Z",
+      "updated_at": "2026-10-26T17:29:09Z",
+      "body": "@syzykf02 Thank you!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/lab_core/harness/adapters/anthropic.py b/lab_core/harness/adapters/anthropic.py\nindex 6acb149152..7a0dc51061 100644\n--- a/lab_core/harness/adapters/anthropic.py\n+++ b/lab_core/harness/adapters/anthropic.py\n@@ -9,12 +9,32 @@\n \"\"\"\n \n import json\n+import time\n from typing import ClassVar\n \n import anthropic\n \n from lab_core.harness.adapters.base import ModelAdapter, ModelResponse, ToolCall\n \n+# Rate-limit (429) retries: 3 retries after the initial attempt, with\n+# exponential backoff capped at 60s.\n+_MAX_RETRIES = 3\n+_RETRY_BASE_DELAY_S = 10.0\n+_MAX_RETRY_DELAY_S = 60.0\n+\n+\n+def _extract_retry_delay(error: anthropic.RateLimitError, attempt: int) -> float:\n+    \"\"\"Extract the server's requested delay, or return exponential backoff.\"\"\"\n+    if error.response is not None:\n+        retry_after = error.response.headers.get(\"retry-after\")\n+        if retry_after is not None:\n+            try:\n+                return min(_MAX_RETRY_DELAY_S, max(0.0, float(retry_after)))\n+            except ValueError:\n+                pass\n+    return min(_MAX_RETRY_DELAY_S, _RETRY_BASE_DELAY_S * 2**attempt)\n+\n+\n # Claude models that accept `temperature`, matched by model ID prefix. Every later Claude\n # model, from Opus 4.7 on, rejects `temperature` with a 400.\n TEMPERATURE_MODELS = (\n@@ -109,9 +129,24 @@ def chat(self, messages: list[dict], tools: list[dict]) -> ModelResponse:\n         if extra_body:\n             kwargs[\"extra_body\"] = extra_body\n \n-        # Always stream to avoid SDK timeout on large responses\n-        with self.client.messages.stream(**kwargs) as stream:\n-            response = stream.get_final_message()\n+        # Always stream to avoid SDK timeout on large responses. Retry rate\n+        # limits (429 AccountRateLimitExceeded and friends) with backoff and\n+        # re-raise once the retries are exhausted.\n+        for attempt in range(_MAX_RETRIES + 1):\n+            try:\n+                with self.client.messages.stream(**kwargs) as stream:\n+                    response = stream.get_final_message()\n+                break\n+            except anthropic.RateLimitError as error:\n+                if attempt == _MAX_RETRIES:\n+                    raise\n+                delay = _extract_retry_delay(error, attempt)\n+                print(\n+                    f\"Rate limited by the Anthropic API \"\n+                    f\"(attempt {attempt + 1}/{_MAX_RETRIES + 1}); \"\n+                    f\"retrying in {delay:g}s: {error}\"\n+                )\n+                time.sleep(delay)\n \n         # Extract tool calls and text from content blocks\n         tool_calls = []\n",
+  "github_state": "closed",
+  "github_created_at": "2026-10-24T15:53:56Z",
+  "github_updated_at": "2026-10-27T18:09:34Z",
+  "github_author": "syzykf02",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-10-26T17:29:14Z",
+  "github_merged_at": "2026-10-26T17:29:14Z",
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The Harvey LAB v1.4.0 README identifies lab-core as the benchmark's shared execution harness. Before PR #204, an Anthropic 429 that escaped the SDK propagated from the streaming call without a harness-level retry. The merged fix is included in the latest public release, lab-core v1.4.0. Its Anthropic adapter catches RateLimitError around the streaming call and retries up to three times, using a numeric Retry-After header when available and exponential backoff otherwise. The historical lack of harness-level 429 retries is absent from that release.",
+  "reviewed_at": "2026-12-12T07:46:30Z",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/pull/204",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/README.md",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.4.0",
+    "https://github.com/harveyai/harvey-labs/blob/782826e9077af36e5f7d131f023cfcc4010a7026/lab_core/harness/adapters/anthropic.py#L112-L114",
+    "https://github.com/harveyai/harvey-labs/commit/794557ac1f40458dca87cf80ad538425a2d6942f",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/harness/adapters/anthropic.py#L19-L35",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/harness/adapters/anthropic.py#L132-L149"
+  ]
+}

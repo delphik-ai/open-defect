@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/pull/224",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_pr",
+  "github_number": 224,
+  "title": "Keep distinct dual-judge panels in comparison reports",
+  "body": "The comparison dashboard currently gives every dual panel the same display label. That label is also used to select the latest run per task and to aggregate across tasks. On the same task, a later custom panel therefore replaces a standard result or a different custom panel.\n\nKeep the existing standard label (including for legacy standard artifacts), and distinguish custom results by profile and sorted judge names. A rerun with the same judges in another order still replaces its previous result.\n\nThe regression runs the actual comparison collector and aggregator on five synthetic score artifacts. On the base revision only the last run survived. With this change the newest run from each of the three panels survives. The focused comparison suite passed locally (18 passed, 3 adapter/sweep tests deselected).\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/lab_core/evaluation/compare.py b/lab_core/evaluation/compare.py\nindex d868f05aba..514f6d90b8 100644\n--- a/lab_core/evaluation/compare.py\n+++ b/lab_core/evaluation/compare.py\n@@ -166,6 +166,7 @@ def _comparison_scores(scores_path: Path) -> dict:\n         \"criterion_pass_fraction\": raw_scores.get(\"dual_criterion_pass\", 0.0),\n         \"all_pass\": bool(raw_scores.get(\"all_pass\", False)),\n         \"all_pass_score\": raw_scores.get(\"dual_all_pass_rate\", 0.0),\n+        \"judges\": sorted(raw_scores.get(\"judges\") or per_judge),\n         # Older standard-dual artifacts predate the explicit profile field.\n         \"judge_profile\": raw_scores.get(\n             \"judge_profile\",\n@@ -207,8 +208,12 @@ def collect_runs(\n         model_id = config[\"model\"].split(\"/\")[-1]\n         effort = config.get(\"reasoning_effort\") or \"none\"\n         pretty_label = _pretty_label(model=model_id, effort=effort)\n-        if comparison[\"judge_profile\"] != \"single\":\n+        profile = comparison[\"judge_profile\"]\n+        if profile == \"lab-standard-dual-v1\":\n             pretty_label += \" [dual]\"\n+        elif profile != \"single\":\n+            judges = \", \".join(comparison[\"judges\"])\n+            pretty_label += f\" [{profile}: {judges}]\"\n         cost_data = scores.get(\"cost\", {})\n         input_tokens = cost_data.get(\"input_tokens\", 0)\n         output_tokens = cost_data.get(\"output_tokens\", 0)\ndiff --git a/tests/test_compare.py b/tests/test_compare.py\nindex b5af2262a2..ccf65ea1ca 100644\n--- a/tests/test_compare.py\n+++ b/tests/test_compare.py\n@@ -10,6 +10,7 @@\n     _compute_cost,\n     _model_info,\n     _pretty_label,\n+    collect_runs,\n )\n \n \n@@ -198,6 +199,36 @@ def test_dual_comparison_preserves_profile_with_legacy_fallback(\n     assert comparison[\"judge_profile\"] == expected_profile\n \n \n+def test_compare_keeps_distinct_judge_panels(tmp_path, monkeypatch):\n+    monkeypatch.setattr(\"lab_core.evaluation.compare.paths.results_dir\", lambda: tmp_path)\n+    # Standard artifacts can predate the explicit judge_profile field.\n+    panels = [\n+        (None, [\"a\", \"b\"]),\n+        (\"lab-standard-dual-v1\", [\"b\", \"a\"]),\n+        (\"custom-dual\", [\"a\", \"c\"]),\n+        (\"custom-dual\", [\"c\", \"a\"]),\n+        (\"custom-dual\", [\"d\", \"a\"]),\n+    ]\n+    for index, (profile, judges) in enumerate(panels):\n+        run_dir = tmp_path / f\"run-{index}\"\n+        run_dir.mkdir()\n+        (run_dir / \"config.json\").write_text(json.dumps({\"model\": \"gpt-5.5\"}))\n+        scores = {\n+            \"task\": \"area/task\",\n+            \"run_id\": run_dir.name,\n+            \"judges\": judges,\n+            \"per_judge\": {judge: {} for judge in judges},\n+        }\n+        if profile:\n+            scores[\"judge_profile\"] = profile\n+        (run_dir / \"scores_dual.json\").write_text(json.dumps(scores))\n+\n+    rows = collect_runs()\n+    assert {row[\"run_id\"] for row in rows} == {\"run-1\", \"run-3\", \"run-4\"}\n+    assert len(_aggregate_across_tasks(rows, [\"area/task\"])) == 3\n+    assert next(r for r in rows if r[\"run_id\"] == \"run-1\")[\"pretty_label\"] == \"GPT-5.5 [dual]\"\n+\n+\n def test_aggregate_reports_macro_pooled_and_dual_all_pass():\n     common = {\n         \"pretty_label\": \"Test Model [dual]\",\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-21T09:14:07Z",
+  "github_updated_at": "2026-11-21T09:14:09Z",
+  "github_author": "Gavin-McNally",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "harvey-lab",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "harvey-lab__harveyai__harvey-labs__pr-224",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Harvey LAB comparison reports overwrite results from distinct dual-judge panels",
+  "summary": "Harvey LAB v1.4.0 gives standard and custom dual-judge results the same comparison label for a given model and reasoning effort. A newer run with a different judge pair can hide an earlier result for the same task, and aggregate dashboards can combine scores from different panels under one entry.",
+  "decision_note": "The Harvey LAB v1.4.0 evaluator writes the judge names and panel profile to scores_dual.json. The shared comparison collector assigns every dual panel the same [dual] suffix, keeps only the latest run per display label and task, and uses that label again to group results across tasks. The default branch retains this behavior. Open PR #224 preserves the standard label, identifies custom panels by profile and sorted judge names, and adds a regression test that expects three panel entries from five score artifacts. The same collector serves task, practice-area, and global reports.",
+  "reviewed_at": "2026-12-12T07:58:02Z",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/pull/224",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.4.0",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/README.md#L17-L35",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/run_eval.py#L221-L234",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/compare.py#L206-L271",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/compare.py#L529-L541",
+    "https://github.com/harveyai/harvey-labs/blob/88864e665c5afe29f07e0a300a3757eca3a0480b/lab_core/evaluation/compare.py#L237-L277",
+    "https://github.com/harveyai/harvey-labs/commit/f018eea6db185b9026895e149adb5496aa7e7043",
+    "https://github.com/harveyai/harvey-labs/blob/f018eea6db185b9026895e149adb5496aa7e7043/tests/test_compare.py#L202-L229"
+  ]
+}

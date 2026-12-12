@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/haonan-li/CMMLU/issues/11",
+  "repo": "haonan-li/cmmlu",
+  "source_type": "github_issue",
+  "github_number": 11,
+  "title": "[BUG maybe in few-shot setting]计算模型选择的答案时，对于很多模型代码里实际上比较的是['_A', '_B', '_C', '_D']这四个token的概率，而非['A', 'B', 'C', 'D']的概率",
+  "body": "1、在`src/mp_utils.py`中，这段代码`choice_ids = [tokenizer.encode(choice)[-1] for choice in choices]`对于很多tokenizer来说，`choice_ids` 对应的tokens可能并非`['A', 'B', 'C', 'D']`\r\n\r\n- llama2-13B tokenizer 执行的结果是\r\n```\r\n>>> choice_ids = [tokenizer.encode(choice)[-1] for choice in choices]\r\n>>> print(choice_ids)\r\n[319, 350, 315, 360]\r\n\r\n>>> tokenizer.convert_ids_to_tokens(choice_ids)\r\n['▁A', '▁B', '▁C', '▁D']\r\n\r\n>>> tokenizer.convert_tokens_to_ids(['A', 'B', 'C', 'D'])\r\n[29909, 29933, 29907, 29928]\r\n```\r\n\r\n- Baichuan-13B tokenizer 执行的结果是\r\n```\r\n>>> choice_ids = [tokenizer.encode(choice)[-1] for choice in choices]\r\n>>> print(choice_ids)\r\n[703, 731, 702, 743]\r\n\r\n>>> tokenizer.convert_ids_to_tokens(choice_ids)\r\n['▁A', '▁B', '▁C', '▁D']\r\n\r\n>>> tokenizer.convert_tokens_to_ids(['A', 'B', 'C', 'D'])\r\n[31132, 31139, 31133, 31140]\r\n```\r\n**这一实现方式在few-shot场景下可能会是问题**\r\n```\r\ndef format_example(df, idx, subject, include_answer=True, cot=False):\r\n    ...\r\n    # Chain-of-thought\r\n    if cot:\r\n        prompt += \"\\n逐步分析并给出答案选项。\"\r\n    else:\r\n        prompt += \"\\n答案是：\"\r\n\r\n    if include_answer:\r\n        prompt += \"{}\\n\\n\".format(df.iloc[idx, k + 1])\r\n```\r\n根据此代码生成的few-shot prompt，以农学12题为例\r\n```\r\n以下是关于农学的单项选择题，请直接给出正确答案的选项。\r\n\r\n题目：肉牛屠宰后，胴体的哪个部位肉质较好\r\nA. 胸\r\nB. 腹\r\nC. 大腿\r\nD. 小腿\r\n答案是：C\r\n\r\n...\r\n\r\n题目：羊胴体中，肉质较好的部位是\r\nA. 胸下肉\r\nB. 肩胛肉\r\nC. 后腿肉\r\nD. 小腿肉\r\n答案是：C\r\n\r\n题目：某周的日均温分别为9°C、9°C、11°C、12°C、13°C、15°C、16°C，则对喜温作物(生物学零度为10°C)来说，这周的活动的积温为\r\nA. 67°C\r\nB. 18°C\r\nC. 85°C\r\nD. 17°C\r\n答案是：\r\n```\r\n**注意无论是例题还是最终问题，`答案是：`后面都是没有空格的，也就是说我们期望的模型输出应当是`['A', 'B', 'C', 'D']`4个token之一，而非`['_A', '_B', '_C', '_D']`这4个token之一**。\r\n\r\n2、注意到实现方式本身和[MMLU官方代码](https://github.com/hendrycks/test/blob/master/evaluate_flan.py)是一致的\r\n```\r\n>>> flan_tokenizer(\"A\").input_ids\r\n[71, 1]\r\n\r\n>>> flan_tokenizer.convert_ids_to_tokens([71, 1])\r\n['▁A', '</s>']\r\n```\r\n但其构造few-shot examples时，**答案前都带有空格**\r\n```\r\ndef format_example(df, idx, include_answer=True):\r\n    ...\r\n    prompt += \"\\nAnswer:\"\r\n    if include_answer:\r\n        prompt += \" {}\\n\\n\".format(df.iloc[idx, k + 1])\r\n    return prompt\r\n```\r\n**因此预期的模型输出应该为`['_A', '_B', '_C', '_D']`这4个token之一，这里是没有问题的**。\r\n\r\n对于zero-shot setting，由于英文通常符号如`:`后都会跟有空格，所以MMLU的题也没问题。但是对于中文使用中文符号`：`，后面通常也不会再跟空格，因为它是全角字符。所以可能也有点问题。\r\n\r\n3、对于较鲁棒或者本身较强的LLMs来说，可能`['_A', '_B', '_C', '_D']`和`['A', 'B', 'C', 'D']`概率排序基本是一致的，相对影响较小，但是对于较弱的LLMs可能会有一定影响。\r\n我只测试了Baichuan-13B，修改前后的分数对比如下：\r\n|Subject|对['_A', '_B', '_C', '_D']排序（目前repo的方式）| 对['A', 'B', 'C', 'D']排序|\r\n|-----------| ----------- | ----------- |\r\n|STEM               |42.38  |41.96       |\r\n|Humanities      |61.61   |60.29       |\r\n|Social Science|60.44  |59.32    |\r\n|Other               |59.26   |58.91        |\r\n|China specific | 56.62  |56.3       |\r\n|Avg                   |55.82   |55.01        |\r\n\r\n### Possible Solution1\r\n最简单的解决方法，肯定是像MMLU那样在构造example 答案时在选项标号前加上空格，但这样其实不够显式，特别是对于不清楚tokenizer内部实现方式的同学来说，自己构造prompt时可能注意不到\r\n\r\n### Possible Solution2\r\n使用`tokenizer.convert_tokens_to_ids()`而不用`tokenizer.encode()`或者`tokenizer()`，并显式注释提醒，这里我们期望的token就是`['A', 'B', 'C', 'D']`之一，而不是其他组合token\r\n\r\nAnyway，感谢你们的工作和奉献！",
+  "comments": [
+    {
+      "url": "https://github.com/haonan-li/CMMLU/issues/11#issuecomment-1655974174",
+      "user": "haonan-li",
+      "author_association": "OWNER",
+      "created_at": "2023-07-28T16:31:33Z",
+      "updated_at": "2023-07-28T16:31:33Z",
+      "body": "感谢提醒，使用`tokenizer.convert_tokens_to_ids()`会更符合我们map到token的期望 ，代码已更新。"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2023-07-26T10:27:30Z",
+  "github_updated_at": "2023-07-29T12:51:45Z",
+  "github_author": "Heepo",
+  "github_author_association": "NONE",
+  "github_closed_at": "2023-07-29T12:51:45Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "cmmlu"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The report concerns the shared CMMLU causal-model scorer. The pre-fix scorer used tokenizer.encode(choice)[-1], which selected whitespace-prefixed A–D tokens for the Llama 2 and Baichuan tokenizers shown in the issue, while the CMMLU prompt appended demonstration answers directly after the fullwidth colon. The maintainer acknowledged the mismatch, and commit 0b27e9f4407441d16f5b3abc208f8080f204f1ec replaced isolated string encoding with direct lookup of the bare A–D vocabulary tokens. The current scorer still uses that direct lookup, so the reported root cause is absent from the current evaluator.",
+  "reviewed_at": "2026-12-12T06:24:46Z",
+  "checked_urls": [
+    "https://github.com/haonan-li/CMMLU/issues/11",
+    "https://github.com/haonan-li/CMMLU/issues/11#issuecomment-1655974174",
+    "https://github.com/haonan-li/cmmlu/blob/d6e7b716d8ac694f38969a6c0407437d1fded799/README_EN.md#L152-L173",
+    "https://github.com/haonan-li/cmmlu/blob/d6e7b716d8ac694f38969a6c0407437d1fded799/src/mp_utils.py#L20-L35",
+    "https://github.com/haonan-li/cmmlu/blob/16ea605844ebf1ff28bd6d35b7f097988c5e7667/src/gpt_model.py#L11-L36",
+    "https://github.com/haonan-li/cmmlu/commit/0b27e9f4407441d16f5b3abc208f8080f204f1ec",
+    "https://github.com/haonan-li/cmmlu/blob/d6e7b716d8ac694f38969a6c0407437d1fded799/src/hf_causal_model.py#L11-L36"
+  ]
+}

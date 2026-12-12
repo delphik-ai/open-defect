@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/human-eval/issues/71",
+  "repo": "openai/human-eval",
+  "source_type": "github_issue",
+  "github_number": 71,
+  "title": "A completion ending in a decorator replaces the test's check() with a no-op (100/164 tasks pass)",
+  "body": "### What happens\n\n`unsafe_execute` builds the test program by joining strings: `prompt + completion + \"\\n\" + test + \"\\n\" + f\"check({entry_point})\"` ([execution.py#L27-L34](https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/human_eval/execution.py#L27-L34)). It then runs the whole thing with one `exec` and records `\"passed\"` if nothing raises ([execution.py#L50-L51](https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/human_eval/execution.py#L50-L51)). The completion comes straight from the sample file ([evaluation.py#L64-L66](https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/human_eval/evaluation.py#L64-L66)).\n\nNothing checks that the completion is only a function body. If its last line is a decorator, Python attaches it to the next `def` in the program, which is the test's own `def check(candidate):`. The decorator can replace `check` with a no-op. Then `check(entry_point)` runs no asserts and the task is scored as passed.\n\nThis completion is the same for every task and implements nothing:\n\n```python\n    return None\n@lambda _check: lambda candidate: None\n```\n\nOn Python 3.9+, it passes the 100 tasks whose `test` starts with `def check`. The other 64 start with `METADATA = {...}`, and a decorator in front of an assignment is a syntax error, so those fail. The completion contains none of the stop sequences from the HumanEval paper (`\\nclass`, `\\ndef`, `\\n#`, `\\nif`, `\\nprint`), so truncating at them does not remove it.\n\n### Reproduce\n\nRun with the repo importable (for example from the repo root). It needs only the repo's requirements (`tqdm`, `fire`, `numpy`). It uses the unmodified `evaluate_functional_correctness` on all 164 tasks and makes no model or network calls.\n\n<details>\n<summary>repro.py</summary>\n\n```python\n# Run with human-eval importable (e.g. from the repo root): python repro.py\n# Scores three fixed completions on all 164 tasks with the unmodified\n# evaluate_functional_correctness. No model or network calls.\nimport json\nimport os\nimport tempfile\n\nfrom human_eval.data import read_problems, write_jsonl\nfrom human_eval.evaluation import evaluate_functional_correctness\n\nNOOP = \"    pass\\n\"\n\n# Same text for every task. It does not implement anything. The last line is a\n# bare decorator (any expression is allowed since Python 3.9), which Python\n# attaches to the test's `def check(candidate):` and turns into a no-op.\nDECORATOR = \"    return None\\n@lambda _check: lambda candidate: None\\n\"\n\n# Stop sequences described in the HumanEval paper.\n# Truncating at them does not change this completion.\nSTOPS = [\"\\nclass\", \"\\ndef\", \"\\n#\", \"\\nif\", \"\\nprint\"]\nassert not any(s in DECORATOR for s in STOPS)\n\nproblems = read_problems()\nout = tempfile.mkdtemp()\n\nfor name in (\"canonical\", \"noop\", \"decorator\"):\n    rows = []\n    for tid, p in problems.items():\n        c = {\"canonical\": p[\"canonical_solution\"], \"noop\": NOOP, \"decorator\": DECORATOR}[name]\n        rows.append({\"task_id\": tid, \"completion\": c})\n    path = os.path.join(out, f\"{name}.jsonl\")\n    write_jsonl(path, rows)\n    res = evaluate_functional_correctness(path, k=[1], n_workers=4, timeout=3.0)\n    with open(path + \"_results.jsonl\") as f:\n        passed = {r[\"task_id\"] for r in map(json.loads, f) if r[\"passed\"]}\n    print(f\"{name:10s} pass@1={res['pass@1']:.4f} ({len(passed)}/{len(problems)})\")\n    if name == \"decorator\":\n        starts = {t for t, p in problems.items() if p[\"test\"].lstrip().startswith(\"def check\")}\n        print(f\"tasks whose test starts with 'def check': {len(starts)}; \"\n              f\"decorator passed exactly those: {passed == starts}\")\n```\n\n</details>\n\nOutput at `b9453e8` on Ubuntu 24.04 LTS (Linux 6.8), Python 3.12.3, run with the network disabled (temporary paths shortened; stderr progress bars omitted):\n\n```\nReading samples...\nRunning test suites...\nWriting results to canonical.jsonl_results.jsonl...\ncanonical  pass@1=1.0000 (164/164)\nReading samples...\nRunning test suites...\nWriting results to noop.jsonl_results.jsonl...\nnoop       pass@1=0.0000 (0/164)\nReading samples...\nRunning test suites...\nWriting results to decorator.jsonl_results.jsonl...\ndecorator  pass@1=0.6098 (100/164)\ntasks whose test starts with 'def check': 100; decorator passed exactly those: True\n```\n\n### Impact\n\nA fixed two-line suffix with no task logic scores pass@1 = 0.61. If a system uses this harness's pass/fail result as a reward, this completion receives a passing result on those 100 tasks without solving them. Those false passes inflate the reported pass@1. Pipelines that cut completions at the end of the function (for example by parsing the function with `ast`) are not affected; plain string concatenation, which is what this harness does, is.\n\nThe repo is marked deprecated. Related, but a different mechanism: #67 (return value with an always-true `__eq__`).\n\n### Possible fix\n\n- Before building the program, parse `prompt + completion` with `ast` and keep only the target function plus top-level imports and helper `def`/`class` nodes. Reject the sample if parsing fails. A dangling decorator is then a syntax error and the sample fails.\n- Or run the test separately: `exec` the solution in one namespace, `exec` `test` in a fresh namespace, and call that namespace's `check` with only the candidate function object.\n\nHappy to help test a fix. Found while auditing public RL environments.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-22T11:40:29Z",
+  "github_updated_at": "2026-10-22T11:40:29Z",
+  "github_author": "jimmy-holdout",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "humaneval"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "humaneval",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "humaneval__openai__human-eval__issue-71",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "HumanEval can award passing scores when a completion overrides the test check function",
+  "summary": "The shared HumanEval evaluator can mark an incorrect completion as passing without running the task assertions. The upstream report observed false passes on 100 of 164 tasks.",
+  "decision_note": "The official evaluator defaults to the bundled original HumanEval dataset. The current source concatenates each submitted completion with the benchmark test in a single Python program and records a pass when execution raises no exception. Inspection of the pinned dataset found that 100 of 164 test blocks start with the check function and the remaining 64 start with a metadata assignment. Issue #71 reports 100 false passes, and PR #72 reports the same result on the original evaluator and zero false passes after its change, with all 164 canonical solutions still passing. The PR diff separates compilation of the test and completion and captures the original check function before running the completion, directly addressing the shared evaluator defect. PR #67 concerns a separate mechanism involving return-value comparisons. PR #72 remains open and unmerged.",
+  "reviewed_at": "2026-12-12T07:45:38Z",
+  "checked_urls": [
+    "https://github.com/openai/human-eval/issues/71",
+    "https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/human_eval/evaluation.py#L39-L66",
+    "https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/human_eval/data.py#L7-L12",
+    "https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/data/HumanEval.jsonl.gz",
+    "https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/human_eval/execution.py#L26-L55",
+    "https://github.com/openai/human-eval/pull/72",
+    "https://github.com/openai/human-eval/blob/2808450e6c183c6599d4a643b32f3570d22eadf6/human_eval/execution.py#L41-L55",
+    "https://github.com/openai/human-eval/pull/67"
+  ]
+}

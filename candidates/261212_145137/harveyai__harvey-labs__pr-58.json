@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/pull/58",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_pr",
+  "github_number": 58,
+  "title": "Fix Google adapter tests to work without google-genai installed",
+  "body": "## Problem\n\n`TestGoogleAdapter` and the Google block in `TestAdapterInterop` were producing collection errors rather than test failures when `google-genai` is not installed locally:\n\n```\nAttributeError: module 'harness.adapters' has no attribute 'google'\n```\n\nThe root cause: `patch(\"harness.adapters.google.genai.Client\")` relies on `unittest.mock`'s target resolver to import `harness.adapters.google` before patching. When `google-genai` is not installed, that import raises `ImportError`. The resolver catches it silently, falls back to `getattr(harness.adapters, \"google\")`, and that raises `AttributeError` — turning 5 tests into errors and 1 interop test into a failure.\n\n## Fix\n\nReplace the broken `patch(...)` approach with `patch.dict(sys.modules, ...)` + `patch.object(google_pkg, \"genai\", ..., create=True)`. This injects a `MagicMock` as `google.genai` at the `sys.modules` level *and* sets the attribute on the `google` namespace package, so `from google import genai` inside the adapter succeeds without the real SDK.\n\n## Result\n\n```\n19 passed  (was: 13 passed, 1 failed, 5 errors)\n```\n\nAll tests pass with or without `google-genai` installed.",
+  "comments": [
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/58#issuecomment-4413098352",
+      "user": "spencerp",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-05-09T17:19:25Z",
+      "updated_at": "2026-05-09T17:19:25Z",
+      "body": "Thanks for the PR! `google-genai` should be installed during `setup.sh`. I'm curious what your workflow was that led to you hitting this issue? Had you run `./scripts/setup.sh`, and were you using `uv` to run the test (`uv run pytest tests/test_adapters.py`)?"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/tests/test_adapters.py b/tests/test_adapters.py\nindex 0233291bd9..d797773807 100644\n--- a/tests/test_adapters.py\n+++ b/tests/test_adapters.py\n@@ -5,6 +5,8 @@\n without making any network requests.\n \"\"\"\n \n+import sys\n+\n from unittest.mock import patch, MagicMock\n \n import pytest\n@@ -139,14 +141,34 @@ def test_translate_all_tool_definitions(self):\n # ══════════════════════════════════════════════════════════════════════\n \n \n+def _google_genai_mocks():\n+    \"\"\"Inject fake google.genai modules so the adapter can be imported without the real SDK.\n+\n+    patch(\"harness.adapters.google.genai.Client\") silently misfires when\n+    google-genai is not installed: the resolver catches the ImportError and\n+    falls back to getattr(harness.adapters, \"google\"), which doesn't exist.\n+    We work around this by inserting mocks into sys.modules and setting the\n+    attribute on the google namespace package directly.\n+    \"\"\"\n+    import google\n+    fake_genai = MagicMock()\n+    fake_types = MagicMock()\n+    fake_genai.types = fake_types\n+    return fake_genai, fake_types, google\n+\n+\n class TestGoogleAdapter:\n     @pytest.fixture(autouse=True)\n     def _setup(self):\n-        with patch(\"harness.adapters.google.genai.Client\"):\n+        import google\n+        fake_genai, fake_types, google_pkg = _google_genai_mocks()\n+        with patch.dict(sys.modules, {\"google.genai\": fake_genai, \"google.genai.types\": fake_types}), \\\n+             patch.object(google_pkg, \"genai\", fake_genai, create=True):\n+            sys.modules.pop(\"harness.adapters.google\", None)\n             from harness.adapters.google import GoogleAdapter\n-\n             self.adapter = GoogleAdapter(\"gemini-3.1-pro\")\n             yield\n+        sys.modules.pop(\"harness.adapters.google\", None)\n \n     def test_make_user_message_uses_parts_format(self):\n         msg = self.adapter.make_user_message(\"Hello from Google\")\n@@ -235,8 +257,12 @@ def test_all_adapters_produce_tool_result_messages(self):\n             msgs = OpenAIAdapter(\"test\").make_tool_result_messages(test_results)\n             assert len(msgs) > 0\n \n-        with patch(\"harness.adapters.google.genai.Client\"):\n+        import google as _google_pkg\n+        fake_genai, fake_types, _ = _google_genai_mocks()\n+        with patch.dict(sys.modules, {\"google.genai\": fake_genai, \"google.genai.types\": fake_types}), \\\n+             patch.object(_google_pkg, \"genai\", fake_genai, create=True):\n+            sys.modules.pop(\"harness.adapters.google\", None)\n             from harness.adapters.google import GoogleAdapter\n-\n             msgs = GoogleAdapter(\"test\").make_tool_result_messages(test_results)\n             assert len(msgs) > 0\n+        sys.modules.pop(\"harness.adapters.google\", None)\n",
+  "github_state": "open",
+  "github_created_at": "2026-05-09T04:11:59Z",
+  "github_updated_at": "2026-05-09T17:19:25Z",
+  "github_author": "kevanwee",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "PR #58 changes only the Google adapter unit-test mocks to allow testing without google-genai. The SDK is a required dependency in both the PR base and Harvey LAB v1.4.0, and the v1.4.0 setup script and release workflow install it through uv sync. The reported failure concerns developer tests run without a required dependency. The PR provides no evidence of a task execution or scoring defect under the supported setup.",
+  "reviewed_at": "2026-12-12T07:07:32Z",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/pull/58",
+    "https://github.com/harveyai/harvey-labs/pull/58#issuecomment-4413098352",
+    "https://github.com/harveyai/harvey-labs/commit/23200e48789ff3d034c57bcdbd03005c37caed5d",
+    "https://github.com/harveyai/harvey-labs/blob/ffee2a3f1863f16910132d300c935210d3edbbb0/pyproject.toml#L15-L19",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.4.0",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/README.md#L17-L19",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/pyproject.toml#L13-L35",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/scripts/setup.sh#L169-L173",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/.github/workflows/release.yml#L23-L36",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/tests/test_adapters.py#L468-L476",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/harness/adapters/google.py#L14"
+  ]
+}

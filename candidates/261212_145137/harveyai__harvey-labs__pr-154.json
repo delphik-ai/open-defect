@@ -1,0 +1,72 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/pull/154",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_pr",
+  "github_number": 154,
+  "title": "[models] Fix registry drift for mistral-medium-3.5 and claude-sonnet-4-7",
+  "body": "Fixes the two registry drifts reported in #140.\r\n\r\nCredit to @stevenobiajulu for the diagnosis. The issue traces both defects precisely, including the exact raise site and the `MAX_OUTPUT` prefix fallthrough. This PR implements the consistency-test option offered there.\r\n\r\n## 1. `mistral-medium-3.5` had no `MODEL_INFO` entry\r\n\r\nIt ships in `SWEEP_MATRIX` (two entries) but was never registered in `lab_core/evaluation/compare.py`. Since #108 made unknown models fatal, any comparison whose scope selected a scored Mistral run raised instead of rendering.\r\n\r\nThis is a documented step that was missed rather than a new convention. CONTRIBUTING's \"Add A Model Adapter\" checklist already lists it as step 5: \"Add pricing and display names in `lab_core/evaluation/compare.py` if dashboards should estimate cost.\" Steps 4 and 5 were split apart for Mistral, which is exactly the failure mode the tests below are meant to catch.\r\n\r\nBefore, with one scored `mistral-medium-3.5` run in `results/` (traceback captured before the `lab_core` refactor, so its paths predate the move):\r\n\r\n```\r\n$ uv run python -m lab_core.evaluation.compare --all\r\nTraceback (most recent call last):\r\n  ...\r\n  File \"evaluation/compare.py\", line 187, in collect_runs\r\n    pretty_label = _pretty_label(model=model_id, effort=effort)\r\n  File \"evaluation/compare.py\", line 95, in _pretty_label\r\n    name, _, _ = _model_info(model)\r\n  File \"evaluation/compare.py\", line 90, in _model_info\r\n    raise ValueError(f\"No model metadata configured for {model!r}\")\r\nValueError: No model metadata configured for 'mistral-medium-3.5'\r\n\r\n$ echo $?\r\n1\r\n```\r\n\r\nAfter:\r\n\r\n```\r\n$ uv run python -m lab_core.evaluation.compare --all\r\nHTML written to: results/comparisons/_global/comparison.html\r\n\r\n$ echo $?\r\n0\r\n```\r\n\r\nPricing is $1.50 input and $7.50 output per 1M tokens, per docs.mistral.ai/inference/pricing and the Mistral Medium 3.5 model card. Worth flagging that this is not the older Mistral Medium 3 tier of $0.40 and $2.00; the Medium line was repriced, so the familiar numbers are stale. Long-context multipliers are excluded, consistent with the existing comment above `MODEL_INFO`.\r\n\r\nHappy to change the tier if you price Mistral differently in practice. The issue deliberately left this blank as a maintainer call, so treat the number as the one part of this PR most worth a second look.\r\n\r\n## 2. `claude-sonnet-4-7` was dead config\r\n\r\nIt appeared only in `NO_TEMPERATURE_MODELS`. It is not in `ADAPTIVE_MODELS`, not in `MODEL_INFO`, not in `SWEEP_MATRIX`, and no `MAX_OUTPUT` key is a prefix of it, so it would have silently taken the 16384 default rather than a real cap. Removed.\r\n\r\nSonnet 4.6 is untouched. It is correctly registered in `ADAPTIVE_MODELS` and in `MAX_OUTPUT` at 64000, and it emits `temperature: 1` alongside thinking as the API requires.\r\n\r\n## 3. Tests so this cannot drift again silently\r\n\r\nTwo tests in `tests/test_compare.py`:\r\n\r\n- `test_every_sweep_matrix_model_has_comparison_metadata` asserts every unique `SWEEP_MATRIX` model resolves through `_model_info`. Catches defect 1.\r\n- `test_anthropic_capability_registries_reference_known_models` asserts every entry across `ADAPTIVE_MODELS`, `NO_TEMPERATURE_MODELS`, and `MAX_OUTPUT` resolves through `_model_info`. Catches defect 2.\r\n\r\nBoth collect every offender and assert once, so a failure names all drifted models rather than only the first. Both import their registries inside the test body rather than at module scope, following the pattern in `tests/test_sweep.py`, since `lab_core.utils.sweep` transitively imports `lab_core.harness.run` and with it every provider SDK and the sandbox.\r\n\r\nI checked that each test actually fails when its corresponding fix is reverted:\r\n\r\n```\r\nFAILED tests/test_compare.py::test_every_sweep_matrix_model_has_comparison_metadata\r\nE  AssertionError: SWEEP_MATRIX models missing a MODEL_INFO entry: ['mistral-medium-3.5'].\r\n   Add display name and pricing in lab_core/evaluation/compare.py.\r\n\r\nFAILED tests/test_compare.py::test_anthropic_capability_registries_reference_known_models\r\nE  AssertionError: Anthropic capability entries with no MODEL_INFO entry: ['claude-sonnet-4-7'].\r\n   Either the model is real and needs registering, or the entry is stale.\r\n```\r\n\r\n## Scope\r\n\r\n#140 offered two shapes for the structural half: a single source of truth for model metadata, or a test asserting the registries agree. This PR takes the test, as the smaller change that does not redesign anything unasked. If you would rather have the unified registry, I am happy to follow up with it, and @stevenobiajulu offered the same in the issue.\r\n\r\n## Testing\r\n\r\n`uv run pytest tests/` passes: 12790 passed, 62 skipped. No API keys or network required.\r\n\r\nCloses #140\n\n---\n\nRebased onto `main` after the `lab_core` package refactor in #163. The two new tests import their registries from `lab_core.utils.sweep` and `lab_core.harness.adapters.anthropic`, and pass without the `mistralai` extra that #159 made optional.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/154#issuecomment-5707147751",
+      "user": "lavneethora",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-09-17T01:43:27Z",
+      "updated_at": "2026-09-17T01:43:27Z",
+      "body": "@calvinqi rebased onto `main` for the `lab_core` layout, conflicts resolved, CI green. A nudge on this one when you have time.\n\nIt fixes both halves of #140, which are both still present on `main`:\n\n- `mistral-medium-3.5` is in `SWEEP_MATRIX` with no `MODEL_INFO` entry, so `python -m lab_core.evaluation.compare --all` raises `ValueError` and exits 1 for any scope that selects a scored Mistral run\n- `claude-sonnet-4-7` is in `NO_TEMPERATURE_MODELS` only, matching no other registry and no `MAX_OUTPUT` prefix, so it would silently take the 16384 default\n\nPlus two tests asserting the registries agree, which is the lighter of the two options @stevenobiajulu offered in the issue.\n\nOne thing to flag: I priced Mistral Medium 3.5 at 1.50 and 7.50 USD per 1M from docs.mistral.ai/inference/pricing, since the issue left the tier deliberately blank. Easy to change if that is not the tier you use. I also noticed #159 made the Mistral SDK an optional extra; the new tests import the sweep matrix inside the test body, following `tests/test_sweep.py`, so they pass without `mistralai` installed.\n"
+    },
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/154#issuecomment-5922364161",
+      "user": "calvinqi",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-10-01T00:40:17Z",
+      "updated_at": "2026-10-01T00:40:17Z",
+      "body": "Thanks for getting this started! We merged this one today https://github.com/harveyai/harvey-labs/pull/176 which addresses some of the findings around temperature models and adaptive models. The Mistral Medium changes in this PR are still needed tho, so could you update the branch from `main` and let me know? Happy to review after that, sorry for the delay"
+    },
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/154#issuecomment-5924311639",
+      "user": "lavneethora",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-10-01T03:46:08Z",
+      "updated_at": "2026-10-01T03:46:08Z",
+      "body": "Thanks @calvinqi no worries, it is done. Updated from main, and the CIs pass.\r\n\r\nThe diff is now just the Mistral half: the mistral-medium-3.5 entry in MODEL_INFO, plus one test asserting every unique SWEEP_MATRIX model resolves through _model_info. anthropic.py is byte-identical to main here, and I dropped the capability-list test since it referenced the constants [harveyai/harvey-labs#176](https://github.com/harveyai/harvey-labs/pull/176) replaced.\r\n\r\nOn pricing, I used 1.50 and 7.50 USD per 1M from docs.mistral.ai/inference/pricing, since issue #140 left the tier blank. If you want me to change it I can do that."
+    },
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/154#issuecomment-5937122583",
+      "user": "lavneethora",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-10-01T17:46:31Z",
+      "updated_at": "2026-10-01T17:46:31Z",
+      "body": "Thank you! @calvinqi This would be my first contribution to this repo, so I appreciate you taking the time on it.\r\n\r\nI had 2 other open PRs as well:\r\n\r\n#156 is already handled. Your [harveyai/harvey-labs#176](https://github.com/harveyai/harvey-labs/pull/176) refreshed the task and criteria counts in the README and docs, which is exactly what my PR did, so I will close that right now.\r\n#155 is the other one still open: a two line task.json change fixing #149, where C-045 requires the memo to reference a meeting date that appears in none of the source documents. Whenever you get a chance, no rush.\r\n\r\nThanks again for the quick turnaround on this one."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/lab_core/evaluation/compare.py b/lab_core/evaluation/compare.py\nindex 66833c468d..834d60114a 100644\n--- a/lab_core/evaluation/compare.py\n+++ b/lab_core/evaluation/compare.py\n@@ -56,6 +56,8 @@\n     \"gemini-3.1-flash-lite\": (\"Gemini 3.1 Flash Lite\", 0.25, 1.5),\n     \"gemini-3-flash-preview\": (\"Gemini 3 Flash Preview\", 0.5, 3.0),\n     \"gemini-3.1-flash-lite-preview\": (\"Gemini 3.1 Flash Lite Preview\", 0.1, 0.4),\n+    # Mistral La Plateforme (standard regional inference), per docs.mistral.ai/inference/pricing.\n+    \"mistral-medium-3.5\": (\"Mistral Medium 3.5\", 1.5, 7.5),\n     # Fireworks serverless (standard tier), per docs.fireworks.ai/serverless/pricing.\n     \"kimi-k2p6\": (\"Kimi K2.6\", 0.95, 4.0),\n     \"glm-5p1\": (\"GLM 5.1\", 1.4, 4.4),\ndiff --git a/tests/test_compare.py b/tests/test_compare.py\nindex 3198b52b6f..b5167cb286 100644\n--- a/tests/test_compare.py\n+++ b/tests/test_compare.py\n@@ -7,6 +7,7 @@\n     _aggregate_across_tasks,\n     _comparison_scores,\n     _compute_cost,\n+    _model_info,\n     _pretty_label,\n )\n \n@@ -48,6 +49,35 @@ def test_unknown_model_requires_metadata():\n         _compute_cost(\"model-from-the-future\", 100, 200)\n \n \n+def _is_registered(model: str) -> bool:\n+    \"\"\"True if MODEL_INFO can resolve display name and pricing for the model.\"\"\"\n+    try:\n+        _model_info(model)\n+    except ValueError:\n+        return False\n+    return True\n+\n+\n+def test_every_sweep_matrix_model_has_comparison_metadata():\n+    \"\"\"A model the sweep can run must be costable, or comparisons raise on its results.\n+\n+    Model metadata is declared separately from model selection, so a model can\n+    reach SWEEP_MATRIX without ever gaining a MODEL_INFO entry. Unknown models\n+    are fatal, so the failure surfaces only once someone compares a scored run.\n+    \"\"\"\n+    # Imported here, not at module scope: lab_core.utils.sweep pulls in\n+    # lab_core.harness.run, which eagerly imports every adapter and the sandbox.\n+    from lab_core.utils.sweep import SWEEP_MATRIX\n+\n+    unregistered = sorted(\n+        {e[\"model\"] for e in SWEEP_MATRIX if not _is_registered(e[\"model\"])}\n+    )\n+    assert not unregistered, (\n+        f\"SWEEP_MATRIX models missing a MODEL_INFO entry: {unregistered}. \"\n+        \"Add display name and pricing in lab_core/evaluation/compare.py.\"\n+    )\n+\n+\n @pytest.mark.parametrize(\n     (\"profile\", \"expected_profile\"),\n     [\n",
+  "github_state": "closed",
+  "github_created_at": "2026-09-03T05:37:27Z",
+  "github_updated_at": "2026-10-04T02:03:46Z",
+  "github_author": "lavneethora",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-10-04T02:03:45Z",
+  "github_merged_at": "2026-10-04T02:03:45Z",
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The merged PR fixes the Legal Agent Benchmark's shared comparison harness. Before the fix, the sweep selected mistral-medium-3.5, and comparison generation raised ValueError when it looked up metadata for a scored run of that model. PR #154 added the missing display name and pricing and a regression test for sweep model metadata. The latest public release, v1.4.0, still includes the model in the sweep and has the matching comparison metadata and regression test. The stale claude-sonnet-4-7 capability entry mentioned in the original PR description was removed separately in PR #176 and is absent from v1.4.0.",
+  "reviewed_at": "2026-12-12T07:26:58Z",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/pull/154",
+    "https://github.com/harveyai/harvey-labs/pull/154#issuecomment-5924311639",
+    "https://github.com/harveyai/harvey-labs/commit/985955a35c54f1119f7f51f8a63a7e53da4f6bc4",
+    "https://github.com/harveyai/harvey-labs/blob/b22bccffd2a496ffc871ffdd1514cde194034071/lab_core/evaluation/compare.py",
+    "https://github.com/harveyai/harvey-labs/blob/b22bccffd2a496ffc871ffdd1514cde194034071/lab_core/utils/sweep.py",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.4.0",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/README.md",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/utils/sweep.py",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/compare.py",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/tests/test_compare.py",
+    "https://github.com/harveyai/harvey-labs/commit/f93ae2ac2831e65892fea83094cfb50149bc2e59",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/harness/adapters/anthropic.py"
+  ]
+}

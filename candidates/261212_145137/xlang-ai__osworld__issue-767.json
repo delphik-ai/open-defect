@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/767",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 767,
+  "title": "Should ACL workbook evaluation verify preservation of prefilled records?",
+  "body": "Hi team,\n\nI have a scoring-contract question for [task `67890eb6`](https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/evaluation_examples/examples/multi_apps/67890eb6-6ce5-4c00-9e3d-fb4972699b06.json), which asks for ACL awards from 2019 through 2022. The official starting workbook already contains the correct 2022 row. Its evaluator uses [`compare_table_records`](https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/desktop_env/evaluators/metrics/table.py) with `prefilled_keys: [2022]`.\n\nAt commit `10f830d8af0557c72c4a43b7a8a9e49fce09e3cd`, I used the official starting and gold XLSX files referenced by the task, made temporary candidate copies with `openpyxl`, and called the unmodified scorer with the task's `key_column=1`, `require_sorted=\"desc\"`, and `prefilled_keys=[2022]` options:\n\n| Candidate workbook | Score |\n|---|---:|\n| Gold intact | 1.0 |\n| 2022 row deleted; 2021–2019 correct | 1.0 |\n| 2022 title changed; 2021–2019 correct | 1.0 |\n| 2021 row deleted | 0.6667 |\n| Starting workbook untouched | 0.0 |\n\nTo reproduce, download the two workbook URLs from the task JSON, load a copy of the gold workbook, remove its 2022 data row (rebuild the sheet from the remaining rows to avoid orphaned cells), save it, and call `compare_table_records(candidate_path, gold_path, **task[\"evaluator\"][\"options\"])`. Repeat after changing only the 2022 title. Both score 1.0. This was a real-XLSX scorer test, **not** a live benchmark VM run. No benchmark assets or reference answers are attached here.\n\nI understand the intent of excluding prefilled data from **new-work partial credit**: the agent did not enter that row. Should a perfect score nevertheless require that the prefilled record remain present and correct, given the task asks for the complete 2019–2022 table? If preservation is intended, I can contribute a task-scoped guard and regression tests while retaining the existing three-row partial-credit calculation. If excluding the row from final-result validation is intentional, this behavior can stay as it is.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-12-11T21:20:14Z",
+  "github_updated_at": "2026-12-11T21:20:14Z",
+  "github_author": "ninadnaik03",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-767",
+  "task_names": [
+    "67890eb6-6ce5-4c00-9e3d-fb4972699b06"
+  ],
+  "resolution": "found",
+  "defect_title": "OSWorld grants full credit for ACL awards workbooks with a missing or incorrect 2022 record",
+  "summary": "The ACL awards task asks for records covering 2019–2022. Its grader skips validation of the prefilled 2022 row and awards 1.0 when the 2019–2021 rows are correct, even if the 2022 row is missing or its title is wrong.",
+  "decision_note": "The OSWorld-Verified task list in desktop-env 1.0.3 includes 67890eb6-6ce5-4c00-9e3d-fb4972699b06, the sole task configured to use compare_table_records. The task requires the completed 2019–2022 workbook and sets prefilled_keys to [2022]. The grader skips the 2022 record before comparing fields, applies no penalty when the record is absent, and subtracts it from the denominator. The same logic is present on main, and the report is open with no linked fix.\n\nThe scorer-only container started successfully and loaded the official starting and gold workbooks for 67890eb6-6ce5-4c00-9e3d-fb4972699b06. Harbor preflight is inapplicable to this direct scorer replay. The intact gold workbook, the workbook with 2022 deleted, and the workbook with the 2022 title changed each scored 1.0. Deleting 2021 scored 0.6667, and the untouched starting workbook scored 0.0. The replay matches the reported full-credit outcomes for incomplete and incorrect workbooks.\n\nReproduction command:\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 1024m python:3.12-slim sh -c 'pip -q install openpyxl==3.1.5 && python -' <<'PY'\nimport ast\nimport json\nimport logging\nimport re\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom urllib.request import urlopen\nimport openpyxl\n\nbase = \"https://raw.githubusercontent.com/xlang-ai/OSWorld/9d6f711d234b84cbff1b5199211610baa03b000c/\"\ntask_id = \"67890eb6-6ce5-4c00-9e3d-fb4972699b06\"\n\ndef fetch(url):\n    with urlopen(url, timeout=60) as response:\n        return response.read()\n\ntask = json.loads(fetch(base + \"evaluation_examples/examples/multi_apps/\" + task_id + \".json\"))\nsource = fetch(base + \"desktop_env/evaluators/metrics/table.py\").decode()\nmodule = ast.parse(source)\nstart = next(i for i, node in enumerate(module.body) if isinstance(node, ast.Import) and any(alias.asname == \"_uc\" for alias in node.names))\nend = next(i for i, node in enumerate(module.body) if isinstance(node, ast.FunctionDef) and node.name == task[\"evaluator\"][\"func\"])\nmodule.body = module.body[start:end + 1]\nnamespace = dict(openpyxl=openpyxl, re=re, logger=logging.getLogger(\"table\"))\nexec(compile(module, \"table.py\", \"exec\"), namespace)\nscore = namespace[task[\"evaluator\"][\"func\"]]\noptions = task[\"evaluator\"][\"options\"]\nwith TemporaryDirectory() as folder:\n    gold, initial, candidate = (Path(folder, name + \".xlsx\") for name in (\"gold\", \"initial\", \"candidate\"))\n    gold.write_bytes(fetch(task[\"evaluator\"][\"expected\"][\"path\"]))\n    initial.write_bytes(fetch(task[\"config\"][0][\"parameters\"][\"files\"][0][\"url\"]))\n    rows = list(openpyxl.load_workbook(gold, data_only=True).worksheets[0].values)\n    variants = {\n        \"intact\": gold,\n        \"2022 deleted\": [row for row in rows if row[1] != 2022],\n        \"2022 title changed\": [(\"Changed title\", *row[1:]) if row[1] == 2022 else row for row in rows],\n        \"2021 deleted\": [row for row in rows if row[1] != 2021],\n        \"initial\": initial,\n    }\n    expected = {\"intact\": 1.0, \"2022 deleted\": 1.0, \"2022 title changed\": 1.0, \"2021 deleted\": 0.6667, \"initial\": 0.0}\n    for label, value in variants.items():\n        if isinstance(value, list):\n            workbook = openpyxl.Workbook()\n            for row in value:\n                workbook.active.append(row)\n            workbook.save(candidate)\n            value = candidate\n        result = score(value, gold, **options)\n        print(f\"{label}: {result}\", flush=True)\n        assert result == expected[label], (label, result)\nPY",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/767",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L301",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/multi_apps/67890eb6-6ce5-4c00-9e3d-fb4972699b06.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/table.py#L1142-L1163",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/evaluation_examples/examples/multi_apps/67890eb6-6ce5-4c00-9e3d-fb4972699b06.json",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/desktop_env/evaluators/metrics/table.py#L1142-L1163",
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/multi_apps/67890eb6-6ce5-4c00-9e3d-fb4972699b06/best_awards_acl.xlsx",
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/multi_apps/67890eb6-6ce5-4c00-9e3d-fb4972699b06/gold_best_awards_acl.xlsx"
+  ],
+  "reviewed_at": "2026-12-12T08:10:54Z"
+}

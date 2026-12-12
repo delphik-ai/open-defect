@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/pull/195",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_pr",
+  "github_number": 195,
+  "title": "[harness] Install unzip in the sandbox image",
+  "body": "We noticed that in recent sweeps, in 10% of Kimi K3 runs, the agent attempts to use unzip but it's not present. Adding this to the set of dependencies to avoid this tool call failure. Office files are ZIP archives so we can allow the model to unpack and access it.\n\n<details>\n<summary>Agent generated</summary>\n\n## TLDR\n\n- Installs `unzip` in the sandbox image. Agents that run it to look inside `.docx`, `.pptx`, and `.xlsx` files now get its output instead of `unzip: command not found`.\n- On images without `unzip`, 6% of runs hit that error, most often with Kimi K3 (10% of its runs).\n\n## Summary\n\n**Why:** Office files are ZIP archives, and models often run `unzip -l` or `unzip -d` to list or extract their XML parts. `python:3.12-slim` does not include `unzip` and the Dockerfile never installed it, so these calls fail. A LAB user reported the failures. Our own transcripts recorded on sandbox images without `unzip` show the same thing:\n\n| Model | Runs | Runs with `unzip: command not found` |\n| --- | ---:| ---:|\n| Kimi K3 | 1,728 | 171 (9.9%) |\n| GLM 5.2 | 625 | 31 (5.0%) |\n| Claude Fable 5 | 879 | 6 (0.7%) |\n| Claude Opus 4.8 | 1 | 0 |\n| **Total** | **3,233** | **208 (6.4%)** |\n\nThat is 215 failed calls out of 115,863 tool calls. In 188 of the 208 runs, one of the next five tool calls used Python instead (`zipfile`, python-docx, openpyxl, or python-pptx), so the failure mostly costs a tool call. When `unzip` is chained with `&&`, the rest of that command does not run either.\n\n**What:**\n\n- `lab_core/sandbox/Dockerfile` installs Debian's `unzip` package (UnZip 6.00).\n- `tests/test_sandbox.py` adds a podman test that lists a `.docx` with `unzip` inside the sandbox.\n- `CHANGELOG.md` gets a harness entry, since the change alters what the agent can run under default settings.\n\n## Score impact\n\nOne `CHANGELOG.md` entry. Only runs that call `unzip` change, and most of those runs already recovered with Python. The score effect was not measured.\n\n## Test Plan\n\n- [x] `test_exec_unzip_lists_docx_parts` fails on the current `lab-sandbox:latest` (`unzip: command not found`, exit 127) and passes on the image built from this branch.\n- [x] `pytest tests/test_sandbox.py --podman` against the image built from this branch: 27 passed.\n- [x] In the built image, `unzip -l` and `unzip -d` work on a `.docx`, and `pandoc --version` still reports 3.11. The image is 1.84 GB, against 1.83 GB for the current local build. Built for amd64 only; the arm64 image was not built.\n- [x] `pytest tests/`: 12,919 passed, 63 skipped.\n- [x] `ruff check .` and `pyright` pass.\n\n</details>",
+  "comments": [
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/195#issuecomment-6274173422",
+      "user": "calvinqi",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-10-19T18:20:31Z",
+      "updated_at": "2026-10-19T18:20:31Z",
+      "body": "* **#195** <a href=\"https://app.graphite.com/github/pr/harveyai/harvey-labs/195?utm_source=stack-comment-icon\" target=\"_blank\"><img src=\"https://static.graphite.dev/graphite-32x32-black.png\" alt=\"Graphite\" width=\"10px\" height=\"10px\"/></a> 👈 <a href=\"https://app.graphite.com/github/pr/harveyai/harvey-labs/195?utm_source=stack-comment-view-in-graphite\" target=\"_blank\">(View in Graphite)</a>\n* `main`\n\n\n<h2></h2>\n\nThis stack of pull requests is managed by <a href=\"https://graphite.dev?utm-source=stack-comment\"><b>Graphite</b></a>. Learn more about <a href=\"https://stacking.dev/?utm_source=stack-comment\">stacking</a>.\n<!-- Current dependencies on/for this PR: -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/CHANGELOG.md b/CHANGELOG.md\nindex 147ebd44e0..788f962a59 100644\n--- a/CHANGELOG.md\n+++ b/CHANGELOG.md\n@@ -54,6 +54,16 @@ maps any entry to the merge commit that introduced it.\n \n # Changes\n \n+## 2026-10-19 · PR #195 · [harness]\n+The sandbox image installs `unzip`.\n+Impact: harness, all providers. Agents that run `unzip` to list or extract the\n+parts of `.docx`, `.pptx`, and `.xlsx` files get its output instead of\n+`unzip: command not found`. On images without `unzip`, 6% of runs hit that\n+error (10% of Kimi K3 runs, 5% of GLM 5.2 runs, under 1% of Claude Fable 5\n+runs), and in 90% of those runs the agent used Python within the next five tool\n+calls. Runs that never call `unzip` are unaffected. The score effect on runs\n+that call it was not measured; other results across this line are comparable.\n+\n ## 2026-10-05 · PR #177 · [adapter]\n Model IDs with the `meta/` prefix run on Meta's Responses API (`api.meta.ai`,\n `META_API_KEY`) through a new adapter that streams each request, retries rate\ndiff --git a/lab_core/sandbox/Dockerfile b/lab_core/sandbox/Dockerfile\nindex 3f52e3b401..1b07593f56 100644\n--- a/lab_core/sandbox/Dockerfile\n+++ b/lab_core/sandbox/Dockerfile\n@@ -43,6 +43,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \\\n         ripgrep \\\n         sed \\\n         tesseract-ocr \\\n+        unzip \\\n     && rm -rf /var/lib/apt/lists/*\n \n # pandoc comes from a pinned upstream release, so every build of this image and every\ndiff --git a/tests/test_sandbox.py b/tests/test_sandbox.py\nindex e757a91bfa..174018f99e 100644\n--- a/tests/test_sandbox.py\n+++ b/tests/test_sandbox.py\n@@ -9,6 +9,7 @@\n from __future__ import annotations\n \n import subprocess\n+import zipfile\n \n import pytest\n \n@@ -112,6 +113,16 @@ def test_exec_sees_canonical_env_vars(dirs):\n         assert DOCUMENTS_PATH in result.stdout\n \n \n+def test_exec_unzip_lists_docx_parts(dirs):\n+    \"\"\"Lists the parts of a .docx with `unzip`, which agents run to inspect Office files.\"\"\"\n+    with zipfile.ZipFile(dirs[\"documents_dir\"] / \"doc.docx\", \"w\") as docx:\n+        docx.writestr(\"word/document.xml\", \"<w:document/>\")\n+    with Sandbox(**dirs) as sb:\n+        result = sb.exec('unzip -l \"$DOCUMENTS_DIR/doc.docx\"')\n+        assert result.ok\n+        assert \"word/document.xml\" in result.stdout\n+\n+\n def test_exec_timeout(dirs):\n     with Sandbox(**dirs) as sb:\n         result = sb.exec(\"sleep 5\", timeout=1)\n",
+  "github_state": "closed",
+  "github_created_at": "2026-10-19T17:16:35Z",
+  "github_updated_at": "2026-10-19T18:29:06Z",
+  "github_author": "calvinqi",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2026-10-19T18:29:03Z",
+  "github_merged_at": "2026-10-19T18:29:03Z",
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #195 addresses the shared Harvey LAB execution sandbox. Before the merge, the sandbox Dockerfile did not install unzip, and the PR reports that the DOCX archive-listing test failed with exit code 127. The merged fix installs unzip and adds a regression test that lists word/document.xml from a DOCX inside the sandbox. The fix first shipped in v1.3.0. The latest public release, lab-core v1.4.0, retains both the package installation and the regression test, so the missing dependency is absent from the current release.",
+  "reviewed_at": "2026-12-12T07:44:31Z",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/pull/195",
+    "https://github.com/harveyai/harvey-labs/commit/97810facfd447317b57f6dd02a1469561c573d79",
+    "https://github.com/harveyai/harvey-labs/blob/e9b85ca5fb700eee7f213f7f4ff87c8d06e53304/lab_core/sandbox/Dockerfile#L24-L46",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.3.0",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.4.0",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/README.md#L17-L21",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/sandbox/Dockerfile#L24-L47",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/tests/test_sandbox.py#L116-L123"
+  ]
+}

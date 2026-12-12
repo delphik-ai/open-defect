@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/claw-eval/claw-eval/issues/58",
+  "repo": "claw-eval/claw-eval",
+  "source_type": "github_issue",
+  "github_number": 58,
+  "title": "Local SandboxToolDispatcher silently marks filesystem and non-zero Bash failures as successful tool results",
+  "body": "\nWhen `SandboxToolDispatcher` runs in local mode (`sandbox_url=None`), filesystem failures and non-zero Bash exits are returned as ordinary successful tool results. For example, reading a missing file returns `{\"error\": \"File not found: ...\"}`, and running `exit 7` returns `{\"exit_code\": 7, ...}`, but `_dispatch_local()` still constructs `ToolResultBlock(is_error=False)` and reports `response_status=200`. \n\nThis can silently corrupt benchmark results because the agent and evaluation harness may treat failed tool operations as successful. \n\nLocal Bash execution also does not appear to bind to a task-specific workspace via `cwd`, while absolute `/workspace/...` paths used by benchmark tasks are not mapped to the local isolated workspace. Could you please make local handlers propagate semantic failures—such as missing files, permission errors, invalid arguments, and non-zero exit codes—as `is_error=True`, and add explicit task-workspace binding/path mapping for local mode? A regression test covering a missing `/workspace` file and `Bash(\"exit 7\")` would help prevent this behavior from recurring. \n\nThe official container path using `sandbox_url` appears unaffected; this report specifically concerns the local fallback path.",
+  "comments": [
+    {
+      "url": "https://github.com/claw-eval/claw-eval/issues/58#issuecomment-5218976936",
+      "user": "yanan1116",
+      "author_association": "NONE",
+      "created_at": "2026-08-07T15:31:21Z",
+      "updated_at": "2026-08-07T15:31:21Z",
+      "body": "\n## Minimal reproduction\n\nThe following tests demonstrate the current local-mode behavior:\n\n```python\nimport json\n\nfrom claw_eval.models.content import ToolUseBlock\nfrom claw_eval.runner.dispatcher import ToolDispatcher\nfrom claw_eval.runner.sandbox_dispatcher import SandboxToolDispatcher\n\n\ndef dispatch(name: str, arguments: dict):\n    dispatcher = SandboxToolDispatcher(\n        ToolDispatcher({}),\n        sandbox_url=None,\n    )\n    try:\n        return dispatcher.dispatch(\n            ToolUseBlock(\n                id=\"test-call\",\n                name=name,\n                input=arguments,\n            ),\n            trace_id=\"test-trace\",\n        )\n    finally:\n        dispatcher.close()\n\n\ndef test_missing_file_is_reported_as_tool_error(tmp_path):\n    missing_file = tmp_path / \"missing.txt\"\n\n    result, event, _ = dispatch(\n        \"Read\",\n        {\"file_path\": str(missing_file)},\n    )\n\n    body = json.loads(result.content[0].text)\n\n    assert \"error\" in body\n    assert result.is_error is True\n    assert event.response_status >= 400\n\n\ndef test_failed_edit_is_reported_as_tool_error(tmp_path):\n    target = tmp_path / \"example.txt\"\n    target.write_text(\"hello world\", encoding=\"utf-8\")\n\n    result, event, _ = dispatch(\n        \"Edit\",\n        {\n            \"file_path\": str(target),\n            \"old_string\": \"text-that-does-not-exist\",\n            \"new_string\": \"replacement\",\n        },\n    )\n\n    body = json.loads(result.content[0].text)\n\n    assert \"error\" in body\n    assert result.is_error is True\n    assert event.response_status >= 400\n\n\ndef test_nonzero_bash_exit_is_reported_as_tool_error():\n    result, event, _ = dispatch(\n        \"Bash\",\n        {\"command\": \"printf 'failure message' >&2; exit 7\"},\n    )\n\n    body = json.loads(result.content[0].text)\n\n    assert body[\"exit_code\"] == 7\n    assert body[\"stderr\"] == \"failure message\"\n    assert result.is_error is True\n    assert event.response_status >= 400\n\n\ndef test_bash_timeout_is_reported_as_tool_error():\n    result, event, _ = dispatch(\n        \"Bash\",\n        {\n            \"command\": \"sleep 5\",\n            \"timeout\": 1000,\n        },\n    )\n\n    body = json.loads(result.content[0].text)\n\n    assert body[\"exit_code\"] == -1\n    assert \"timed out\" in body[\"stderr\"].lower()\n    assert result.is_error is True\n    assert event.response_status >= 400\n\n\ndef test_unavailable_local_tool_is_reported_as_tool_error():\n    result, event, _ = dispatch(\n        \"ReadMedia\",\n        {\"file_path\": \"/workspace/example.mp4\"},\n    )\n\n    body = json.loads(result.content[0].text)\n\n    assert \"error\" in body\n    assert result.is_error is True\n    assert event.response_status >= 400\n```\n\n## Current result\n\nThese tests currently fail because `_dispatch_local()` unconditionally produces:\n\n```python\nToolResultBlock(is_error=False)\nresponse_status=200\n```\n\neven when the handler returns an error dictionary or Bash returns a non-zero exit code.\n\nFor example:\n\n```text\nRead missing file\nbody:            {\"error\": \"File not found: ...\"}\nis_error:        false\nresponse_status: 200\n\nBash \"exit 7\"\nbody:            {\"exit_code\": 7, \"stdout\": \"\", \"stderr\": \"\"}\nis_error:        false\nresponse_status: 200\n```\n\n## Workspace isolation acceptance test\n\nLocal mode should also bind `/workspace` and the Bash working directory to an explicit task workspace. A possible regression test, assuming a `workspace_root` argument is added, would be:\n\n```python\ndef test_local_tools_share_the_task_workspace(tmp_path):\n    (tmp_path / \"fixtures\").mkdir()\n    (tmp_path / \"fixtures\" / \"input.txt\").write_text(\n        \"task fixture\",\n        encoding=\"utf-8\",\n    )\n\n    dispatcher = SandboxToolDispatcher(\n        ToolDispatcher({}),\n        sandbox_url=None,\n        workspace_root=tmp_path,\n    )\n\n    read_result, _, _ = dispatcher.dispatch(\n        ToolUseBlock(\n            id=\"read-call\",\n            name=\"Read\",\n            input={\"file_path\": \"/workspace/fixtures/input.txt\"},\n        ),\n        trace_id=\"trace\",\n    )\n\n    bash_result, _, _ = dispatcher.dispatch(\n        ToolUseBlock(\n            id=\"bash-call\",\n            name=\"Bash\",\n            input={\"command\": \"pwd && cat fixtures/input.txt\"},\n        ),\n        trace_id=\"trace\",\n    )\n\n    assert read_result.is_error is False\n    assert \"task fixture\" in read_result.content[0].text\n\n    bash_body = json.loads(bash_result.content[0].text)\n    assert bash_body[\"exit_code\"] == 0\n    assert str(tmp_path) in bash_body[\"stdout\"]\n    assert \"task fixture\" in bash_body[\"stdout\"]\n```\n\nThis test ensures that filesystem tools and Bash operate in the same isolated task workspace instead of the Python process’s current working directory."
+    },
+    {
+      "url": "https://github.com/claw-eval/claw-eval/issues/58#issuecomment-5326501933",
+      "user": "pkuYmiracle",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-08-18T09:49:43Z",
+      "updated_at": "2026-08-18T09:49:43Z",
+      "body": "Thanks for the detailed report!\nWe generally do not recommend local mode for benchmark evaluation; the sandbox container path is the supported and stable path. \nThe local fallback is mainly for quick debugging and should not be used to produce benchmark results. That said, we agree the misleading error propagation is a bug and would welcome a PR to fix it; workspace binding is out of scope for now since local mode isn't isolated."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-08-07T15:31:08Z",
+  "github_updated_at": "2026-08-18T09:49:43Z",
+  "github_author": "yanan1116",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-08-18T09:49:43Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "claw-eval"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The local dispatcher in Claw-Eval v1.1.0 and on the default branch marks a missing-file Read and a nonzero Bash exit as successful tool results (is_error=False and response_status=200). The upstream response identifies local fallback as a debugging mode and the sandbox container as the supported benchmark evaluation path. The documented benchmark batch command uses --sandbox and passes the container URL, which routes tool calls through the remote dispatcher. The workspace binding request also concerns the local debugging mode. Both claims are outside benchmark defect scope.",
+  "reviewed_at": "2026-12-12T07:20:29Z",
+  "checked_urls": [
+    "https://github.com/claw-eval/claw-eval/issues/58",
+    "https://github.com/claw-eval/claw-eval/issues/58#issuecomment-5218976936",
+    "https://github.com/claw-eval/claw-eval/issues/58#issuecomment-5326501933",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/README.md#L39-L49",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/src/claw_eval/runner/sandbox_dispatcher.py#L262-L290",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/README.md#L97-L113",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/cli.py#L833-L838",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/cli.py#L863-L897",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/runner/loop.py#L260-L274",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/runner/sandbox_dispatcher.py#L124-L129",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/runner/sandbox_dispatcher.py#L278-L357"
+  ]
+}

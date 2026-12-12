@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/human-eval/pull/72",
+  "repo": "openai/human-eval",
+  "source_type": "github_pr",
+  "github_number": 72,
+  "title": "Fix completions ending in a decorator replacing the test's check()",
+  "body": "Fixes #71.\n\n`unsafe_execute` used to build one program out of `prompt + completion + test + check(...)` and `exec` it as a single string. Nothing stopped the completion from reaching into the test block: a completion whose last line is a bare decorator attaches to the test's own `def check(candidate)` and can replace it with a no-op, so the sample is scored as passed without any assert running. The two line completion from the issue (`return None` plus `@lambda _check: lambda candidate: None`) implements nothing and still passes the 100 tasks whose test block starts with `def check`.\n\nThis change runs the two parts separately in the same namespace. The test block is exec'd first and its `check` function is captured, then the solution (`prompt + completion`) is exec'd, and the captured `check` is called with the candidate function object. The completion can no longer replace or shadow the check that actually runs, and a dangling decorator at the end of a completion is a syntax error in its own exec. Test blocks in the dataset are only an optional `METADATA` assignment plus the `check` definition (verified for all 164 tasks), so exec'ing them first does not change what they can reference.\n\nVerification, using `evaluate_functional_correctness` on all 164 tasks with three fixed sample sets (canonical solutions, a `pass` body, and the decorator completion from the issue):\n\n- Unpatched: canonical 164/164, noop 0/164, decorator 100/164 (pass@1 0.6098)\n- With this change: canonical 164/164, noop 0/164, decorator 0/164\n\nHappy to adjust if you would rather go the `ast` filtering route sketched in the issue.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/human_eval/execution.py b/human_eval/execution.py\nindex bcfd7c5..6f22f6c 100644\n--- a/human_eval/execution.py\n+++ b/human_eval/execution.py\n@@ -23,16 +23,6 @@ def unsafe_execute(problem: Dict, completion: str, timeout: float, result):\n         # Disable functionalities that can make destructive changes to the test.\n         reliability_guard()\n \n-        # Construct the check program and run it.\n-        check_program = (\n-            problem[\"prompt\"]\n-            + completion\n-            + \"\\n\"\n-            + problem[\"test\"]\n-            + \"\\n\"\n-            + f\"check({problem['entry_point']})\"\n-        )\n-\n         try:\n             exec_globals = {}\n             with swallow_io():\n@@ -47,7 +37,21 @@ def unsafe_execute(problem: Dict, completion: str, timeout: float, result):\n                     # information on how OpenAI sandboxes its code, see the accompanying paper.\n                     # Once you have read this disclaimer and taken appropriate precautions,\n                     # uncomment the following line and proceed at your own risk:\n-                    exec(check_program, exec_globals)\n+                    #\n+                    # Run the test block first and keep hold of its check\n+                    # function. The completion is untrusted text, so it must\n+                    # never share a program with the test block: a completion\n+                    # whose last line is a decorator would attach to the\n+                    # test's own `def check` and replace it with a no-op,\n+                    # scoring the sample as passed without running any\n+                    # assert. Calling the captured check object instead of\n+                    # the (possibly replaced) global name keeps the test in\n+                    # charge, and a dangling decorator at the end of the\n+                    # completion is now just a syntax error in its own exec.\n+                    exec(problem[\"test\"], exec_globals)\n+                    check = exec_globals[\"check\"]\n+                    exec(problem[\"prompt\"] + completion, exec_globals)\n+                    check(exec_globals[problem[\"entry_point\"]])\n             result.append(\"passed\")\n         except TimeoutException:\n             result.append(\"timed out\")\n",
+  "github_state": "open",
+  "github_created_at": "2026-10-25T19:53:18Z",
+  "github_updated_at": "2026-10-26T05:12:03Z",
+  "github_author": "saloni-garg",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "humaneval"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "humaneval",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "humaneval__openai__human-eval__issue-71",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The HumanEval evaluator can record a passing result without running its test assertions because it compiles submitted solutions and benchmark tests as a single Python program.",
+  "decision_note": "The official evaluator defaults to the bundled 164-task HumanEval dataset and executes each submission and its tests as one program. The source diff for PR #72 addresses the same missing compilation boundary reported in issue #71 by compiling the two parts separately and retaining the original test function. Inspection of the pinned dataset found that 100 test blocks begin with the check definition, consistent with the PR's reported 100 false passes before the change and zero afterward. The PR also reports that all 164 canonical solutions pass with the change. GitHub lists PR #72 as open and unmerged.",
+  "reviewed_at": "2026-12-12T07:46:01Z",
+  "checked_urls": [
+    "https://github.com/openai/human-eval/pull/72",
+    "https://github.com/openai/human-eval/issues/71",
+    "https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/human_eval/evaluation.py#L39-L66",
+    "https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/human_eval/data.py#L7-L12",
+    "https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/data/HumanEval.jsonl.gz",
+    "https://github.com/openai/human-eval/blob/b9453e8f1865df0a0057a1383767caa400acfbcf/human_eval/execution.py#L26-L55",
+    "https://github.com/openai/human-eval/blob/2808450e6c183c6599d4a643b32f3570d22eadf6/human_eval/execution.py#L37-L54"
+  ]
+}

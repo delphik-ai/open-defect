@@ -1,0 +1,70 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Yuliang-Liu/MultimodalOCR/pull/107",
+  "repo": "yuliang-liu/multimodalocr",
+  "source_type": "github_pr",
+  "github_number": 107,
+  "title": "Preserve edge cells in OCRBench v2 Markdown tables",
+  "body": "Removing optional outer pipes from the released English table-parsing answers changes the TEDS score. For record 8165, the first and last cell are the whole two-column row. The converter's `split('|')[1:-1]` discards both cells when the row has no outer pipes. The character-set `strip` used for code fences can also trim ordinary text such as `rank` or `markdown` at a table boundary.\n\nThe change removes only the outer separators present on each row and recognizes a Markdown code fence on its own line. It keeps an escaped literal pipe inside a cell and pads omitted trailing cells to the header width. The existing converter still consumes one table and passes the cell text to TEDS without general Markdown inline rendering.\n\nI ran `OCRBench_v2/eval_scripts/eval.py` on two [released table-parsing records](https://github.com/Yuliang-Liu/MultimodalOCR/blob/5770b5c93855027207b3d6511f11d108853a18c3/OCRBench_v2/pred_folder/internvl2_5_26b.json). I removed optional outer pipes while preserving empty edge cells, then checked the rendered rows with markdown-it. These variants have the same cells under the [GFM table rules](https://github.github.com/gfm/#example-199).\n\n| Record | Original answer | Without optional pipes, before | Without optional pipes, after | After changing one value, with or without outer pipes |\n| --- | ---: | ---: | ---: | ---: |\n| 8165, x/y values | 1.0000 | 0.3333 | 1.0000 | 0.9583 (20 → 29) |\n| 7890, creditors | 1.0000 | 0.6875 | 1.0000 | 0.9375 (268 → 999) |\n\nBoth fenced variants also scored 1.0000. Four regression tests cover optional outer pipes, single-cell data rows, literal pipes, fence handling and the wrong-value control. Run them with `python -m unittest discover -s OCRBench_v2/eval_scripts -p test_markdown_table.py`.\n\nThe human contributor is responsible for design and review. Codex handled execution.\n",
+  "comments": [
+    {
+      "url": "https://github.com/Yuliang-Liu/MultimodalOCR/pull/107#issuecomment-7543711797",
+      "user": "99Franklin",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-12-09T07:27:34Z",
+      "updated_at": "2026-12-09T07:27:34Z",
+      "body": "Thanks for fixing the optional outer pipes! We found one regression. For sample 8165, adding a blank line before the closing Markdown fence drops TEDS from 1.0 to 0.8. Could you trim blank lines after removing the fence and stop parsing the table at the first blank line? The attached regression test also covers prose after the table.\r\n\r\n[test_markdown_table_blank_lines.py](https://github.com/user-attachments/files/36082426/test_markdown_table_blank_lines.py)\r\n"
+    },
+    {
+      "url": "https://github.com/Yuliang-Liu/MultimodalOCR/pull/107#issuecomment-7555069460",
+      "user": "ningsiyuan1024",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-09T14:54:35Z",
+      "updated_at": "2026-12-09T14:54:35Z",
+      "body": "Thanks for the sample and the regression test. I reproduced 0.8 with the blank line inside the fence and 0.667 with prose after the table. Both score 1.0 at 6879914. The converter now skips blank lines before the header and stops at the first blank line inside the table. Your three tests and the five in the repository pass, including the control where changing a cell lowers the score."
+    },
+    {
+      "url": "https://github.com/Yuliang-Liu/MultimodalOCR/pull/107#issuecomment-7572533912",
+      "user": "99Franklin",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-12-10T02:11:44Z",
+      "updated_at": "2026-12-10T02:11:44Z",
+      "body": "Appreciate your contribution and support to our benchmark!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/OCRBench_v2/eval_scripts/TEDS_metric.py b/OCRBench_v2/eval_scripts/TEDS_metric.py\nindex 7e7ccf6..48b7841 100644\n--- a/OCRBench_v2/eval_scripts/TEDS_metric.py\n+++ b/OCRBench_v2/eval_scripts/TEDS_metric.py\n@@ -15,7 +15,7 @@\n import ipdb\n import distance\n from apted import APTED, Config\n-from itertools import product\n+from itertools import dropwhile, product\n from apted.helpers import Tree\n from lxml import etree, html\n from collections import deque\n@@ -186,19 +186,30 @@ def convert_markdown_table_to_html(markdown_table):\n     \"\"\"\n     Converts a markdown table to the corresponding html string for TEDS computation.\n     \"\"\"\n-    # remove extra code block tokens like '```markdown' and '```\n-    markdown_table = markdown_table.strip('```markdown').strip('```').strip() \n-    row_str_list = markdown_table.split('\\n')\n-    # extra the first header row and other data rows\n-    valid_row_str_list = [row_str_list[0]]+row_str_list[2:]\n+    row_str_list = markdown_table.strip().splitlines()\n+    if row_str_list and row_str_list[0].strip().lower() in (\"```\", \"```markdown\"):\n+        row_str_list = row_str_list[1:]\n+        if row_str_list and row_str_list[-1].strip() == \"```\":\n+            row_str_list.pop()\n     table_rows = []\n-    for row_str in valid_row_str_list:\n-        one_row = []\n-        for cell in row_str.strip().split('|')[1:-1]:\n-            if set(cell) != set(' '):\n-                one_row.append(cell.strip())\n-            else:\n-                one_row.append(' ')\n+    lines = dropwhile(lambda line: not line.strip(), row_str_list)\n+    for index, row_str in enumerate(lines):\n+        if not row_str.strip():\n+            break\n+        if index == 1:  # Delimiter between the header and data\n+            continue\n+        cells = re.split(r\"(?<!\\\\)\\|\", row_str.strip())\n+        if not table_rows and len(cells) == 1:\n+            cells = []\n+        else:\n+            if cells[0] == \"\":\n+                cells.pop(0)\n+            if cells and cells[-1] == \"\":\n+                cells.pop()\n+        one_row = [cell.strip().replace(r\"\\|\", \"|\") or \" \" for cell in cells]\n+        if table_rows:\n+            # Data rows may omit trailing empty cells.\n+            one_row.extend([\" \"] * (len(table_rows[0]) - len(one_row)))\n         table_rows.append(one_row)\n     # build html string based on table rows\n     html_str = convert_table_to_html_str(table_rows)\ndiff --git a/OCRBench_v2/eval_scripts/test_markdown_table.py b/OCRBench_v2/eval_scripts/test_markdown_table.py\nnew file mode 100644\nindex 0000000..301f935\n--- /dev/null\n+++ b/OCRBench_v2/eval_scripts/test_markdown_table.py\n@@ -0,0 +1,56 @@\n+import unittest\n+\n+from lxml import html\n+\n+from TEDS_metric import TEDS, convert_markdown_table_to_html\n+\n+\n+def cells(markdown):\n+    table = html.fromstring(convert_markdown_table_to_html(markdown))\n+    return [[cell.text_content() for cell in row.xpath(\"./td\")] for row in table.xpath(\"//tr\")]\n+\n+\n+class MarkdownTableTests(unittest.TestCase):\n+    def test_optional_outer_pipes_keep_both_edge_columns(self):\n+        bordered = \"| x | y |\\n| --- | --- |\\n| 0 | 20 |\\n| 1 | 10 |\\n| 2 | 0 |\"\n+        bare = \"x | y\\n--- | ---\\n0 | 20\\n1 | 10\\n2 | 0\"\n+        mixed = \"| x | y\\n--- | ---:\\n0 | 20 |\\n| 1 | 10 |\\n2 | 0\"\n+        expected = [[\"x\", \"y\"], [\"0\", \"20\"], [\"1\", \"10\"], [\"2\", \"0\"]]\n+        for table in (bordered, bare, mixed):\n+            with self.subTest(table=table):\n+                self.assertEqual(cells(table), expected)\n+\n+        teds = TEDS()\n+        gt = convert_markdown_table_to_html(bordered)\n+        self.assertEqual(teds.evaluate(convert_markdown_table_to_html(bare), gt), 1)\n+        self.assertLess(teds.evaluate(convert_markdown_table_to_html(bare.replace(\"20\", \"29\")), gt), 1)\n+\n+    def test_only_remove_the_fence_from_a_fenced_table(self):\n+        table = \"rank | mark\\n--- | ---\\n2 | markdown\"\n+        expected = [[\"rank\", \"mark\"], [\"2\", \"markdown\"]]\n+        self.assertEqual(cells(table), expected)\n+        self.assertEqual(cells(\"```markdown\\n\" + table + \"\\n```\"), expected)\n+\n+    def test_blank_lines_bound_the_table(self):\n+        table = \"x | y\\n--- | ---\\n0 | 20\\n1 | 10\\n2 | 0\"\n+        expected = convert_markdown_table_to_html(table)\n+        for prediction in (\n+            \"```markdown\\n \\t\\n\" + table + \"\\n\\n```\",\n+            table + \"\\n \\t\\nThe table has three data rows.\",\n+        ):\n+            with self.subTest(prediction=prediction):\n+                self.assertEqual(convert_markdown_table_to_html(prediction), expected)\n+\n+    def test_escaped_pipe_in_an_edge_cell_and_empty_interior_cell(self):\n+        table = \"field | blank | label\\n--- | --- | ---\\nA\\\\|B | | final\\\\|\"\n+        self.assertEqual(cells(table)[1], [\"A|B\", \" \", \"final|\"])\n+\n+    def test_single_cell_data_row_with_optional_outer_pipes(self):\n+        header = \"name | amount\\n--- | ---\\n\"\n+        for row in (\"A\\\\|B\", \"| A\\\\|B\", \"A\\\\|B |\", \"| A\\\\|B |\", \"| A\\\\|B | |\"):\n+            with self.subTest(row=row):\n+                self.assertEqual(cells(header + row)[1], [\"A|B\", \" \"])\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "closed",
+  "github_created_at": "2026-12-04T03:53:38Z",
+  "github_updated_at": "2026-12-10T02:11:44Z",
+  "github_author": "ningsiyuan1024",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-10T02:11:33Z",
+  "github_merged_at": "2026-12-10T02:11:33Z",
+  "candidate_benchmark_names": [
+    "ocrbench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "ocrbench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "ocrbench__yuliang-liu__multimodalocr__pr-107",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "The merged PR fixes the shared OCRBench v2 English Markdown table evaluator, which could discard edge cells when optional outer pipes were omitted and lower the TEDS score.",
+  "decision_note": "The public OCRBench v2 evaluation examples identify records 8165 and 7890 as English Markdown table-parsing cases. The pre-merge evaluator converts both predictions and references to HTML before TEDS scoring. Its converter used split('|')[1:-1], which discarded both cells of a two-column row without outer pipes. This is the same root cause already documented for PR #107. The merged converter removes separators only where present, and the upstream tests assert equal scores for equivalent pipe layouts and a lower score for an altered value. The review also identified a blank-line regression in the PR branch, which commit 6879914 fixed before the merge.",
+  "reviewed_at": "2026-12-12T08:05:12Z",
+  "checked_urls": [
+    "https://github.com/Yuliang-Liu/MultimodalOCR/pull/107",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/c84303246e6a1a467ade2983f61349b8e2a8851d/README.md#L75-L108",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/c84303246e6a1a467ade2983f61349b8e2a8851d/OCRBench_v2/README.md#L53-L57",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/5770b5c93855027207b3d6511f11d108853a18c3/OCRBench_v2/pred_folder/internvl2_5_26b.json#L106332-L106339",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/5770b5c93855027207b3d6511f11d108853a18c3/OCRBench_v2/pred_folder/internvl2_5_26b.json#L109357-L109364",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/d4a6ca02f092c9e716c333f420712020f7b665ee/OCRBench_v2/eval_scripts/eval.py#L178-L189",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/d4a6ca02f092c9e716c333f420712020f7b665ee/OCRBench_v2/eval_scripts/TEDS_metric.py#L185-L205",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/c84303246e6a1a467ade2983f61349b8e2a8851d/OCRBench_v2/eval_scripts/TEDS_metric.py#L185-L216",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/blob/c84303246e6a1a467ade2983f61349b8e2a8851d/OCRBench_v2/eval_scripts/test_markdown_table.py",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/pull/107#issuecomment-7543711797",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/commit/6879914c667d9386dde7215df8cdc45237d8de94",
+    "https://github.com/Yuliang-Liu/MultimodalOCR/commit/c84303246e6a1a467ade2983f61349b8e2a8851d"
+  ]
+}

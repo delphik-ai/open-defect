@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SuperGPQA/SuperGPQA/pull/2",
+  "repo": "supergpqa/supergpqa",
+  "source_type": "github_pr",
+  "github_number": 2,
+  "title": "Replace `timeout_decorator` with a cross-platform threading-based timeout solution",
+  "body": "## Problem\r\nThe current implementation in `eval.py` uses `timeout_decorator` to handle timeouts for regex matching. However, `timeout_decorator` relies on OS-specific signals (like `SIGALRM`), which only work on Unix/Linux systems. This makes it incompatible with Windows, as shown below:\r\n\r\n```plaintext\r\nError processing file Qwen2_5-7B-Instruct_SuperGPQA-all_zero-shot.jsonl: module 'signal' has no attribute 'SIGALRM'\r\n```\r\n\r\n\r\nI understand that Linux is the predominant environment for most users, but cross-platform compatibility should still be considered. So, I replaced `timeout_decorator` with a threading-based solution that works across platforms. Key changes include:\r\n\r\n\r\n- **Daemon Thread**: The worker thread is now a daemon thread (`daemon=True`), ensuring it won’t block the program from exiting if it times out\r\n- **Timeout Handling**: Used `threading.Event` to signal the worker thread to stop if it exceeds the timeout\r\n\r\n\r\nThe new implementation uses Python’s standard threading module, which works on all platforms (Windows, Linux, macOS). The function signature and behavior remain the same, so existing code using `safe_regex_search` won’t break.",
+  "comments": [
+    {
+      "url": "https://github.com/SuperGPQA/SuperGPQA/pull/2#issuecomment-2700829147",
+      "user": "XinrunDu",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-03-05T12:44:50Z",
+      "updated_at": "2025-03-05T12:44:50Z",
+      "body": "> ## Problem\r\n> The current implementation in `eval.py` uses `timeout_decorator` to handle timeouts for regex matching. However, `timeout_decorator` relies on OS-specific signals (like `SIGALRM`), which only work on Unix/Linux systems. This makes it incompatible with Windows, as shown below:\r\n> \r\n> ```\r\n> Error processing file Qwen2_5-7B-Instruct_SuperGPQA-all_zero-shot.jsonl: module 'signal' has no attribute 'SIGALRM'\r\n> ```\r\n> \r\n> I understand that Linux is the predominant environment for most users, but cross-platform compatibility should still be considered. So, I replaced `timeout_decorator` with a threading-based solution that works across platforms. Key changes include:\r\n> \r\n> * **Daemon Thread**: The worker thread is now a daemon thread (`daemon=True`), ensuring it won’t block the program from exiting if it times out\r\n> * **Timeout Handling**: Used `threading.Event` to signal the worker thread to stop if it exceeds the timeout\r\n> \r\n> The new implementation uses Python’s standard threading module, which works on all platforms (Windows, Linux, macOS). The function signature and behavior remain the same, so existing code using `safe_regex_search` won’t break.\r\n\r\nThank you for your suggestions for improvement and your attention to this work.\r\n"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/eval/eval.py b/eval/eval.py\nindex ab71c66..e1f4bd8 100644\n--- a/eval/eval.py\n+++ b/eval/eval.py\n@@ -6,21 +6,38 @@\n import pandas as pd\n from openpyxl.styles import PatternFill, Font, Alignment\n from tqdm import tqdm\n-import timeout_decorator\n+import threading\n import multiprocessing\n import time\n from functools import partial\n \n-@timeout_decorator.timeout(5)  # 5 seconds timeout\n-def safe_regex_search(pattern, text, flags=0):\n-    try:\n-        return re.search(pattern, text, flags)\n-    except timeout_decorator.TimeoutError:\n+# default 5 seconds timeout\n+def safe_regex_search(pattern, text, flags=0, timeout=5):\n+    result_container = []\n+    stop_event = threading.Event()\n+    \n+    def worker():\n+        try:\n+            # Check if the thread should stop\n+            if not stop_event.is_set():\n+                result_container.append(re.search(pattern, text, flags))\n+        except Exception as e:\n+            print(f\"Regex match error: {str(e)}\")\n+            result_container.append(None)\n+    \n+    thread = threading.Thread(target=worker, daemon=True)  # Set as daemon thread\n+    thread.start()\n+    \n+    # Wait for the thread to finish within the timeout\n+    thread.join(timeout=timeout)\n+    \n+    # If the thread is still running, set the stop event and return None\n+    if thread.is_alive():\n+        stop_event.set()  # Signal the thread to stop\n         print(f\"Regex match timeout: pattern={pattern}, text={text[:100]}...\")\n         return None\n-    except Exception as e:\n-        print(f\"Regex match error: {str(e)}\")\n-        return None\n+    \n+    return result_container[0] if result_container else None\n \n def extract_option_labels(text, options='ABCDEFGHIJ'):\n     if not isinstance(text, str) or not isinstance(options, str):\n",
+  "github_state": "closed",
+  "github_created_at": "2025-03-05T06:49:48Z",
+  "github_updated_at": "2025-03-05T17:09:24Z",
+  "github_author": "Mxoder",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2025-03-05T12:44:04Z",
+  "github_merged_at": "2025-03-05T12:44:04Z",
+  "candidate_benchmark_names": [
+    "supergpqa"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "supergpqa",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "supergpqa__supergpqa__supergpqa__pr-2",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "Signal-based regex timeout breaks SuperGPQA evaluation on Windows",
+  "summary": "The SuperGPQA evaluator uses a regex timeout that requires SIGALRM, which is unavailable on Windows. When answer extraction reaches the regex search, the evaluator reports a file-processing error and skips the affected results file.",
+  "decision_note": "PR #2 reports the missing SIGALRM error while processing a SuperGPQA-all zero-shot results file. The repository README identifies eval/eval.py as the official evaluator for SuperGPQA. Merge commit d4d1813 replaced the signal-based timeout with a threading implementation. Commit 03a3e27 restored the signal-based decorator and explicitly documented the Windows incompatibility. At e31e8bf, the shared zero-shot and five-shot answer extraction still calls the decorated regex helper, and the file-level exception handler returns no result when the error occurs. The restored code affects the shared evaluator across questions, so the defect is benchmark-level and remains open.",
+  "reviewed_at": "2026-12-12T06:33:49Z",
+  "checked_urls": [
+    "https://github.com/SuperGPQA/SuperGPQA/pull/2",
+    "https://github.com/SuperGPQA/SuperGPQA/blob/e31e8bf3e7089aef808be5ddecafd4538dee6e41/README.md#L147-L155",
+    "https://github.com/SuperGPQA/SuperGPQA/commit/d4d1813b6a33d7151ccef48de7e4f4c8f2503af0",
+    "https://github.com/SuperGPQA/SuperGPQA/commit/03a3e2789c50e335c83be8b62cb7334dd92bd78a",
+    "https://github.com/SuperGPQA/SuperGPQA/blob/e31e8bf3e7089aef808be5ddecafd4538dee6e41/eval/eval.py#L9-L30",
+    "https://github.com/SuperGPQA/SuperGPQA/blob/e31e8bf3e7089aef808be5ddecafd4538dee6e41/eval/eval.py#L59-L66",
+    "https://github.com/SuperGPQA/SuperGPQA/blob/e31e8bf3e7089aef808be5ddecafd4538dee6e41/eval/eval.py#L679-L697",
+    "https://github.com/SuperGPQA/SuperGPQA/blob/e31e8bf3e7089aef808be5ddecafd4538dee6e41/eval/eval.py#L770-L772"
+  ]
+}

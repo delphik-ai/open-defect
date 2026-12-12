@@ -1,0 +1,38 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "apex-agents__mercor-intelligence__archipelago__pr-67",
+  "benchmark_name": "apex-agents",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "Archipelago's system Python dependency install fails and leaves the APEX-Agents sandbox without its data stack",
+  "summary": "The public APEX-Agents environment's system package install stops on a dependency conflict. The build step can continue because its final cleanup command succeeds. Agent commands then fail to import the documented NumPy, pandas, openpyxl, and SciPy packages.",
+  "canonical_source_url": "https://github.com/Mercor-Intelligence/archipelago/pull/67",
+  "evidence_urls": [
+    "https://github.com/Mercor-Intelligence/archipelago/pull/67",
+    "https://github.com/mercor-intelligence/archipelago/pull/67",
+    "https://github.com/mercor-intelligence/archipelago/commit/9134e6deb399e0a447dbd6c6c6b4baadad4bc6a6",
+    "https://github.com/mercor-intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/examples/hugging_face_task/main.py",
+    "https://github.com/mercor-intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/examples/hugging_face_task/mcp_config_all_oss_servers.json#L32-L45",
+    "https://github.com/mercor-intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/environment/docker-compose.yml#L1-L6",
+    "https://github.com/mercor-intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/environment/Dockerfile#L51-L55",
+    "https://github.com/mercor-intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/mcp_servers/code/pyproject.toml#L135-L146",
+    "https://github.com/mercor-intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/mcp_servers/code/uv.lock#L5-L40",
+    "https://github.com/mercor-intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/mcp_servers/code/README.md#L276-L292",
+    "https://github.com/mercor-intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/mcp_servers/code/mcp_servers/code_execution_server/tools/code_exec.py#L368-L376",
+    "https://github.com/mercor-intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/mcp_servers/code/mcp_servers/code_execution_server/utils/sandbox.py#L471-L505",
+    "https://github.com/mercor-intelligence/archipelago/blob/888cfeef61d2b2244e9db2abd33d4241aa155c85/mcp_servers/code/mcp_servers/code_execution_server/sandbox_fs.c",
+    "https://github.com/mercor-intelligence/archipelago/pull/98",
+    "https://github.com/mercor-intelligence/archipelago/pull/101"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-05-11T22:31:03Z",
+  "last_reviewed_at": "2026-12-12T07:11:02Z",
+  "decision_note": "PR #67 reports missing data-stack imports in an APEX-Agents Planet Fitness LBO run and closed without merging. The current public runner loads mercor/apex-agents, builds the shared environment with Compose, and registers the code execution server for the dataset. The current Dockerfile exports the code server's uv requirements and passes them to system pip. The export includes aioboto3 and the aiobotocore pin selected by a uv override that pip independently rejects. The cleanup command can mask pip's failure. The sandbox excludes the application virtual environment from PATH and points PYTHONPATH at a package mirror that the public environment recipe leaves unpopulated.\n\nHarbor preflight was inapplicable to this container component probe. The probe used the current Dockerfile's code-server package export and installation sequence and the current sandbox's actual command runner. Task sample was empty because the smoke test directly exercises the common environment before any dataset task runs. Pip reported ResolutionImpossible. All four data-stack imports failed with ModuleNotFoundError in the sandbox, matching the import failure reported in PR #67. Pip itself imported successfully. Installing the four packages individually at the current lockfile versions made all four sandboxed imports pass. The probe measured imports only. The upstream PR remains closed without merge, and the public recipe still contains the failing installer.\n\nReproduction command\n\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2g debian:trixie-slim sh -s <<'SCRIPT'\nset -eu\nexport DEBIAN_FRONTEND=noninteractive\napt-get update -qq\napt-get install -y -qq --no-install-recommends build-essential ca-certificates curl python3.13 python3-pip >/dev/null\ncurl -fsSL https://codeload.github.com/mercor-intelligence/archipelago/tar.gz/888cfeef61d2b2244e9db2abd33d4241aa155c85 | tar -xz\ncd archipelago-888cfeef61d2b2244e9db2abd33d4241aa155c85/mcp_servers/code\n/usr/bin/python3 -m pip install -q --break-system-packages --only-binary=:all: uv==0.13.4 loguru==0.7.3\nmkdir -p /app/lib /filesystem\ngcc -shared -fPIC -O2 -o /app/lib/sandbox_fs.so mcp_servers/code_execution_server/sandbox_fs.c -ldl -lpthread\nuv export --no-dev --no-hashes > requirements-exported.txt\ngrep -v '^-e ' requirements-exported.txt | grep -v '^mercor-rls-code-execution' | grep -v '^Resolved ' | grep -v '^pip=' > requirements-filtered.txt\n/usr/bin/python3 -m pip install --break-system-packages -q -r requirements-filtered.txt || echo 'System package install failed'\ncheck_imports() {\n  PYTHONPATH=mcp_servers/code_execution_server /usr/bin/python3 - \"$1\" <<'PY'\nimport sys\nfrom utils.sandbox import run_sandboxed_command\nfor module in (\"pip\", \"numpy\", \"pandas\", \"openpyxl\", \"scipy\"):\n    result = run_sandboxed_command(f\"/usr/bin/python3 -c 'import {module}; print({module}.__version__)'\", timeout=30)\n    print(module, result.return_code, result.stdout.strip(), result.stderr.strip())\n    assert result.return_code == (0 if module == \"pip\" else int(sys.argv[1]))\nPY\n}\ncheck_imports 1\nuv pip install --system --break-system-packages numpy==2.4.1 pandas==2.3.3 openpyxl==3.1.5 scipy==1.17.0\ncheck_imports 0\nSCRIPT",
+  "reported_by": {
+    "login": "ricky-raup",
+    "association": "NONE",
+    "source_url": "https://github.com/Mercor-Intelligence/archipelago/pull/67",
+    "reported_at": "2026-05-11T22:31:03Z"
+  }
+}

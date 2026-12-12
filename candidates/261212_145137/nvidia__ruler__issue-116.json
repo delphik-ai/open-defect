@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/NVIDIA/RULER/issues/116",
+  "repo": "nvidia/ruler",
+  "source_type": "github_issue",
+  "github_number": 116,
+  "title": "niah.py overwrites each sample's `index` with the answer's character offset, so resuming an interrupted run skips samples",
+  "body": "In `scripts/data/synthetic/niah.py`, the sample loop is `for index in tqdm(range(num_samples))`, but inside the loop `index = input_text.find(answer[0])` reassigns it, and that value is then written as the sample's `\"index\"`. It is the character offset of the answer in the haystack, not a sample number, so many samples get the same `index`.\n\n`scripts/pred/call_api.py` treats `index` as the sample ID when it resumes (`data = [sample for sample in read_manifest(task_file) if sample['index'] not in pred_index]`). After an interrupted run, every sample whose offset matches an already predicted one is skipped, and the task is scored on the samples that got predicted. `scripts/eval/evaluate.py` also writes the colliding value as the submission `ID`. `variable_tracking.py`, `common_words_extraction.py`, `freq_words_extraction.py` and `qa.py` write the loop counter.\n\n## Reproduction\n\nRun with `SRC` set to a checkout of the repo (standard library only). It executes the real sample loop of `niah.py` with a stub tokenizer and generator, then applies the resume filter from `call_api.py`.\n\n```sh\n#!/bin/bash\n# Executes the real sample loop from niah.py (extracted from source) with stub generator/tokenizer,\n# then applies call_api.py's resume filter.\npython3 - <<'PY'\nimport os, random, textwrap, types\nsrc = open(os.environ[\"SRC\"] + \"/scripts/data/synthetic/niah.py\").read()\ns = src.index(\"    # Generate samples\")\ne = src.index(\"    return write_jsons\", s) + len(\"    return write_jsons\")\nbody = textwrap.dedent(src[s:e])\ncode = \"def run():\\n\" + textwrap.indent(body, \"    \")\nclass Tok:\n    def text_to_tokens(self, t): return t.split()\nrandom.seed(0)\ndef generate_input_output(n):\n    pos = random.randint(0, 3000)\n    ans = str(random.randint(10**6, 10**7 - 1))\n    return \"x\" * pos + ans + \"y\" * (4000 - pos) + \"Answer:\", [ans]\nns = dict(tqdm=lambda x: x, TOKENIZER=Tok(), generate_input_output=generate_input_output,\n          num_samples=500, num_haystack=10, incremental=1, tokens_to_generate=10, max_seq_length=10**9,\n          write_jsons=[], TASKS={'niah': {'answer_prefix': 'Answer:'}},\n          args=types.SimpleNamespace(remove_newline_tab=False, model_template_token=0))\nexec(code, ns)\nsamples = ns[\"run\"]()\nidx = [x[\"index\"] for x in samples]\nprint(\"samples:\", len(samples), \"distinct index:\", len(set(idx)), \"(expected 500 distinct)\")\ndone = idx[:200]  # simulated interrupted run\nremaining = [x for x in samples if x[\"index\"] not in done]  # call_api.py resume filter\nprint(\"remaining after resume:\", len(remaining), \"expected:\", 300)\nif len(set(idx)) < len(idx) and len(remaining) != 300:\n    print(\"REPRODUCED\")\n    raise SystemExit(1)\nPY\n```\n\nExpected: 500 distinct indexes, and 300 samples left after 200 are done.\nActual on main:\n\n```\nsamples: 500 distinct index: 462 (expected 500 distinct)\nremaining after resume: 278 expected: 300\nREPRODUCED\n```\n\nThe stub generator places the answer at a random offset in a 4000 character text, so the collision rate here depends on that stand-in. With the real `niah.py` and `call_api.py` (4096 tokens, `cl100k_base`, 500 samples of `niah_multikey_3`), a stand-in model, and a prediction file seeded with the first 200 results, the resumed run ended with 206 of 500 predictions.\n\nReproduces on main at `c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a`.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-11-02T15:42:03Z",
+  "github_updated_at": "2026-11-03T17:25:24Z",
+  "github_author": "damienen",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-11-03T17:25:24Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "ruler"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The task named in issue #116, niah_multikey_3, belongs to the original 13-task RULERv1 synthetic suite. At the reported revision, the shared NIAH generator stored the answer character offset in each sample index. When two samples had the same offset, the standalone prediction runner could skip an unfinished sample during resume, and evaluation scored only the prediction rows that were written. Merged PR #117 gives the offset its own variable on the current default branch. Newly generated manifests retain the unique loop counter as the sample index, which is the field the resume filter reads.",
+  "reviewed_at": "2026-12-12T07:47:15Z",
+  "checked_urls": [
+    "https://github.com/NVIDIA/RULER/issues/116",
+    "https://github.com/NVIDIA/RULER/pull/117",
+    "https://github.com/NVIDIA/RULER/commit/92663ff5f2edaad00ea9b92f46668de7afb20b6a",
+    "https://github.com/NVIDIA/RULER/commit/db43f92ff634bbce1c33d1fb15858aec4bba509a",
+    "https://github.com/NVIDIA/RULER/blob/db43f92ff634bbce1c33d1fb15858aec4bba509a/README.md#L63-L77",
+    "https://github.com/NVIDIA/RULER/blob/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/synthetic.yaml#L65-L73",
+    "https://github.com/NVIDIA/RULER/blob/c3f5e3b4f87f97e048793bb510a3a6b19a46bf3a/scripts/data/synthetic/niah.py#L262-L292",
+    "https://github.com/NVIDIA/RULER/blob/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/data/synthetic/niah.py#L262-L292",
+    "https://github.com/NVIDIA/RULER/blob/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/pred/call_api.py#L233-L238",
+    "https://github.com/NVIDIA/RULER/blob/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/eval/evaluate.py#L69-L101"
+  ]
+}

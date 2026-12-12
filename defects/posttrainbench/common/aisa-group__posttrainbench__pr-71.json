@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "posttrainbench__aisa-group__posttrainbench__pr-71",
+  "benchmark_name": "posttrainbench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "PostTrainBench's HTCondor runner logs failed agent runs as normal exits",
+  "summary": "The PostTrainBench v1.2 HTCondor runner logs exit code 0 and a normal exit when the agent or its CUDA preflight fails. The monitor cleanup and timestamping pipeline mask the original failure status.",
+  "canonical_source_url": "https://github.com/aisa-group/PostTrainBench/pull/71",
+  "evidence_urls": [
+    "https://github.com/aisa-group/PostTrainBench/pull/71",
+    "https://github.com/aisa-group/posttrainbench/pull/71",
+    "https://github.com/aisa-group/posttrainbench/issues/20",
+    "https://github.com/aisa-group/posttrainbench/pull/49",
+    "https://github.com/aisa-group/posttrainbench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/README.md#L3-L29",
+    "https://github.com/aisa-group/posttrainbench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/src/harbor_adapter/README.md#L1-L20",
+    "https://github.com/aisa-group/posttrainbench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/src/commit_utils/single_task.sub#L1-L3",
+    "https://github.com/aisa-group/posttrainbench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/src/run_task.sh#L229-L267",
+    "https://github.com/aisa-group/posttrainbench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/src/run_task.sh#L327-L366",
+    "https://github.com/aisa-group/posttrainbench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/src/utils/timestamp_lines.py#L11-L17",
+    "https://github.com/aisa-group/posttrainbench/commit/d8d70141e4aaeb5f357fabbe2c7b5b47c4586bf7",
+    "https://github.com/aisa-group/posttrainbench/commit/e94da917d8a3c320759168e40c7255393c9ceafa",
+    "https://github.com/aisa-group/posttrainbench/blob/e94da917d8a3c320759168e40c7255393c9ceafa/src/run_task.sh#L345-L383",
+    "https://github.com/aisa-group/PostTrainBench/pull/84"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-09-01T07:51:50Z",
+  "last_reviewed_at": "2026-12-12T07:47:34Z",
+  "decision_note": "This decision covers the solve-status defect in the PostTrainBench v1.2 HTCondor reference harness. The submit file invokes src/run_task.sh for the shared evaluation matrix. In the current runner, the monitor cleanup overwrites the agent's shell status, and the timestamping pipeline also masks a failing CUDA check. The outer runner logs the pipeline status as SOLVE_EXIT and prints \"status: exited normally\" for zero. Commit d8d70141e4aaeb5f357fabbe2c7b5b47c4586bf7 added a separate CUDA marker check that stops the job after those diagnostics, so a CUDA failure can still produce misleading diagnostics even when the overall job fails. Issue #20 concerns the addition of exit diagnostics. PR #49 concerns processes being terminated by cleanup. PR #71 is open and proposes preserving the agent's status and enabling pipefail.\n\nThe standalone CPU component reproduction completed successfully. Harbor preflight was inapplicable. It ran the exact inner Bash pipelines from the current runner and PR head with the upstream timestamp filter, substituting controlled CUDA and agent commands. The current pipeline returned 0 for both a CUDA check returning 1 and an agent returning 42. The PR pipeline returned 1 and 42 respectively, and both returned 0 for a successful agent. These results match the reported status masking. The component is shared across the benchmark and runs before task scoring. No individual task, GPU workload, or full HTCondor job was sampled.\n\nReproduction command\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.11-slim python - <<'PY'\nimport pathlib\nimport re\nimport shlex\nimport subprocess\nimport tempfile\nimport urllib.request\n\nbase = \"https://raw.githubusercontent.com/aisa-group/posttrainbench/\"\ncurrent = \"9dacb8e3eb13cf9564c2545a7ddc889f1d8678af\"\nproposed = \"e94da917d8a3c320759168e40c7255393c9ceafa\"\n\ndef read(commit, path):\n    with urllib.request.urlopen(f\"{base}{commit}/{path}\", timeout=30) as response:\n        return response.read().decode()\n\nsources = {commit: read(commit, \"src/run_task.sh\") for commit in (current, proposed)}\nwith tempfile.TemporaryDirectory() as directory:\n    root = pathlib.Path(directory)\n    def write(name, contents):\n        (root / name).write_text(contents)\n\n    write(\"timestamp_lines.py\", read(current, \"src/utils/timestamp_lines.py\"))\n    write(\"check_cuda_writing.py\", \"\")\n    write(\"system_monitor.sh\", \"exec sleep 60\\n\")\n    for label, cuda_rc, agent_rc in ((\"cuda-fails\", 1, 0), (\"agent-fails\", 0, 42), (\"success\", 0, 0)):\n        write(\"check_cuda.py\", f\"print('cuda_rc={cuda_rc}')\\nraise SystemExit({cuda_rc})\\n\")\n        write(\"agent_solve.sh\", f\"echo agent_rc={agent_rc}\\nexit {agent_rc}\\n\")\n        for variant, commit in ((\"current\", current), (\"proposed\", proposed)):\n            lines = [line for line in sources[commit].splitlines()\n                     if 'bash -c \"' in line and \"timestamp_lines.py\" in line]\n            assert len(lines) == 1, lines\n            command = shlex.split(lines[0])[2].replace(r\"\\$\", \"$\")\n            sandbox = re.search(r\"python (\\S+/)check_cuda\\.py\", command)[1]\n            command = command.replace(sandbox, f\"{directory}/\")\n            result = subprocess.run([\"bash\", \"-c\", command], capture_output=True, text=True, timeout=10)\n            assert f\"cuda_rc={cuda_rc}\" in result.stdout, result\n            assert (f\"agent_rc={agent_rc}\" in result.stdout) == (cuda_rc == 0), result\n            expected = 0 if variant == \"current\" else cuda_rc or agent_rc\n            print(f\"{label} {variant}: exit_code={result.returncode}\", flush=True)\n            assert result.returncode == expected, result\nPY\n```",
+  "reported_by": {
+    "login": "tangxiangru",
+    "association": "NONE",
+    "source_url": "https://github.com/aisa-group/PostTrainBench/pull/71",
+    "reported_at": "2026-09-01T07:51:50Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "rank-and-file",
+      "source_url": "https://github.com/aisa-group/PostTrainBench/pull/84",
+      "reported_at": "2026-11-02T14:23:02Z"
+    }
+  ]
+}

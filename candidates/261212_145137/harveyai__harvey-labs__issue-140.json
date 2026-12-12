@@ -1,0 +1,58 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/issues/140",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_issue",
+  "github_number": 140,
+  "title": "Model metadata is duplicated across four registries with no consistency check (mistral-medium-3.5 raises; claude-sonnet-4-7 is a dead entry)",
+  "body": "Model capabilities and metadata are declared independently in four places, and nothing checks that they agree. Two entries have already drifted — one causes a hard failure, the other is dead.\n\nAll references are to `60071cc424d6479569626b8c76d90b958fe2d6c0`.\n\nThe four registries:\n\n| Registry | Location | Declares |\n|---|---|---|\n| `ADAPTIVE_MODELS` | `harness/adapters/anthropic.py:17-24` | adaptive-thinking support |\n| `NO_TEMPERATURE_MODELS` | `harness/adapters/anthropic.py:26-32` | temperature suppression |\n| `AnthropicAdapter.MAX_OUTPUT` | `harness/adapters/anthropic.py:39-47` | output-token cap |\n| `MODEL_INFO` | `evaluation/compare.py:30-...` | display name + pricing |\n\nplus `SWEEP_MATRIX` (`utils/sweep.py`) selecting which models actually run.\n\n## 1. `mistral-medium-3.5` is in SWEEP_MATRIX with no MODEL_INFO entry\n\nSince #108 made unknown models fatal, any comparison whose scope selects a scored Mistral result raises.\n\nReproduction — a results directory with a normal scored run (`config.json` with `\"model\": \"mistral-medium-3.5\"`, `scores.json` with a task, run ID, one criterion result, and token costs), then `python -m evaluation.compare --all`:\n\n```\nTraceback (most recent call last):\n  ...\n  File \".../evaluation/compare.py\", line 506, in compare_all\n    runs = collect_runs()\n  File \".../evaluation/compare.py\", line 183, in collect_runs\n    pretty_label = _pretty_label(model=model_id, effort=effort)\n  File \".../evaluation/compare.py\", line 95, in _pretty_label\n    name, _, _ = _model_info(model)\n  File \".../evaluation/compare.py\", line 90, in _model_info\n    raise ValueError(f\"No model metadata configured for {model!r}\")\nValueError: No model metadata configured for 'mistral-medium-3.5'\n```\n\nExit code 1. The first failure is in labeling, not costing — `_compute_cost` consumes the same metadata but execution raises before reaching it. Scope matters: `--all` always selects the result; `--task` and `--area` raise only when their filter matches.\n\nRunning all 14 unique `SWEEP_MATRIX` model IDs through `_model_info`, this is the **only** failure — every other model resolves, including dated snapshots via prefix matching.\n\nIt is genuinely reachable, not dead config: `create_adapter(\"mistral-medium-3.5\", temperature=0.7, reasoning_effort=\"high\")` returns `MistralAdapter`, and that adapter's `REASONING_MODELS` lists the model. (I didn't make a live Mistral API call, so this shows routing, not that the provider currently accepts the ID.)\n\nThe raise itself looks deliberate — `tests/test_compare.py::test_unknown_model_requires_metadata` asserts it and passes. The gap is that a model already in the sweep matrix isn't \"unknown\" from a user's point of view.\n\n## 2. `claude-sonnet-4-7` appears in exactly one registry\n\nIt is in `NO_TEMPERATURE_MODELS` (`harness/adapters/anthropic.py:30`) and nowhere else — not in `ADAPTIVE_MODELS`, not in `MAX_OUTPUT` (and no existing key is a prefix of it, so the lookup falls through to the 16384 default), not in `MODEL_INFO`, not in `SWEEP_MATRIX`.\n\n`git blame` puts it in `73feb91d` (#108), added alongside the valid `claude-opus-4-7`. Anthropic's catalog goes Sonnet 4.6 → Sonnet 5, with no Sonnet 4.7, so this looks like a stray ID rather than a model awaiting support — the API should reject it before any run completes. Deleting the line is probably the whole fix.\n\nWorth saying explicitly: **Sonnet 4.6 is handled correctly** and shouldn't be changed. It's in `ADAPTIVE_MODELS` and `MAX_OUTPUT` at 64000, and it emits `temperature: 1` alongside thinking, which is what the API requires.\n\n## Why file these together\n\nEither one alone is a one-line fix. Together they show the shape of the problem: a model's capabilities, limits, pricing, and selection are declared in four independent lists, and adding a model means remembering all of them. #108 touched several at once and left drift in two directions — one entry present where it shouldn't be, one absent where it should be.\n\n## Suggested fix\n\nImmediate: add a `MODEL_INFO` entry for `mistral-medium-3.5`, delete the `claude-sonnet-4-7` line. I've left the Mistral pricing out because the tier is your call, and the existing comment notes these are estimates excluding long-context multipliers.\n\nStructural, if it appeals: either a single source of truth for model capabilities and metadata, or a test asserting that every unique model in `SWEEP_MATRIX` resolves through `_model_info` and that entries in the Anthropic capability tuples correspond to a registered model. Happy to send either as a PR once you say which shape you'd want.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harveyai/harvey-labs/issues/140#issuecomment-5514324437",
+      "user": "lavneethora",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-09-02T18:22:06Z",
+      "updated_at": "2026-09-02T18:22:06Z",
+      "body": "Can I work on this?"
+    },
+    {
+      "url": "https://github.com/harveyai/harvey-labs/issues/140#issuecomment-5533416585",
+      "user": "lavneethora",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-09-03T23:24:28Z",
+      "updated_at": "2026-09-03T23:24:28Z",
+      "body": "I have opened [#154](https://github.com/harveyai/harvey-labs/pull/154) for the immediate half of this: the mistral-medium-3.5 MODEL_INFO entry, removing the claude-sonnet-4-7 line, and two tests asserting the registries agree.\n\n@stevenobiajulu, your diagnosis is credited in the PR, and I hope this is a help rather than a duplication.\n\nThe structural question you raised is still open either way. If maintainers prefer a single source of truth for model capabilities and metadata over the tests, that is a larger change and neither of us has picked it up yet.\n\nOne thing worth a maintainer eye: I priced Mistral Medium 3.5 at $1.50 in and $7.50 out per docs.mistral.ai/inference/pricing, since you left the tier blank. Easy to change if that is not the tier in use."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-08-11T13:54:49Z",
+  "github_updated_at": "2026-10-04T02:03:47Z",
+  "github_author": "stevenobiajulu",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-10-04T02:03:47Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The report concerns the Legal Agent Benchmark's shared sweep and comparison harness. At the reported revision, the sweep selected mistral-medium-3.5, and the comparison's label lookup raised for that model because MODEL_INFO lacked a matching entry. Merged PR #154 added the metadata and a sweep consistency test. The latest public release, v1.4.0, still sweeps that model and resolves its label and pricing. The same release excludes the stray claude-sonnet-4-7 capability entry after the adapter changes in #176 and includes a regression test that checks Anthropic capability entries against comparison metadata.",
+  "reviewed_at": "2026-12-12T07:21:14Z",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/issues/140",
+    "https://github.com/harveyai/harvey-labs/pull/154",
+    "https://github.com/harveyai/harvey-labs/blob/60071cc424d6479569626b8c76d90b958fe2d6c0/utils/sweep.py#L237-L238",
+    "https://github.com/harveyai/harvey-labs/blob/60071cc424d6479569626b8c76d90b958fe2d6c0/evaluation/compare.py#L78-L97",
+    "https://github.com/harveyai/harvey-labs/blob/60071cc424d6479569626b8c76d90b958fe2d6c0/evaluation/compare.py#L175-L187",
+    "https://github.com/harveyai/harvey-labs/blob/60071cc424d6479569626b8c76d90b958fe2d6c0/harness/adapters/anthropic.py#L26-L32",
+    "https://github.com/harveyai/harvey-labs/commit/985955a35c54f1119f7f51f8a63a7e53da4f6bc4",
+    "https://github.com/harveyai/harvey-labs/commit/f93ae2ac2831e65892fea83094cfb50149bc2e59",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.4.0",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/README.md",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/utils/sweep.py#L241-L242",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/compare.py#L68",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/harness/adapters/anthropic.py",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/tests/test_compare.py#L62-L106"
+  ]
+}

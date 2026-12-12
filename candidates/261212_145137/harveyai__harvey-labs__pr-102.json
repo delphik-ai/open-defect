@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/pull/102",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_pr",
+  "github_number": 102,
+  "title": "Handle GPT-5.5 judge temperature constraints",
+  "body": "## Summary\n\nGPT-5.5 rejects the `temperature` parameter on the Responses API, so scoring a saved run with `--judge-model gpt-5.5` fails before any criterion is evaluated. This is the judge-path counterpart to #101, which covers the harness generation path.\n\n`_evaluate_openai` in `evaluation/judge.py` now omits `temperature` when `_openai_temperature_unsupported` matches the judge model: `gpt-5.5`, the pro reasoning variants `gpt-5.5-pro` and `gpt-5.4-pro`, and dated snapshots of any of these (`-YYYY-MM-DD` suffix), the same matching as #101. Other OpenAI judge models keep the caller's temperature. Because the parameter is rejected outright, affected judge models run at the provider's default temperature rather than the judge's usual 0.0.\n\n## Test plan\n\n- Added four mocked tests in `tests/test_pipeline.py`: requests for `gpt-5.5`, `gpt-5.5-2026-07-01`, and `gpt-5.4-pro` carry no `temperature` key, and `gpt-5.4` still receives the caller's temperature.\n- `uv run python -m pytest tests/test_pipeline.py -q`: 55 passed.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/102#issuecomment-5922331270",
+      "user": "calvinqi",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-10-01T00:37:19Z",
+      "updated_at": "2026-10-01T00:37:19Z",
+      "body": "I believe we handle this already as of https://github.com/harveyai/harvey-labs/pull/176. Thanks for spotting this! "
+    }
+  ],
+  "linked_pr_diff": "diff --git a/evaluation/judge.py b/evaluation/judge.py\nindex ffad89de4f..7a9fa5aa00 100644\n--- a/evaluation/judge.py\n+++ b/evaluation/judge.py\n@@ -27,6 +27,18 @@\n     \"additionalProperties\": False,\n }\n \n+_OPENAI_TEMPERATURE_UNSUPPORTED_MODELS = {\"gpt-5.5\", \"gpt-5.5-pro\", \"gpt-5.4-pro\"}\n+\n+# Dated snapshot suffix, e.g. \"gpt-5.5-2026-07-01\".\n+_OPENAI_SNAPSHOT_SUFFIX_RE = re.compile(r\"-\\d{4}-\\d{2}-\\d{2}$\")\n+\n+\n+def _openai_temperature_unsupported(model: str) -> bool:\n+    \"\"\"True if the model, or the base model of a dated snapshot, rejects temperature.\"\"\"\n+    base = _OPENAI_SNAPSHOT_SUFFIX_RE.sub(\"\", model)\n+    return base in _OPENAI_TEMPERATURE_UNSUPPORTED_MODELS\n+\n+\n def _detect_provider(model: str) -> str:\n     \"\"\"Return 'anthropic', 'google', 'openai', or 'mistral' from the model name.\"\"\"\n     name = model.lower()\n@@ -165,8 +177,9 @@ def _evaluate_openai(self, prompt: str, temperature: float, _retries: int) -> di\n                 \"model\": self.model,\n                 \"input\": prompt,\n                 \"max_output_tokens\": 16384,\n-                \"temperature\": temperature,\n             }\n+            if not _openai_temperature_unsupported(self.model):\n+                kwargs[\"temperature\"] = temperature\n             if attempt < _retries - 1:\n                 kwargs[\"text\"] = {\n                     \"format\": {\ndiff --git a/tests/test_pipeline.py b/tests/test_pipeline.py\nindex c75546acdd..c4af235ea6 100644\n--- a/tests/test_pipeline.py\n+++ b/tests/test_pipeline.py\n@@ -431,6 +431,66 @@ def test_evaluate_calls_client(self):\n         assert call_kwargs[\"model\"] == \"claude-sonnet-4-6\"\n         assert \"Is pizza good?\" in call_kwargs[\"messages\"][0][\"content\"]\n \n+    def test_gpt_5_5_judge_omits_unsupported_temperature(self):\n+        from evaluation.judge import Judge\n+\n+        with patch(\"evaluation.judge.openai.OpenAI\"):\n+            judge = Judge(model=\"gpt-5.5\")\n+        judge.client = MagicMock()\n+        judge.client.responses.create.return_value = MagicMock(\n+            output_text='{\"verdict\": \"pass\", \"reasoning\": \"ok\"}'\n+        )\n+\n+        judge.evaluate(\"Evaluate this\", {}, temperature=0.7)\n+\n+        kwargs = judge.client.responses.create.call_args.kwargs\n+        assert \"temperature\" not in kwargs\n+\n+    def test_gpt_5_5_snapshot_judge_omits_unsupported_temperature(self):\n+        from evaluation.judge import Judge\n+\n+        with patch(\"evaluation.judge.openai.OpenAI\"):\n+            judge = Judge(model=\"gpt-5.5-2026-07-01\")\n+        judge.client = MagicMock()\n+        judge.client.responses.create.return_value = MagicMock(\n+            output_text='{\"verdict\": \"pass\", \"reasoning\": \"ok\"}'\n+        )\n+\n+        judge.evaluate(\"Evaluate this\", {}, temperature=0.7)\n+\n+        kwargs = judge.client.responses.create.call_args.kwargs\n+        assert \"temperature\" not in kwargs\n+\n+    def test_pro_judge_omits_unsupported_temperature(self):\n+        from evaluation.judge import Judge\n+\n+        with patch(\"evaluation.judge.openai.OpenAI\"):\n+            judge = Judge(model=\"gpt-5.4-pro\")\n+        judge.client = MagicMock()\n+        judge.client.responses.create.return_value = MagicMock(\n+            output_text='{\"verdict\": \"pass\", \"reasoning\": \"ok\"}'\n+        )\n+\n+        judge.evaluate(\"Evaluate this\", {}, temperature=0.7)\n+\n+        kwargs = judge.client.responses.create.call_args.kwargs\n+        assert \"temperature\" not in kwargs\n+\n+    def test_supported_openai_judge_still_sends_temperature(self):\n+        from evaluation.judge import Judge\n+\n+        with patch(\"evaluation.judge.openai.OpenAI\"):\n+            judge = Judge(model=\"gpt-5.4\")\n+        judge.client = MagicMock()\n+        judge.client.responses.create.return_value = MagicMock(\n+            output_text='{\"verdict\": \"pass\", \"reasoning\": \"ok\"}'\n+        )\n+\n+        judge.evaluate(\"Evaluate this\", {}, temperature=0.7)\n+\n+        kwargs = judge.client.responses.create.call_args.kwargs\n+        assert kwargs[\"temperature\"] == 0.7\n+\n     def test_evaluate_from_file(self):\n         from evaluation.judge import Judge, PROMPTS_DIR\n \n",
+  "github_state": "closed",
+  "github_created_at": "2026-07-10T20:38:46Z",
+  "github_updated_at": "2026-10-01T00:37:20Z",
+  "github_author": "stevenobiajulu",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-10-01T00:37:19Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #102 reports a shared Harvey Legal Agent Benchmark grading failure: the OpenAI judge sent an unsupported temperature parameter to the Responses API, causing GPT-5.5 requests to fail before criteria could be graded. Merged PR #173 removed the parameter for GPT-5.5, GPT-5.5 Pro, GPT-5.4 Pro, and their dated snapshots. Merged PR #176 replaced that model list with a shared allowlist. The published v1.4.0 grader adds temperature only for allowlisted models, and its request-shape regression test checks omission for GPT-5.5. None of the models named in PR #102, including their dated snapshots, are allowlisted in v1.4.0.",
+  "reviewed_at": "2026-12-12T07:15:24Z",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/pull/102",
+    "https://github.com/harveyai/harvey-labs/pull/102#issuecomment-5922331270",
+    "https://github.com/harveyai/harvey-labs/commit/7fb77c222e3dbacdb61a9ec6d2b850fed0c55b8b",
+    "https://github.com/harveyai/harvey-labs/pull/173",
+    "https://github.com/harveyai/harvey-labs/commit/83fe609bcfc350833ff0ac33a94f21df2d748d56",
+    "https://github.com/harveyai/harvey-labs/pull/176",
+    "https://github.com/harveyai/harvey-labs/commit/f93ae2ac2831e65892fea83094cfb50149bc2e59",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.4.0",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/README.md#L17-L35",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/judge.py#L201-L221",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/harness/adapters/openai.py#L19-L30",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/tests/test_judge.py#L142-L166"
+  ]
+}

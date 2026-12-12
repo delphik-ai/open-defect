@@ -1,0 +1,63 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/issues/141",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_issue",
+  "github_number": 141,
+  "title": "sweep.py's comparison-dashboard step always exits 2 — evaluation.compare is invoked without its required scope flag, and the error is swallowed",
+  "body": "`utils/sweep.py::generate_report` invokes `evaluation.compare` with no scope argument, but `compare.py` requires one. The subprocess exits 2 before doing any work, the diagnostic is discarded, and the caller ignores the return value — so every non-dry-run sweep finishes without producing `comparison.html` and without saying so.\n\nPer-run `evaluation.report` calls in the same function still succeed. It's specifically the comparison-dashboard step that fails.\n\nVerified against `60071cc424d6479569626b8c76d90b958fe2d6c0`.\n\n## The chain\n\n`utils/sweep.py:568`:\n\n```python\ncmd = [PYTHON, \"-m\", \"evaluation.compare\"]\ntry:\n    result = subprocess.run(cmd, cwd=str(BENCH_ROOT), capture_output=True, text=True)\n    if result.stdout:\n        print(f\"  {result.stdout.strip()}\")\n    return result.returncode == 0\n```\n\n`evaluation/compare.py:683-686` makes scope mandatory:\n\n```python\nscope = parser.add_mutually_exclusive_group(required=True)\n```\n\nDirect invocation:\n\n```\nRAW_EXIT=2\n--- RAW STDOUT ---\n--- RAW STDERR ---\nusage: compare.py [-h] (--task TASK | --area AREA | --all) [--save-images]\ncompare.py: error: one of the arguments --task --area --all is required\n```\n\nThrough `generate_report`, with a real-shaped config ID:\n\n```\nHARNESS_EXIT=0\n--- GENERATE_REPORT STDOUT ---\nRETURN_VALUE=False\n--- GENERATE_REPORT STDERR ---\nSENTINEL_OUTPUT_EXISTS=no\n```\n\nThree things combine to hide it: `capture_output=True` captures stderr but only `result.stdout` is printed, and argparse writes usage errors to **stderr**; `generate_report` correctly returns `False`; and the call site at `utils/sweep.py:747` drops that return value. The outer process exits 0.\n\n## Nothing else generates the dashboard\n\nA repository-wide search found the only programmatic invocation of `evaluation.compare` is `utils/sweep.py:568`, and the only code writing `comparison.html` is `evaluation/compare.py:671`. No CI job, workflow, or script covers it. The three scoped commands documented for manual use do work.\n\nWorth noting: `docs/architecture.md:33` also shows the no-scope form, so the same mistake is in the docs.\n\n## Not a regression\n\n`git log -S` on both sides of the mismatch — the unscoped invocation and the `required=True` group — traces each to initial commit `8133051` (2026-05-06). This path appears never to have worked as committed, which probably explains why no one filed it.\n\n## Suggested fix\n\nI'd rather not prescribe the scope. `--all` is the smallest change that makes the parser accept the command, but it builds a global dashboard from every scored run under `results/`, which isn't necessarily what the current sweep selected. `sweep.py --task` already accepts a single task, an area, or `all`, and `compare.py` has matching views — so passing the sweep's own scope through to `generate_report` and choosing `--task` / `--area` / `--all` accordingly may be closer to the intent. Which did you have in mind?\n\nIndependent of that choice, two things would keep the next failure here visible: print `result.stderr` (or drop `capture_output`) on a non-zero return, and let the result affect the sweep's exit status.\n\nHappy to send a PR once you say which scope behavior you want.\n\n*(Minor, possibly separate: `generate_report`'s `output_path` parameter is passed from `args.output` at the call site but never used in the body.)*\n",
+  "comments": [
+    {
+      "url": "https://github.com/harveyai/harvey-labs/issues/141#issuecomment-6639691991",
+      "user": "zeitcow",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-11-04T19:13:00Z",
+      "updated_at": "2026-11-04T19:13:00Z",
+      "body": "Thanks for the clear write-up, @stevenobiajulu. I checked current main: the lab_core comparison invocation still omits the required scope, captures stderr without displaying it, and has its failure result ignored by the sweep. I also reproduced those paths offline.\n\nI saw your offer to send a PR once the intended scope is clarified—are you still planning the implementation? If you'd welcome help or aren't taking it forward, I'd be happy to contribute the focused fix and regression tests once maintainers confirm how the comparison should follow the sweep's selected scope."
+    },
+    {
+      "url": "https://github.com/harveyai/harvey-labs/issues/141#issuecomment-6646803617",
+      "user": "stevenobiajulu",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-11-05T01:10:25Z",
+      "updated_at": "2026-11-05T01:10:25Z",
+      "body": "Thanks @zeitcow, I appreciate you re-checking it against current main. Please go ahead and take it; I'm not working on an implementation.\n\nSince there's been no maintainer guidance yet, a sensible default might be to pass along whatever scope the sweep ran with (`--task`/`--area`), and fall back to `--all` when the sweep covered everything. A maintainer can adjust that in review. While you're there, it would be good to also print `stderr` on failure, act on `generate_report`'s return value at the call site, and fix the no-scope example in `docs/architecture.md`.\n\nHappy to review the PR.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-08-11T14:01:08Z",
+  "github_updated_at": "2026-11-05T01:10:25Z",
+  "github_author": "stevenobiajulu",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "harvey-lab",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "harvey-lab__harveyai__harvey-labs__issue-141",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Harvey LAB sweeps silently skip comparison dashboards because the required scope is missing",
+  "summary": "The shared Harvey LAB sweep runner calls the comparison CLI without --task, --area, or --all. The CLI exits with status 2 before writing a dashboard. The sweep captures the diagnostic without displaying it and ignores the reporting failure.",
+  "decision_note": "The Harvey LAB v1.4.0 README identifies the execution harness as part of the Legal Agent Benchmark. In that release, the shared sweep reporting step launches the comparison module without arguments, prints only captured stdout, and returns a failure that the sweep entry point ignores. The comparison parser requires exactly one scope and rejects the call before dashboard generation. The same mismatch remains on main. The clear source diff in PR #214 passes the selected scope through to comparison, prints failure diagnostics, and propagates failure to the sweep exit status. Its regression tests cover dashboard creation and failure propagation through the report-only CLI. PR #214 is open and unmerged.",
+  "reviewed_at": "2026-12-12T07:21:46Z",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/issues/141",
+    "https://github.com/harveyai/harvey-labs/issues/141#issuecomment-6639691991",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.4.0",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/README.md#L17-L19",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/utils/sweep.py#L572-L597",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/utils/sweep.py#L783-L789",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/compare.py#L704-L720",
+    "https://github.com/harveyai/harvey-labs/blob/88864e665c5afe29f07e0a300a3757eca3a0480b/lab_core/utils/sweep.py#L588-L597",
+    "https://github.com/harveyai/harvey-labs/blob/88864e665c5afe29f07e0a300a3757eca3a0480b/lab_core/evaluation/compare.py#L735-L751",
+    "https://github.com/harveyai/harvey-labs/pull/214",
+    "https://github.com/harveyai/harvey-labs/blob/6d3252dbe8c95a8b6fc8ee7572999ee05d3a707c/lab_core/utils/sweep.py",
+    "https://github.com/harveyai/harvey-labs/blob/6d3252dbe8c95a8b6fc8ee7572999ee05d3a707c/tests/test_sweep.py#L35-L65"
+  ]
+}

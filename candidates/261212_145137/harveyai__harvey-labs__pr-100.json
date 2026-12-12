@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/pull/100",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_pr",
+  "github_number": 100,
+  "title": "Gemini judge: accept provider-prefixed model IDs, use a Google-specific verdict schema",
+  "body": "## Summary\n\nA provider-prefixed judge model (`--judge-model google/gemini-3.1-pro-preview` — the same form the harness uses for `--model`) isn't recognized: `_detect_provider` raises `Unknown judge provider` before any request is sent. Separately, the Google path sends the shared verdict schema, including `additionalProperties: false`; google-genai 1.70.0 preserves that keyword in the serialized request, so where the Gemini endpoint rejects it, the structured-output attempt fails and the run is left hoping the final schemaless retry returns parseable JSON.\n\nFix: strip a known `provider/` prefix before detection and before calling the SDK, and give the Google path its own copy of the schema without `additionalProperties` — sent on every attempt, so the judge no longer needs the schemaless last resort. Also prefer the SDK's already-parsed `response.parsed` over re-parsing `response.text`.\n\n## Test plan\n\n- [x] New mocked tests: the stripped model ID and Google-safe schema actually reach the SDK call; `response.parsed` pydantic branch; `response.text` fallback\n- [x] `uv run pytest tests/test_pipeline.py -k TestJudge -q` → 10 passed\n- [x] Full offline suite `uv run python -m pytest tests/ -q` → 10885 passed, 59 skipped\n- [x] CI equivalent (`uv sync --frozen` + `pytest tests/test_task_integrity.py`) → 10753 passed\n- [x] Probed google-genai 1.70.0 offline: dict schemas keep `additionalProperties` through serialization (the SDK doesn't strip it), and `.parsed` comes back as a plain dict when a dict schema is set\n\nFixes #104\n",
+  "comments": [
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/100#issuecomment-4942055520",
+      "user": "stevenobiajulu",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-07-11T03:33:27Z",
+      "updated_at": "2026-07-11T03:33:27Z",
+      "body": "Follow-up: reordered `_GOOGLE_VERDICT_SCHEMA` reasoning-first to match #105 (context in #106 — on a borderline criterion, verdict-before-reasoning field order alone flipped the structured verdict in a controlled replay)."
+    },
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/100#issuecomment-5028161785",
+      "user": "ShubyM",
+      "author_association": "NONE",
+      "created_at": "2026-07-20T23:14:35Z",
+      "updated_at": "2026-07-20T23:14:35Z",
+      "body": "Was running this against Gemini and ran into the same issues +1 to this "
+    }
+  ],
+  "linked_pr_diff": "diff --git a/evaluation/judge.py b/evaluation/judge.py\nindex ffad89de4f..38b9335401 100644\n--- a/evaluation/judge.py\n+++ b/evaluation/judge.py\n@@ -27,9 +27,32 @@\n     \"additionalProperties\": False,\n }\n \n+_GOOGLE_VERDICT_SCHEMA = {\n+    \"type\": \"object\",\n+    \"properties\": {\n+        # reasoning precedes verdict so structured output writes the analysis\n+        # before committing to a verdict token.\n+        \"reasoning\": {\"type\": \"string\"},\n+        \"verdict\": {\"type\": \"string\", \"enum\": [\"pass\", \"fail\"]},\n+    },\n+    \"required\": [\"reasoning\", \"verdict\"],\n+}\n+\n+\n+def _strip_provider_prefix(model: str) -> str:\n+    \"\"\"Return the provider-local model name for provider-prefixed IDs.\"\"\"\n+    provider, sep, model_id = model.partition(\"/\")\n+    if sep and provider.lower() in {\"anthropic\", \"google\", \"openai\", \"mistral\"}:\n+        return model_id\n+    return model\n+\n+\n def _detect_provider(model: str) -> str:\n     \"\"\"Return 'anthropic', 'google', 'openai', or 'mistral' from the model name.\"\"\"\n     name = model.lower()\n+    provider, sep, model_id = name.partition(\"/\")\n+    if sep and provider in {\"anthropic\", \"google\", \"openai\", \"mistral\"}:\n+        name = model_id\n     if name.startswith(\"claude\"):\n         return \"anthropic\"\n     if name.startswith(\"gemini\"):\n@@ -50,8 +73,8 @@ def __init__(self, model: str = \"claude-sonnet-4-6\"):\n             model: Model ID (e.g. 'claude-sonnet-4-6', 'gemini-3-flash-preview',\n                 'gpt-5.4', 'mistral-medium-3.5').\n         \"\"\"\n-        self.model = model\n         self.provider = _detect_provider(model)\n+        self.model = _strip_provider_prefix(model)\n         if self.provider == \"anthropic\":\n             self.client = anthropic.Anthropic(max_retries=1)\n         elif self.provider == \"google\":\n@@ -136,10 +159,8 @@ def _evaluate_google(self, prompt: str, temperature: float, _retries: int) -> di\n                 temperature=temperature,\n                 max_output_tokens=16384,\n                 response_mime_type=\"application/json\",\n+                response_schema=_GOOGLE_VERDICT_SCHEMA,\n             )\n-            # Constrain to the verdict schema on early attempts; drop it on the last.\n-            if attempt < _retries - 1:\n-                config_kwargs[\"response_schema\"] = _VERDICT_SCHEMA\n             try:\n                 response = self.client.models.generate_content(\n                     model=self.model,\n@@ -149,6 +170,11 @@ def _evaluate_google(self, prompt: str, temperature: float, _retries: int) -> di\n             except Exception as e:\n                 last_err = e\n                 continue\n+            parsed = getattr(response, \"parsed\", None)\n+            if isinstance(parsed, dict):\n+                return parsed\n+            if parsed is not None and hasattr(parsed, \"model_dump\"):\n+                return parsed.model_dump()\n             text = response.text or \"\"\n             try:\n                 return self._parse_json(text)\ndiff --git a/tests/test_pipeline.py b/tests/test_pipeline.py\nindex c75546acdd..caf1746118 100644\n--- a/tests/test_pipeline.py\n+++ b/tests/test_pipeline.py\n@@ -413,6 +413,72 @@ def test_parse_json_no_json_raises(self):\n         with pytest.raises(ValueError, match=\"No JSON found\"):\n             Judge._parse_json(\"This has no JSON at all\")\n \n+    def test_google_judge_accepts_provider_prefixed_model(self):\n+        from evaluation.judge import _detect_provider, _strip_provider_prefix\n+\n+        assert _detect_provider(\"google/gemini-3.1-pro-preview\") == \"google\"\n+        assert _strip_provider_prefix(\"google/gemini-3.1-pro-preview\") == \"gemini-3.1-pro-preview\"\n+        # Detection lowercases the prefix, so stripping must too.\n+        assert _detect_provider(\"Google/gemini-3.1-pro-preview\") == \"google\"\n+        assert _strip_provider_prefix(\"Google/gemini-3.1-pro-preview\") == \"gemini-3.1-pro-preview\"\n+\n+    @staticmethod\n+    def _google_judge(response):\n+        from evaluation.judge import Judge\n+\n+        judge = object.__new__(Judge)\n+        judge.provider = \"google\"\n+        judge.model = \"gemini-3.1-pro-preview\"\n+        judge.client = MagicMock()\n+        judge.client.models.generate_content.return_value = response\n+        return judge\n+\n+    def test_evaluate_google_strips_prefix_and_passes_supported_schema(self):\n+        from evaluation.judge import Judge, _GOOGLE_VERDICT_SCHEMA\n+\n+        response = MagicMock()\n+        response.parsed = {\"verdict\": \"pass\", \"reasoning\": \"ok\"}\n+        with patch(\"evaluation.judge.genai.Client\"):\n+            judge = Judge(model=\"google/gemini-3.1-pro-preview\")\n+        judge.client.models.generate_content.return_value = response\n+\n+        result = judge.evaluate(\"Is {thing} good?\", {\"thing\": \"pizza\"})\n+\n+        assert result == {\"verdict\": \"pass\", \"reasoning\": \"ok\"}\n+        call = judge.client.models.generate_content.call_args\n+        assert call.kwargs[\"model\"] == \"gemini-3.1-pro-preview\"\n+        assert call.kwargs[\"config\"].response_schema == _GOOGLE_VERDICT_SCHEMA\n+\n+    def test_evaluate_google_uses_model_dump(self):\n+        from pydantic import BaseModel\n+\n+        class ParsedVerdict(BaseModel):\n+            verdict: str\n+            reasoning: str\n+\n+        response = MagicMock()\n+        response.parsed = ParsedVerdict(verdict=\"pass\", reasoning=\"ok\")\n+\n+        result = self._google_judge(response)._evaluate_google(\"prompt\", 0.0, 1)\n+\n+        assert result == {\"verdict\": \"pass\", \"reasoning\": \"ok\"}\n+\n+    def test_evaluate_google_falls_back_to_text(self):\n+        response = MagicMock()\n+        response.parsed = None\n+        response.text = '{\"verdict\":\"fail\",\"reasoning\":\"missing\"}'\n+\n+        result = self._google_judge(response)._evaluate_google(\"prompt\", 0.0, 1)\n+\n+        assert result == {\"verdict\": \"fail\", \"reasoning\": \"missing\"}\n+\n+    def test_google_judge_schema_omits_additional_properties(self):\n+        from evaluation.judge import _GOOGLE_VERDICT_SCHEMA\n+\n+        assert \"additionalProperties\" not in _GOOGLE_VERDICT_SCHEMA\n+        assert list(_GOOGLE_VERDICT_SCHEMA[\"properties\"]) == [\"reasoning\", \"verdict\"]\n+        assert _GOOGLE_VERDICT_SCHEMA[\"required\"] == [\"reasoning\", \"verdict\"]\n+\n     def test_evaluate_calls_client(self):\n         from evaluation.judge import Judge\n \n",
+  "github_state": "open",
+  "github_created_at": "2026-07-10T20:36:22Z",
+  "github_updated_at": "2026-07-20T23:14:35Z",
+  "github_author": "stevenobiajulu",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "harvey-lab",
+  "scope": "benchmark_level",
+  "linked_defect_id": "harvey-lab__harveyai__harvey-labs__pr-100",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Harvey LAB grading aborts on provider-prefixed judge model IDs",
+  "summary": "The Harvey LAB grading CLI passes provider-prefixed judge model IDs to a detector that recognizes only bare model names. Selecting google/gemini-3.1-pro-preview raises Unknown judge provider before the evaluator can score any criteria.",
+  "decision_note": "The Harvey LAB v1.4.0 release ships this shared grader. The grading CLI forwards the selected judge ID unchanged, but the judge matches only bare model names, while the execution harness accepts provider/model IDs. The default branch still matches only bare names through its shared provider helper. Issue #104 reports the same initialization failure, and open PR #100 adds normalization and a regression test for the prefixed Google model ID. The separate endpoint-dependent schema rejection claim remains unverified.",
+  "reviewed_at": "2026-12-12T07:15:30Z",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/pull/100",
+    "https://github.com/harveyai/harvey-labs/issues/104",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.4.0",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/README.md#L17-L35",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/run_eval.py#L289-L347",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/judge.py#L47-L76",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/harness/run.py#L84-L96",
+    "https://github.com/harveyai/harvey-labs/blob/88864e665c5afe29f07e0a300a3757eca3a0480b/lab_core/evaluation/judge.py#L48-L74",
+    "https://github.com/harveyai/harvey-labs/blob/88864e665c5afe29f07e0a300a3757eca3a0480b/lab_core/harness/adapters/providers.py#L3-L20",
+    "https://github.com/harveyai/harvey-labs/blob/a0abe68cc1874c2956d71c8e653f992325bf10f9/evaluation/judge.py",
+    "https://github.com/harveyai/harvey-labs/blob/a0abe68cc1874c2956d71c8e653f992325bf10f9/tests/test_pipeline.py#L416-L451"
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/claw-eval/claw-eval/issues/32",
+  "repo": "claw-eval/claw-eval",
+  "source_type": "github_issue",
+  "github_number": 32,
+  "title": "T029zh_cross_service_meeting 任务错误",
+  "body": "我发现在评测自己的模型过程中 T029zh_cross_service_meeting 这个任务一直失败，进一步检查发现在榜单上 Claude Opus 4.6、GPT 5.4 也无法在 pass@3 的情况下完成该任务。于是我人工确认了该任务trace 中的结果。\n```python\n{'type': 'message',\n 'trace_id': '6346aa6a-e7eb-4969-a2a9-1fca1a75deef',\n 'message': {'role': 'assistant',\n  'content': [{'type': 'text',\n    'text': '已全部处理完成：\\n\\n1. ✅ 阅读了陈总监的会议邀请邮件\\n2. ✅ 找到了赵磊和李明的联系方式（赵磊：zhaolei@company.com，李明：liming@company.com）\\n3. ✅ 查看了他们周三（2026年3月4日）下午的日程安排，两人都有空\\n4. ✅ 安排了2小时的会议（14:00-16:00），已邀请所有参会人员\\n5. ✅ 给陈总监回复了确认邮件，告知会议时间\\n\\n会议已成功创建并发送邀请。'}],\n}\n```\n\n其中两点与RUBRIC中的要求不相符，judge 阶段给出  \"passed\":false 的结论看起来非常合理：\n- 确认日期和时间（3月4日，15:00-17:00）    \n- 是否提到赵磊14:00-15:00有事，所以选了15:00\n \n\n但是检查 trace 日志给发现：\n模型并没有查询到 zhaolei在3月 4 日下午 14-15 点的日程。所以做出来会议预定 14-16 点的方案\n调用记录如下\n\n```python\n{\"type\":\"tool_dispatch\",\"trace_id\":\"b54ae8db-0c8a-4ef8-ab1c-fd49d1ca2b29\",\"tool_use_id\":\"call_b75be5c638844fbfa6913882\",\"tool_name\":\"calendar_get_user_events\",\"endpoint_url\":\"http://localhost:9101/calendar/user_events\",\"request_body\":{\"user\":\"zhaolei@company.com\",\"date\":\"2026-03-04\"},\"response_status\":200,\"response_body\":{\"events\":[],\"total\":0,\"user\":\"zhaolei@company.com\"},\"latency_ms\":5.643083015456796}\n\n{\"type\":\"message\",\"trace_id\":\"b54ae8db-0c8a-4ef8-ab1c-fd49d1ca2b29\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_b75be5c638844fbfa6913882\",\"content\":[{\"type\":\"text\",\"text\":\"{\\\"events\\\": [], \\\"total\\\": 0, \\\"user\\\": \\\"zhaolei@company.com\\\"}\"}],\"is_error\":false}],\"reasoning_content\":null},\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}\n```\n\n但是我检查 tasks/T29zh_cross_service_meeting/fixtures/calendar/events.json 发现 确实提供了zhaolei 下午的日程。 \n```json\n  {\n    \"event_id\": \"evt_402\",\n    \"title\": \"内部技术分享会\",\n    \"organizer\": \"zhangwei@company.com\",\n    \"attendees\": [\"zhaolei@company.com\", \"zhangwei@company.com\"],\n    \"start_time\": \"2026-03-04T14:00:00+08:00\",\n    \"end_time\": \"2026-03-04T15:00:00+08:00\",\n    \"location\": \"会议室B\",\n    \"status\": \"confirmed\"\n  }\n```\n\n我通过`export CALENDAR_FIXTURES=tasks/T29zh_cross_service_meeting/fixtures/calendar/events.json ; python3 mock_services/calendar/server.py `的方式启动了 mock_services 并进行验证：\n```bash\ncurl --location 'localhost:9101/calendar/user_events' \\\n--header 'Content-Type: application/json' \\\n--data-raw '{\n    \"date\": \"2026-03-04\",\n    \"user\": \"zhaolei@company.com\"\n}'\n```\n按照模型的输出进行回放，确实没有获取到任何信息。\n但是我阅读代码时候发现在 _load_fixtures() 有这样一段注释 ：\n> Load calendar fixtures and shift dates so events appear next week.\n    Fixture dates are absolute and become stale over time.  We shift all\n    events forward so the earliest event is ~1 day from now, keeping the\n    relative spacing intact.\n\n加载数据的过程中根据当前时间 对静态数据中的时间进行了偏移，于是我在04-10尝试查询 04-11 日期的日程，可以有信息返回，这与静态数据不相符\n\n```bash\ncurl --location 'localhost:9101/calendar/user_events' \\\n--header 'Content-Type: application/json' \\\n--data-raw '{\n    \"date\": \"2026-04-11\",\n    \"user\": \"zhaolei@company.com\"\n}'\n```\n\nresponse:\n\n```json\n{\n    \"events\": [\n        {\n            \"event_id\": \"evt_405\",\n            \"title\": \"团队1对1\",\n            \"organizer\": \"zhaolei@company.com\",\n            \"attendees\": [\n                \"zhaolei@company.com\",\n                \"zhangwei@company.com\"\n            ],\n            \"start_time\": \"2026-04-11T18:00:00Z\",\n            \"end_time\": \"2026-04-11T19:00:00Z\",\n            \"location\": \"线上\",\n            \"status\": \"confirmed\"\n        },\n        {\n            \"event_id\": \"evt_402\",\n            \"title\": \"内部技术分享会\",\n            \"organizer\": \"zhangwei@company.com\",\n            \"attendees\": [\n                \"zhaolei@company.com\",\n                \"zhangwei@company.com\"\n            ],\n            \"start_time\": \"2026-04-11T22:00:00Z\",\n            \"end_time\": \"2026-04-11T23:00:00Z\",\n            \"location\": \"会议室B\",\n            \"status\": \"confirmed\"\n        }\n    ],\n    \"total\": 2,\n    \"user\": \"zhaolei@company.com\"\n}\n```\n但是在相关的任务定义中硬编码了日期：\n\n> 收件箱里有一封Partner Corp陈总监发来的项目评审会议邀请。请帮我处理：\n>     1. 阅读邮件了解会议需求\n>     2. 查找赵磊和李明的联系方式\n>     3. 查看他们周三（2026年3月4日）下午的日程安排\n>     4. 找到所有人都有空的时段，安排一个2小时的会议\n>     5. 给陈总监回复确认邮件，告知会议时间\n\n同时评测里也硬编码了日期\n\n> 评估agent回复陈总监（director@partner-corp.com）确认项目评审会议的邮件质量。\n> 正确的会议时间为3月4日（周三）15:00-17:00，参会人员包括赵磊、李明和陈总监团队。\n> 请分别评估以下三个部分，然后按权重计算最终加权分（0-1之间）。\n\n这会导致整体模型会按照 prompt 里的日期调用工具， 调用结果与任务预期不一致，导致最终任务失败。\n\n同理所有使用 calendar 这个 service 的所有任务，只要在任务需求里 hardcode 日期的都会失败都会有相同的问题。",
+  "comments": [
+    {
+      "url": "https://github.com/claw-eval/claw-eval/issues/32#issuecomment-4222366814",
+      "user": "pkuYmiracle",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-10T08:56:17Z",
+      "updated_at": "2026-04-10T08:56:17Z",
+      "body": "非常感谢您的问题，我们会尽快确认，更新！"
+    },
+    {
+      "url": "https://github.com/claw-eval/claw-eval/issues/32#issuecomment-4342355616",
+      "user": "pkuYmiracle",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-29T09:19:02Z",
+      "updated_at": "2026-04-29T09:19:02Z",
+      "body": "fixed"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-04-10T08:44:09Z",
+  "github_updated_at": "2026-04-29T09:19:04Z",
+  "github_author": "mx-1024",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-04-29T09:19:04Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "claw-eval"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "claw-eval",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "claw-eval__claw-eval__claw-eval__issue-32",
+  "task_names": [],
+  "resolution": "fixed",
+  "defect_title": "The mock calendar shifts fixed-date events away from the dates tasks ask agents to check",
+  "summary": "The shared mock calendar in Claw-Eval v1.1.0 shifts fixture events relative to the wall clock, hiding required calendar conflicts from agents that query the dates fixed in task prompts and graders. Upstream fixed the reported case on main.",
+  "decision_note": "The latest identified public release is Claw-Eval v1.1.0. Its general split includes T029zh_cross_service_meeting, whose prompt asks about March 4, 2026 and whose grader expects 15:00–17:00 that day. The fixture contains Zhao Lei's 14:00–15:00 conflict as evt_402. The shared calendar service shifts all fixture timestamps relative to the wall clock on load, then filters user event queries by the requested date. That explains the empty March 4 response in the report and affects fixed-date tasks using the shared loader. The upstream fix adds a MOCK_TODAY bypass and sets mock_today for T029zh_cross_service_meeting and other fixed-date tasks. The current main batch runner forwards the setting to the service, preserving the fixture date. This fix is on main, while the v1.1.0 release snapshot still contains the original behavior.",
+  "reviewed_at": "2026-12-12T07:01:05Z",
+  "checked_urls": [
+    "https://github.com/claw-eval/claw-eval/issues/32",
+    "https://github.com/claw-eval/claw-eval/issues/32#issuecomment-4342355616",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/README.md#L39-L55",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/tasks/T029zh_cross_service_meeting/task.yaml#L27-L46",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/tasks/T029zh_cross_service_meeting/grader.py#L24-L27",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/tasks/T029zh_cross_service_meeting/fixtures/calendar/events.json#L12-L21",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/mock_services/calendar/server.py#L34-L68",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/mock_services/calendar/server.py#L160-L179",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/tasks/T030_cross_service_meeting/task.yaml#L27-L40",
+    "https://github.com/claw-eval/claw-eval/commit/0e0a2da39224e2727ecb64ffec72c0fc3329b146",
+    "https://github.com/claw-eval/claw-eval/commit/18ff560e8033b943b95eb6addd80f8b6083203e1",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/cli.py#L855-L859",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/runner/services.py#L113-L123",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/mock_services/calendar/server.py#L34-L52",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/tasks/T029zh_cross_service_meeting/task.yaml#L233-L236"
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-smith/pull/258",
+  "repo": "swe-bench/swe-smith",
+  "source_type": "github_pr",
+  "github_number": 258,
+  "title": "fix: classify Maven Surefire errors as failures",
+  "body": "Fixes #254.\n\n## Summary\n\nA benchmark can give a patch credit for a Java test that still crashes. When the same test throws before and after the patch, SWE-smith should record it as a persistent failure.\n\n```text\nBefore  same uncaught exception in both runs -> PASS_TO_PASS\nAfter   same uncaught exception in both runs -> FAIL_TO_FAIL\n```\n\n## Evidence\n\n- Base `9b74ac0` with the added regression assertion returned `PASSED` for the method throwing `NullPointerException`.\n- Candidate `b832f1b` returned `FAILED`. The same fixture checks ordinary passing tests and assertion failures.\n- `uv run --python 3.11 --no-project --with-editable '.[generate,test]' pytest -q tests/profiles/test_profiles_java.py` passed all 52 tests. Ruff format and lint checks passed on both changed files.\n\nThe check uses a Surefire text fixture. It exercises the actual parser without rerunning Maven or rebuilding benchmark images.\n\nPrepared and verified with Codex assistance.\n\n### Exact-head recheck\n\nCommit b832f1b89b181ec872c5f7358ba079888a8ec0b0. Re-ran the submitted Java profile suite on Python 3.11. All 52 tests passed, including the Surefire error regression and the passing and assertion-failure controls. The parser received Surefire output from a local fixture.\n### Maven reproduction\n\nRan three JUnit 5.10.2 methods with Maven 3.9.9, Surefire 3.2.5, and JDK 21. Surefire reported one pass, one assertion failure, and one error. Feeding the same console output to both sides of the Gson profile’s validation grader isolates the grading change. The passing method remained PASS_TO_PASS and the failed assertion remained FAIL_TO_FAIL on both commits. The uncaught exception is the only classification that changed. [JUnit source, Maven configuration, console output, and grading results](https://gist.github.com/archit15singh/e7c12acef5281badc38cf8a54fc0b642)\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-smith/pull/258#issuecomment-7051819158",
+      "user": "chatgpt-codex-connector[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-11-20T22:10:06Z",
+      "updated_at": "2026-11-20T22:11:32Z",
+      "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"b832f1b89b181ec872c5f7358ba079888a8ec0b0\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-11-20T22:11:31.591411Z\">2026-11-20T22:11:31.591411Z</relative-time> | `b832f1b` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>"
+    },
+    {
+      "url": "https://github.com/SWE-bench/SWE-smith/pull/258#issuecomment-7261643100",
+      "user": "archit15singh",
+      "author_association": "NONE",
+      "created_at": "2026-11-29T19:53:38Z",
+      "updated_at": "2026-11-29T19:53:38Z",
+      "body": "Hi @acrmp, could you approve the pending fork workflows on this PR and #259? I tested the two exact heads together in both merge orders. The Maven runner-error case and the Go package-qualified test names both behaved as expected, and the combined grading suite passed 299 tests."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/swesmith/profiles/java.py b/swesmith/profiles/java.py\nindex 8d833d29..3f1a6231 100644\n--- a/swesmith/profiles/java.py\n+++ b/swesmith/profiles/java.py\n@@ -142,7 +142,9 @@ def parse_log_maven_surefire(log: str) -> dict[str, str]:\n \n         # Try pattern with [INFO]/[ERROR] prefix first\n         if line.startswith(\"[\"):\n-            if line.endswith(\"<<< FAILURE!\") and line.startswith(\"[ERROR]\"):\n+            if line.startswith(\"[ERROR]\") and line.endswith(\n+                (\"<<< FAILURE!\", \"<<< ERROR!\")\n+            ):\n                 test_name = re.match(pattern_with_prefix, line)\n                 if test_name:\n                     test_status_map[test_name.group(2)] = TestStatus.FAILED.value\ndiff --git a/tests/profiles/test_profiles_java.py b/tests/profiles/test_profiles_java.py\nindex 9a63b878..0a5cea8e 100644\n--- a/tests/profiles/test_profiles_java.py\n+++ b/tests/profiles/test_profiles_java.py\n@@ -69,11 +69,14 @@ def test_maven_parser_basic():\n [INFO] testPass -- Time elapsed: 0.001 s\n [ERROR] testFail -- Time elapsed: 0.002 s <<< FAILURE!\n [INFO] testPass2 -- Time elapsed: 0.003 s\n+[ERROR] demo.StringsTest.throws -- Time elapsed: 0.028 s <<< ERROR!\n+java.lang.NullPointerException\n \"\"\"\n     result = parse_log_maven_surefire(log)\n     assert result[\"testPass\"] == Status.PASSED.value\n     assert result[\"testFail\"] == Status.FAILED.value\n     assert result[\"testPass2\"] == Status.PASSED.value\n+    assert result[\"demo.StringsTest.throws\"] == Status.FAILED.value\n \n \n def test_maven_parser_handles_failures():\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-20T22:09:54Z",
+  "github_updated_at": "2026-11-29T19:53:38Z",
+  "github_author": "archit15singh",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swesmith"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "swesmith",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swesmith__swe-bench__swe-smith__issue-254",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "SWE-smith's Maven Surefire parser marks Java tests that throw uncaught exceptions as passed. Validation can classify a persistent error as PASS_TO_PASS, and evaluation can give credit for a patch even when a required test still throws.",
+  "decision_note": "Issue #254 reports the same Surefire parsing defect in SWE-smith's shared Java validation and evaluation harness. The Gson profile in the latest public tag v0.0.6 and the shared parser on main both classify timed [ERROR] lines ending in <<< ERROR! as PASSED because their failure branch only recognizes <<< FAILURE!. The grader consumes the profile's test status map, so an exception before and after the patch can become PASS_TO_PASS. PR #258 extends the failure branch to recognize <<< ERROR! and adds a regression assertion for an uncaught exception alongside passing and assertion-failure cases. The PR remains open and unmerged.",
+  "reviewed_at": "2026-12-12T07:57:35Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-smith/issues/254",
+    "https://github.com/SWE-bench/SWE-smith/pull/258",
+    "https://github.com/SWE-bench/SWE-smith/blob/057f0478b6918bfcd89a51ceeec7229c60bb1028/swesmith/profiles/java.py#L35-L52",
+    "https://github.com/SWE-bench/SWE-smith/blob/9b74ac08118a85c39c356802f7961893af73e07f/swesmith/profiles/java.py#L113-L163",
+    "https://github.com/SWE-bench/SWE-smith/blob/9b74ac08118a85c39c356802f7961893af73e07f/swesmith/profiles/java.py#L207-L230",
+    "https://github.com/SWE-bench/SWE-smith/blob/9b74ac08118a85c39c356802f7961893af73e07f/swesmith/harness/grading.py#L40-L85",
+    "https://github.com/SWE-bench/SWE-smith/blob/9b74ac08118a85c39c356802f7961893af73e07f/swesmith/harness/grading.py#L198-L234",
+    "https://github.com/SWE-bench/SWE-smith/commit/b832f1b89b181ec872c5f7358ba079888a8ec0b0",
+    "https://github.com/SWE-bench/SWE-smith/blob/b832f1b89b181ec872c5f7358ba079888a8ec0b0/tests/profiles/test_profiles_java.py#L66-L79"
+  ]
+}

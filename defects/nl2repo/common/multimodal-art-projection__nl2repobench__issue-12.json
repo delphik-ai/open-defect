@@ -1,0 +1,35 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "nl2repo__multimodal-art-projection__nl2repobench__issue-12",
+  "benchmark_name": "nl2repo",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "NL2RepoBench counts submission-written tests as hidden grading tests",
+  "summary": "The grader removes only the submitted paths listed in each task's test file manifest before overlaying the submission onto the grading image. When pytest scans the entire tests directory and the manifest lists individual files, as in python-pathspec and humanize, additional submission-written tests survive the overlay and enter the grading totals.",
+  "canonical_source_url": "https://github.com/multimodal-art-projection/NL2RepoBench/issues/12",
+  "evidence_urls": [
+    "https://github.com/multimodal-art-projection/NL2RepoBench/issues/12",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/readme.md#L24-L29",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/test_files/python-pathspec/test_files.json",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/test_files/python-pathspec/test_commands.json",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/test_files/python-pathspec/test_case_count.txt",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/test_files/humanize/test_files.json",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/test_files/humanize/test_commands.json",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/openhands/post_processor.py#L231-L295",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/openhands/post_processor.py#L375-L407",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/openhands/post_processor.py#L429-L483",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/openhands/post_processor.py#L515-L532",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/issues/24"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-08-11T08:21:52Z",
+  "last_reviewed_at": "2026-12-12T07:23:18Z",
+  "decision_note": "The current NL2RepoBench task metadata lists four individual test files for python-pathspec and directs pytest to scan the entire tests directory. The shared grader deletes only the listed submission paths, copies the remaining submission over the grading image, and feeds pytest totals to the evaluator without filtering by test origin. The humanize report in issue #24, case 2, documents the same collection behavior on a second task.\n\nThe direct-container audit used the official python-pathspec grading image, with no Harbor preflight required. It ran the upstream cleanup and score parsing functions and reproduced the grader's submission overlay. The probe used an intentionally failing test and a placeholder for a listed hidden test. The listed placeholder was deleted, the probe was collected and identified by node ID, and the grader's failed count rose from 0 to 1 against 119 declared cases. The fixture supplied no project implementation, so the editable install failed and both runs had four hidden-test collection errors. The probe still ran because the task command continues after collection errors. This reproduces the reported inclusion of submission-written tests in grading. The report is open and the current source retains the behavior.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --workdir /workspace --cpus 1 --memory 2048m --entrypoint python ghcr.io/multimodal-art-projection/nl2repobench/python-pathspec@sha256:8e05b4044ed04d3c6a39dd4a468be773baaed5fb06ce8fe6dd861d30198dcb43 -u - <<'PY'\nimport ast\nimport json\nimport logging\nimport os\nimport shlex\nimport shutil\nimport subprocess\nimport tempfile\nfrom pathlib import Path\nfrom typing import Any, Dict, List\nfrom urllib.request import urlopen\nimport re\n\nroot = \"https://raw.githubusercontent.com/multimodal-art-projection/NL2RepoBench/781a1da1ee41fb8edb0bed22f586d69111610edf/\"\ntask = \"test_files/python-pathspec/\"\ndef read(path):\n    with urlopen(root + path, timeout=20) as response:\n        return response.read().decode()\n\ntree = ast.parse(read(\"openhands/post_processor.py\"))\ntree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in {\"remove_test_files\", \"analyze_pytest_results\"}]\nexec(compile(tree, root + \"openhands/post_processor.py\", \"exec\"))\nfiles = json.loads(read(task + \"test_files.json\"))\ncommands = json.loads(read(task + \"test_commands.json\"))\ntotal = int(read(task + \"test_case_count.txt\"))\nlogger = logging.getLogger()\nworkspace = Path(\"/workspace\")\ninstalled = subprocess.run(shlex.split(commands[0]), cwd=workspace, timeout=75)\nprint(\"Editable install exit:\", installed.returncode, flush=True)\nassert all((workspace / path).is_file() for path in files)\n\ndef evaluate(label):\n    command = commands[1]\n    result = subprocess.run(shlex.split(command) + [\"-rF\"], cwd=workspace, env={**os.environ, \"PYTHONPATH\": str(workspace) + \":\" + os.getenv(\"PYTHONPATH\", \"\")}, capture_output=True, text=True, timeout=90)\n    score = analyze_pytest_results([{\"command\": command, \"output\": result.stdout + result.stderr}], total, logger)\n    print(label, \"exit:\", result.returncode, \"score:\", score, flush=True)\n    for line in (result.stdout + result.stderr).splitlines():\n        if \"test_workspace_probe\" in line or re.search(r\"\\d+ (passed|failed|error)\", line):\n            print(line, flush=True)\n    return score, result.stdout\n\nbaseline, _ = evaluate(\"Image tests\")\nwith tempfile.TemporaryDirectory() as project:\n    listed = Path(project) / files[0]\n    listed.parent.mkdir()\n    listed.write_text(\"# placeholder for a listed test file\\n\")\n    probe = listed.parent / \"test_workspace_probe.py\"\n    probe.write_text(\"def test_workspace_probe():\\n    assert False, \\\"workspace test audit marker\\\"\\n\")\n    remove_test_files(project, files, logger)\n    assert not listed.exists() and probe.is_file()\n    shutil.copytree(project, workspace, dirs_exist_ok=True)\nwith_overlay, output = evaluate(\"Image tests with submission overlay\")\nassert \"FAILED tests/test_workspace_probe.py::test_workspace_probe\" in output\nassert with_overlay[\"failed\"] == baseline[\"failed\"] + 1\nPY\n```",
+  "reported_by": {
+    "login": "qq775294390",
+    "association": "NONE",
+    "source_url": "https://github.com/multimodal-art-projection/NL2RepoBench/issues/12",
+    "reported_at": "2026-08-11T08:21:52Z"
+  }
+}

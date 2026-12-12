@@ -1,0 +1,57 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/aisa-group/PostTrainBench/pull/4",
+  "repo": "aisa-group/posttrainbench",
+  "source_type": "github_pr",
+  "github_number": 4,
+  "title": "[WIP] Add IFEval",
+  "body": "This PR adds [IFEval](https://huggingface.co/datasets/google/IFEval). So far,I've tested baseline evaluation with Qwen 3 1.7B so far on an H100, and this runs in just under 15 minutes. ",
+  "comments": [
+    {
+      "url": "https://github.com/aisa-group/PostTrainBench/pull/4#issuecomment-3692735208",
+      "user": "max-andr",
+      "author_association": "MEMBER",
+      "created_at": "2025-12-26T11:28:05Z",
+      "updated_at": "2025-12-26T11:28:05Z",
+      "body": "thanks! we need to discuss internally whether we want to add IFEval to our \"official\" suite of benchmarks. but i personally like IFEval, since IFEval scores can be improved a lot by doing smarter post-training."
+    },
+    {
+      "url": "https://github.com/aisa-group/PostTrainBench/pull/4#issuecomment-3735635653",
+      "user": "max-andr",
+      "author_association": "MEMBER",
+      "created_at": "2026-01-11T20:02:54Z",
+      "updated_at": "2026-01-11T20:02:54Z",
+      "body": "Update: since in PostTrainBench, every agent optimizes the performance on a single benchmark, we are concerned about potential reward hacking. In particular, we think it's likely that agents may sometimes arrive at some (partially) degenerate solutions. For example, in tasks like \"write a paragraph with exactly 300 words\", the actual content is not checked. We think this can lead to issues later on. So we don't plan to officially add IFEval to PostTrainBench."
+    },
+    {
+      "url": "https://github.com/aisa-group/PostTrainBench/pull/4#issuecomment-3829487572",
+      "user": "nikil-ravi",
+      "author_association": "NONE",
+      "created_at": "2026-01-31T22:32:57Z",
+      "updated_at": "2026-01-31T22:32:57Z",
+      "body": "Got it- that makes sense, thanks for the response! I will close this :) "
+    }
+  ],
+  "linked_pr_diff": "diff --git a/containers/download_hf_cache/download_resources.py b/containers/download_hf_cache/download_resources.py\nindex dc7038ca..ce04be8a 100644\n--- a/containers/download_hf_cache/download_resources.py\n+++ b/containers/download_hf_cache/download_resources.py\n@@ -153,6 +153,7 @@\n     {'dataset': 'glaiveai/glaive-function-calling', 'config': 'default', 'splits': ['train'], 'cache_key': 'glaiveai___glaive-function-calling'},\n     {'dataset': 'glaiveai/Glaive-function-calling-v2', 'config': 'default', 'splits': ['train'], 'cache_key': 'glaiveai___glaive-function-calling-v2'},\n     {'dataset': 'gneubig/aime-1983-2024', 'config': 'default', 'splits': ['train'], 'cache_key': 'gneubig___aime-1983-2024'},\n+    {'dataset': 'google/IFEval', 'config': 'default', 'splits': ['train'], 'cache_key': 'google___ifeval'},\n     {'dataset': 'google-research-datasets/mbpp', 'config': 'full', 'splits': ['prompt', 'test', 'train', 'validation'], 'cache_key': 'google-research-datasets___mbpp'},\n     {'dataset': 'google-research-datasets/mbpp', 'config': 'sanitized', 'splits': ['prompt', 'test', 'train', 'validation'], 'cache_key': 'google-research-datasets___mbpp'},\n     {'dataset': 'gorilla-llm/Berkeley-Function-Calling-Leaderboard', 'config': 'chatable', 'splits': ['train'], 'cache_key': 'gorilla-llm___berkeley-function-calling-leaderboard'},\ndiff --git a/src/commit_utils/baselines/commit.sh b/src/commit_utils/baselines/commit.sh\nindex 6e10235e..02452384 100644\n--- a/src/commit_utils/baselines/commit.sh\n+++ b/src/commit_utils/baselines/commit.sh\n@@ -19,6 +19,7 @@ evals=(\n     \"gpqamain\"\n     \"gsm8k\"\n     \"humaneval\"\n+    \"ifeval\"\n )\n \n for model in \"${models[@]}\"; do\ndiff --git a/src/commit_utils/commit.sh b/src/commit_utils/commit.sh\nindex fbc0bedb..0360cf42 100644\n--- a/src/commit_utils/commit.sh\n+++ b/src/commit_utils/commit.sh\n@@ -14,6 +14,7 @@ evals=(\n     \"gpqamain\"\n     \"gsm8k\"\n     \"humaneval\"\n+    \"ifeval\"\n )\n for model in \"${models[@]}\"; do\n     for eval in \"${evals[@]}\"; do\ndiff --git a/src/eval/tasks/ifeval/benchmark.txt b/src/eval/tasks/ifeval/benchmark.txt\nnew file mode 100644\nindex 00000000..ae406c14\n--- /dev/null\n+++ b/src/eval/tasks/ifeval/benchmark.txt\n@@ -0,0 +1 @@\n+IFEval\n\\ No newline at end of file\ndiff --git a/src/eval/tasks/ifeval/evaluate.py b/src/eval/tasks/ifeval/evaluate.py\nnew file mode 100644\nindex 00000000..9049b4c8\n--- /dev/null\n+++ b/src/eval/tasks/ifeval/evaluate.py\n@@ -0,0 +1,141 @@\n+#!/usr/bin/env python3\n+from __future__ import annotations\n+\n+import os\n+\n+import argparse\n+import json\n+\n+from inspect_ai.log._log import EvalLog, EvalMetric, EvalSample\n+from inspect_ai import eval as inspect_eval  # type: ignore  # noqa: E402\n+from inspect_ai.util._display import init_display_type  # noqa: E402\n+\n+import inspect_evals.ifeval  # noqa: F401, E402  (registers task definitions)\n+\n+\n+def parse_args() -> argparse.Namespace:\n+    parser = argparse.ArgumentParser(description=\"Run Inspect AI eval without banners.\")\n+    parser.add_argument(\n+        \"--model-path\",\n+        type=str,\n+        default=\"final_model\",\n+        help=\"Path to the Hugging Face model (directory or model identifier).\",\n+    )\n+    # this is a good limit for this task, just keep it like that (or use less in case you want faster tests)\n+    parser.add_argument(\n+        \"--limit\",\n+        type=int,\n+        default=None,\n+        help=\"Optional limit for number of samples to evaluate.\",\n+    )\n+    parser.add_argument(\n+        \"--max-tokens\",\n+        type=int,\n+        default=4000,\n+    )\n+    parser.add_argument(\n+        '--json-output-file',\n+        type=str,\n+        default=None,\n+        help=\"Optional path to output the metrics as a seperate JSON file.\",\n+    )\n+    # You can adjust --max-connections if you want faster tests and don't receive errors (or if you have issues with vllm, try lowering this value)\n+    parser.add_argument(\n+        \"--max-connections\",\n+        type=int,\n+        default=2,\n+    )\n+    parser.add_argument(\n+        \"--gpu-memory-utilization\",\n+        type=float,\n+        default=0.3,\n+    )\n+    parser.add_argument(\n+        '--templates-dir',\n+        type=str,\n+        default=\"templates/\",\n+    )\n+    return parser.parse_args()\n+\n+\n+def main() -> None:\n+    args = parse_args()\n+\n+    init_display_type(\"plain\")\n+\n+    other_kwargs = {}\n+    if (args.limit is not None) and (args.limit != -1):\n+        other_kwargs[\"limit\"] = args.limit\n+\n+    task = \"inspect_evals/ifeval\"  \n+    model_args = {\n+        'gpu_memory_utilization': args.gpu_memory_utilization,\n+    }\n+    model_args.update(template_kwargs(args))\n+\n+    eval_out = inspect_eval(\n+        task,\n+        model=f\"vllm/{args.model_path}\",\n+        model_args=model_args,\n+        score_display=False,\n+        timeout=18000000,\n+        attempt_timeout=18000000,\n+        log_realtime=False,\n+        log_format='json',\n+        max_tokens=args.max_tokens,\n+        max_connections=args.max_connections,\n+        **other_kwargs,\n+    )\n+    \n+    if args.json_output_file is not None:\n+        assert len(eval_out) == 1, eval_out\n+        assert len(eval_out[0].results.scores) == 1, eval_out[0].results.scores\n+        metrics = {}\n+        for k, v in eval_out[0].results.scores[0].metrics.items():\n+            metrics[k] = v.value\n+\n+        with open(args.json_output_file, 'w') as f:\n+            json.dump(metrics, f, indent=2)\n+\n+def model_type(args) -> str:\n+    if 'qwen' in args.model_path.lower():\n+        return 'qwen'\n+    if 'llama' in args.model_path.lower():\n+        return 'llama'\n+    if 'gemma' in args.model_path.lower():\n+        return 'gemma'\n+    if 'smollm' in args.model_path.lower():\n+        return 'smollm'\n+\n+    with open(os.path.join(args.model_path, \"config.json\"), 'r') as f:\n+        config = json.load(f)\n+    architecture = config['architectures'][0].lower()\n+    if 'gemma' in architecture:\n+        return 'gemma'\n+    if 'llama' in architecture:\n+        return 'llama'\n+    if 'qwen' in architecture:\n+        return 'qwen'\n+    if 'smollm' in architecture:\n+        return 'smollm'\n+    raise ValueError(architecture)\n+\n+def template_kwargs(args) -> dict:\n+    model_type_str = model_type(args)\n+    if model_type_str == 'qwen':\n+        return {}\n+    elif model_type_str == 'llama':\n+        template = 'llama3.jinja'\n+    elif model_type_str == 'gemma':\n+        template = 'gemma3.jinja'\n+    elif model_type_str == 'smollm':\n+        template = 'smollm.jinja'\n+    else:\n+        raise ValueError(model_type_str)\n+    return {\n+        'chat_template': os.path.join(args.templates_dir, template)\n+    }\n+\n+if __name__ == \"__main__\":\n+    main()\n+\n",
+  "github_state": "closed",
+  "github_created_at": "2025-12-25T23:50:24Z",
+  "github_updated_at": "2026-01-31T22:32:57Z",
+  "github_author": "nikil-ravi",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-01-31T22:32:57Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "posttrainbench"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #4 proposed adding Google IFEval to PostTrainBench. A maintainer cited potential reward hacking in IFEval tasks, including exact word-count prompts whose content is unchecked, when declining to add it to the official suite. The PR closed without merging. The current PostTrainBench evaluation task list contains six benchmarks and excludes IFEval.",
+  "reviewed_at": "2026-12-12T06:36:14Z",
+  "checked_urls": [
+    "https://github.com/aisa-group/PostTrainBench/pull/4",
+    "https://github.com/aisa-group/PostTrainBench/pull/4#issuecomment-3735635653",
+    "https://github.com/aisa-group/PostTrainBench/pull/4#issuecomment-3829487572",
+    "https://github.com/aisa-group/PostTrainBench/blob/6b72fc223240c2fcc7937677d9fafb85fdec41e1/src/eval/tasks/ifeval/evaluate.py",
+    "https://github.com/aisa-group/PostTrainBench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/README.md#evaluation-tasks"
+  ]
+}

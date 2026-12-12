@@ -1,0 +1,61 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/claw-eval/claw-eval/issues/21",
+  "repo": "claw-eval/claw-eval",
+  "source_type": "github_issue",
+  "github_number": 21,
+  "title": "区分原生多模态评测与 OCR/caption fallback，并在result summary 中补充多模态相关结果",
+  "body": "### 问题描述\n\n当前多模态评测路径和结果展示存在一个比较核心的问题：\n\n现有 benchmark 中，不少 `multimodal` 任务在实际运行时并不是“模型直接看图”，而是退化成了 `caption / OCR / 搜索`，甚至在部分任务上会进一步退化成几乎无视觉回退的文本流程（模型只能靠题目文字、先验知识、上下文猜答案）。这样得到的结果，对统一 agent 流程的比较当然有价值，但并不能稳定反映模型原生多模态能力，尤其会低估支持图片输入的模型在真实场景下的表现。\n\n同时，代码运行后的 `summary` 目前也没有直接补充多模态相关结果，导致分析这部分表现仍然需要额外手工处理。\n\n### 当前实现下观察到的问题\n\n#### 1. 多模态任务样本量偏少\n\n目前显式标为 `multimodal` 的任务只有 7 个，占全部 104 个任务的比例很低：\n\n- `T51zh_su7_price_from_image`\n- `T52_su7_price_from_image`\n- `T55zh_chinese_food_identification`\n- `T56zh_phone_model_comparison`\n- `T57_deepseek_logo_identification`\n- `T58zh_painting_identification`\n- `T72_restaurant_menu_contact`\n\n在这样的小样本下，单个任务设计、caption 质量、OCR 质量都会对整体结论产生较大影响。\n\n以 `gemini-3-flash_26-03-20-19-08` 这次 run 为例，这 7 个任务里严格 `Pass^3` 只有 2 个，整体稳定性不足以支撑很强的多模态能力结论。\n\n#### 2. 当前多模态任务的实际评测路径是混合的\n\n目前不能简单概括成“都是 caption”或者“统一 OCR”。更准确地说，当前多模态题实际混合了三种路径：\n\n- `caption` 路径：`T56 / T57 / T58`\n- `OCR` 路径：`T72`\n- 无视觉回退路径：`T51 / T52 / T55`\n\n这意味着当前很多多模态任务测到的，其实是“视觉回退工具 + 搜索/推理”的组合能力，而不是模型直接理解图像的能力。\n\n#### 3. 当前设置会系统性低估原生多模态模型能力\n\n从框架实现看，系统本身是支持图片直接输入模型的。但在当前默认配置和本次 run 中，图片在进入模型前被跳过了，后续只能依赖 OCR、caption 或无视觉回退路径继续完成任务。\n\n对于单模态模型，这种退化路径是合理且必要的；\n但对于支持图片输入的模型，这相当于剥离了其最核心的能力，因此不能真实反映其在真实场景下的多模态能力。\n\n#### 4. 运行后的 summary 没有直接暴露多模态结果\n\n目前代码生成的 `summary` 只提供整体任务数、整体通过情况和整体均分，看不到多模态任务的单独表现。\n\n如果想分析多模态结果，需要额外把运行结果和 task 配置手工对应后再做一次统计，使用成本较高。\n\n### 具体例子\n\n#### 无视觉回退，容易退化成猜题\n\n- `T51 / T52 / T55` 都没有 caption/OCR 工具\n- 当图片没有真正输入模型时，这类题就容易退化成基于题面、先验知识和搜索的猜测\n- `T55` 在本次 run 里三次分别猜成了不同食物，说明没有拿到足够稳定的视觉信息\n- `T52` 虽然通过了，但这更说明某些题在缺失图像输入时仍然可能依赖题目可猜性或先验知识过关，而不是稳定反映视觉理解能力\n\n#### caption 质量直接决定题目可解性\n\n- `T56` 依赖 caption，但 caption 虽然详细，仍不足以稳定支持题目要求的精确型号判断，最终答成了 `MIX Flip`\n- `T57` 的 caption 只给出类似“蓝色鲸鱼 logo”的宽泛描述，搜索空间过大，最后出现了长时间搜索仍答不出或答偏的情况\n- `T58` 则是反例。caption 里包含了“江南佳丽”这类强辨识线索，因此即使没有直接看图，模型也能通过搜索定位到正确答案\n\n#### OCR 路径也会引入额外误差\n\n- `T72` 主要依赖 OCR\n- OCR 提取到了大量菜单正文，但没有稳定抽出关键联系电话\n- 后续结合网页搜索时，模型容易把门店和电话号码映射错位\n- 这类题测到的更多是 “OCR 输出质量 + 信息整合能力”，而不是原生图像理解能力\n\n### 建议方向\n\n#### 1. 区分原生多模态评测和 fallback 评测\n\n建议将两类模型分开处理：\n\n- 对支持图片输入的模型，直接输入图片\n- 对单模态模型，继续使用 OCR/caption 等 fallback 路径\n\n这样既保留跨模型可比性，也能更真实地反映多模态模型本身的能力边界。\n\n#### 2. 在结果中明确标注评测路径\n\n建议在结果展示和后续统计中明确区分：\n\n- 原生图片输入\n- OCR fallback\n- caption fallback\n\n否则同一个 `multimodal` 标签下混合了完全不同的评测机制，容易造成误解。\n\n#### 3. 在 summary 中补充多模态相关结果\n\n建议在代码运行后的 `summary` 中直接补充多模态相关结果，减少额外的手工统计成本，方便后续分析和讨论。\n\n#### 4. 长期上补充更多多模态任务\n\n目前 7 个显式多模态任务样本量太小，建议后续继续增加多模态任务覆盖，尤其是那些对“原生视觉理解”区分度更高、对 OCR/caption 依赖更低的任务。\n\n### 补充说明\n\n这个 issue 不是在否定 OCR/caption 的价值。对于统一 agent benchmark 来说，这类 fallback 路径仍然很有意义，因为它能让单模态模型也参与同一套任务评测。\n\n这里主要想表达的是：如果要讨论“模型真实的多模态能力”，当前设置还需要把“原生图片输入能力”和“退化后的 fallback 流程”明确区分开来，否则现有结果更适合理解为统一代理流程下的表现，而不是模型原生多模态实力的直接结论。\n",
+  "comments": [
+    {
+      "url": "https://github.com/claw-eval/claw-eval/issues/21#issuecomment-4109068164",
+      "user": "pkuYmiracle",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-03-23T09:09:38Z",
+      "updated_at": "2026-03-23T09:09:38Z",
+      "body": "非常感谢分析！\n我们理解你的建议，同时我们也推出了全新的多模态专项榜单。在该版本中，我们开始明确区分原生视觉输入与工具辅助路径，以更真实地还原 VLM 的图像理解能力。\n期待你对新榜单的反馈！后续我们也会持续增加多模态任务的样本量，并优化 Summary 的自动化分析维度。"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-03-22T16:33:38Z",
+  "github_updated_at": "2026-03-23T13:10:35Z",
+  "github_author": "imYangliu",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-03-23T13:10:35Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "claw-eval"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "claw-eval",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "claw-eval__claw-eval__claw-eval__issue-21",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "Claw-Eval's multimodal config drops initial image attachments for its vision-capable model",
+  "summary": "The shipped multimodal config selects a vision-capable Claude model but inherits a text-only input modality list. The shared runner skips task image attachments when it builds the first model message, including the image explicitly requested by M100_su7_price_from_image.",
+  "decision_note": "The issue reports skipped image inputs in the original 104-task suite, and the upstream response describes a later leaderboard that distinguishes native vision from tool-assisted runs. The same initial-input failure persists in the published Claw-Eval v1.1.0 suite, where M100_su7_price_from_image carries forward the image attachment from T52_su7_price_from_image. The documented config_multimodal.yaml selects Claude Opus 4.6 and omits model.input_modalities, so ModelConfig supplies only text. The batch CLI passes that model config into the shared runner. With strict mode off by default, the runner records successfully loaded image attachments as skipped and leaves them out of the first user message. The current main branch retains the same config and modality check. Later sandbox tool calls can inject images into the conversation. This finding covers the initial attachment drop across the harness. The requests for more tasks and modality-specific summary metrics are feature requests in this thread.",
+  "reviewed_at": "2026-12-12T06:59:18Z",
+  "checked_urls": [
+    "https://github.com/claw-eval/claw-eval/issues/21",
+    "https://github.com/claw-eval/claw-eval/issues/21#issuecomment-4109068164",
+    "https://github.com/claw-eval/claw-eval/blob/bdc2eb5da0bf396e63af46c6e6f13b73081b117e/tasks/T52_su7_price_from_image/task.yaml#L9-L18",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/README.md#L39-L55",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/README.md#L109-L114",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/tasks/M100_su7_price_from_image/task.yaml#L1-L22",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/tasks/M100_su7_price_from_image/fixtures/media/su7_image_old.jpg",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/config_multimodal.yaml#L1-L22",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/src/claw_eval/config.py#L41-L48",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/src/claw_eval/config.py#L125-L132",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/src/claw_eval/cli.py#L857-L885",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/src/claw_eval/runner/loop.py#L179-L211",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/src/claw_eval/runner/loop.py#L324-L334",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/src/claw_eval/runner/loop.py#L514-L524",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/src/claw_eval/cli.py#L1511-L1529",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/config_multimodal.yaml#L1-L22",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/config.py#L41-L48",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/runner/loop.py#L179-L211"
+  ]
+}

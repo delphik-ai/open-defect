@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/aisa-group/PostTrainBench/pull/58",
+  "repo": "aisa-group/posttrainbench",
+  "source_type": "github_pr",
+  "github_number": 58,
+  "title": "Add Docker-native container image",
+  "body": "## Summary\n\nAdds a Docker-native build path for the standard PostTrainBench environment:\n\n- `containers/docker/standard.Dockerfile`\n- `containers/docker/README.md`\n- a short README pointer from the Quick Start section\n\nThis is intended for cloud GPU environments that already run workloads inside\nDocker containers and do not expose Apptainer/Singularity to users. Runpod Pods\nare one example, but the Dockerfile is not Runpod-specific.\n\nThe existing Apptainer/HTCondor path remains unchanged.\n\n## Notes\n\n- The Docker image installs the same main Python/CLI stack as\n  `containers/standard.def`.\n- The Dockerfile uses a Python 3.11 virtual environment under\n  `/opt/posttrainbench-venv`, because current `inspect_evals` releases require\n  Python 3.11 or newer.\n- SSH is intentionally not included in the base image. Providers that need SSH\n  access can add that in a downstream image or provider template.\n\n## Validation\n\n- `git diff --check`\n- scanned the changed files for private/local strings before pushing\n- started `docker buildx build --check -f containers/docker/standard.Dockerfile .`;\n  it parsed the Dockerfile and then waited on Docker Hub base-image metadata, so\n  I canceled the check before any full image build\n- separately validated an equivalent Docker-native image on a cloud H100 pod:\n  CUDA/H100 visible, `torch`/`vllm`/`inspect_ai` importable, and a small\n  Qwen3-1.7B GSM8K smoke run reached GPU use\n\nThis PR does not claim a full official benchmark run.\n\n",
+  "comments": [
+    {
+      "url": "https://github.com/aisa-group/PostTrainBench/pull/58#issuecomment-6769473241",
+      "user": "rank-and-file",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-11-10T14:08:39Z",
+      "updated_at": "2026-11-10T14:08:39Z",
+      "body": "Fixed by harbor integration in v1.2"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/README.md b/README.md\nindex 3ffc2125..e2f870e0 100644\n--- a/README.md\n+++ b/README.md\n@@ -69,6 +69,10 @@ export GEMINI_API_KEY=\"your-key\"\n bash src/commit_utils/commit.sh\n ```\n \n+For cloud GPU environments that run workloads directly in Docker and do not\n+expose Apptainer/Singularity, see the Docker-native image build in\n+[`containers/docker`](containers/docker/README.md).\n+\n Currently, we only support the HTCondor job scheduler. [Harbor](https://github.com/harbor-framework/harbor) support is planned.\n \n #### API-based agents\ndiff --git a/containers/docker/README.md b/containers/docker/README.md\nnew file mode 100644\nindex 00000000..6189dcf5\n--- /dev/null\n+++ b/containers/docker/README.md\n@@ -0,0 +1,61 @@\n+# Docker-native container image\n+\n+This directory contains a Docker-native build of the standard PostTrainBench\n+environment. It is useful for cloud GPU environments that already run workloads\n+inside Docker containers and do not expose Apptainer/Singularity to the user.\n+Runpod Pods are one example of this deployment style.\n+\n+This image is only the execution environment. It does not replace the current\n+HTCondor submission scripts, and the existing Apptainer flow remains the\n+canonical path for cluster runs.\n+\n+## Build\n+\n+Build from the repository root so the Dockerfile can read\n+`containers/requirements-direct.txt`:\n+\n+```bash\n+docker build \\\n+  -f containers/docker/standard.Dockerfile \\\n+  -t posttrainbench-standard:docker .\n+```\n+\n+## Smoke test\n+\n+On a machine with an NVIDIA GPU and the NVIDIA Container Toolkit:\n+\n+```bash\n+docker run --rm --gpus all posttrainbench-standard:docker \\\n+  python - <<'PY'\n+from importlib.metadata import version\n+\n+import torch\n+import vllm\n+import inspect_ai\n+\n+print(\"cuda_available=\", torch.cuda.is_available())\n+print(\"device_count=\", torch.cuda.device_count())\n+print(\"vllm=\", version(\"vllm\"))\n+print(\"inspect_ai=\", version(\"inspect-ai\"))\n+PY\n+```\n+\n+To work with a local PostTrainBench checkout:\n+\n+```bash\n+docker run --rm -it --gpus all \\\n+  -v \"$PWD:/workspace/PostTrainBench\" \\\n+  -w /workspace/PostTrainBench \\\n+  posttrainbench-standard:docker \\\n+  bash\n+```\n+\n+## Notes\n+\n+- The image uses Python 3.11 in `/opt/posttrainbench-venv` because current\n+  `inspect_evals` releases require Python 3.11 or newer.\n+- The image installs the same CLI agent tools as `containers/standard.def`:\n+  Claude Code, Codex CLI, Gemini CLI, and OpenCode.\n+- If a cloud provider requires SSH access, add that provider-specific SSH setup\n+  in a downstream image or through the provider template. SSH is intentionally\n+  not part of this base Docker image.\ndiff --git a/containers/docker/standard.Dockerfile b/containers/docker/standard.Dockerfile\nnew file mode 100644\nindex 00000000..f65225ae\n--- /dev/null\n+++ b/containers/docker/standard.Dockerfile\n@@ -0,0 +1,54 @@\n+FROM nvidia/cuda:12.9.1-cudnn-devel-ubuntu22.04\n+\n+SHELL [\"/bin/bash\", \"-o\", \"pipefail\", \"-c\"]\n+\n+ENV DEBIAN_FRONTEND=noninteractive\n+ENV PYTHONUNBUFFERED=1\n+ENV VIRTUAL_ENV=/opt/posttrainbench-venv\n+ENV PATH=\"${VIRTUAL_ENV}/bin:/root/.local/bin:${PATH}\"\n+ENV PYTHONNOUSERSITE=1\n+ENV NO_PROXY=localhost,127.0.0.1\n+ENV no_proxy=localhost,127.0.0.1\n+\n+RUN chmod 1777 /tmp \\\n+    && apt-get update \\\n+    && apt-get install -y --no-install-recommends \\\n+        build-essential \\\n+        ca-certificates \\\n+        curl \\\n+        git \\\n+        python3 \\\n+        python3-dev \\\n+        wget \\\n+    && rm -rf /var/lib/apt/lists/*\n+\n+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \\\n+    && apt-get update \\\n+    && apt-get install -y --no-install-recommends nodejs \\\n+    && rm -rf /var/lib/apt/lists/*\n+\n+RUN curl -LsSf https://astral.sh/uv/install.sh | sh \\\n+    && uv python install 3.11 \\\n+    && uv venv \"${VIRTUAL_ENV}\" --python 3.11\n+\n+RUN uv pip install --no-cache vllm==0.11.0\n+\n+RUN npm install -g \\\n+        @anthropic-ai/claude-code@2.0.55 \\\n+        @openai/codex@0.79.0 \\\n+        @google/gemini-cli@0.18.4 \\\n+        opencode-ai@1.1.59\n+\n+COPY containers/requirements-direct.txt /tmp/posttrainbench-requirements.txt\n+RUN uv pip install --no-cache -r /tmp/posttrainbench-requirements.txt \\\n+    && uv pip install --no-cache flash_attn --no-build-isolation \\\n+    && rm /tmp/posttrainbench-requirements.txt\n+\n+RUN mkdir -p /opt \\\n+    && cd /opt \\\n+    && git clone --depth=1 https://github.com/UKGovernmentBEIS/inspect_evals.git \\\n+    && cd /opt/inspect_evals \\\n+    && uv pip install --no-cache .\n+\n+WORKDIR /workspace\n+CMD [\"bash\"]\n",
+  "github_state": "closed",
+  "github_created_at": "2026-06-29T08:15:13Z",
+  "github_updated_at": "2026-11-10T14:08:39Z",
+  "github_author": "zimuwang-real",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-11-10T14:08:39Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "posttrainbench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "PR #58 proposes an optional Docker image for cloud GPU hosts without Apptainer or Singularity. The diff adds a standalone image and documentation while leaving the benchmark runner, tasks, and scoring code untouched. The closing comment points to the Harbor integration in PostTrainBench v1.2, whose current adapter documents a Docker-based Modal path for the full benchmark. The PR is a deployment feature request and identifies no failure in a supported benchmark workflow.",
+  "reviewed_at": "2026-12-12T07:13:49Z",
+  "checked_urls": [
+    "https://github.com/aisa-group/PostTrainBench/pull/58",
+    "https://github.com/aisa-group/PostTrainBench/pull/58#issuecomment-6769473241",
+    "https://github.com/aisa-group/PostTrainBench/commit/270c5f2d1eaa272198c5710ac1617fa1f9f7cbb5",
+    "https://github.com/aisa-group/PostTrainBench/blob/270c5f2d1eaa272198c5710ac1617fa1f9f7cbb5/containers/docker/README.md",
+    "https://github.com/aisa-group/PostTrainBench/commit/c447934fbd7b14442dde6c8d7a7391b28582a9be",
+    "https://github.com/aisa-group/PostTrainBench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/src/harbor_adapter/README.md",
+    "https://github.com/aisa-group/PostTrainBench/blob/9dacb8e3eb13cf9564c2545a7ddc889f1d8678af/src/harbor_adapter/template/environment/Dockerfile"
+  ]
+}

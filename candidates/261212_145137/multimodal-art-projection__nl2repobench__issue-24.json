@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/multimodal-art-projection/NL2RepoBench/issues/24",
+  "repo": "multimodal-art-projection/nl2repobench",
+  "source_type": "github_issue",
+  "github_number": 24,
+  "title": "`analyze_pytest_results` counts passed tests that are not hidden tests: nested pytest summaries and tests the submission wrote",
+  "body": "### Summary\n\n`analyze_pytest_results` in `openhands/post_processor.py` adds the number of every output line that matches `(\\d+) passed`, `(\\d+) failed` or `(\\d+) error`. This holds over the whole output of each pytest command, not only the final summary line. Two kinds of tests the benchmark does not intend to count therefore enter `passed`. The cap in `min(passed / total, 1)` hides both in the success rate, but the counts are wrong and can turn a failing submission into a full score.\n\n### Case 1: summaries printed by a test that runs pytest inside pytest\n\nMany tests of `pytest-cov` run pytest through `pytester` and print the output of the inner run when they fail. That output holds lines such as `1000 passed`. With one submission for `pytest-cov`, on the image `ghcr.io/multimodal-art-projection/nl2repobench/pytest-cov@sha256:23e86c9c10233b812adfd98ec44c5847499c5e12e04e38f50dc90a3115513c18`, the final line of `pytest --continue-on-collection-errors tests` reads:\n\n```text\n============ 178 failed, 6 passed, 27 skipped in 122.06s (0:02:02) =============\n```\n\n`analyze_pytest_results` returns `passed = 2263`, `failed = 200`, `errors = 2` against a declared total of 184, so the success rate is 1.0. A JUnit report of the same run has 6 passed cases.\n\n### Case 2: tests the submission wrote beside the hidden test files\n\n`remove_test_files` deletes only the paths listed in `test_files`. For `humanize` these are five files under `tests/`, so a test file the submission wrote in the same folder, such as `tests/test_public_api.py`, stays in place. `pytest --continue-on-collection-errors tests` then collects and counts it. With one submission for `humanize`, the parser returns 652 passed against a declared total of 607. Restricted to the five hidden files, the JUnit report has 536 passed cases. The other 150 cases come from five test files of the submission.\n\n### Suggested fix\n\nRun each pytest command with `--junitxml`. Count one result per `testcase` element whose file is a hidden test file, and ignore captured output. This also makes the gap between the collected cases and the declared total visible, which #16 reports for `parse`.\n",
+  "comments": [
+    {
+      "url": "https://github.com/multimodal-art-projection/NL2RepoBench/issues/24#issuecomment-6203551791",
+      "user": "nashid",
+      "author_association": "NONE",
+      "created_at": "2026-10-15T22:26:24Z",
+      "updated_at": "2026-10-15T22:26:24Z",
+      "body": "CC @keheliya"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-15T22:11:46Z",
+  "github_updated_at": "2026-10-15T22:26:24Z",
+  "github_author": "nashid",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "nl2repo"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "nl2repo",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "nl2repo__multimodal-art-projection__nl2repobench__issue-24",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "NL2RepoBench counts nested pytest summaries in grading scores",
+  "summary": "The shared evaluator adds pytest counts from every matching output line, including summaries from inner pytest runs printed in failure reports. For pytest-cov, replaying the reported nested summary line raised the parsed pass count from 6 to 1,006 against 184 declared tests and changed the score from 6/184 to 1.0.",
+  "decision_note": "The current public NL2RepoBench suite includes pytest-cov with 184 declared cases. Its grader passes the complete command output to analyze_pytest_results. The parser scans every line for pass, failure, and error counts and caps passed / total at 1. The L3 audit replayed the public pytest-cov excerpts from issue #24 through the pinned upstream parser in the reported grading image. This was a direct container audit, so Harbor preflight did not apply. With only the outer summary the parser returned 6 passed, 178 failed, and a score of 0.03260869565217391. Including the reported inner summary line returned 1,006 passed, 178 failed, and a score of 1.0. The replay reproduces the score inflation from the published excerpts. The original submission and complete log were outside the replay. The open report and current source show the parser defect remains in the shared grader. The humanize example in case 2 concerns test collection and shares the root cause documented in issue #12.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --workdir /workspace --cpus 1 --memory 2048m --entrypoint python ghcr.io/multimodal-art-projection/nl2repobench/pytest-cov@sha256:23e86c9c10233b812adfd98ec44c5847499c5e12e04e38f50dc90a3115513c18 -u - <<'PY'\nimport ast\nimport json\nimport logging\nimport re\nfrom typing import Any, Dict, List\nfrom urllib.request import urlopen\n\nroot = \"https://raw.githubusercontent.com/multimodal-art-projection/NL2RepoBench/781a1da1ee41fb8edb0bed22f586d69111610edf/\"\n\ndef read(path):\n    with urlopen(root + path, timeout=20) as response:\n        return response.read().decode()\n\ntree = ast.parse(read(\"openhands/post_processor.py\"))\ntree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef)\n             and node.name == \"analyze_pytest_results\"]\nexec(compile(tree, root + \"openhands/post_processor.py\", \"exec\"))\n\ntask = \"test_files/pytest-cov/\"\ncommand = json.loads(read(task + \"test_commands.json\"))[1]\ntotal = int(read(task + \"test_case_count.txt\"))\nouter = \"============ 178 failed, 6 passed, 27 skipped in 122.06s (0:02:02) =============\"\nfor label, output, expected in [\n    (\"outer summary only\", outer, 6),\n    (\"reported nested line and outer summary\", \"1000 passed\\n\" + outer, 1006),\n]:\n    result = analyze_pytest_results([{\"command\": command, \"output\": output}], total, logging.getLogger())\n    print(label, result, flush=True)\n    assert result[\"passed\"] == expected\n    assert result[\"failed\"] == 178\n    assert result[\"success_rate\"] == min(expected / 184, 1)\nPY\n```",
+  "checked_urls": [
+    "https://github.com/multimodal-art-projection/NL2RepoBench/issues/24",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/issues/24#issuecomment-6203551791",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/issues/12",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/issues/16",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/readme.md#L24-L29",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/test_files/task_difficulty.csv#L64",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/test_files/pytest-cov/test_commands.json",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/test_files/pytest-cov/test_case_count.txt",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/openhands/post_processor.py#L375-L407",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/openhands/post_processor.py#L429-L482",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/test_files/humanize/test_commands.json",
+    "https://github.com/multimodal-art-projection/NL2RepoBench/blob/781a1da1ee41fb8edb0bed22f586d69111610edf/test_files/humanize/test_files.json"
+  ],
+  "reviewed_at": "2026-12-12T07:44:33Z"
+}

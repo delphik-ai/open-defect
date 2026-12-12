@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/issues/136",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_issue",
+  "github_number": 136,
+  "title": "Judge._parse_json() incorrectly counts braces inside JSON strings",
+  "body": "**Summary**\n\nThe fallback JSON extraction logic in evaluation/judge.py manually counts { and } characters to locate a JSON object, but it does not account for braces that occur inside quoted JSON strings.\n\nAs a result, a valid judge response can fail parsing when the reasoning field contains { or } characters.\n\n**Location**\n\n`evaluation/judge.py — Judge._parse_json()`\n\nThe relevant logic is approximately:\n\nfor i, ch in enumerate(text):\n    if ch == '{':\n        depth = 0\n        for j in range(i, len(text)):\n            if text[j] == {:\n                depth += 1\n            elif text[j] == }:\n                depth -= 1\n\n            if depth == 0:\n                try:\n                    return json.loads(text[i:j + 1])\n                except json.JSONDecodeError:\n                    break\n\n       \n\nThis treats every brace as JSON structure regardless of whether the brace occurs inside a JSON string.\n\n**Reproduction**\n\nFor example, this is valid JSON:\n\n`{\n  \"verdict\": \"fail\",\n  \"reasoning\": \"The document contains an unresolved {placeholder\"\n}`\n\n`json.loads()` can parse this normally.\n\nHowever, the fallback brace scanner interprets the { inside the reasoning string as another opening object. The depth therefore does not return to zero when the actual root object closes, preventing the fallback parser from extracting the valid JSON object.\n\nThe inverse can also happen with } inside a string, where the scanner may believe the root object has ended prematurely.\n\n**Why this matters**\n\n`_parse_json()` is used to recover JSON from model responses that are not returned as a clean standalone JSON object, including responses generated after structured-output attempts fail.\n\nJudge reasoning can legitimately contain braces—for example when discussing templates, JSON, source code, placeholders, object literals, or quoted material from an agent’s deliverable.\n\nThis makes otherwise valid judge responses potentially fail evaluation because of the extraction implementation rather than the model output.\n\n**Suggested fix**\n\nAvoid manually determining JSON boundaries using raw brace counts.\n\nOne option would be to use json.JSONDecoder().raw_decode() while attempting candidate { positions:\n\ndecoder = json.JSONDecoder()\n\nfor i, ch in enumerate(text):\n    if ch != \"{\":\n        continue\n\n    try:\n        obj, _ = decoder.raw_decode(text[i:])\n        if isinstance(obj, dict):\n            return obj\n    except json.JSONDecodeError:\n        continue\n\nJSONDecoder already understands quoted strings, escape sequences, nested objects, and braces contained inside string values.\n\nAlternatively, if manual scanning is retained, the scanner needs to track:\n\n- whether it is currently inside a quoted string;\n- escaped quotes (\\\");\n- escaped backslashes (\\\\);\n- braces only when outside strings.\n\nUsing the standard-library decoder would likely be simpler and less error-prone.\n\n**Suggested regression tests**\n\nIt may be worth adding tests covering:\n\n`{\"verdict\":\"pass\",\"reasoning\":\"Contains {placeholder\"}'\n\n{verdict\":\"pass\",\"reasoning\":\"Contains } character\"}'\n\n'prefix text {\"verdict\":\"pass\",\"reasoning\":\"Uses {foo} syntax\"} suffix'\n\n'{\"verdict\":\"pass\",\"reasoning\":\"Escaped quote: \\\\\"{foo}\\\\\"\"}`\n\nEach should successfully return the expected dictionary.\n\n**Expected behavior**\n\nJudge._parse_json() should successfully extract any syntactically valid JSON object from a judge response regardless of braces appearing inside JSON string values.\n\n**Actual behavior**\n\nThe fallback extraction logic interprets braces inside quoted strings as structural JSON delimiters, which can cause valid judge responses to be rejected as unparseable.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-08-10T01:06:06Z",
+  "github_updated_at": "2026-08-10T01:06:06Z",
+  "github_author": "theworker02",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "harvey-lab",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "harvey-lab__harveyai__harvey-labs__issue-136",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Harvey LAB's judge rejects unfenced verdicts with unmatched braces in reasoning",
+  "summary": "The Harvey LAB v1.4.0 judge counts braces inside quoted reasoning as JSON delimiters when extracting an unfenced verdict. A valid verdict containing an unmatched opening or closing brace in its reasoning can raise a parse error. If judge retries are exhausted, the shared scorer records a grading error for the criterion.",
+  "decision_note": "The latest public Harvey LAB release, v1.4.0, uses the same fallback brace counter across its judge providers. L3 exercised the release's exact Judge._parse_json method in an isolated Python container. Sampled task names: none (the test targets the shared parser with synthetic judge responses). Harbor preflight was inapplicable to this parser-only run. The unfenced brace-free control parsed, and json.loads and the fenced parser path accepted both brace-containing payloads. With surrounding prose, both unmatched-brace cases raised ValueError with \"No JSON found in judge response\", reproducing the issue. The scorer catches exhausted judge errors and records verdict=error. Open PR #137 proposes a decoder-based fix with regression cases at its head. The follow-up on the PR reproduces the defect on main and requests a rebase after the module move.\n\nReproduction command:\ncurl -fsSL https://raw.githubusercontent.com/harveyai/harvey-labs/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/judge.py | docker run --rm -i --platform linux/amd64 --network none --cpus 1 --memory 2048m python:3.12-slim python -c 'import ast,json,re,sys\ntree=ast.parse(sys.stdin.read())\njudge=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name==\"Judge\")\nmethod=next(n for n in judge.body if isinstance(n,ast.FunctionDef) and n.name==\"_parse_json\")\nns={\"json\":json,\"re\":re}\nexec(compile(ast.Module(body=[method],type_ignores=[]),\"<judge>\",\"exec\"),ns)\nparse=ns[\"_parse_json\"].__func__\nfor reason in (\"plain\",\"unclosed {placeholder\",\"stray } brace\"):\n    expected=dict(verdict=\"pass\",reasoning=reason)\n    payload=json.dumps(expected)\n    assert json.loads(payload)==expected\n    assert parse(chr(96)*3+\"json\\n\"+payload+\"\\n\"+chr(96)*3)==expected\n    try:\n        result=parse(\"Judge response: \"+payload+\" End.\")\n    except ValueError as error:\n        assert reason!=\"plain\" and str(error).startswith(\"No JSON found in judge response:\")\n        print(reason, type(error).__name__, str(error))\n    else:\n        assert reason==\"plain\" and result==expected\n        print(reason, \"parsed\")'",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/issues/136",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.4.0",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/README.md#L17-L21",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/judge.py#L127-L300",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/scoring.py#L591-L626",
+    "https://github.com/harveyai/harvey-labs/pull/137",
+    "https://github.com/harveyai/harvey-labs/blob/91f25b9976fd4abfa5757335057545d89c724362/evaluation/judge.py#L232-L256",
+    "https://github.com/harveyai/harvey-labs/blob/91f25b9976fd4abfa5757335057545d89c724362/tests/test_pipeline.py#L400-L415",
+    "https://github.com/harveyai/harvey-labs/pull/137#issuecomment-7610085652"
+  ],
+  "reviewed_at": "2026-12-12T07:21:34Z"
+}

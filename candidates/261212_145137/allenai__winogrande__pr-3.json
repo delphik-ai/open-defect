@@ -1,0 +1,34 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/allenai/winogrande/pull/3",
+  "repo": "allenai/winogrande",
+  "source_type": "github_pr",
+  "github_number": 3,
+  "title": "superglue-wsc",
+  "body": "- support running superglue-wsc \r\n- fixed the path for `metrics.json`",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/README.md b/README.md\nindex d6dcf50..0a0388a 100644\n--- a/README.md\n+++ b/README.md\n@@ -1,6 +1,6 @@\n # WinoGrande \n \n-Version 1.1 (Dec 2nd, 2019)\n+Version 1.1 \n \n - - - \n \ndiff --git a/sample_prediction_superglue-wsc.sh b/sample_prediction_superglue-wsc.sh\nnew file mode 100644\nindex 0000000..b80398e\n--- /dev/null\n+++ b/sample_prediction_superglue-wsc.sh\n@@ -0,0 +1,13 @@\n+#!/bin/sh\n+\n+CUDA_VISIBLE_DEVICES=0 python ./scripts/run_experiment.py \\\n+--model_type roberta \\\n+--model_name_or_path ./output/models \\\n+--task_name superglue-wsc \\\n+--do_predict \\\n+--do_lower_case \\\n+--data_dir ./data \\\n+--max_seq_length 80 \\\n+--per_gpu_eval_batch_size 4 \\\n+--output_dir ./output/models/ \\\n+--data_cache_dir ./output/cache/ \\\ndiff --git a/sample_training_superglue-wsc.sh b/sample_training_superglue-wsc.sh\nnew file mode 100644\nindex 0000000..c410a59\n--- /dev/null\n+++ b/sample_training_superglue-wsc.sh\n@@ -0,0 +1,22 @@\n+#!/bin/sh\n+\n+CUDA_VISIBLE_DEVICES=7 python ./scripts/run_experiment.py \\\n+--model_type roberta \\\n+--model_name_or_path roberta-large \\\n+--task_name superglue-wsc \\\n+--do_eval \\\n+--do_lower_case \\\n+--data_dir ./data \\\n+--max_seq_length 80 \\\n+--per_gpu_eval_batch_size 4 \\\n+--per_gpu_train_batch_size 4 \\\n+--learning_rate 1e-5 \\\n+--num_train_epochs 3 \\\n+--output_dir ./output/models/ \\\n+--do_train \\\n+--logging_steps 4752 \\\n+--save_steps 4750 \\\n+--seed 42 \\\n+--data_cache_dir ./output/cache/ \\\n+--warmup_pct 0.1 \\\n+--evaluate_during_training\ndiff --git a/scripts/run_experiment.py b/scripts/run_experiment.py\nindex 3e4de7c..f11c8ad 100644\n--- a/scripts/run_experiment.py\n+++ b/scripts/run_experiment.py\n@@ -216,8 +216,9 @@ def evaluate(args, model, tokenizer, processor, prefix=\"\", eval_split=None):\n     assert eval_split is not None\n \n     results = {}\n-    if os.path.exists(\"/output/metrics.json\"):\n-        with open(\"/output/metrics.json\", \"r\") as f:\n+\n+    if os.path.exists(os.path.join(args.output_dir, \"metrics.json\")):\n+        with open(os.path.join(args.output_dir, \"metrics.json\"), \"r\") as f:\n             existing_results = json.loads(f.read())\n         f.close()\n         results.update(existing_results)\n@@ -291,8 +292,8 @@ def evaluate(args, model, tokenizer, processor, prefix=\"\", eval_split=None):\n             for pred in preds:\n                 writer.write(\"{}\\n\".format(processor.get_labels()[pred]))\n \n-        if os.path.exists(\"/output/\"):\n-            with open(\"/output/metrics.json\", \"w\") as f:\n+        if os.path.exists(args.output_dir):\n+            with open(os.path.join(args.output_dir, \"metrics.json\"), \"w\") as f:\n                 f.write(json.dumps(results))\n             f.close()\n \ndiff --git a/scripts/utils.py b/scripts/utils.py\nindex e8d5585..dc20290 100644\n--- a/scripts/utils.py\n+++ b/scripts/utils.py\n@@ -192,6 +192,36 @@ def _create_examples(self, records):\n         return examples\n \n \n+class SuperGlueWscProcessor(DataProcessor):\n+    \"\"\"Processor for the SuperGLUE-WSC \"\"\"\n+\n+    def get_train_examples(self, data_dir):\n+        return self._create_examples(\n+            self._read_jsonl(os.path.join(data_dir, \"train.jsonl\")))\n+\n+    def get_dev_examples(self, data_dir):\n+        return self._create_examples(\n+            self._read_jsonl(os.path.join(data_dir, \"dev.jsonl\")))\n+\n+    def get_test_examples(self, data_dir):\n+        return self._create_examples(\n+            self._read_jsonl(os.path.join(data_dir, \"test.jsonl\")))\n+\n+    def get_labels(self):\n+        return [\"0\", \"1\"]\n+\n+    def _create_examples(self, records):\n+        \"\"\"Creates examples for the training and dev sets.\"\"\"\n+        examples = []\n+        for (i, record) in enumerate(records):\n+            guid = record['idx']\n+            text_a = record[\"sentence1\"]\n+            text_b = record[\"sentence2\"]\n+            label = record[\"label\"]\n+            examples.append(\n+                InputExample(guid=guid, text_a=text_a, text_b=text_b, label=label))\n+        return examples\n+\n \n def convert_examples_to_features(examples,\n                                  label_list,\n@@ -462,17 +492,22 @@ def compute_metrics(task_name, preds, labels):\n     assert len(preds) == len(labels)\n     if task_name == \"winogrande\":\n         return {\"acc\": simple_accuracy(preds, labels)}\n+    elif task_name == \"superglue-wsc\":\n+        return {\"acc\": simple_accuracy(preds, labels)}\n     else:\n         raise KeyError(task_name)\n \n processors = {\n     \"winogrande\": WinograndeProcessor,\n+    \"superglue-wsc\": SuperGlueWscProcessor,\n }\n \n output_modes = {\n     \"winogrande\": \"multiple_choice\",\n+    \"superglue-wsc\": \"classification\",\n }\n \n GLUE_TASKS_NUM_LABELS = {\n     \"winogrande\": 2,\n+    \"superglue-wsc\": 2,\n }\n",
+  "github_state": "closed",
+  "github_created_at": "2020-03-12T23:20:11Z",
+  "github_updated_at": "2020-03-13T16:01:48Z",
+  "github_author": "keisks",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2020-03-13T16:01:43Z",
+  "github_merged_at": "2020-03-13T16:01:43Z",
+  "candidate_benchmark_names": [
+    "winogrande"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #3 added a separate SuperGLUE WSC task and fixed the experiment runner shared with the documented WinoGrande 1.1 workflow. Before the merge, the runner read and wrote metrics.json at the hard-coded /output/metrics.json path and skipped writing the JSON when /output/ was absent. The current WinoGrande 1.1 source reads and writes metrics.json under the configured --output_dir, so the historical path defect is absent.",
+  "reviewed_at": "2026-12-12T06:22:43Z",
+  "checked_urls": [
+    "https://github.com/allenai/winogrande/pull/3",
+    "https://github.com/allenai/winogrande/commit/26e82ccebfd17479b14ed508971cfca485d79f33",
+    "https://github.com/allenai/winogrande/blob/8454c9677f52dcf6c31947c7ded886e320cf2d1a/scripts/run_experiment.py#L211-L299",
+    "https://github.com/allenai/winogrande/blob/727e837f77521ef38bcc56df3b275c8da43f45af/README.md#L3-L61",
+    "https://github.com/allenai/winogrande/blob/727e837f77521ef38bcc56df3b275c8da43f45af/download_winogrande.sh#L3-L6",
+    "https://github.com/allenai/winogrande/blob/727e837f77521ef38bcc56df3b275c8da43f45af/scripts/run_experiment.py#L211-L298",
+    "https://github.com/allenai/winogrande/blob/727e837f77521ef38bcc56df3b275c8da43f45af/scripts/utils.py#L491-L513"
+  ]
+}
