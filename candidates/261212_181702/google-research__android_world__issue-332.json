@@ -1,0 +1,65 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/google-research/android_world/issues/332",
+  "repo": "google-research/android_world",
+  "source_type": "github_issue",
+  "github_number": 332,
+  "title": "delete_all_rows_from_table raises SQLite version error",
+  "body": "\nSteps to Reproduce\nRun the following command:\n\n```\npython run.py \\\n  --suite_family=android_world \\\n  --agent_name=t3a_gpt4 \\\n  --perform_emulator_setup \\\n  --tasks=ContactsAddContact,ClockStopWatchRunning\n```\n\nObserved Behavior\nThe process fails when calling delete_all_rows_from_table runs     \n\n`cursor.execute(delete_command)`\n\nraising an SQLite version error for fts4.\n\nAdditional Context\nI attempted to force-install SQLite 3.35 to resolve this, but doing so is unsafe and can break the Python installation inside Conda. It ended up nuking my entire conda\n",
+  "comments": [
+    {
+      "url": "https://github.com/google-research/android_world/issues/332#issuecomment-3386211499",
+      "user": "simplelifetime",
+      "author_association": "NONE",
+      "created_at": "2025-10-09T14:55:47Z",
+      "updated_at": "2025-10-09T14:55:47Z",
+      "body": "same problem here"
+    },
+    {
+      "url": "https://github.com/google-research/android_world/issues/332#issuecomment-3393996387",
+      "user": "sonhamin",
+      "author_association": "NONE",
+      "created_at": "2025-10-12T06:51:18Z",
+      "updated_at": "2025-10-12T06:51:18Z",
+      "body": "Looks like we can solve this by installing pysqlite.\n\n\nIn android_world/task_evals/utils/sqlite_utils.py, \nUse this:\n\n    import pysqlite3 as sqlite3\n\nInstead of this:\n\n    import sqlite3\n\n\n========\nInstall pysqlite3\n\n\n    # Navigate to a temporary directory\n    cd /tmp\n    \n    # Remove any old downloads to start fresh\n    rm -rf sqlite pysqlite3\n    \n    # Download the source code for SQLite and pysqlite3\n    git clone https://github.com/sqlite/sqlite.git\n    git clone https://github.com/coleifer/pysqlite3.git\n    \n    # Go into the SQLite directory and prepare the source code\n    cd sqlite\n    ./configure\n    \n    # Compile the SQLite source code with FTS4 enabled\n    make sqlite3.c CFLAGS=\"-DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS4\"\n    \n    # Go to the pysqlite3 directory\n    cd ../pysqlite3\n    \n    # Copy the compiled SQLite source code into the pysqlite3 directory\n    cp ../sqlite/sqlite3.c .\n    cp ../sqlite/sqlite3.h .\n    \n    # Build and install the pysqlite3 library\n    python setup.py build_static\n    python setup.py install"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2025-09-12T19:31:22Z",
+  "github_updated_at": "2025-10-12T06:51:18Z",
+  "github_author": "Richard-Simular",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "androidworld"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "androidworld",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "androidworld__google-research__android_world__issue-332",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "AndroidWorld emulator setup crashes when the recommended Conda environment lacks SQLite FTS4",
+  "summary": "The README's Conda setup can install a SQLite build without FTS4. Full emulator setup uses that host SQLite to clear Joplin's notes_normalized table. Its delete trigger accesses an FTS4 virtual table and raises sqlite3.OperationalError before AndroidWorld selects any tasks.",
+  "decision_note": "The current AndroidWorld runner performs full emulator setup before selecting tasks, so the reported ContactsAddContact and ClockStopWatchRunning invocations share the same failing path. Joplin setup calls clear_dbs, whose notes_normalized DELETE invokes the APK's FTS4 trigger. Container preflight successfully created the documented Python 3.11.8 Conda environment and resolved SQLite 3.54.1 (h795bf6d_0). The equivalent reproduction runs the pinned AndroidWorld clear_dbs and delete_all_rows_from_table functions against a database initialized using the Joplin 3.0.1 migration SQL, with the ADB file transfer replaced by a fixture. The Conda SQLite build exposes FTS5 and lacks FTS4. It failed at cursor.execute(delete_command) with sqlite3.OperationalError: no such module: fts4, matching the reported FTS4 deletion failure. The FTS4-enabled SQLite 3.40.1 control succeeded and left zero notes and zero index matches. The current setup still uses the host sqlite3 module with this trigger, and no upstream fix was identified.\n\nExact reproduction command:\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.11.8-bookworm bash -euc 'curl -fsSL https://repo.anaconda.com/miniconda/Miniconda3-py311_24.11.1-0-Linux-x86_64.sh -o miniconda.sh\nbash miniconda.sh -b -p \"$PWD/conda\"\nconda/bin/conda create -qy -n android_world python=3.11.8 sqlite=3.54.1=h795bf6d_0\npython -' <<'PY'\nimport ast\nimport pathlib\nimport re\nimport sqlite3\nimport subprocess\nimport sys\nimport tempfile\nimport urllib.request\n\nroot = \"https://raw.githubusercontent.com/\"\naw = root + \"google-research/android_world/55ddaf5edc6f6c25673aed343907d5b9dca66f84/\"\njoplin = root + \"laurent22/joplin/0715340dc0437efe785b227c2ea61820728b0485/packages/lib/JoplinDatabase.ts\"\ndef fetch(url):\n    return urllib.request.urlopen(url).read().decode()\n\nmigration = fetch(joplin).split(\"if (targetVersion === 33) {\", 1)[1].split(\"if (targetVersion === 34)\", 1)[0]\nfields = re.search(r\"const tableFields = '([^']+)'\", migration)[1]\nschema = [re.search(pattern, migration, re.S)[0].replace(\"${tableFields}\", fields) for pattern in (\n    r\"CREATE TABLE notes_normalized \\(.*?\\);\",\n    r\"CREATE VIRTUAL TABLE notes_fts USING fts4\\(.*?\\);\",\n    r\"CREATE TRIGGER notes_fts_before_delete BEFORE DELETE ON notes_normalized BEGIN.*?END;\",\n    r\"CREATE TRIGGER notes_after_insert AFTER INSERT ON notes_normalized BEGIN.*?END;\",\n)]\ndef function(path, name):\n    return next(ast.unparse(node) for node in ast.parse(fetch(aw + path)).body if isinstance(node, ast.FunctionDef) and node.name == name)\n\nprobe = \"\"\"from __future__ import annotations\nimport contextlib, os, sqlite3, sys\nfrom types import SimpleNamespace\ndb = sys.argv[1]\nclass Controller:\n    def pull_file(self, *_): return contextlib.nullcontext(os.path.dirname(db))\n    def push_file(self, *_): pass\nenv = SimpleNamespace(controller=Controller())\nadb_utils = SimpleNamespace(close_app=lambda *_: None)\nfile_utils = SimpleNamespace(convert_to_posix_path=os.path.join)\ndef table_exists(table, path, env):\n    with contextlib.closing(sqlite3.connect(db)) as conn:\n        conn.execute(f\"SELECT * FROM {table}\").fetchall()\n    return True\n_FOLDER_TABLE, _NOTES_TABLE, _NOTES_NORMALIZED_TABLE = \"folders\", \"notes\", \"notes_normalized\"\n_DB_PATH, _APP_NAME = db, \"joplin\"\nprint(\"SQLite\", sqlite3.sqlite_version, \"FTS\", [x for x in sqlite3.connect(\":memory:\").execute(\"PRAGMA compile_options\") if \"FTS\" in x[0]], flush=True)\n\"\"\"\nprobe += function(\"android_world/task_evals/utils/sqlite_utils.py\", \"delete_all_rows_from_table\")\nprobe += \"\\nsqlite_utils = SimpleNamespace(delete_all_rows_from_table=delete_all_rows_from_table)\\n\"\nprobe += function(\"android_world/task_evals/information_retrieval/joplin_app_utils.py\", \"clear_dbs\")\nprobe += '\\nclear_dbs(env)\\nprint(\"Remaining rows and FTS matches\", sqlite3.connect(db).execute(\"SELECT (SELECT count(*) FROM notes_normalized), (SELECT count(*) FROM notes_fts WHERE notes_fts MATCH \\'hello\\')\").fetchone(), flush=True)\\n'\n\nwith tempfile.TemporaryDirectory() as directory:\n    for interpreter in (sys.executable, \"conda/envs/android_world/bin/python\"):\n        path = pathlib.Path(directory) / \"joplin.sqlite\"\n        path.unlink(missing_ok=True)\n        with sqlite3.connect(path) as db:\n            db.executescript(\"CREATE TABLE folders(id); CREATE TABLE notes(id);\" + \"\\n\".join(schema))\n            db.execute(\"INSERT INTO notes_normalized(id,title,body) VALUES (1,'sample','hello')\")\n        outcome = subprocess.run([interpreter, \"-c\", probe, str(path)])\n        print(\"Exit\", outcome.returncode, flush=True)\nPY\n```",
+  "checked_urls": [
+    "https://github.com/google-research/android_world/issues/332",
+    "https://github.com/google-research/android_world/issues/332#issuecomment-3386211499",
+    "https://github.com/google-research/android_world/issues/332#issuecomment-3393996387",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/README.md#L58-L72",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/run.py#L197-L214",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/registry.py#L124-L132",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/env/env_launcher.py#L81-L93",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/env/setup_device/setup.py#L161-L188",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/env/setup_device/apps.py#L692-L743",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/information_retrieval/joplin_app_utils.py#L69-L80",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/utils/sqlite_utils.py#L133-L170",
+    "https://storage.googleapis.com/gresearch/android_world/net.cozic.joplin_2097740.apk",
+    "https://github.com/laurent22/joplin/blob/0715340dc0437efe785b227c2ea61820728b0485/packages/lib/JoplinDatabase.ts#L794-L873",
+    "https://repo.anaconda.com/miniconda/Miniconda3-py311_24.11.1-0-Linux-x86_64.sh"
+  ],
+  "reviewed_at": "2026-12-12T11:18:05Z"
+}

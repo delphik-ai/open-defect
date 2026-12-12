@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "webarena__web-arena-x__webarena__issue-139",
+  "benchmark_name": "webarena",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "WebArena fuzzy grading compares complete answers with isolated reference fragments",
+  "summary": "For multipart fuzzy-match answers, WebArena asks the judge to compare the complete answer with each reference fragment for semantic equivalence. A correct answer can score zero when any fragment comparison is marked incorrect.",
+  "canonical_source_url": "https://github.com/web-arena-x/webarena/issues/139",
+  "evidence_urls": [
+    "https://github.com/web-arena-x/webarena/issues/139",
+    "https://github.com/web-arena-x/webarena/issues/139#issuecomment-2225207277",
+    "https://github.com/web-arena-x/webarena/releases/tag/v0.2.0",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/config_files/test.raw.json",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/config_files/test.raw.json#L11210-L11242",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/evaluation_harness/evaluators.py#L124-L150",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/evaluation_harness/helper_functions.py#L146-L173",
+    "https://github.com/web-arena-x/webarena/blob/dce04686a56253aefba7b18a4fa0937cf1dc987b/config_files/test.raw.json#L11210-L11240",
+    "https://github.com/web-arena-x/webarena/blob/dce04686a56253aefba7b18a4fa0937cf1dc987b/evaluation_harness/evaluators.py#L150-L170",
+    "https://github.com/web-arena-x/webarena/blob/dce04686a56253aefba7b18a4fa0937cf1dc987b/evaluation_harness/helper_functions.py#L146-L173",
+    "https://github.com/web-arena-x/webarena/pull/272",
+    "https://github.com/web-arena-x/webarena/commit/73b187736dafec570b80d3c2095a80450883630b",
+    "https://github.com/web-arena-x/webarena/pull/202",
+    "https://github.com/web-arena-x/webarena/pull/203"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2024-05-21T19:42:05Z",
+  "last_reviewed_at": "2026-12-12T10:06:12Z",
+  "decision_note": "WebArena v0.2.0 task 361 contains the two order statuses in issue #139 as separate entries in its fuzzy-match reference list. The shared StringEvaluator passes the complete question and prediction to the semantic-equivalence judge once per fragment and multiplies the verdicts. The release contains 23 tasks with multipart fuzzy references, and the same scoring path and task 361 references remain on the default branch. PR #272 changes verdict parsing and leaves the fragment-by-fragment prompts in place.\n\nThe Python 3.11 container started and downloaded the pinned release sources successfully. The command executes the upstream evaluator and prompt builder with a deterministic semantic-equivalence test double at the OpenAI request boundary. It samples tasks 49, 20, 289, 221, and 18 by SHA-256 and also runs the reported task 361 with the exact answer from the issue. All six tests observed the complete question and prediction paired with each isolated fragment. All six scored 0.0 on that path and 1.0 when the same judge received the complete reference. This reproduces the reported failure mechanism at the judge input boundary. The historical GPT-4 response was not replayed.\n\nExact reproduction command:\n```sh\ndocker run --rm -i python:3.11-slim python - <<'PY'\nimport ast\nimport hashlib\nimport io\nimport json\nimport re\nfrom urllib.request import urlopen\n\nrev = \"e32b71e3f5b2463bb102457591bc06c0f2c93acf\"\nbase = f\"https://raw.githubusercontent.com/web-arena-x/webarena/{rev}/\"\n\ndef source(path):\n    with urlopen(base + path, timeout=30) as response:\n        return response.read().decode()\n\nraw = source(\"config_files/test.raw.json\")\nrows = {}\nfor start in re.finditer(r\"(?m)^  \\{\", raw):\n    try:\n        row, _ = json.JSONDecoder().raw_decode(raw, start.start() + 2)\n    except json.JSONDecodeError:\n        continue\n    answers = row[\"eval\"][\"reference_answers\"]\n    refs = answers.get(\"fuzzy_match\") if isinstance(answers, dict) else None\n    if isinstance(refs, list) and len(refs) > 1:\n        rows[row[\"task_id\"]] = (row, refs)\n\nseed = \"webarena__web-arena-x__webarena__issue-139\"\nsample = sorted(rows, key=lambda task: hashlib.sha256(f\"{seed}{task}\".encode()).digest())[:5]\nif 361 not in sample:\n    sample.append(361)\nprint(\"Multipart tasks:\", len(rows), \"Sample:\", sample)\n\ndef load(path, names):\n    tree = ast.parse(source(path))\n    future = ast.parse(\"from __future__ import annotations\").body\n    nodes = [node for node in tree.body if getattr(node, \"name\", None) in names]\n    assert len(nodes) == len(names)\n    exec(compile(ast.Module(body=future + nodes, type_ignores=[]), path, \"exec\"), namespace)\n\ndef facts(answer):\n    answer = answer.lower().replace(\"order number \", \"\").replace(\" is \", \": \")\n    separator = \" | \" if \" | \" in answer else \", \"\n    return {part.strip().replace(\"cancelled\", \"canceled\") for part in answer.split(separator)}\n\ncalls = []\n\ndef equivalence_judge(*, messages, **kwargs):\n    prompt = messages[-1][\"content\"]\n    assert \"semantically equivalent to the reference answer\" in prompt\n    question = re.search(r\"^question: (.*)$\", prompt, re.M)[1]\n    reference = re.search(r\"^reference answer: (.*)$\", prompt, re.M)[1]\n    prediction = re.search(r\"^student answer: (.*)$\", prompt, re.M)[1]\n    calls.append((question, reference, prediction))\n    return \"correct\" if facts(reference) == facts(prediction) else \"incorrect\"\n\nnamespace = {\n    \"json\": json,\n    \"beartype\": lambda method: method,\n    \"generate_from_openai_chat_completion\": equivalence_judge,\n}\nload(\"evaluation_harness/helper_functions.py\", {\"llm_fuzzy_match\"})\nload(\"evaluation_harness/evaluators.py\", {\"Evaluator\", \"StringEvaluator\"})\nevaluator = namespace[\"StringEvaluator\"]()\n\nfor task in sample:\n    row, refs = rows[task]\n    complete = \" | \".join(refs)\n    answer = \"Order number 170 is Canceled, order number 189 is Pending\" if task == 361 else complete\n    namespace[\"open\"] = lambda *_: io.StringIO(json.dumps(row))\n    calls.clear()\n    score = evaluator([{\"answer\": answer}], str(task))\n    assert calls == [(row[\"intent\"], ref, answer.lower()) for ref in refs], calls\n    joint = namespace[\"llm_fuzzy_match\"](answer, complete, row[\"intent\"])\n    assert (score, joint) == (0.0, 1.0), (task, score, joint)\n    print(f\"{task}: {len(refs)} separate prompts, score={score}, joint reference score={joint}\")\nPY\n```",
+  "reported_by": {
+    "login": "cheng-tan",
+    "association": "NONE",
+    "source_url": "https://github.com/web-arena-x/webarena/issues/139",
+    "reported_at": "2024-05-21T19:42:05Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "morrissharp",
+      "source_url": "https://github.com/web-arena-x/webarena/pull/202",
+      "reported_at": "2025-04-04T21:59:55Z"
+    },
+    {
+      "login": "morrissharp",
+      "source_url": "https://github.com/web-arena-x/webarena/pull/203",
+      "reported_at": "2025-04-04T23:02:26Z"
+    }
+  ]
+}

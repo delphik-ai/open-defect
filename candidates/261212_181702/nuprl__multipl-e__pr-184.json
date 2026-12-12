@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/nuprl/MultiPL-E/pull/184",
+  "repo": "nuprl/multipl-e",
+  "source_type": "github_pr",
+  "github_number": 184,
+  "title": "Fix unreliable capture of standard/error outputs",
+  "body": "Fix potentially incomplete output capture when running unit tests, as seen with e.g. GNU Guile.  Changes:\r\n\r\n- Drain standard output and error output pipes\r\n- Fix triply hard-coded stdout/stderr truncation\r\n- Increase stdout/stderr truncation from 2kB to 16kB",
+  "comments": [
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/184#issuecomment-4260475317",
+      "user": "rudy6912",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-16T13:36:19Z",
+      "updated_at": "2026-04-17T01:08:50Z",
+      "body": "> Capturing the entire output can cause a lot of problems, especially when a program produces unbounded output.\r\n\r\nYes, a limit is necessary.  I found 4kB insufficient and anything above 16kB problematic.  In my measurements, across 15 languages (3 million completions generated), the 4kB limit caused minimal changes in pass@1 (Instruct & Base), but it made the output files less useful for deeper analyses.  More specifically (Instruct, t = 0.2), the 4kB limit reclassified 759 (2.32%) out of 32,654 failing completions (χ2 = 47, p < 0.001, ϕ = 0.04, n = 32,654), 93.41% becoming identifier errors that truncation had obscured.  Scheme (GNU Guile) was affected the most, as its errors include stack traces."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/evaluation/src/containerized_eval.py b/evaluation/src/containerized_eval.py\nindex 533fb68274..4009431cfe 100644\n--- a/evaluation/src/containerized_eval.py\n+++ b/evaluation/src/containerized_eval.py\n@@ -78,9 +78,6 @@ def eval_string_script(language, program):\n         f.write(program.encode(\"utf-8\"))\n         f.flush()\n         result = eval_script(Path(f.name))\n-        # Only save the first 2K of output from the running program. Any futher\n-        # output is very likely an exceptionally long stack trace or a long\n-        # series of prints.\n         if type(result[\"stdout\"]) == bytes:\n             result[\"stdout\"] = result[\"stdout\"].decode(\"utf-8\", errors=\"ignore\")\n         if result[\"stdout\"] is None:\n@@ -93,8 +90,8 @@ def eval_string_script(language, program):\n         assert type(result[\"stderr\"]) == str\n         return {\n             \"program\": program,\n-            \"stdout\": result['stdout'].replace(\"!!int\", \"\")[:2048],\n-            \"stderr\": result['stderr'][:2048],\n+            \"stdout\": result['stdout'].replace(\"!!int\", \"\"),\n+            \"stderr\": result['stderr'],\n             \"exit_code\": result['exit_code'],\n             \"status\": result['status']\n         }\ndiff --git a/evaluation/src/safe_subprocess/__init__.py b/evaluation/src/safe_subprocess/__init__.py\nindex aa639c1441..42181a8602 100644\n--- a/evaluation/src/safe_subprocess/__init__.py\n+++ b/evaluation/src/safe_subprocess/__init__.py\n@@ -31,7 +31,7 @@ def set_nonblocking(reader):\n def run(\n     args: List[str],\n     timeout_seconds: int = 15,\n-    max_output_size: int = 2048,\n+    max_output_size: int = 16384,\n     env = None,\n     cwd: str | None = None\n ) -> Result:\n@@ -47,7 +47,9 @@ def run(\n         stdout=subprocess.PIPE,\n         stderr=subprocess.PIPE,\n         start_new_session=True,\n-        bufsize=MAX_BYTES_PER_READ,\n+        # Use raw IO because BufferedReader returns None for partial\n+        # reads on non-blocking pipes which can lead to data loss.\n+        bufsize=0,\n         cwd=cwd\n     )\n     set_nonblocking(p.stdout)\n@@ -61,6 +63,7 @@ def run(\n     stderr_saved_bytes = []\n     stdout_bytes_read = 0\n     stderr_bytes_read = 0\n+    exit_code = None\n \n     for _ in range(max_iterations):\n         this_stdout_read = p.stdout.read(MAX_BYTES_PER_READ)\n@@ -74,9 +77,21 @@ def run(\n             stderr_saved_bytes.append(this_stderr_read)\n             stderr_bytes_read += len(this_stderr_read)\n         exit_code = p.poll()\n-        if exit_code is not None:\n-            break\n-        time.sleep(SLEEP_BETWEEN_READS)\n+        if exit_code is None:\n+            time.sleep(SLEEP_BETWEEN_READS)\n+        else:\n+            # After exit, keep looping without sleeping to drain any output\n+            # remaining in the pipe buffers; stop once both pipes are empty.\n+            this_stdout_read = p.stdout.read(MAX_BYTES_PER_READ)\n+            this_stderr_read = p.stderr.read(MAX_BYTES_PER_READ)\n+            if this_stdout_read is not None and stdout_bytes_read < max_output_size:\n+                stdout_saved_bytes.append(this_stdout_read)\n+                stdout_bytes_read += len(this_stdout_read)\n+            if this_stderr_read is not None and stderr_bytes_read < max_output_size:\n+                stderr_saved_bytes.append(this_stderr_read)\n+                stderr_bytes_read += len(this_stderr_read)\n+            if not this_stdout_read and not this_stderr_read:\n+                break\n \n     try:\n         # Kills the process group. Without this line, test_fork_once fails.\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-17T20:06:54Z",
+  "github_updated_at": "2026-10-22T13:54:43Z",
+  "github_author": "rudy6912",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-10-22T13:54:43Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "multipl-e"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "multipl-e",
+  "scope": "benchmark_level",
+  "linked_defect_id": "multipl-e__nuprl__multipl-e__pr-181",
+  "task_names": [],
+  "resolution": "found",
+  "summary": "The shared MultiPL-E evaluator can lose unread stdout and stderr when a test process exits, even below the output cap. PR #184 carries the same pipe-draining change as PR #181 and adds a maintainer review endorsing that change.",
+  "decision_note": "PRs #181 and #184 make identical changes to the shared subprocess helper. Both address the same early exit from the nonblocking read loop: the evaluator stops reading as soon as poll() reports that the test process has exited, leaving unread output in the pipes. The break is present in the v3.1.1 evaluator and on the default branch. The official dataset lists HumanEval and MBPP Clojure test splits, and the shared Clojure evaluator requires a success marker in captured stdout, so losing that marker can turn a zero exit code into an Exception. Arjun Guha endorsed draining the pipes in his review of PR #184. Both PRs closed without merging, and the default branch retains the early break. PR #184's additional output-cap changes concern how much output the evaluator keeps after capture.",
+  "reviewed_at": "2026-12-12T11:16:17Z",
+  "checked_urls": [
+    "https://github.com/nuprl/MultiPL-E/pull/184",
+    "https://github.com/nuprl/MultiPL-E/pull/184#issuecomment-4260475317",
+    "https://github.com/nuprl/MultiPL-E/pull/184#pullrequestreview-4094973456",
+    "https://github.com/nuprl/MultiPL-E/pull/181",
+    "https://github.com/nuprl/multipl-e/commit/0231fc9ec7e6dd9f2b160eb794b84464ba76fa11",
+    "https://github.com/nuprl/multipl-e/commit/8a071d83dd1018de0dd689ec167d3fc83d211690",
+    "https://github.com/nuprl/multipl-e/blob/6b2c39a3e1a0cd8bc0a8bf3ab26f7e7bc9ea2cc1/evaluation/src/safe_subprocess/__init__.py#L61-L75",
+    "https://github.com/nuprl/multipl-e/blob/c9c7ed06b74d58811aa5f6b4de439588767a1366/evaluation/src/safe_subprocess/__init__.py#L65-L79",
+    "https://github.com/nuprl/multipl-e/blob/c9c7ed06b74d58811aa5f6b4de439588767a1366/evaluation/src/eval_clj.py#L10-L26",
+    "https://datasets-server.huggingface.co/splits?dataset=nuprl%2FMultiPL-E"
+  ]
+}

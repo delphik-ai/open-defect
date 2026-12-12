@@ -1,0 +1,64 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ServiceNow/webarena-verified/issues/13",
+  "repo": "servicenow/webarena-verified",
+  "source_type": "github_issue",
+  "github_number": 13,
+  "title": "Bug: Null handling issues in retrieve task evaluation",
+  "body": "# Bug: Null handling issues in retrieve task evaluation\n\n## Summary\n\nTwo related bugs in `AgentResponseEvaluator` prevent correct handling of `retrieved_data=null` for retrieve tasks:\n\n1. **Line 182-185:** Rejects `null` without checking task status (blocks 25 tasks)\n2. **Line 200:** Calls `tuple(None)` without null check (exposed after fixing problem 1)\n\n**Location:** `agent_response_evaluator.py`\n\n---\n\n## Problem 1: ValueError for NOT_FOUND_ERROR tasks\n\n**Current code (line 182-183):**\n```python\nif expected_retrieved_data is None:\n    raise ValueError(\"Expected retrieved_data must be set in config for retrieve tasks.\")\n```\n\n**Issue:** Raises error for ALL retrieve tasks with `retrieved_data=null`, without checking if `status=\"NOT_FOUND_ERROR\"`. For NOT_FOUND_ERROR tasks, `null` data is semantically correct (indicates data doesn't exist).\n\n**Impact:** 25 tasks (3.1%) cannot be evaluated:\n```\n8, 22, 24, 101, 115, 166, 168, 183, 191, 201, 218, 219, 225, 234, 235,\n247, 253, 313, 319, 368, 376, 382, 723, 726, 789\n```\n\n**Reproduction script:**\n```python\n#!/usr/bin/env python3\n\"\"\"Minimal bug reproduction: calls evaluator and shows ValueError.\"\"\"\n\nimport json\nimport sys\nfrom pathlib import Path\n\nrepo_root = Path(__file__).parent.parent\nsys.path.insert(0, str(repo_root / \"webarena-verified\" / \"src\"))\n\nfrom webarena_verified.core.evaluation.evaluators.agent_response_evaluator import AgentResponseEvaluator\nfrom webarena_verified.types.agent_response import _FinalAgentResponse\nfrom webarena_verified.types.task import AgentResponseEvaluatorCfg, WebArenaVerifiedTask\nfrom webarena_verified.types.config import WebArenaVerifiedConfig\nfrom webarena_verified.types.eval import TaskEvalContext\nfrom webarena_verified.types.tracing import NetworkTrace\n\n\ndef main():\n    # Load task 22 from dataset\n    dataset_path = repo_root / \"webarena-verified/assets/dataset/webarena-verified.json\"\n    with open(dataset_path) as f:\n        tasks = json.load(f)\n\n    task_dict = next(t for t in tasks if t[\"task_id\"] == 22)\n    eval_spec = task_dict[\"eval\"][0]\n\n    print(\"Task 22:\", task_dict[\"intent\"])\n    print(\"\\nGround truth (expected):\")\n    print(json.dumps(eval_spec[\"expected\"], indent=2))\n\n    # Agent response (correct answer)\n    actual = {\n        \"task_type\": \"RETRIEVE\",\n        \"status\": \"NOT_FOUND_ERROR\",\n        \"retrieved_data\": None\n    }\n    print(\"\\nAgent response:\")\n    print(json.dumps(actual, indent=2))\n\n    print(\"\\nCalling AgentResponseEvaluator.evaluate()...\\n\")\n\n    # Create evaluator and config\n    evaluator = AgentResponseEvaluator()\n\n    expected = _FinalAgentResponse(**eval_spec[\"expected\"])\n    config = AgentResponseEvaluatorCfg(\n        expected=expected,\n        results_schema=eval_spec[\"results_schema\"]\n    )\n\n    # Create minimal context\n    task = WebArenaVerifiedTask(**task_dict)\n    wa_config = WebArenaVerifiedConfig(base_url=\"http://example.com\", sites={}, render_urls={})\n    context = TaskEvalContext(\n        task=task,\n        config=wa_config,\n        network_trace=NetworkTrace(events=[], is_playwright=True, src_file=Path(\"/dev/null\")),\n        agent_response_raw=actual\n    )\n\n    result = evaluator.evaluate(context=context, config=config)\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n```\n\n**Expected output:**\n```\nTraceback (most recent call last):\n  File \"/home/demiw/Code-Web-Agent/webarena-verified/src/webarena_verified/core/evaluation/evaluators/base.py\", line 76, in evaluate\n    assertions = self._compare_values(\n                 ^^^^^^^^^^^^^^^^^^^^^\n  File \"/home/demiw/Code-Web-Agent/webarena-verified/src/webarena_verified/core/evaluation/evaluators/agent_response_evaluator.py\", line 183, in _compare_values\n    raise ValueError(\"Expected retrieved_data must be set in config for retrieve tasks.\")\nValueError: Expected retrieved_data must be set in config for retrieve tasks.\n```\n\n---\n\n## Problem 2: TypeError from tuple(None)\n\n**Current code (line 200):**\n```python\nassertions.extend(\n    self.value_comparator.compare(\n        expected=tuple(expected_retrieved_data),  # ← No null check\n        actual=tuple(actual_retrieved_data),\n        ...\n    )\n)\n```\n\n**Issue:** Attempts `tuple(None)` when `expected_retrieved_data` is `None`, causing `TypeError: 'NoneType' object is not iterable`.\n\n**Trigger scenario:**\n- Expected: `{\"status\": \"NOT_FOUND_ERROR\", \"retrieved_data\": null}`\n- Actual: `{\"retrieved_data\": []}` (normalizes to `None`)\n- After Problem 1 fix → passes line 184 → reaches line 200 → crashes\n\n**Impact:** Currently masked by Problem 1. Will be exposed after fixing Problem 1.\n\n**Reproduction script:** (requires Problem 1 fix applied first)\n```python\n#!/usr/bin/env python3\n\"\"\"Minimal bug reproduction: tuple(None) TypeError at line 200.\"\"\"\n\nimport json\nimport sys\nfrom pathlib import Path\n\nrepo_root = Path(__file__).parent.parent\nsys.path.insert(0, str(repo_root / \"webarena-verified\" / \"src\"))\n\nfrom webarena_verified.core.evaluation.evaluators.agent_response_evaluator import AgentResponseEvaluator\nfrom webarena_verified.types.agent_response import _FinalAgentResponse\nfrom webarena_verified.types.task import AgentResponseEvaluatorCfg, WebArenaVerifiedTask\nfrom webarena_verified.types.config import WebArenaVerifiedConfig\nfrom webarena_verified.types.eval import TaskEvalContext\nfrom webarena_verified.types.tracing import NetworkTrace\n\n\ndef main():\n    # Load task 22 from dataset (NOT_FOUND_ERROR task)\n    dataset_path = repo_root / \"webarena-verified/assets/dataset/webarena-verified.json\"\n    with open(dataset_path) as f:\n        tasks = json.load(f)\n\n    task_dict = next(t for t in tasks if t[\"task_id\"] == 22)\n    eval_spec = task_dict[\"eval\"][0]\n\n    print(\"Task 22:\", task_dict[\"intent\"])\n    print(\"\\nGround truth (expected):\")\n    print(json.dumps(eval_spec[\"expected\"], indent=2))\n\n    # Agent response: returns empty array (normalizes to None)\n    actual = {\n        \"task_type\": \"RETRIEVE\",\n        \"status\": \"NOT_FOUND_ERROR\",\n        \"retrieved_data\": []  # Empty array → normalizes to None\n    }\n    print(\"\\nAgent response (empty array):\")\n    print(json.dumps(actual, indent=2))\n\n    print(\"\\nCalling AgentResponseEvaluator.evaluate()...\")\n    print(\"(Requires Problem 1 fix to reach this bug)\\n\")\n\n    # Create evaluator and config\n    evaluator = AgentResponseEvaluator()\n\n    expected = _FinalAgentResponse(**eval_spec[\"expected\"])\n    config = AgentResponseEvaluatorCfg(\n        expected=expected,\n        results_schema=eval_spec[\"results_schema\"]\n    )\n\n    # Create minimal context\n    task = WebArenaVerifiedTask(**task_dict)\n    wa_config = WebArenaVerifiedConfig(base_url=\"http://example.com\", sites={}, render_urls={})\n    context = TaskEvalContext(\n        task=task,\n        config=wa_config,\n        network_trace=NetworkTrace(events=[], is_playwright=True, src_file=Path(\"/dev/null\")),\n        agent_response_raw=actual\n    )\n\n    result = evaluator.evaluate(context=context, config=config)\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n```\n\n**Expected output:**\n```\nTypeError: 'NoneType' object is not iterable\nFile \"agent_response_evaluator.py\", line 200\n```\n\n---\n\n## Proposed Fix\n\n**For Problem 1 (line 182-185):**\n```python\nexpected_retrieved_data = expected_normalized.get(\"retrieved_data\", None)\nexpected_status = expected_normalized.get(\"status\")\nif expected_retrieved_data is None and expected_status == NormalizedString(\"success\"):\n    raise ValueError(\"Expected retrieved_data must be set in config for retrieve tasks with success status.\")\n```\n\n**For Problem 2 (after line 196):**\n```python\n# Check if expected is None before calling tuple()\nif expected_retrieved_data is None:\n    return assertions\n\n# Now safe - expected is guaranteed not None\nassertions.extend(\n    self.value_comparator.compare(\n        expected=tuple(expected_retrieved_data),\n        actual=tuple(actual_retrieved_data),\n        ...\n    )\n)\n```\n\n---\n\n## Why fix together\n\n1. Both in same function (adjacent code)\n2. Fixing Problem 1 exposes Problem 2\n3. Both involve null handling for `retrieved_data`\n4. Single PR avoids introducing then fixing a bug\n",
+  "comments": [
+    {
+      "url": "https://github.com/ServiceNow/webarena-verified/issues/13#issuecomment-3852466861",
+      "user": "Am1n3e",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-02-05T10:03:06Z",
+      "updated_at": "2026-02-05T10:03:06Z",
+      "body": "Thanks for raising this. I will take a look briefly. "
+    },
+    {
+      "url": "https://github.com/ServiceNow/webarena-verified/issues/13#issuecomment-3859916536",
+      "user": "Am1n3e",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-02-06T11:30:21Z",
+      "updated_at": "2026-02-06T11:30:21Z",
+      "body": "Duplicates #5 "
+    },
+    {
+      "url": "https://github.com/ServiceNow/webarena-verified/issues/13#issuecomment-3860278924",
+      "user": "Am1n3e",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-02-06T12:51:11Z",
+      "updated_at": "2026-02-06T12:51:32Z",
+      "body": " This issue has been fixed in PR #15 and released in v1.1.2.\n\n  You can verify the fix by running:\n  `uv run pytest tests/api/test_evaluation_api_retrieval_tasks.py::test_null_retrieved_data`\n\n  I've also added an initial version of comprehensive unit tests to help\n  catch such port/refactor issues in the future. See the passing CI run here:\n  https://github.com/ServiceNow/webarena-verified/actions/runs/21750870188/job/62748220287?pr=15"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-02-05T09:26:54Z",
+  "github_updated_at": "2026-02-06T12:51:32Z",
+  "github_author": "DEM1TASSE",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-02-06T12:45:44Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "webarena"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "Merged PR #15 fixed the reported null retrieval handling in WebArena-Verified v1.1.2. In the latest public release, v1.2.3, task 22 still expects NOT_FOUND_ERROR with null retrieved_data. The evaluator checks the response status, normalizes empty lists to null, and returns a comparison result before tuple conversion whenever either side has null retrieval data. This removes the reported ValueError and prevents the follow-on tuple(None) error. The upstream regression test for task 22 covers omitted, null, and empty-list retrieval data with both matching and mismatched statuses.",
+  "reviewed_at": "2026-12-12T11:11:53Z",
+  "checked_urls": [
+    "https://github.com/ServiceNow/webarena-verified/issues/13",
+    "https://github.com/ServiceNow/webarena-verified/issues/13#issuecomment-3859916536",
+    "https://github.com/ServiceNow/webarena-verified/issues/13#issuecomment-3860278924",
+    "https://github.com/ServiceNow/webarena-verified/issues/5",
+    "https://github.com/ServiceNow/webarena-verified/pull/15",
+    "https://github.com/ServiceNow/webarena-verified/commit/c7449d8c68542b7fabec5ac89a985d7051023384",
+    "https://github.com/ServiceNow/webarena-verified/releases/tag/v1.1.2",
+    "https://github.com/ServiceNow/webarena-verified/releases/tag/v1.2.3",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/README.md#L9-L12",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/assets/dataset/webarena-verified.json#L604-L621",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/src/webarena_verified/core/evaluation/evaluators/agent_response_evaluator.py#L135-L221",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/tests/api/test_evaluation_api_retrieval_tasks.py#L616-L664"
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "webarena__web-arena-x__webarena__pr-272",
+  "benchmark_name": "webarena",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "WebArena’s fuzzy grader misreads judge reasoning and crashes on unrecognized verdicts",
+  "summary": "WebArena v0.2.0 searches the entire fuzzy-match judge response for negative verdict words. A negative term in the explanation can override a positive verdict and score the answer zero. A reply without a recognized verdict triggers an assertion and interrupts grading.",
+  "canonical_source_url": "https://github.com/web-arena-x/webarena/pull/272",
+  "evidence_urls": [
+    "https://github.com/web-arena-x/webarena/pull/272",
+    "https://github.com/web-arena-x/webarena/releases/tag/v0.2.0",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/evaluation_harness/evaluators.py#L112-L150",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/evaluation_harness/helper_functions.py#L146-L173",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/config_files/test.raw.json",
+    "https://github.com/web-arena-x/webarena/blob/dce04686a56253aefba7b18a4fa0937cf1dc987b/evaluation_harness/helper_functions.py#L146-L208",
+    "https://github.com/web-arena-x/webarena/commit/73b187736dafec570b80d3c2095a80450883630b"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-08-05T22:28:52Z",
+  "last_reviewed_at": "2026-12-12T11:30:23Z",
+  "decision_note": "In the latest tagged WebArena release, v0.2.0, StringEvaluator delegates fuzzy answers to llm_fuzzy_match, which scans the full response for negative verdict words and asserts that a positive token is present on the remaining path. The same fuzzy-match logic remains on the default branch. The PR also changes llm_ua_match, which exists on the default branch and is outside the released evaluator audited here. PR #272 remains open and its last-line check only partially addresses the reported behavior.\n\nThe Python 3.11 container started and loaded the pinned sources and task data successfully. The released StringEvaluator was exercised with deterministic replies at the judge response boundary. SHA-256 sampling selected tasks 55, 56, 220, 20, and 151 from 78 readable string-grading task rows whose only reference method is fuzzy_match. All five released evaluations scored a bare positive verdict 1.0 and a positive verdict preceded by negative wording 0.0, whether the wording was on the same line or an earlier line. The reply 'Wrong.' raised AssertionError on all five. With the PR helper, the multiline case scored 1.0 and the unrecognized reply scored 0.0. The same-line case still scored 0.0. These results reproduce both reported failure modes with controlled judge replies and verify the limits of the proposed change. Live judge output frequency was not measured.\n\nReproduction command:\n```sh\ndocker run --rm -i python:3.11-slim python - <<'PY'\nimport ast\nimport hashlib\nimport io\nimport json\nimport re\nfrom urllib.request import urlopen\n\nrelease = \"e32b71e3f5b2463bb102457591bc06c0f2c93acf\"\nproposed = \"73b187736dafec570b80d3c2095a80450883630b\"\nseed = \"webarena__web-arena-x__webarena__pr-272\"\n\ndef source(rev, path):\n    url = f\"https://raw.githubusercontent.com/web-arena-x/webarena/{rev}/{path}\"\n    with urlopen(url, timeout=30) as response:\n        return response.read().decode()\n\ndef load(source_text, names, env):\n    nodes = [node for node in ast.parse(source_text).body\n             if getattr(node, \"name\", None) in names]\n    assert len(nodes) == len(names)\n    future = ast.parse(\"from __future__ import annotations\").body\n    module = ast.Module(body=future + nodes, type_ignores=[])\n    exec(compile(module, \"<upstream>\", \"exec\"), env)\n\nraw = source(release, \"config_files/test.raw.json\")\nevaluator = source(release, \"evaluation_harness/evaluators.py\")\nrows = {}\nfor match in re.finditer(r\"(?m)^  \\{\", raw):\n    try:\n        row, _ = json.JSONDecoder().raw_decode(raw, match.start() + 2)\n    except json.JSONDecodeError:\n        continue\n    grading = row[\"eval\"]\n    refs = grading[\"reference_answers\"]\n    if (\"string_match\" in grading[\"eval_types\"] and isinstance(refs, dict)\n            and set(refs) == {\"fuzzy_match\"} and refs[\"fuzzy_match\"]):\n        rows[row[\"task_id\"]] = row\n\nsample = sorted(rows, key=lambda task: hashlib.sha256(f\"{seed}{task}\".encode()).digest())[:5]\nassert len(sample) == 5\nprint(f\"Eligible fuzzy-only tasks: {len(rows)}; sample: {sample}\", flush=True)\n\nfixtures = (\n    \"Correct.\",\n    \"The answer is not incorrect.\\nCorrect.\",\n    \"The answer is not incorrect. Correct.\",\n    \"Wrong.\",\n)\ndef evaluate(rev, expected):\n    env = {\"json\": json, \"beartype\": lambda fn: fn}\n    load(source(rev, \"evaluation_harness/helper_functions.py\"), {\"llm_fuzzy_match\"}, env)\n    load(evaluator, {\"Evaluator\", \"StringEvaluator\"}, env)\n    grade = env[\"StringEvaluator\"]()\n    for task in sample:\n        row = rows[task]\n        answer = \", \".join(row[\"eval\"][\"reference_answers\"][\"fuzzy_match\"])\n        env[\"open\"] = lambda *_: io.StringIO(json.dumps(row))\n        actual = []\n        for verdict in fixtures:\n            env[\"generate_from_openai_chat_completion\"] = lambda **_: verdict\n            try:\n                actual.append(grade([{\"answer\": answer}], str(task)))\n            except AssertionError:\n                actual.append(\"AssertionError\")\n        print(rev[:8], task, actual, flush=True)\n        assert actual == expected, (task, actual)\n\nevaluate(release, [1.0, 0.0, 0.0, \"AssertionError\"])\nevaluate(proposed, [1.0, 1.0, 0.0, 0.0])\nPY\n```",
+  "reported_by": {
+    "login": "AUTHENSOR",
+    "association": "NONE",
+    "source_url": "https://github.com/web-arena-x/webarena/pull/272",
+    "reported_at": "2026-08-05T22:28:52Z"
+  }
+}

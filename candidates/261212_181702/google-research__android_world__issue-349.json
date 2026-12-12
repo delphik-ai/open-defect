@@ -1,0 +1,66 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/google-research/android_world/issues/349",
+  "repo": "google-research/android_world",
+  "source_type": "github_issue",
+  "github_number": 349,
+  "title": "TurnOffWifi Tasks Error",
+  "body": "When I execute tasks that require Wi-Fi to be initialized as off, I encounter failures, including SystemWifiTurnOn, SystemWifiTurnOffVerify, and TurnOnWifiAndOpenApp. When Wi-Fi is off, the A11yGrpcWrapper attempts to turn on Wi-Fi to establish a gRPC connection. This contradicts the initial state of the tasks. Furthermore, my AVD does not automatically connect to Wi-Fi, even when Wi-Fi is enabled, resulting in the inability to establish a gRPC connection and retrieve the a11y_tree. How should this be resolved, and are these three tasks inherently contradictory or erroneous?",
+  "comments": [
+    {
+      "url": "https://github.com/google-research/android_world/issues/349#issuecomment-3995726683",
+      "user": "imzhangyd",
+      "author_association": "NONE",
+      "created_at": "2026-03-04T07:10:54Z",
+      "updated_at": "2026-03-04T07:10:54Z",
+      "body": "same question, have you solve it?"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2025-11-04T03:29:32Z",
+  "github_updated_at": "2026-03-04T07:10:54Z",
+  "github_author": "little-pikachu",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "androidworld"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "androidworld",
+  "scope": "task_specific",
+  "linked_defect_id": "androidworld__google-research__android_world__issue-349",
+  "task_names": [
+    "SystemWifiTurnOn",
+    "SystemWifiTurnOffVerify",
+    "TurnOnWifiAndOpenApp"
+  ],
+  "resolution": "found",
+  "defect_title": "Accessibility recovery turns Wi-Fi back on during tasks that start with it disabled",
+  "summary": "Three AndroidWorld tasks initialize with Wi-Fi off. If the default accessibility forwarder reports a gRPC error, its recovery routine issues `svc wifi enable`, which can undo task setup and change verifier scores before the agent acts.",
+  "decision_note": "The current AndroidWorld registry includes all three tasks. Both supported installations pin AndroidEnv 1.2.3. The default controller retrieves the accessibility tree through A11yGrpcWrapper, whose error handler submits a recovery job that issues `svc wifi enable`. Two tasks disable Wi-Fi directly and TurnOnWifiAndOpenApp does so through SystemWifiTurnOn. This task-state mutation is distinct from the Docker reset endpoint failure in issue #314 and the startup service crash in PR #399.\n\nThe public AndroidWorld image probe returned no output before it was stopped, so the emulator did not reach preflight. The isolated Docker reproduction below ran the pinned task initialization, verifier, controller retrieval and wrapper recovery code for all three named tasks. It supplied a forwarder exception and modeled ADB and the foreground app at the device boundary. Without the exception, each task issued only `svc wifi disable`. With the exception, the wrapper logged `Attempting to enable networking` and issued `svc wifi enable` after disable for every task. The verifier scores changed from 0 to 1 for SystemWifiTurnOn, from 1 to 0 for SystemWifiTurnOffVerify and from 0 to 0.5 for TurnOnWifiAndOpenApp with no agent action and no target app open. This reproduces the reported Wi-Fi override once the forwarder reports an error. Whether the reporter's AVD automatically associates with a Wi-Fi network remains unverified.\n\nExact equivalent reproduction command:\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.11-slim python - <<'PY'\nimport ast\nimport dataclasses\nimport logging\nfrom concurrent import futures\nfrom types import SimpleNamespace as NS\nfrom typing import cast\nfrom urllib.request import urlopen\n\naw = \"https://raw.githubusercontent.com/google-research/android_world/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/\"\nae = \"https://raw.githubusercontent.com/google-deepmind/android_env/c16c209fb09b4082b0d28b2f84de8b1693a870cb/android_env/\"\ndef load(url, names, scope, methods=None):\n    tree = ast.parse(urlopen(url).read())\n    tree.body = [node for node in tree.body if getattr(node, \"name\", None) in names or (isinstance(node, ast.Assign) and getattr(node.targets[0], \"id\", None) in names)]\n    if methods:\n        tree.body[0].body = [node for node in tree.body[0].body if getattr(node, \"name\", None) in methods]\n    tree.body[:0] = ast.parse(\"from __future__ import annotations\").body\n    exec(compile(tree, url, \"exec\"), scope)\n    return NS(**scope)\n\nclass Task:\n    def __init__(self, params): self.params = params\n    def initialize_task(self, env): pass\n    def is_successful(self, env): pass\n\nclass Request(NS):\n    GenericRequest = NS\n    SettingsRequest = type(\"SettingsRequest\", (NS,), {\"Namespace\": NS(GLOBAL=0), \"Put\": NS})\n\ndef adb(request):\n    args = list(getattr(getattr(request, \"generic\", None), \"args\", []))\n    if args[:3] == [\"shell\", \"svc\", \"wifi\"]:\n        commands.append(args[-1])\n        state.wifi = int(args[-1] == \"enable\")\n    return NS(status=0, generic=NS(output=str(state.wifi).encode()))\n\npb = NS(AdbRequest=Request, AdbResponse=NS(Status=NS(OK=0)))\nbase = {\"NS\": NS, \"logging\": logging, \"adb_pb2\": pb, \"time\": NS(sleep=lambda _: None)}\nadb_utils = load(aw + \"env/adb_utils.py\", [\"issue_generic_request\", \"_toggle_svc\", \"toggle_wifi\"], dict(base, _DEFAULT_TIMEOUT_SECS=10))\nadb_utils.retry = lambda _: lambda fn: fn\nadb_utils.check_airplane_mode = lambda _: False\nadb_utils.get_current_activity = lambda _: (\"com.android.launcher3/.Launcher\", None)\nenv_scope = dict(base, base_wrapper=NS(BaseWrapper=object), futures=futures)\nwrapper = load(ae + \"wrappers/a11y_grpc_wrapper.py\", [\"A11yGrpcWrapper\"], env_scope, [\"_reset_enable_networking_attempts\", \"attempt_enable_networking\", \"_fetch_task_extras\", \"accumulate_new_extras\"])\ncontroller = load(aw + \"env/android_world_controller.py\", [\"_has_wrapper\", \"get_a11y_tree\"], dict(base, a11y_grpc_wrapper=wrapper, adb_utils=adb_utils, cast=cast))\ntask_scope = dict(base, adb_utils=adb_utils, task_eval=NS(TaskEval=Task), dataclasses=dataclasses, immutabledict=NS(immutabledict=dict))\nsystem = load(aw + \"task_evals/single/system.py\", [\"_SystemWifiToggle\", \"SystemWifiTurnOn\", \"SystemWifiTurnOffVerify\", \"OpenAppTaskEval\", \"_APP_NAME_TO_PACKAGE_NAME\", \"_ComponentName\", \"_normalize_class_name\", \"parse_component_name\"], task_scope)\ncomposite = load(aw + \"task_evals/composite/system.py\", [\"TurnOnWifiAndOpenApp\"], dict(task_scope, system=system, schema=NS(create=lambda x: x, string=lambda *a, **k: None)))\nfor cls, params, scores in [\n    (system.SystemWifiTurnOn, {\"on_or_off\": \"on\"}, (0.0, 1.0)),\n    (system.SystemWifiTurnOffVerify, {\"on_or_off\": \"off\"}, (1.0, 0.0)),\n    (composite.TurnOnWifiAndOpenApp, {\"app_name\": \"settings\"}, (0.0, 0.5)),\n]:\n    for inject in (False, True):\n        state, commands = NS(wifi=1), []\n        child = wrapper.A11yGrpcWrapper()\n        child._env = NS(task_extras=lambda **_: ({\"exception\": NS(shape=(1,))} if inject else {}))\n        child._servicer = NS(gather_forests=list, gather_events=list)\n        child._max_enable_networking_attempts = 1\n        child._reset_enable_networking_attempts()\n        child._should_accumulate = False\n        child.execute_adb_call = adb\n        env = NS(controller=child)\n        task = cls(params)\n        task.initialize_task(env)\n        assert (state.wifi, task.is_successful(env)) == (0, scores[0])\n        try:\n            controller.get_a11y_tree(child, max_retries=1, sleep_duration=0)\n        except RuntimeError as exc:\n            assert str(exc) == \"Could not get a11y tree.\"\n        else:\n            raise AssertionError(\"No forest was provided\")\n        if inject:\n            child._enabling_networking_future.result(timeout=10)\n        expected = scores[int(inject)]\n        assert (state.wifi, task.is_successful(env), commands) == (int(inject), expected, [\"disable\", \"enable\"] if inject else [\"disable\"])\n        print(cls.__name__, \"exception=\", inject, \"commands=\", commands, \"wifi=\", state.wifi, \"score=\", expected, flush=True)\nPY\n```",
+  "checked_urls": [
+    "https://github.com/google-research/android_world/issues/349",
+    "https://github.com/google-research/android_world/issues/349#issuecomment-3995726683",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/registry.py#L94-L100",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/registry.py#L197-L202",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/requirements.txt#L1-L3",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/pyproject.toml#L14-L17",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/env/android_world_controller.py#L76-L103",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/env/android_world_controller.py#L140-L175",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/env/android_world_controller.py#L211-L251",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/env/adb_utils.py#L548-L586",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/env/adb_utils.py#L916-L953",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/single/system.py#L119-L208",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/single/system.py#L450-L499",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/composite/system.py#L25-L49",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/google/apps/java/com/google/androidenv/accessibilityforwarder/AccessibilityForwarder.kt#L145-L160",
+    "https://github.com/google-deepmind/android_env/blob/c16c209fb09b4082b0d28b2f84de8b1693a870cb/android_env/wrappers/a11y_grpc_wrapper.py#L237-L267",
+    "https://github.com/google-deepmind/android_env/blob/c16c209fb09b4082b0d28b2f84de8b1693a870cb/android_env/wrappers/a11y_grpc_wrapper.py#L418-L490",
+    "https://github.com/google-research/android_world/issues/314",
+    "https://github.com/google-research/android_world/pull/399"
+  ],
+  "reviewed_at": "2026-12-12T11:09:28Z"
+}

@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-1/pull/243",
+  "repo": "harbor-framework/terminal-bench-1",
+  "source_type": "github_pr",
+  "github_number": 243,
+  "title": "Add S3 upload & download",
+  "body": "Add scripts to download and upload (not with AWS credentials) tasks from S3.\r\n\r\nTo test, try: `python scripts_python/s3_download_tasks.py appworld-dev`",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-1/pull/243#issuecomment-2947972912",
+      "user": "TheMikeMerrill",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-06-06T03:34:32Z",
+      "updated_at": "2025-06-06T03:34:32Z",
+      "body": "@alexgshaw @harshraj172 I think ended up going in a different direction. should we close this pr? \r\n"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts_python/s3_download_tasks.py b/scripts_python/s3_download_tasks.py\nnew file mode 100644\nindex 0000000000..aa810fe10a\n--- /dev/null\n+++ b/scripts_python/s3_download_tasks.py\n@@ -0,0 +1,77 @@\n+#!/usr/bin/env python3\n+import argparse\n+import logging\n+import shutil\n+import sys\n+from pathlib import Path\n+\n+import boto3\n+from botocore import UNSIGNED\n+from botocore.client import Config\n+from botocore.exceptions import ClientError\n+\n+sys.path.append(str(Path(__file__).parent.parent.resolve()))\n+\n+logging.basicConfig(level=logging.INFO)\n+logger = logging.getLogger(__name__)\n+\n+BUCKET = 't-bench-datasets'\n+\n+def download_from_s3(bucket: str, key: str, download_path: Path):\n+    \"\"\"\n+    Download the S3 object `key` from `bucket` to local file `download_path`.\n+    \"\"\"\n+    s3 = boto3.client('s3', config=Config(signature_version=UNSIGNED))\n+    try:\n+        s3.download_file(bucket, key, str(download_path))\n+        logger.info(f\"Downloaded s3://{bucket}/{key} → {download_path}\")\n+    except ClientError as e:\n+        logger.error(f\"Download failed: {e}\")\n+        sys.exit(1)\n+\n+def unzip_archive(zip_path: Path, extract_to: Path):\n+    \"\"\"\n+    Unzip zip_path into extract_to directory.\n+    \"\"\"\n+    extract_to.mkdir(parents=True, exist_ok=True)\n+    shutil.unpack_archive(str(zip_path), str(extract_to))\n+    logger.info(f\"Extracted {zip_path} into {extract_to}\")\n+\n+def main():\n+    parser = argparse.ArgumentParser(\n+        description=\"Download a ZIP from S3 and extract it under tasks/{key_stem}\"\n+    )\n+    parser.add_argument(\n+        \"key\",\n+        help=\"S3 object key (e.g. my-dir.zip) to download\"\n+    )\n+    parser.add_argument(\n+        \"--bucket\", \"-b\",\n+        default=BUCKET,\n+        help=\"S3 bucket name\"\n+    )\n+    args = parser.parse_args()\n+\n+    repo_root = Path(__file__).parent.parent.resolve()\n+    tasks_root = repo_root / \"tasks\"\n+    tasks_root.mkdir(parents=True, exist_ok=True)\n+    logger.info(f\"Using tasks directory: {tasks_root}\")\n+\n+    args.key = args.key if \".zip\" in args.key else args.key+\".zip\"\n+    local_zip = tasks_root / args.key\n+    if local_zip.exists():\n+        logger.warning(f\"Warning: '{local_zip}' already exists and will be overwritten\")\n+\n+    download_from_s3(args.bucket, args.key, local_zip)\n+\n+    extract_dir = tasks_root / local_zip.stem\n+    unzip_archive(local_zip, extract_dir)\n+\n+    try:\n+        local_zip.unlink()\n+        logger.info(f\"Deleted local zip file: {local_zip}\")\n+    except OSError as e:\n+        logger.warning(f\"Could not delete local zip file '{local_zip}': {e}\")\n+\n+if __name__ == \"__main__\":\n+    main()\ndiff --git a/scripts_python/s3_upload_tasks.py b/scripts_python/s3_upload_tasks.py\nnew file mode 100644\nindex 0000000000..0fa90a64da\n--- /dev/null\n+++ b/scripts_python/s3_upload_tasks.py\n@@ -0,0 +1,95 @@\n+#!/usr/bin/env python3\n+# -----------------------------------------------------------------------------\n+# Reminder: before running this script you must set your AWS credentials:\n+#   export AWS_ACCESS_KEY_ID=<tbench_aws_access_key>\n+#   export AWS_SECRET_ACCESS_KEY=<tbench_aws_secret_access_key>\n+# -----------------------------------------------------------------------------\n+import argparse\n+import logging\n+import shutil\n+import sys\n+from pathlib import Path\n+\n+import boto3\n+from botocore.exceptions import ClientError\n+\n+sys.path.append(str(Path(__file__).parent.parent))\n+\n+logger = logging.getLogger(__name__)\n+logging.basicConfig(level=logging.INFO)\n+\n+BUCKET = 't-bench-datasets'\n+\n+def zip_directory(src_dir: Path, output_dir: Path) -> Path:\n+    \"\"\"\n+    Create a zip archive of src_dir, placing the .zip in output_dir.\n+    Returns the full Path to the .zip file.\n+    \"\"\"\n+    archive_base = output_dir / src_dir.name\n+    archive_path = Path(shutil.make_archive(\n+        base_name=str(archive_base),\n+        format='zip',\n+        root_dir=str(src_dir)\n+    ))\n+    logger.info(f\"Zipped {src_dir} → {archive_path}\")\n+    return archive_path\n+\n+def upload_to_s3(file_path: Path, bucket: str, object_name: str):\n+    \"\"\"\n+    Upload file_path to the specified S3 bucket.\n+    \"\"\"\n+    s3 = boto3.resource('s3')\n+    try:\n+        s3.Bucket(bucket).upload_file(\n+            str(file_path),\n+            object_name,\n+        )\n+        logger.info(f\"Uploaded {file_path} → s3://{bucket}/{object_name}\")\n+    except ClientError as e:\n+        logger.error(f\"Upload failed: {e}\")\n+        sys.exit(1)\n+\n+def main():\n+    parser = argparse.ArgumentParser(\n+        description=\"Zip and upload a directory to S3 (ZIP lives in your repo root)\"\n+    )\n+    parser.add_argument(\n+        \"directory\",\n+        help=\"Path (relative or absolute) to the directory to zip & upload\"\n+    )\n+    parser.add_argument(\n+        \"--bucket\", \"-b\",\n+        default=BUCKET,\n+        help=\"S3 bucket name (default: %(default)s)\"\n+    )\n+    parser.add_argument(\n+        \"--key\", \"-k\",\n+        help=\"S3 object key to use (defaults to the zip filename)\"\n+    )\n+    args = parser.parse_args()\n+\n+    src_dir = Path(args.directory).resolve()\n+    if not src_dir.is_dir():\n+        logger.error(f\"ERROR: '{args.directory}' is not a directory\")\n+        sys.exit(1)\n+\n+    repo_root = Path(__file__).parent.parent.resolve()\n+\n+    zip_path = zip_directory(src_dir, repo_root)\n+\n+    if args.key:\n+        key = args.key if args.key.endswith('.zip') else args.key + '.zip'\n+    else:\n+        key = zip_path.name\n+    object_name = key\n+\n+    upload_to_s3(zip_path, args.bucket, object_name)\n+\n+    try:\n+        zip_path.unlink()\n+        logger.info(f\"Deleted local zip file: {zip_path}\")\n+    except OSError as e:\n+        logger.warning(f\"Could not delete local zip file '{zip_path}': {e}\")\n+\n+if __name__ == \"__main__\":\n+    main()\n",
+  "github_state": "closed",
+  "github_created_at": "2025-05-10T00:14:40Z",
+  "github_updated_at": "2025-06-07T03:21:41Z",
+  "github_author": "harshraj172",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2025-06-07T03:21:41Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-1"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "This closed, unmerged PR proposes standalone S3 utilities for transferring task archives. Its diff adds only the upload and download scripts and identifies no defect in a Terminal-Bench 1 task, harness, or evaluator. The sole example, appworld-dev, is registered separately from the Terminal-Bench-Core v0.1.1 leaderboard dataset.",
+  "reviewed_at": "2026-12-12T10:10:46Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-1/pull/243",
+    "https://github.com/harbor-framework/terminal-bench-1/pull/243#issuecomment-2947972912",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/0d7c753de26776909ef97fe692aef4bc9357a456/scripts_python/s3_download_tasks.py",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/0d7c753de26776909ef97fe692aef4bc9357a456/scripts_python/s3_upload_tasks.py",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/README.md",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/registry.json"
+  ]
+}

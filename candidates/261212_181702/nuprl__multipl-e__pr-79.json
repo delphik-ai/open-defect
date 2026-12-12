@@ -1,0 +1,67 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/nuprl/MultiPL-E/pull/79",
+  "repo": "nuprl/multipl-e",
+  "source_type": "github_pr",
+  "github_number": 79,
+  "title": "Adds MATLAB to the language suite.",
+  "body": "Not certain how \"containerizable\" the evaluator will be, since MATLAB licensing is tricky, but the compiler works on all of HumanEval and the evaluator works in the context of an existing MATLAB installation. There is a small hack in the evaluator where it writes the name of the test function at the top of the script file, since MATLAB requires that functions appear only at the *end* of a script file (so you would need to write it before the completion implementation, which the framework does not currently support). Theoretically, this could be part of the prompt, but this would certainly lead to spurious results. ",
+  "comments": [
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/79#issuecomment-1626032973",
+      "user": "JohnGouwar",
+      "author_association": "MEMBER",
+      "created_at": "2023-07-07T20:22:27Z",
+      "updated_at": "2023-07-07T20:22:27Z",
+      "body": "The way the evaluator is written is even trickier to containerize, since it relies on building a wheel that is bundled with the MATLAB installation; the approach may be to have a separate MATLAB evaluation container. Coordinating with the main evaluation container would require Kubernetes, which is a rabbit hole we probably don't want to go down, so it may just have to be special. "
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/79#issuecomment-1632490623",
+      "user": "JohnGouwar",
+      "author_association": "MEMBER",
+      "created_at": "2023-07-12T13:02:36Z",
+      "updated_at": "2023-07-12T13:02:36Z",
+      "body": "Finally got it running end-to-end. Building the `matlab.engine` library with pip requires a compatible installation of MATLAB. Still have to figure out containerization, but this should be ready for a merge. "
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/79#issuecomment-1636782024",
+      "user": "arjunguha",
+      "author_association": "MEMBER",
+      "created_at": "2023-07-15T14:18:41Z",
+      "updated_at": "2023-07-15T14:18:41Z",
+      "body": "can I just merge this?"
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/79#issuecomment-1636785015",
+      "user": "JohnGouwar",
+      "author_association": "MEMBER",
+      "created_at": "2023-07-15T14:30:12Z",
+      "updated_at": "2023-07-15T14:30:12Z",
+      "body": "Good to merge, just doesn’t work with containers. John Gouwar973-405-3449On Jul 15, 2023, at 10:18 AM, Arjun Guha ***@***.***> wrote:﻿\r\ncan I just merge this?\r\n\r\n—Reply to this email directly, view it on GitHub, or unsubscribe.You are receiving this because you authored the thread.Message ID: ***@***.***>"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/dataset_builder/humaneval_to_matlab.py b/dataset_builder/humaneval_to_matlab.py\nnew file mode 100644\nindex 0000000000..d0dc454a11\n--- /dev/null\n+++ b/dataset_builder/humaneval_to_matlab.py\n@@ -0,0 +1,128 @@\n+from typing import Tuple, List, TypeVar, Generic\n+import ast\n+import re\n+\n+DOCSTRING_LINESTART_RE = re.compile(\"\"\"\\n(\\s+)\"\"\")\n+class Translator:\n+    '''\n+    Matlab translator\n+    '''\n+    stop = [\"\\nend\"]\n+    def coerce_vector(self, expr, eltype):\n+        match eltype:\n+            case ast.Subscript(ast.Name(\"Union\"), _, _):\n+                return \"{\" + expr[1:-1] + \"}\"\n+            case ast.Subscript(ast.Name(\"Optional\"), _, _):\n+                return \"{\" + expr[1:-1] + \"}\"\n+            case ast.Name(\"Any\"):\n+                return \"{\" + expr[1:-1] + \"}\"\n+            case _ :\n+                return expr\n+    def coerce_dict(self, expr, vtype):\n+        return expr\n+\n+        \n+    def coerce(self, expr, type):\n+        match expr, type:\n+            case expr, ast.Subscript(ast.Name(\"List\"), sub):\n+                return self.coerce_vector(expr, sub)\n+            case expr, ast.Subscript(ast.Name(\"Tuple\"), sub):\n+                return self.coerce_vector(expr, sub)\n+            case expr, ast.Subscript(ast.Name(\"Dict\"), ast.Tuple([_, v])):\n+                return self.coerce_dict(expr, v)\n+            case _:\n+                return expr\n+    def __init__(self):\n+        self.type = None\n+    \n+    def file_ext(self):\n+        return \"m\"\n+        \n+    def gen_literal(self, c: bool | str | int | float | None):\n+        if type(c) == bool: \n+            return str(c).lower()\n+        elif type(c) == str: \n+            return f'\"{c}\"'\n+        elif c is None:\n+            return \"string(missing)\"\n+        else: \n+            return repr(c)\n+\n+\n+    def gen_var(self, v: str):\n+        \"\"\"\n+        Translate a variable with name v.\n+        \"\"\"\n+        return v\n+\n+    def gen_list(self, l):\n+        \"\"\"\n+        Translate a list with elements l\n+        \"\"\"\n+        return \"[\" + \",\".join(l) + \"]\"\n+\n+    def gen_tuple(self, t):\n+        \"\"\"\n+        Translate a tuple with elements t\n+        \"\"\"\n+        return \"[\" + \",\".join(t) + \"]\"\n+\n+    def gen_dict(self, keys, values):\n+        \"\"\"\n+        Translate a dictionary with keys and values\n+        \"\"\"\n+        # TODO: specialize on the fact that it may have to be a cell \n+        # dict \n+        args = \",\".join([f\"{k},{v}\" for k, v in zip(keys, values)])\n+        return f\"dictionary({args})\"\n+\n+    def gen_call(self, func, args):\n+        \"\"\"\n+        Translate a function call `func(args)`\n+        \"\"\"\n+        cargs = [self.coerce(arg, self.type[0][i]) for i, arg in enumerate(args)]\n+        return f\"{func}({','.join(cargs)})\"\n+\n+    def translate_prompt(self, name: str, args: List[ast.arg], returns: ast.expr, description: str) -> str:\n+        \"\"\"\n+        Translate Python prompt.\n+        \"\"\"\n+        self.type = [[arg.annotation for arg in args], returns]\n+        fn_header = f\"function res = {name}({','.join([arg.arg for arg in args])})\"\n+        doc_comment = \"% \" + re.sub(DOCSTRING_LINESTART_RE, \"\\n% \", description.strip()) + \"\\n\"\n+        res = f\"{doc_comment}\\n{fn_header}\"\n+        return res\n+\n+    def test_suite_prefix_lines(self, entry_point: str) -> List[str]:\n+        \"\"\"\n+        This code goes at the start of the test suite.\n+        The entry_point is ???\n+        \"\"\"\n+        return [\"end\", \"\", \"function ans = test()\", f\"candidate = @{entry_point};\"]\n+ \n+    def test_suite_suffix_lines(self) -> List[str]:\n+        \"\"\"\n+        This code goes at the end of the test suite.\n+        \"\"\"\n+        return [\"end\"]\n+\n+    def deep_equality(self, left, right) -> str:\n+        \"\"\"\n+        All tests are assertions that compare deep equality between left and right.\n+        \"\"\"\n+        return f\"  assert(isequaln({left},{right}));\"\n+        \n+\n+\n+    def no_completion_prompt_stub(self) -> str:\n+        \"\"\"\n+        A default stub to create a syntactically valid translation in case of not performing completion.\n+        For example, for Rust this could be:\n+\n+            todo!()\n+        }\n+        \n+        \"\"\"\n+        return \"\\nend\"\n+\n+\ndiff --git a/evaluation/src/containerized_eval.py b/evaluation/src/containerized_eval.py\nindex 8d5c5487c7..e63d2b51c1 100644\n--- a/evaluation/src/containerized_eval.py\n+++ b/evaluation/src/containerized_eval.py\n@@ -20,6 +20,7 @@\n import eval_julia\n import eval_r\n import eval_fs\n+import eval_matlab\n import eval_ocaml\n import tempfile\n \n@@ -48,6 +49,7 @@\n     \"humaneval_to_r.py\": (eval_r.eval_script, \".r\"),\n     \"jl\": (eval_julia.eval_script, \".jl\"),\n     \"fs\": (eval_fs.eval_script, \".fsx\"),\n+    \"m\": (eval_matlab.eval_script, \".m\")\n     \"ml\": (eval_ocaml.eval_script, \".ml\")\n }\n \ndiff --git a/evaluation/src/eval_matlab.py b/evaluation/src/eval_matlab.py\nnew file mode 100644\nindex 0000000000..ed30b928d8\n--- /dev/null\n+++ b/evaluation/src/eval_matlab.py\n@@ -0,0 +1,53 @@\n+from pathlib import Path\n+from safe_subprocess import run\n+\n+def eval_script(path): \n+    # Matlab has the requirement that all functions must appear at the end \n+    # of the file. So we first have to write the call to the test-function at the \n+    # beginning of the file.\n+    with open(path, 'r') as f:\n+        content = f.read()\n+    content = f\"test();\\n{content}\"\n+    with open(path, 'w') as f:\n+        f.write(content)\n+    filename = path.stem \n+    parent_dir = path.parent.absolute()\n+\n+    # We use the matlab.engine to run the script; however, the way that the\n+    # matlab engine works requires that we call the script as if it were a \n+    # member of the matlab.engine object. So we have to write a python script\n+    # that calls the matlab script. This also ensures that the script is called \n+    # in a safe-subprocess. Who needs runtime reflection when you have IPC? \n+    program= f\"\"\"\n+import matlab.engine\n+import io \n+import sys\n+out = io.StringIO()\n+err = io.StringIO()\n+eng = matlab.engine.start_matlab()\n+eng.addpath(r'{parent_dir}',nargout=0)\n+try: \n+    r = eng.{filename}(nargout=0, stdout=out,stderr=err)\n+    print(out.getvalue())\n+except matlab.engine.MatlabExecutionError as e:\n+    print(err.getvalue(), file=sys.stderr)\n+\"\"\"\n+    r = run([\"python3\", \"-c\", program], timeout_seconds=30)\n+\n+    # This is still somewhat brittle.\n+    if r.timeout:\n+        status = \"Timeout\"\n+        exit_code = -1\n+    elif r.stderr == \"\":\n+        status = \"OK\"\n+        exit_code = 0\n+    else:\n+        status = \"Exception\"\n+        exit_code = 1\n+\n+    return {\n+        \"status\": status,\n+        \"exit_code\": exit_code,\n+        \"stdout\": r.stdout,\n+        \"stderr\": r.stderr,\n+    }\n\\ No newline at end of file\n",
+  "github_state": "closed",
+  "github_created_at": "2023-07-05T13:55:33Z",
+  "github_updated_at": "2023-08-11T11:57:17Z",
+  "github_author": "JohnGouwar",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2023-08-11T11:57:17Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "multipl-e"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #79 adds a HumanEval-to-MATLAB translator and an evaluator that requires MATLAB Engine. The author confirms that the proposed evaluator does not work in the container. MultiPL-E v3.1.1 still contains the MATLAB evaluator, but its README explicitly excludes MATLAB from the published v3 dataset. The public dataset split listing has 47 configurations and none for MATLAB. The container limitation concerns a language variant outside the current published benchmark.",
+  "reviewed_at": "2026-12-12T09:35:08Z",
+  "checked_urls": [
+    "https://github.com/nuprl/MultiPL-E/pull/79",
+    "https://github.com/nuprl/MultiPL-E/pull/79#issuecomment-1636785015",
+    "https://github.com/nuprl/MultiPL-E/blob/cab87e89cdbd822db1242c277d80b203aac208cf/dataset_builder/humaneval_to_matlab.py",
+    "https://github.com/nuprl/MultiPL-E/blob/6b2c39a3e1a0cd8bc0a8bf3ab26f7e7bc9ea2cc1/README.md",
+    "https://github.com/nuprl/MultiPL-E/blob/6b2c39a3e1a0cd8bc0a8bf3ab26f7e7bc9ea2cc1/evaluation/src/eval_matlab.py",
+    "https://huggingface.co/datasets/nuprl/MultiPL-E",
+    "https://datasets-server.huggingface.co/splits?dataset=nuprl%2FMultiPL-E"
+  ]
+}

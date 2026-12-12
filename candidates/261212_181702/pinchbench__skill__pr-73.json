@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/73",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 73,
+  "title": "Normalize judge totals to 0-1 scale",
+  "body": "## Summary\r\n\r\n  This fixes an issue where LLM-judge scores could exceed `1.0` when the judge returned a `total` that was the sum of per-criterion scores instead of\r\n  their mean.\r\n\r\n  The grading pipeline already expects scores on a `0..1` scale, but some recent runs showed impossible values like `3.85/1.0`, `5.0/1.0`, and hybrid\r\n  scores above `1.0`.\r\n\r\n  ## What changed\r\n\r\n  - Clarified the judge prompt so `total` must be the arithmetic mean of criterion scores and must remain in `0..1`\r\n  - Normalized judge responses so that when:\r\n    - per-criterion scores are in `0..1`, and\r\n    - the returned `total` is greater than `1.0`\r\n\r\n    we treat that total as a summed score and convert it back to the mean\r\n  - Added regression tests for:\r\n    - summed LLM-judge totals being normalized back to `0..1`\r\n    - hybrid scoring staying within range after normalization\r\n\r\n  ## Evidence\r\n\r\n  Observed in saved benchmark runs:\r\n\r\n  - `results/0009_local-openai-gpt-oss-20b.json`\r\n    - `task_15_daily_summary`: `3.85/1.0`\r\n    - `task_16_email_triage`: `2.8925/1.0`\r\n  - `results/0010_local-openai-gpt-oss-20b.json`\r\n    - `task_15_daily_summary`: `5.0/1.0`\r\n    - `task_17_email_search`: `3.39/1.0`\r\n\r\n  In these cases, the criterion breakdowns were already on a `0..1` scale, so the overflowing totals were consistent with summed judge outputs leaking\r\n  into aggregate scoring.\r\n\r\n  ## Validation\r\n\r\n  ```bash\r\n  python3 -m py_compile scripts/lib_grading.py tests/test_lib_grading.py\r\n  python3 -m unittest tests/test_lib_grading.py",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/73#issuecomment-4103665989",
+      "user": "kilo-code-bot[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-03-21T16:24:44Z",
+      "updated_at": "2026-03-21T16:25:01Z",
+      "body": "<!-- kilo-review -->\n## Code Review Summary\n\n**Status:** No Issues Found | **Recommendation:** Merge\n\nThe normalization logic is well-guarded: it only fires when all criterion scores are individually within `[0.0, 1.0]` AND the reported total exceeds `1.0`, which correctly distinguishes summed totals from legitimately high scores on a wider scale. The prompt clarification is a sensible belt-and-suspenders approach alongside the runtime normalization.\n\nThe regression tests cover the primary fix path. One minor gap is the absence of a negative test (e.g., criteria scored on a `0..5` scale with total > 1.0 should NOT be normalized), but the guard condition `all(0.0 <= float(v) <= 1.0 for v in values)` handles that correctly.\n\n<details>\n<summary><b>Files Reviewed (2 files)</b></summary>\n\n- `scripts/lib_grading.py` - 0 issues\n- `tests/test_lib_grading.py` - 0 issues\n\n</details>\n\n---\n<!-- kilo-usage -->\n<sub>Reviewed by claude-4.6-opus-20260205 · 173,890 tokens</sub>"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/lib_grading.py b/scripts/lib_grading.py\nindex 46961bb8..53ac254e 100644\n--- a/scripts/lib_grading.py\n+++ b/scripts/lib_grading.py\n@@ -286,7 +286,8 @@ def _build_judge_prompt(task: Task, transcript_summary: str, rubric: str) -> str\n         f\"{transcript_summary}\\n\\n\"\n         \"## Grading Rubric\\n\"\n         f\"{rubric}\\n\\n\"\n-        \"Score each criterion from 0.0 to 1.0.\\n\\n\"\n+        \"Score each criterion from 0.0 to 1.0.\\n\"\n+        'The \"total\" field must also be between 0.0 and 1.0, and it must be the arithmetic mean of the criterion scores, not their sum.\\n\\n'\n         \"Respond with ONLY this JSON structure (no markdown, no code fences, no extra text):\\n\"\n         '{\"scores\": {\"criterion_name\": 0.0}, \"total\": 0.0, \"notes\": \"brief justification\"}'\n     )\n@@ -428,6 +429,17 @@ def _normalize_judge_response(parsed: Dict[str, Any]) -> Dict[str, Any]:\n         values = [v for v in result[\"scores\"].values() if isinstance(v, (int, float))]\n         if values:\n             result[\"total\"] = sum(values) / len(values)\n+\n+    # Some judge models return a summed total across criteria even though each\n+    # criterion is scored on a 0..1 scale. Normalize that back to a 0..1 mean.\n+    values = [v for v in result[\"scores\"].values() if isinstance(v, (int, float))]\n+    if (\n+        values\n+        and result[\"total\"] is not None\n+        and result[\"total\"] > 1.0\n+        and all(0.0 <= float(v) <= 1.0 for v in values)\n+    ):\n+        result[\"total\"] = sum(values) / len(values)\n     \n     # Extract notes/justification\n     if \"notes\" in parsed:\ndiff --git a/tests/test_lib_grading.py b/tests/test_lib_grading.py\nnew file mode 100644\nindex 00000000..85887158\n--- /dev/null\n+++ b/tests/test_lib_grading.py\n@@ -0,0 +1,64 @@\n+from __future__ import annotations\n+\n+import sys\n+import unittest\n+from pathlib import Path\n+\n+\n+ROOT = Path(__file__).resolve().parents[1]\n+SCRIPTS_DIR = ROOT / \"scripts\"\n+if str(SCRIPTS_DIR) not in sys.path:\n+    sys.path.insert(0, str(SCRIPTS_DIR))\n+\n+from lib_grading import _combine_grades, _normalize_judge_response, GradeResult\n+\n+\n+class JudgeNormalizationTests(unittest.TestCase):\n+    def test_normalize_judge_response_averages_summed_total_when_breakdown_is_unit_scale(\n+        self,\n+    ) -> None:\n+        parsed = {\n+            \"scores\": {\n+                \"coverage\": 0.75,\n+                \"synthesis\": 0.75,\n+                \"structure\": 0.75,\n+                \"tone\": 0.8,\n+                \"conciseness\": 0.8,\n+            },\n+            \"total\": 3.85,\n+            \"notes\": \"Summed by mistake\",\n+        }\n+\n+        normalized = _normalize_judge_response(parsed)\n+\n+        self.assertAlmostEqual(normalized[\"total\"], 0.77)\n+\n+    def test_hybrid_score_uses_normalized_judge_total(self) -> None:\n+        auto = GradeResult(\n+            task_id=\"task_16_email_triage\",\n+            score=0.7062937062937062,\n+            max_score=1.0,\n+            grading_type=\"automated\",\n+            breakdown={},\n+            notes=\"\",\n+        )\n+        judge = GradeResult(\n+            task_id=\"task_16_email_triage\",\n+            score=0.87,\n+            max_score=1.0,\n+            grading_type=\"llm_judge\",\n+            breakdown={},\n+            notes=\"\",\n+        )\n+\n+        class _Task:\n+            task_id = \"task_16_email_triage\"\n+            grading_weights = {\"automated\": 0.4, \"llm_judge\": 0.6}\n+\n+        combined = _combine_grades(_Task(), auto, judge)\n+\n+        self.assertAlmostEqual(combined.score, 0.8045174825174824)\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-21T16:23:12Z",
+  "github_updated_at": "2026-03-24T17:31:53Z",
+  "github_author": "luccathescientist",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-03-24T17:31:52Z",
+  "github_merged_at": "2026-03-24T17:31:52Z",
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "Before PR #73, the shared PinchBench grader accepted an explicit judge total above 1.0 even when the individual criteria were scored between 0.0 and 1.0. The fix was merged before the latest public release, v2.0.0. In that release, both judge backends normalize the parsed response before assigning the task score. When an explicit total exceeds 1.0 and the numeric criterion scores are all within range, the normalizer replaces the total with their arithmetic mean. The release retains a regression test that expects 3.85 to become 0.77.",
+  "reviewed_at": "2026-12-12T11:16:34Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/73",
+    "https://github.com/pinchbench/skill/blob/e8e833b063a1dc89cb4dd22ca8fd4409cdb2e54a/scripts/lib_grading.py#L388-L440",
+    "https://github.com/pinchbench/skill/commit/435971961b4bf0f5f6f6a50b418c044c5f4c60e7",
+    "https://github.com/pinchbench/skill/commit/1e2ba6b5a3f527dee2f4fab0220c4b9ed429dd00",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L338-L401",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L805-L838",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/tests/test_lib_grading.py#L21-L65"
+  ]
+}

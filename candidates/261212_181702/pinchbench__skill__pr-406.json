@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/406",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 406,
+  "title": "fix: Keep fenced headings inside the task prompt",
+  "body": "## Summary\n- Section parsing treated `##` lines inside a sample code fence as new sections, so `task_polymarket_briefing` was sent to the agent without the odds template.\n- Fenced blocks (``` / ~~~) are now kept in the current section, and a regression test covers both a synthetic prompt and the real polymarket task.\n\n## Test plan\n- [x] `python -m unittest tests.test_lib_tasks` (2 tests, both pass)",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/scripts/lib_tasks.py b/scripts/lib_tasks.py\nindex 4eda8093..c36a33fc 100644\n--- a/scripts/lib_tasks.py\n+++ b/scripts/lib_tasks.py\n@@ -15,6 +15,24 @@\n \n logger = logging.getLogger(__name__)\n \n+# Opening fence: up to 3 spaces, then ``` or ~~~, then an optional info string.\n+# A closing fence is the same marker with no info string.\n+_FENCE_OPEN_RE = re.compile(r\"^ {0,3}(?P<mark>`{3,}|~{3,})(?P<info>.*)$\")\n+\n+\n+def _opening_fence_mark(line: str) -> Optional[str]:\n+    \"\"\"Return the fence marker when ``line`` opens a code block.\"\"\"\n+    match = _FENCE_OPEN_RE.match(line)\n+    if not match:\n+        return None\n+    return match.group(\"mark\")\n+\n+\n+def _is_closing_fence(line: str, opener: str) -> bool:\n+    \"\"\"True when ``line`` closes a fence opened with ``opener``.\"\"\"\n+    char = opener[0]\n+    return re.match(rf\"^ {{0,3}}{re.escape(char)}{{{len(opener)},}}\\s*$\", line) is not None\n+\n \n class Task:\n     \"\"\"Represents a single benchmark task.\"\"\"\n@@ -238,12 +256,32 @@ def load_task(self, task_file: Path) -> Task:\n         return task\n \n     def _parse_sections(self, body: str) -> Dict[str, str]:\n-        \"\"\"Parse markdown sections from task body.\"\"\"\n+        \"\"\"Parse markdown sections from task body.\n+\n+        ``##`` lines inside a fenced code block stay in the current section.\n+        Prompts often include a sample document, and those inner headings are\n+        part of the text sent to the agent.\n+        \"\"\"\n         sections = {}\n         current_section = None\n         current_content = []\n+        open_fence: Optional[str] = None\n \n         for line in body.split(\"\\n\"):\n+            if open_fence is not None:\n+                if _is_closing_fence(line, open_fence):\n+                    open_fence = None\n+                if current_section:\n+                    current_content.append(line)\n+                continue\n+\n+            fence_mark = _opening_fence_mark(line)\n+            if fence_mark is not None:\n+                open_fence = fence_mark\n+                if current_section:\n+                    current_content.append(line)\n+                continue\n+\n             # Check for section headers (## Header)\n             header_match = re.match(r\"^##\\s+(.+)$\", line)\n             if header_match:\ndiff --git a/tests/test_lib_tasks.py b/tests/test_lib_tasks.py\nnew file mode 100644\nindex 00000000..f4568a27\n--- /dev/null\n+++ b/tests/test_lib_tasks.py\n@@ -0,0 +1,79 @@\n+\"\"\"Tests for task markdown parsing.\"\"\"\n+from __future__ import annotations\n+\n+import sys\n+import tempfile\n+import textwrap\n+import unittest\n+from pathlib import Path\n+\n+ROOT = Path(__file__).resolve().parents[1]\n+SCRIPTS_DIR = ROOT / \"scripts\"\n+if str(SCRIPTS_DIR) not in sys.path:\n+    sys.path.insert(0, str(SCRIPTS_DIR))\n+\n+from lib_tasks import TaskLoader  # noqa: E402\n+\n+\n+def _write_task(directory: Path, body: str) -> Path:\n+    path = directory / \"task_sample.md\"\n+    path.write_text(body, encoding=\"utf-8\")\n+    return path\n+\n+\n+class ParseSectionsFenceTests(unittest.TestCase):\n+    def test_headings_inside_prompt_fence_stay_in_prompt(self) -> None:\n+        raw = textwrap.dedent(\n+            \"\"\"\\\n+            ---\n+            id: task_sample\n+            name: Sample\n+            category: research\n+            grading_type: automated\n+            timeout_seconds: 60\n+            ---\n+\n+            ## Prompt\n+\n+            Save the result with the format:\n+\n+            ```\n+            # Title — {today's date}\n+\n+            ## 1. {Market Question}\n+            **Current odds:** Yes {X}% / No {Y}%\n+            ```\n+\n+            Only use real markets.\n+\n+            ## Expected Behavior\n+\n+            Write the file.\n+\n+            ## Grading Criteria\n+\n+            - [ ] File exists\n+            \"\"\"\n+        )\n+        with tempfile.TemporaryDirectory() as tmp:\n+            task_file = _write_task(Path(tmp), raw)\n+            task = TaskLoader(Path(tmp)).load_task(task_file)\n+\n+        self.assertIn(\"## 1. {Market Question}\", task.prompt)\n+        self.assertIn(\"**Current odds:** Yes {X}% / No {Y}%\", task.prompt)\n+        self.assertIn(\"Only use real markets.\", task.prompt)\n+        self.assertEqual(task.expected_behavior, \"Write the file.\")\n+        self.assertEqual(task.grading_criteria, [\"File exists\"])\n+\n+    def test_polymarket_prompt_includes_odds_template(self) -> None:\n+        task = TaskLoader(ROOT / \"tasks\").load_task(\n+            ROOT / \"tasks\" / \"task_polymarket_briefing.md\"\n+        )\n+        self.assertIn(\"**Current odds:**\", task.prompt)\n+        self.assertIn(\"**Related news:**\", task.prompt)\n+        self.assertIn(\"Do not fabricate markets or odds.\", task.prompt)\n+        self.assertIn(\"gamma-api.polymarket.com\", task.expected_behavior)\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "open",
+  "github_created_at": "2026-09-29T08:47:56Z",
+  "github_updated_at": "2026-09-30T01:08:12Z",
+  "github_author": "alex-ht",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "pinchbench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "pinchbench__pinchbench__skill__pr-406",
+  "task_names": [
+    "task_polymarket_briefing"
+  ],
+  "resolution": "fixing",
+  "defect_title": "PinchBench truncates the Polymarket briefing prompt at a fenced heading",
+  "summary": "PinchBench v2.0.0 treats Markdown headings inside the Polymarket briefing's fenced example as task section boundaries. The agent receives a truncated prompt that omits the odds and related-news template and the instruction against fabricating market data.",
+  "decision_note": "The latest public PinchBench release, v2.0.0, lists task_polymarket_briefing in its manifest. The first market heading inside the fenced example matches the loader's unconditional level-two heading rule, which ends the Prompt section before the odds and related-news fields. The OpenClaw runner passes the resulting task.prompt as its message, while the grader still checks for odds, news, and formatting. A source scan of the release's manifest-listed prompts found this task alone with level-two headings inside a code fence. PR #406 adds fence tracking and a regression test for the real task. The PR is open and unmerged.",
+  "reviewed_at": "2026-12-12T11:30:53Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/406",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/tasks/manifest.yaml#L73",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/tasks/task_polymarket_briefing.md#L12-L34",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/tasks/task_polymarket_briefing.md#L93-L110",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_tasks.py#L214-L265",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L895-L907",
+    "https://github.com/pinchbench/skill/blob/75264414c49d514edb181ea5c894892617736461/scripts/lib_tasks.py#L258-L293",
+    "https://github.com/pinchbench/skill/blob/75264414c49d514edb181ea5c894892617736461/tests/test_lib_tasks.py#L68-L75"
+  ]
+}

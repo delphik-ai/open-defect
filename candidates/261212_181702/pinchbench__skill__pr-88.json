@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/88",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 88,
+  "title": "Archive session transcripts before cleanup",
+  "body": "## Summary\n- Session transcripts were deleted between tasks by `cleanup_agent_sessions`, making post-run debugging impossible\n- Now transcripts are copied to `results/{run_id}_transcripts/{task_id}.jsonl` before cleanup\n- `_load_transcript` returns the file path alongside the parsed data so it can be archived\n\n## Test plan\n- [x] Run a benchmark and verify `results/{run_id}_transcripts/` is created with per-task JSONL files\n- [x] Verify transcript content matches what OpenClaw produced\n- [x] Verify existing behavior (grading, cleanup) is unaffected\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/88#issuecomment-4194037647",
+      "user": "olearycrew",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-06T18:00:36Z",
+      "updated_at": "2026-04-06T18:00:36Z",
+      "body": "@juppytt thanks for this contribution!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/README.md b/README.md\nindex a306faf9..2154bdd2 100644\n--- a/README.md\n+++ b/README.md\n@@ -112,6 +112,10 @@ We welcome new tasks! Check out [`tasks/TASK_TEMPLATE.md`](tasks/TASK_TEMPLATE.m\n - **Reproducible** — Same task should produce consistent grading\n - **Challenging** — Tests agent capabilities, not just LLM knowledge\n \n+### Transcript Archive\n+\n+Session transcripts are automatically saved to `results/{run_id}_transcripts/` alongside the results JSON. Each task's full agent conversation is preserved as a JSONL file (e.g. `task_01_calendar.jsonl`) for post-run analysis.\n+\n ## Links\n \n - **Leaderboard:** [pinchbench.com](https://pinchbench.com)\ndiff --git a/scripts/benchmark.py b/scripts/benchmark.py\nindex 566bcb32..8cd0d524 100644\n--- a/scripts/benchmark.py\n+++ b/scripts/benchmark.py\n@@ -604,6 +604,7 @@ def main():\n                     run_id=f\"{run_id}-{run_index + 1}\",\n                     timeout_multiplier=args.timeout_multiplier,\n                     skill_dir=skill_dir,\n+                    output_dir=Path(args.output_dir) / f\"{run_id}_transcripts\",\n                     verbose=args.verbose,\n                 )\n             except Exception as exc:\ndiff --git a/scripts/lib_agent.py b/scripts/lib_agent.py\nindex 7f261bf9..6cc0d0d8 100644\n--- a/scripts/lib_agent.py\n+++ b/scripts/lib_agent.py\n@@ -366,14 +366,12 @@ def prepare_task_workspace(skill_dir: Path, run_id: str, task: Task, agent_id: s\n \n     _BOOTSTRAP_FILES = [\"SOUL.md\", \"BOOTSTRAP.md\", \"USER.md\", \"IDENTITY.md\", \"HEARTBEAT.md\", \"TOOLS.md\"]\n \n-    def _remove_readonly(func, path, _):\n     def _remove_readonly(func, path, _):\n         try:\n             os.chmod(path, stat.S_IWRITE)\n             func(path)\n         except OSError:\n             pass\n-        func(path)\n \n     saved_bootstrap: dict[str, bytes] = {}\n     if workspace.exists():\n@@ -528,7 +526,9 @@ def _find_recent_session_path(agent_dir: Path, started_at: float) -> Path | None\n     return max(pool, key=lambda path: path.stat().st_mtime)\n \n \n-def _load_transcript(agent_id: str, session_id: str, started_at: float) -> List[Dict[str, Any]]:\n+def _load_transcript(\n+    agent_id: str, session_id: str, started_at: float\n+) -> tuple[List[Dict[str, Any]], Optional[Path]]:\n     agent_dir = _get_agent_store_dir(agent_id)\n     transcript_path = None\n \n@@ -623,7 +623,7 @@ def _load_transcript(agent_id: str, session_id: str, started_at: float) -> List[\n                 \"Transcript not found — sessions dir does not exist: %s\",\n                 sessions_dir,\n             )\n-        return []\n+        return [], None\n \n     transcript: List[Dict[str, Any]] = []\n     for line in transcript_path.read_text(encoding=\"utf-8\").splitlines():\n@@ -634,7 +634,7 @@ def _load_transcript(agent_id: str, session_id: str, started_at: float) -> List[\n         except json.JSONDecodeError as exc:\n             logger.warning(\"Failed to parse transcript line: %s\", exc)\n             transcript.append({\"raw\": line, \"parse_error\": str(exc)})\n-    return transcript\n+    return transcript, transcript_path\n \n \n def _extract_usage_from_transcript(transcript: List[Dict[str, Any]]) -> Dict[str, Any]:\n@@ -676,6 +676,7 @@ def execute_openclaw_task(\n     run_id: str,\n     timeout_multiplier: float,\n     skill_dir: Path,\n+    output_dir: Optional[Path] = None,\n     verbose: bool = False,\n ) -> Dict[str, Any]:\n     logger.info(\"🤖 Agent [%s] starting task: %s\", agent_id, task.task_id)\n@@ -783,10 +784,21 @@ def execute_openclaw_task(\n         except FileNotFoundError as exc:\n             stderr = f\"openclaw command not found: {exc}\"\n \n-    transcript = _load_transcript(agent_id, session_id, start_time)\n+    transcript, transcript_path = _load_transcript(agent_id, session_id, start_time)\n     usage = _extract_usage_from_transcript(transcript)\n     execution_time = time.time() - start_time\n \n+    # Archive the raw transcript JSONL before cleanup_agent_sessions deletes it\n+    if transcript_path and output_dir:\n+        import shutil as _shutil\n+        output_dir.mkdir(parents=True, exist_ok=True)\n+        archive_dest = output_dir / f\"{task.task_id}.jsonl\"\n+        try:\n+            _shutil.copy2(transcript_path, archive_dest)\n+            logger.info(\"Archived transcript to %s\", archive_dest)\n+        except OSError as exc:\n+            logger.warning(\"Failed to archive transcript: %s\", exc)\n+\n     status = \"success\"\n     if timed_out:\n         status = \"timeout\"\n@@ -948,7 +960,7 @@ def run_openclaw_prompt(\n             stderr += f\"openclaw command not found: {exc}\"\n             break\n \n-    transcript = _load_transcript(agent_id, session_id, start_time)\n+    transcript, _ = _load_transcript(agent_id, session_id, start_time)\n     execution_time = time.time() - start_time\n \n     status = \"success\"\n",
+  "github_state": "closed",
+  "github_created_at": "2026-04-01T11:25:44Z",
+  "github_updated_at": "2026-04-06T18:00:41Z",
+  "github_author": "juppytt",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-04-06T18:00:41Z",
+  "github_merged_at": "2026-04-06T18:00:40Z",
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "Before PR #88, the shared PinchBench OpenClaw runner loaded the raw transcript without archiving it, then the next task's session cleanup deleted it from the agent store. The merged fix copies the transcript into the benchmark output directory. The latest public release, PinchBench v2.0.0, passes a transcript archive directory to the runner and retains that copy step, so subsequent agent session cleanup no longer removes the only copy.",
+  "reviewed_at": "2026-12-12T11:17:40Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/88",
+    "https://github.com/pinchbench/skill/blob/ca03adeeea3080471c1322bf8f6523e6a13c7505/scripts/lib_agent.py",
+    "https://github.com/pinchbench/skill/commit/5d31e1ad29ae610e9f179a6b57b81acafeb4195b",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/benchmark.py#L1000-L1011",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L965-L979"
+  ]
+}

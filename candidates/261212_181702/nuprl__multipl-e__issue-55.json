@@ -1,0 +1,99 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/nuprl/MultiPL-E/issues/55",
+  "repo": "nuprl/multipl-e",
+  "source_type": "github_issue",
+  "github_number": 55,
+  "title": "R unit test comparison between integer and double",
+  "body": "This is a very nuanced difference but is actually the cause of at least 10% of the issues in R unit tests (in HumanEval I have seen):\r\n\r\nExample: HumanEval_60_sum_to_n:\r\n\r\n```r\r\nsum_to_n <- function(n) {\r\n  return(sum(0:n))\r\n\r\n}\r\ntest_humaneval <- function() {\r\ncandidate <- sum_to_n\r\n    if(!identical(candidate(1), 1)){quit('no', 1)}\r\n    if(!identical(candidate(6), 21)){quit('no', 1)}\r\n    if(!identical(candidate(11), 66)){quit('no', 1)}\r\n    if(!identical(candidate(30), 465)){quit('no', 1)}\r\n    if(!identical(candidate(100), 5050)){quit('no', 1)}\r\n}\r\ntest_humaneval()\r\n```\r\n\r\nthis is not working because `sum` returns an integer, and we are comparing it with float in the output. The `identical` comparator requires the types of variables to be the same. In these cases, the type should not matter.\r\n\r\nMy suggestion might be to change `identical` to `==` comparator, but only for these single numeric value comparisons. so in this case:\r\n\r\n```r\r\ncandidate <- sum_to_n\r\n    if(!(candidate(1)== 1)){quit('no', 1)}\r\n    if(!(candidate(6)== 21)){quit('no', 1)}\r\n    if(!(candidate(11)== 66)){quit('no', 1)}\r\n    if(!(candidate(30)== 465)){quit('no', 1)}\r\n    if(!(candidate(100)== 5050)){quit('no', 1)}\r\n}\r\n```\r\n\r\n@mhyee Maybe you have an idea how to fix this in the transpiler code?\r\nCC @arjunguha ",
+  "comments": [
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/issues/55#issuecomment-1516974825",
+      "user": "mhyee",
+      "author_association": "MEMBER",
+      "created_at": "2023-04-20T21:34:56Z",
+      "updated_at": "2023-04-20T21:34:56Z",
+      "body": "One hacky approach might be to check if `right` (which is a string at this point) contains `c(` or `list(`.\r\n\r\n```python\r\nreturn \"    if(!identical({}, {}))\".format(left, right) + \"{quit('no', 1)}\"\r\n```\r\nhttps://github.com/nuprl/MultiPL-E/blob/main/dataset_builder/humaneval_to_r.py#L108\r\n\r\nA completely different approach is to translate literals differently: in Python, numeric literals default to integers (so `1` is an integer and `1.0` is a float), but in R, numeric literals default to floats (so `1` is a double and `1L` is an integer). But this would change all the tests completely."
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/issues/55#issuecomment-1517113416",
+      "user": "PootieT",
+      "author_association": "NONE",
+      "created_at": "2023-04-21T01:04:09Z",
+      "updated_at": "2023-04-21T13:05:49Z",
+      "body": "Thanks @mhyee ! I will do the hacky approach for now on my local branch!\r\n\r\nFYI, for the hacky check condition, one would need to check \r\n```python\r\nif not any([right.startswith(w) for w in [\"c(\", \"list(\", \"NULL\"]]):\r\n```\r\n\r\nsince `NULL` comparison requires `identical()`."
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/issues/55#issuecomment-1517498781",
+      "user": "arjunguha",
+      "author_association": "MEMBER",
+      "created_at": "2023-04-21T08:53:10Z",
+      "updated_at": "2023-04-21T08:53:10Z",
+      "body": "@mhyee  should we change all tests completely? It's not a big deal to do so."
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/issues/55#issuecomment-1517500956",
+      "user": "arjunguha",
+      "author_association": "MEMBER",
+      "created_at": "2023-04-21T08:54:41Z",
+      "updated_at": "2023-04-21T08:54:41Z",
+      "body": "@PootieT  any reason not to use `==` everywhere like you suggest? I guess its more lax about types. But, in these benchmarks we know that we shouldn't be doing heterogeneous comparisons."
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/issues/55#issuecomment-1517810857",
+      "user": "mhyee",
+      "author_association": "MEMBER",
+      "created_at": "2023-04-21T13:06:47Z",
+      "updated_at": "2023-04-21T13:06:47Z",
+      "body": "I'm actually not sure we should change the tests to use integers. I think most people just use doubles by default, e.g. nobody writes `c(1L, 2L, 3L)`. However, the `:` operator produces _integer_ vectors.\r\n\r\nWe can't use `==` for everything because `if (x == y)` is an error if `x` or `y` have more than one element.\r\n\r\nBut I'm looking at the docs, and we could use some combination of `==`, `all`, and `isTRUE`. There's also `all.equal`, which does \"near equality\" (useful for doubles). Let me think about it a bit more."
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/issues/55#issuecomment-1517824880",
+      "user": "PootieT",
+      "author_association": "NONE",
+      "created_at": "2023-04-21T13:18:52Z",
+      "updated_at": "2023-04-21T13:18:52Z",
+      "body": "Yeah, so far, locally the hacky solution works for me and I don't see any additional weird cases where the program looks correct but fails unit test. BUT, one case it can fail is when we have two lists with integers and doubles, then `identical` would fail `c(1L,2)` and `c(1,2)` for instance.\r\n\r\nOne additional reason we can't use `==` for all is `NULL == NULL` would yield `NA` I think, instead of a boolean (and `==` doesn't work between lists).\r\n\r\nI think we can probably do:\r\n- list, vectors and NULL -> `all.equal`\r\n- string, numeric -> `==`\r\n\r\nsince all.equal seems to disregard types of each element when comparing numerical values and also handles `NULL` type\r\n```r\r\nall.equal(list(NULL,1), list(NULL,1))    # returns TRUE\r\nall.equal(list(1L,2), list(1,2))    # returns TRUE\r\nall.equal(c(1L,2), c(1,2))    # returns TRUE\r\n```"
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/issues/55#issuecomment-1518192007",
+      "user": "mhyee",
+      "author_association": "MEMBER",
+      "created_at": "2023-04-21T18:24:59Z",
+      "updated_at": "2023-04-21T18:24:59Z",
+      "body": "I think we can use `isTRUE(all.equal(x, y))` for all comparisons. That keeps things simpler, instead of trying to detect what the values are and then changing the comparison function.\r\n\r\n```\r\n> isTRUE(all.equal(\"abc\", \"def\"))\r\n[1] FALSE\r\n> isTRUE(all.equal(\"abc\", \"abc\"))\r\n[1] TRUE\r\n> isTRUE(all.equal(1:2, c(1,2)))\r\n[1] TRUE\r\n> isTRUE(all.equal(1L, 1.0))\r\n[1] TRUE\r\n```\r\n\r\nI'll push a fix to the PR."
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/issues/55#issuecomment-1518663877",
+      "user": "PootieT",
+      "author_association": "NONE",
+      "created_at": "2023-04-22T13:44:21Z",
+      "updated_at": "2023-04-22T13:44:21Z",
+      "body": "looks good!"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2023-04-20T21:06:36Z",
+  "github_updated_at": "2023-04-23T22:41:23Z",
+  "github_author": "PootieT",
+  "github_author_association": "NONE",
+  "github_closed_at": "2023-04-23T22:41:23Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "multipl-e"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The report identifies a shared MultiPL-E R test-generation defect using HumanEval_60_sum_to_n. The generated identical() assertion rejected numerically equal integer and double values. A maintainer confirmed the comparison behavior, and commit 1ca88ac1da754b07ad2556d0b85fa9818cad1c94 replaced identical() with stopifnot(isTRUE(all.equal(...))). The latest tagged release (v3.1.1) and the default branch both retain that change. The published humaneval-r and mbpp-r test splits contain 161 and 397 rows respectively. Every row uses all.equal() and none uses identical(), including all five assertions in the reported HumanEval_60_sum_to_n example.",
+  "reviewed_at": "2026-12-12T09:35:07Z",
+  "checked_urls": [
+    "https://github.com/nuprl/MultiPL-E/issues/55",
+    "https://github.com/nuprl/MultiPL-E/issues/55#issuecomment-1518192007",
+    "https://github.com/nuprl/MultiPL-E/commit/1ca88ac1da754b07ad2556d0b85fa9818cad1c94",
+    "https://github.com/nuprl/MultiPL-E/blob/6b2c39a3e1a0cd8bc0a8bf3ab26f7e7bc9ea2cc1/dataset_builder/humaneval_to_r.py#L60-L67",
+    "https://github.com/nuprl/MultiPL-E/blob/c9c7ed06b74d58811aa5f6b4de439588767a1366/dataset_builder/humaneval_to_r.py#L60-L67",
+    "https://huggingface.co/datasets/nuprl/MultiPL-E/blob/main/humaneval-r/test-00000-of-00001.parquet",
+    "https://huggingface.co/datasets/nuprl/MultiPL-E/blob/main/mbpp-r/test-00000-of-00001.parquet"
+  ]
+}

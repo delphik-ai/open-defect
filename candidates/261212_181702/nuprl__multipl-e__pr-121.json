@@ -1,0 +1,83 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/nuprl/MultiPL-E/pull/121",
+  "repo": "nuprl/multipl-e",
+  "source_type": "github_pr",
+  "github_number": 121,
+  "title": "Dafny",
+  "body": "",
+  "comments": [
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/121#issuecomment-1848585417",
+      "user": "cassanof",
+      "author_association": "MEMBER",
+      "created_at": "2023-12-09T17:14:56Z",
+      "updated_at": "2023-12-09T17:14:56Z",
+      "body": "Looks fantastic!"
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/121#issuecomment-2727319654",
+      "user": "Devy99",
+      "author_association": "NONE",
+      "created_at": "2025-03-16T10:25:33Z",
+      "updated_at": "2025-03-16T10:25:33Z",
+      "body": "Hi! Is there a way to use this language (as well as Lean and Coq) with MultiPL-E? There are no prompts on the HuggingFace repository, and trying to run prepare_prompts_json.py on the existing translators I get an error due to missing information in terms.csv. Is there any reason why support for these languages has been removed? \r\n(cc @arjunguha )"
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/121#issuecomment-2727538082",
+      "user": "arjunguha",
+      "author_association": "MEMBER",
+      "created_at": "2025-03-16T16:48:24Z",
+      "updated_at": "2025-03-16T16:48:24Z",
+      "body": "They can be made to work, and happy to give some guidance. But, I'm not convinced that it makes sense to translate Python problems to these languages, so I would prefer not to release them as part of the \"official\" MultiPL-E datasets."
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/121#issuecomment-2727614026",
+      "user": "Devy99",
+      "author_association": "NONE",
+      "created_at": "2025-03-16T19:40:29Z",
+      "updated_at": "2025-03-16T19:40:29Z",
+      "body": "@arjunguha thanks for your prompt response. May I ask which changes are required to make these translations work? And do you have the required values for these languages in the terms.csv file? (I searched through the commits but I didn't find anything)"
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/121#issuecomment-2727706222",
+      "user": "arjunguha",
+      "author_association": "MEMBER",
+      "created_at": "2025-03-16T23:15:02Z",
+      "updated_at": "2025-03-16T23:15:02Z",
+      "body": "Terms.csv will need a row for them, with some term translations. I think looking at a recent PR is probably the easiest way to get this patch to work again. E.g., see the Dart PR:\r\n\r\nhttps://github.com/nuprl/MultiPL-E/pull/153/files#diff-42fc99653e4b1945996c7c1da4b80ac2d6a2e929e6278b5d43c13b8821332ade"
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/121#issuecomment-2728398764",
+      "user": "Devy99",
+      "author_association": "NONE",
+      "created_at": "2025-03-17T07:04:26Z",
+      "updated_at": "2025-03-17T07:04:26Z",
+      "body": "Thanks again 😄 "
+    }
+  ],
+  "linked_pr_diff": "diff --git a/dataset_builder/humaneval_to_dafny.py b/dataset_builder/humaneval_to_dafny.py\nnew file mode 100644\nindex 0000000000..f0695aac01\n--- /dev/null\n+++ b/dataset_builder/humaneval_to_dafny.py\n@@ -0,0 +1,187 @@\n+import re\n+import ast\n+from typing import List\n+from types import NoneType\n+\n+# turns multi-line docstrings into single-line comments. this captures the\n+# start of the line.\n+docstring_linestart_re = re.compile(\"\"\"\\n(\\s+)*\"\"\")\n+\n+optional_def = \"datatype Optional<T> = None | Some(value: T)\\n\\n\"\n+\n+def coerce(expr: str, type) -> str:\n+    def coerce_to_maybe(expr: str) -> str:\n+        if expr == \"None\":\n+            return \"None\"\n+        else:\n+            return f\"Some({expr})\"\n+\n+    match expr, type:\n+        case expr, ast.Subscript(ast.Name(\"Optional\"), _):\n+            return coerce_to_maybe(expr)\n+        case expr, ast.Name(\"float\") | \"float\" if not \".\" in expr:\n+            return f\"{expr}.0\"\n+        # This is a special case for a few benchmarks which are float list but\n+        # contain integer literals.\n+        case expr, ast.Subscript(ast.Name(\"List\"), ast.Name(\"float\") | \"float\"):\n+            # the brackets trim [ and ]\n+            parts = expr[1:-1].split(\", \")\n+            inner = \", \".join([coerce(part, \"float\") for part in parts])\n+            return f\"[{inner}]\"\n+        case _:\n+            return expr\n+\n+class Translator:\n+    '''Translate Python to Dafny.\n+    '''\n+\n+    stop = [\"\\n//\", \"\\n/*\", \"\\nfunction\", \"\\nmethod\", \"\\ndatatype\", \"\\nlemma\", \"\\nmodule\", \"\\nclass\"]\n+\n+    def translate_prompt(self, name: str, args: List[ast.arg], returns: ast.expr, description: str) -> str:\n+        daf_description = (\n+            \"// \" + description.replace(\"\\n\", \"\\n// \") +\n+            \"\\n\" if description else \"\"\n+        )\n+        self.type = [[arg.annotation for arg in args], returns]\n+        self.needs_optional = False\n+\n+        def translate_arg(arg):\n+            ty = \": \" + self.pytype_to_daftype(arg.annotation)\n+            return arg.arg + ty\n+        arg_strings = [translate_arg(arg) for arg in args]\n+        return_type = \": \" + self.pytype_to_daftype(returns)\n+\n+        self.ret_type = return_type.replace(\": \", \"\")\n+\n+        arg_list = \", \".join(arg_strings)\n+        self.func_name = name\n+\n+        if self.needs_optional:\n+            daf_description = optional_def + daf_description\n+\n+        return f\"{daf_description}method {name}({arg_list}) returns (result {return_type})\\n{{\"\n+\n+    def pytype_to_daftype(self, ann: ast.expr | None) -> str:\n+        '''\n+        Traverses an AST annotation and translates Python type annotation to\n+        Dafny type\n+        '''\n+\n+        if ann == None:\n+            raise Exception(f\"No annotation\")\n+\n+        match ann:\n+            # Subscripts\n+            case ast.Subscript(ast.Name(id), slice, ctx):\n+                match id:\n+                    case \"List\":\n+                        return f\"seq<{self.pytype_to_daftype(slice)}>\"\n+                    case \"Union\":\n+                        raise Exception(\"Dafny does not have untagged unions.\")\n+                    case \"Tuple\":\n+                        match slice:\n+                            case ast.Tuple(elts, _ctx):\n+                                tys = [self.pytype_to_daftype(elem) for elem in elts]\n+                                return f\"({', '.join(tys)})\"\n+                            case other:\n+                                raise Exception(f\"Bad tuple: {slice}\")\n+                    case \"Dict\":\n+                        match slice:\n+                            case ast.Tuple([ast.Name(k), ast.Name(v)], _ctx):\n+                                key, value = self.pytype_to_daftype(k), self.pytype_to_daftype(v)\n+                                return f\"map<{key}, {value}>\"\n+                            case other:\n+                                raise Exception(f\"Bad dict: {slice}\")\n+                    case \"Optional\":\n+                        self.needs_optional = True\n+                        return f\"Optional<{self.pytype_to_daftype(slice)}>\"\n+                    case other:\n+                        raise Exception(f\"Bad generic {other}\")\n+            # Literals\n+            case ast.Name(id=\"str\") | \"str\":\n+                return \"string\"\n+            case ast.Name(id=\"int\") | \"int\":\n+                return \"int\"\n+            case ast.Name(id=\"float\") | \"float\":\n+                return \"real\"\n+            case ast.Name(id=\"bool\") | \"bool\":\n+                return \"bool\"\n+            case ast.Name(id=\"None\") | \"None\":\n+                raise Exception(\"Dafny does not have None\")\n+            # Misc\n+            case None:\n+                raise Exception(\"Implicitly untyped argument None\")\n+            case ast.Name(\"Any\"):\n+                raise Exception(\"Dafny does not have Any type in Prelude\")\n+            case ast.Name(x):\n+                raise Exception(f\"Unknown name {x}\")\n+            case ast.Constant(Ellipsis):\n+                raise Exception(\"No ellipsis!\")\n+            case _other:\n+                raise Exception(f\"Unknown annotation: {ann}\")\n+\n+    def file_ext(self):\n+        return \"dfy\"\n+\n+    def __init__(self):\n+        self.type = None\n+\n+    def deep_equality(self, left, right):\n+        \"\"\"\n+        All tests use if_then_else to compare equality between left and right.\n+        In Dafny, == compares according to the Eq instance.\n+        \"\"\"\n+        return f\"  result := {left};\\n  expect result == {right}, \\\"assertion failed\\\";\"\n+\n+    def test_suite_prefix_lines(self, _):\n+        \"\"\"\n+        This code goes at the start of the test suite.\n+        \"\"\"\n+        return [\n+            \"\\nmethod Main() {\\n\",\n+            \"  var result: \" + self.ret_type + \";\\n\",\n+        ]\n+\n+    def test_suite_suffix_lines(self):\n+        \"\"\"\n+        This code goes at the end of the test suite.\n+        \"\"\"\n+        return [\n+            \"}\",\n+        ]\n+\n+\n+    def gen_literal(self, c: bool | str | int | float | None):\n+        if type(c) == bool:\n+            return str(c).lower()\n+        if type(c) == str:\n+            return f'\"{c}\"'\n+        if type(c) == NoneType:\n+            return \"None\"\n+        return repr(c)\n+\n+    def gen_var(self, name: str):\n+        return name\n+\n+    def gen_list(self, elements: List[str]):\n+        return f\"[{', '.join(elements)}]\"\n+\n+    def gen_tuple(self, elements: List[str]):\n+        return f\"({', '.join(elements)})\"\n+\n+    def gen_dict(self, keys, values):\n+        return f\"map[{', '.join([f'{k} => {v}' for k, v in zip(keys, values)])}]\"\n+\n+    def gen_call(self, func: str, args: List[str]):\n+        if func == \"candidate\":\n+            args = [coerce(arg, self.type[0][i]) for i, arg in enumerate(args)]\n+        return f\"{self.func_name}({', '.join(args)})\"\n+\n+    def finalize(self, result, context) -> str:\n+        match context:\n+            case \"lhs\":\n+                return result\n+            case \"rhs\":\n+                return coerce(result, self.type[1])\n+            case _other:\n+                raise Exception(\"bad context to finalize\")\ndiff --git a/evaluation/Dockerfile b/evaluation/Dockerfile\nindex 5fda97cabe..5d5def5c84 100644\n--- a/evaluation/Dockerfile\n+++ b/evaluation/Dockerfile\n@@ -1,8 +1,7 @@\n FROM ubuntu:22.04\n ARG DEBIAN_FRONTEND=noninteractive\n ENV TZ=Etc/UTC\n-RUN apt-get update -yqq\n-RUN apt-get install -yqq \\\n+RUN apt-get update -yqq && apt-get install -yqq \\\n     curl racket build-essential python3-pip python3-tqdm \\\n     default-jdk-headless \\\n     golang-go \\\n@@ -17,7 +16,9 @@ RUN apt-get install -yqq \\\n     ghc \\\n     libtest-deep-perl \\\n     wget \\\n-    lua-unit\n+    lua-unit \\ \n+    aspnetcore-runtime-6.0 \\\n+    z3\n \n RUN apt-get install -yqq libtest-deep-perl\n RUN apt-get install -yqq wget\n@@ -60,6 +61,11 @@ RUN wget https://github.com/Roblox/luau/releases/download/0.594/luau-ubuntu.zip\n # Elixir\n RUN wget https://binaries2.erlang-solutions.com/ubuntu/pool/contrib/e/elixir/elixir_1.15.4_1_otp_26.0.2~ubuntu~jammy_all.deb -O /tmp/elixir.deb && dpkg -i /tmp/elixir.deb\n \n+# Dafny\n+# https://github.com/dafny-lang/dafny/releases/download/v4.3.0/dafny-4.3.0-x64-ubuntu-20.04.zip\n+RUN mkdir -p /root/dafny\n+RUN wget https://github.com/dafny-lang/dafny/releases/download/v4.3.0/dafny-4.3.0-x64-ubuntu-20.04.zip -O /tmp/dafny.zip && unzip /tmp/dafny.zip -d /root/dafny/ && ln -s /root/dafny/danfy /bin/dafny\n+\n COPY src /code\n WORKDIR /code\n ENTRYPOINT [\"python3\", \"main.py\"]\ndiff --git a/evaluation/src/eval_dfy.py b/evaluation/src/eval_dfy.py\nnew file mode 100644\nindex 0000000000..e1a3d23631\n--- /dev/null\n+++ b/evaluation/src/eval_dfy.py\n@@ -0,0 +1,29 @@\n+from pathlib import Path\n+from safe_subprocess import run\n+\n+# 0 – success\n+# 1 – invalid command-line arguments\n+# 2 – syntax, parse, or name or type resolution errors\n+# 3 – compilation errors\n+# 4 – verification errors\n+\n+def eval_script(path: Path):\n+    r = run([\"dafny\", \"run\", str(path)])\n+    if r.timeout:\n+        status = \"Timeout\"\n+    elif r.exit_code == 0:\n+        status = \"OK\"\n+    elif r.exit_code == 2:\n+        status = \"SyntaxError\"\n+    elif r.exit_code == 3:\n+        status = \"CompilationError\"\n+    elif r.exit_code == 4:\n+        status = \"VerificationError\"\n+    else:\n+        status = \"Exception\"\n+    return {\n+        \"status\": status,\n+        \"exit_code\": r.exit_code,\n+        \"stdout\": r.stdout,\n+        \"stderr\": r.stderr,\n+    }\n",
+  "github_state": "closed",
+  "github_created_at": "2023-12-09T17:14:47Z",
+  "github_updated_at": "2025-03-17T07:04:27Z",
+  "github_author": "cassanof",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2023-12-09T17:14:59Z",
+  "github_merged_at": "2023-12-09T17:14:59Z",
+  "candidate_benchmark_names": [
+    "multipl-e"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #121 added a HumanEval-to-Dafny translator and evaluator. A follow-up reported missing terminology entries when generating prompts for Dafny, Lean, and Coq. The maintainer said those languages were intentionally excluded from the official MultiPL-E datasets and identified the terminology rows needed to use the translators. The current terms.csv has no entries for those languages, and the official dataset's published split list contains no configurations for them. The report concerns prompt generation for language variants outside the published benchmark.",
+  "reviewed_at": "2026-12-12T09:40:10Z",
+  "checked_urls": [
+    "https://github.com/nuprl/MultiPL-E/pull/121",
+    "https://github.com/nuprl/MultiPL-E/commit/8a0b29b577b454a9eacd32c393a2942973e2a7b0",
+    "https://github.com/nuprl/MultiPL-E/pull/121#issuecomment-2727319654",
+    "https://github.com/nuprl/MultiPL-E/pull/121#issuecomment-2727538082",
+    "https://github.com/nuprl/MultiPL-E/pull/121#issuecomment-2727706222",
+    "https://github.com/nuprl/MultiPL-E/blob/c9c7ed06b74d58811aa5f6b4de439588767a1366/dataset_builder/terms.csv",
+    "https://datasets-server.huggingface.co/splits?dataset=nuprl%2FMultiPL-E"
+  ]
+}

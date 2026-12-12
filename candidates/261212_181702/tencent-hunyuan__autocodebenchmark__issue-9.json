@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Tencent-Hunyuan/AutoCodeBenchmark/issues/9",
+  "repo": "tencent-hunyuan/autocodebenchmark",
+  "source_type": "github_issue",
+  "github_number": 9,
+  "title": "`uv` is only on PATH through `/root/.profile` in `jasonchou97/sandbox:tb6`, so the tests fail under a non-login shell",
+  "body": "**What happens**\n\nEvery lite200 task's `tests/test.sh` starts with:\n\n```bash\n#!/bin/bash\nset -Eeuo pipefail\nuv init\nuv add pytest==8.4.1\nuv add /data/sandbox_local_package/dist/sandbox_local-1.0.0-py3-none-any.whl\nuv run pytest $TEST_DIR/test_outputs.py -rA\n```\n\nIn the image, `uv` is installed at `/root/.local/bin/uv`, but `/root/.local/bin` is not on the image's `PATH`. The image's `ENV PATH` is:\n\n```\n/home/sandbox/.cargo/bin:/opt/node-v16.13.1-linux-x64/bin:/opt/conda/bin:/usr/local/lib/nodejs/node/bin:/usr/local/go/bin:/root/.local/share/coursier/bin:/root/.sdkman/candidates/kotlin/current/bin:/usr/local/go/bin:/opt/dart/dart-sdk/bin:/root/.sdkman/bin:/opt/conda/bin:/opt/swift-5.9.2-RELEASE-ubuntu22.04/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n```\n\nThe folder only reaches PATH through `/root/.profile` and `/root/.bashrc`, which source `~/.local/bin/env` (uv's installer). So `uv` is found in a login or interactive shell, and not in a plain one:\n\n```console\n$ docker run --rm --entrypoint bash jasonchou97/sandbox:tb6 -lc 'command -v uv'\n/root/.local/bin/uv\n$ docker run --rm --entrypoint bash jasonchou97/sandbox:tb6 -c 'command -v uv'\n$ echo $?\n1\n```\n\nA harness that runs `test.sh` as a plain script, which is how most do, gets `uv: command not found` on line 6. Because of `set -e`, the script exits 127 before it writes a reward, for every task, the reference solution included. A harness that happens to use `bash -l` passes. Scores therefore depend on how the harness starts the script, not on the answer.\n\nSeparately, three folders on the image's `PATH` don't exist in the image: `/opt/node-v16.13.1-linux-x64/bin`, `/usr/local/lib/nodejs/node/bin` and `/root/.local/share/coursier/bin`. They're harmless where they are, but they make the PATH harder to audit.\n\n**How to reproduce**\n\n1. `docker run --rm --entrypoint bash jasonchou97/sandbox:tb6 -c 'command -v uv || echo missing'` prints `missing`.\n2. Run any lite200 task's `tests/test.sh` with `bash tests/test.sh` (no `-l`) in that image. It stops at `uv init` with exit 127 and writes no reward.\n\n**Suggested fix (either one)**\n\n1. In the image: `ENV PATH=/root/.local/bin:$PATH`, after uv is installed. That puts `uv` on the PATH every shell gets.\n2. In the test script: call uv by its full path, `/root/.local/bin/uv init` and so on, or set `PATH=/root/.local/bin:$PATH` at the top of `test.sh`.\n\nEither makes the tests independent of login-shell profiles. Dropping the three missing folders from `ENV PATH` (or creating them) would be a welcome tidy-up.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-16T06:10:35Z",
+  "github_updated_at": "2026-11-16T06:10:35Z",
+  "github_author": "xdotli",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "autocodebench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L3",
+  "benchmark_name": "autocodebench",
+  "scope": "benchmark_level",
+  "linked_defect_id": "autocodebench__tencent-hunyuan__autocodebenchmark__issue-9",
+  "task_names": [],
+  "resolution": "found",
+  "summary": "The shared AutoCodeBench Lite200 verifier runs uv init before pytest or writing a reward. The sandbox image puts uv on PATH only through login-shell profiles, and Harbor runs the verifier with non-login bash -c. The script therefore exits 127 with no reward for every task.",
+  "decision_note": "This thread is the canonical source of the existing AutoCodeBench common defect autocodebench__tencent-hunyuan__autocodebenchmark__issue-9, so this re-review links to it as duplicate evidence. Attribution: the Harbor adapter and registry map the reported Lite200 split to autocodebench@lite200, and every task uses the same tests/test.sh and a Dockerfile built FROM jasonchou97/sandbox:tb6. Current state: the harbor-datasets default branch is at 37db108843a49bb31a592e37a75e2c40dc3f9749, and the last commit touching datasets/autocodebench is still d3ac43a32042f566b117630adfdc9e72c96893cd. The current ruby_010 verifier still runs uv init under set -Eeuo pipefail before pytest and before writing /logs/verifier/reward.txt. Its Dockerfile still adds nothing to PATH. Harbor main (b349581d8f0385cb90cecd680818956f5c2a0136) still wraps commands as bash -c, a non-login shell. The verifier and image inputs are unchanged from the canonical L3 run, in which every sampled verifier printed uv: command not found, exited 127, and left no reward file, while a bash -lc control resolved /root/.local/bin/uv. The issue is open with no comments, and no fix commit or PR exists, so the resolution stays found. To reproduce, run the canonical L3 command below.\n\ncurl -fsSL https://raw.githubusercontent.com/laude-institute/harbor-datasets/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/autocodebench/ruby_010/tests/test.sh | docker run --rm -i --platform linux/amd64 --network none --workdir /app --cpus 2 --memory 4096m --entrypoint bash jasonchou97/sandbox:tb6 -c '\nset -eu\nscript=$(cat)\nprintf \"Non-login PATH: %s\\n\" \"$PATH\"\nif command -v uv; then exit 1; fi\ntest -x /root/.local/bin/uv\nfor task in ruby_010 javascript_003 swift_001 php_004 javascript_010; do\n  status=0\n  printf \"%s\\n\" \"$script\" | bash -s || status=$?\n  if test -e /logs/verifier/reward.txt; then reward=present; else reward=absent; fi\n  printf \"%s exit=%s reward=%s\\n\" \"$task\" \"$status\" \"$reward\"\n  test \"$status\" -eq 127\n  test \"$reward\" = absent\ndone\nbash -lc \"command -v uv\"\n'",
+  "reviewed_at": "2026-12-12T11:38:43Z",
+  "checked_urls": [
+    "https://github.com/Tencent-Hunyuan/AutoCodeBenchmark/issues/9",
+    "https://github.com/harbor-framework/harbor/blob/b349581d8f0385cb90cecd680818956f5c2a0136/src/harbor/environments/docker/docker_unix.py#L309",
+    "https://github.com/harbor-framework/harbor/blob/b349581d8f0385cb90cecd680818956f5c2a0136/registry.json",
+    "https://github.com/laude-institute/harbor-datasets/commit/d3ac43a32042f566b117630adfdc9e72c96893cd",
+    "https://github.com/laude-institute/harbor-datasets/blob/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/autocodebench/ruby_010/tests/test.sh",
+    "https://github.com/laude-institute/harbor-datasets/blob/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/autocodebench/ruby_010/environment/Dockerfile"
+  ]
+}

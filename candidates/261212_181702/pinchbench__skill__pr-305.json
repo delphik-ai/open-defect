@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/305",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 305,
+  "title": "fix(transcript): filter stale sessions by mtime to prevent cross-task contamination",
+  "body": "## Problem\n\nWhen running tasks sequentially, a previous task's agent sometimes continued writing async responses **after** its transcript was already archived and its sessions were cleared. This created a new session file that appeared in `sessions.json` — and the **next** task's transcript resolver (strategy 1b: `_find_transcript_path_from_sessions_store`) picked it up unconditionally, returning a stale session instead of the current task's session.\n\n**Result:** The next task scored 0% because it inherited the previous task's output and its actual workspace was never evaluated.\n\n## Observed reproduction\n\nRunning the full suite against `kimi-k2p5-fireworks` on OpenClaw:\n\n```\n22:05:53 — task_24_polymarket_briefing transcript archived (64 events)\n22:05:58 — 2 old sessions cleared\n22:05:58 — task_25_access_log_anomaly starts\n22:06:00 — workspace prepared, agent prompted\n# task_24's agent writes 3 final Polymarket events to NEW session 2276707f\n22:07:30 — transcript resolver finds 2276707f via sessions.json (strategy 1b)\n           → archives as task_25_access_log_anomaly.jsonl\n           → grader finds no anomaly_report.json → 0/5 checks → 0%\n```\n\nRe-running `task_25` in isolation (clean sessions) scored **100%** — kimi correctly identified all three anomalies.\n\n## Root cause\n\n`_find_transcript_path_from_sessions_store` (strategy 1b) had no `started_at` guard. The glob fallback (strategy 2) already filtered by mtime, but strategy 1b ran first and short-circuited.\n\n## Fix\n\nPass `started_at` into `_find_transcript_path_from_sessions_store` and skip candidates whose `mtime < started_at - 5s`:\n\n```python\n# Before\ncandidate_from_store = _find_transcript_path_from_sessions_store(agent_id)\n\n# After\ncandidate_from_store = _find_transcript_path_from_sessions_store(agent_id, started_at)\n```\n\nThe function signature gains an optional `started_at: float = 0.0` parameter (default 0.0 = no filter) for backwards compatibility.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/305#issuecomment-4240932996",
+      "user": "kilo-code-bot[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-14T02:31:24Z",
+      "updated_at": "2026-04-14T03:41:15Z",
+      "body": "<!-- kilo-review -->\n## Code Review Summary\n\n**Status:** No Issues Found | **Recommendation:** Merge\n\nSolid fix — the root cause is clearly identified and the guard is applied precisely where the stale session leak occurred. The `tolerance_seconds=5.0` buffer and backwards-compatible default of `started_at=0.0` are sensible choices.\n\n<details>\n<summary><b>Files Reviewed (2 files)</b></summary>\n\n- `scripts/lib_agent.py`\n- `tasks/task_10_workflow.md`\n\n</details>\n\n---\n<!-- kilo-usage -->\n<sub>Reviewed by claude-4.6-sonnet-20260217 · 62,374 tokens</sub>"
+    },
+    {
+      "url": "https://github.com/pinchbench/skill/pull/305#issuecomment-4244108278",
+      "user": "olearycrew",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-14T13:07:09Z",
+      "updated_at": "2026-04-14T13:07:09Z",
+      "body": "@mgoulart thanks for this fix!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/lib_agent.py b/scripts/lib_agent.py\nindex 9d11c8d3..97dd5da5 100644\n--- a/scripts/lib_agent.py\n+++ b/scripts/lib_agent.py\n@@ -525,8 +525,15 @@ def _resolve_session_id_from_store(agent_id: str) -> str | None:\n     return None\n \n \n-def _find_transcript_path_from_sessions_store(agent_id: str) -> Optional[Path]:\n-    \"\"\"Best-effort transcript path resolution from sessions.json payload values.\"\"\"\n+def _find_transcript_path_from_sessions_store(\n+    agent_id: str, started_at: float = 0.0, tolerance_seconds: float = 5.0\n+) -> Optional[Path]:\n+    \"\"\"Best-effort transcript path resolution from sessions.json payload values.\n+\n+    Only returns paths whose mtime is >= started_at - tolerance_seconds so that\n+    a stale session written by a previous task's async tail (after its transcript\n+    was already archived) is never mistaken for the current task's session.\n+    \"\"\"\n     agent_dir = _get_agent_store_dir(agent_id)\n     sessions_store = agent_dir / \"sessions\" / \"sessions.json\"\n     if not sessions_store.exists():\n@@ -550,13 +557,14 @@ def _iter_strings(node: Any):\n \n     suffixes = (\".jsonl\", \".ndjson\")\n     session_root = agent_dir / \"sessions\"\n+    min_mtime = started_at - tolerance_seconds\n     for value in _iter_strings(payload):\n         if not value.endswith(suffixes):\n             continue\n         candidate = Path(value)\n         if not candidate.is_absolute():\n             candidate = session_root / value\n-        if candidate.exists():\n+        if candidate.exists() and candidate.stat().st_mtime >= min_mtime:\n             return candidate\n     return None\n \n@@ -612,7 +620,7 @@ def _load_transcript(\n                 break\n \n         # 1b. Parse transcript-like paths from sessions.json values\n-        candidate_from_store = _find_transcript_path_from_sessions_store(agent_id)\n+        candidate_from_store = _find_transcript_path_from_sessions_store(agent_id, started_at)\n         if candidate_from_store is not None:\n             transcript_path = candidate_from_store\n             logger.info(\ndiff --git a/tasks/task_workflow.md b/tasks/task_workflow.md\nindex dec76f84..bf8d9d76 100644\n--- a/tasks/task_workflow.md\n+++ b/tasks/task_workflow.md\n@@ -98,7 +98,8 @@ def grade(transcript: list, workspace_path: str) -> dict:\n             for item in msg.get(\"content\", []):\n                 if item.get(\"type\") == \"toolCall\":\n                     tool_name = item.get(\"name\", \"\")\n-                    params = item.get(\"params\", {})\n+                    # Support both \"params\" (Cursor/Windsurf) and \"arguments\" (OpenClaw/Claude Code)\n+                    params = item.get(\"params\", item.get(\"arguments\", {}))\n                     if tool_name.lower() in [\"read_file\", \"readfile\", \"read\"]:\n                         # Support multiple param formats across different agents:\n                         # - files: [\"config.json\"] (Cursor, Windsurf)\n",
+  "github_state": "closed",
+  "github_created_at": "2026-04-14T02:30:49Z",
+  "github_updated_at": "2026-04-14T13:07:13Z",
+  "github_author": "mgoulart",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-04-14T13:07:12Z",
+  "github_merged_at": "2026-04-14T13:07:12Z",
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The pre-fix OpenClaw transcript path resolver accepted the first existing path listed in sessions.json without checking its modification time (https://github.com/pinchbench/skill/blob/979ee148973ba126316e61b2def9cafa432b92a2/scripts/lib_agent.py#L528-L561). PR #305 added a five-second freshness check and was merged before PinchBench v2.0.0 (https://github.com/pinchbench/skill/commit/07b014cba03d82d37355d3883caa935726b3f1ad). The latest public release passes the task start time to that resolver and skips files whose modification time is more than five seconds before the task start (https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L532-L574 and https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L633-L642). The reported missing check is absent from v2.0.0. A previous task's transcript written within that window can still satisfy the time check.",
+  "reviewed_at": "2026-12-12T11:23:56Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/305",
+    "https://github.com/pinchbench/skill/blob/979ee148973ba126316e61b2def9cafa432b92a2/scripts/lib_agent.py#L528-L561",
+    "https://github.com/pinchbench/skill/commit/07b014cba03d82d37355d3883caa935726b3f1ad",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L532-L574",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L633-L642"
+  ]
+}

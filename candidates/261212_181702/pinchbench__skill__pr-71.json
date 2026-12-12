@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/71",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 71,
+  "title": "Add liniting and compiling",
+  "body": "",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/71#issuecomment-4087349386",
+      "user": "kilo-code-bot[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-03-19T02:58:53Z",
+      "updated_at": "2026-03-19T13:56:53Z",
+      "body": "<!-- kilo-review -->\n## Code Review Summary\n\n**Status:** No Issues Found | **Recommendation:** Merge\n\nAll previously flagged issues from the initial review have been addressed in the latest commit:\n- Ruff version pinned to `0.15.6` in both `.github/workflows/lint.yml` and `.pre-commit-config.yaml`\n- The `UNESCAPED_PERCENT` regex in `lint_argparse_help.py` now correctly excludes `%(name)s` format specifiers\n\nThe PR adds a solid linting setup with CI integration, a pre-commit hook, and a custom argparse help string linter. The ruff lint fixes in `benchmark.py` (unnecessary f-string) and `lib_grading.py` (unused `Optional` import) are correct.\n\n<details>\n<summary><b>Files Reviewed (5 files)</b></summary>\n\n- `.github/workflows/lint.yml` — New CI lint workflow, no issues\n- `.pre-commit-config.yaml` — New pre-commit config, no issues\n- `scripts/lint_argparse_help.py` — New argparse help linter, no issues\n- `scripts/benchmark.py` — Removed unnecessary f-string prefix, no issues\n- `scripts/lib_grading.py` — Removed unused `Optional` import, no issues\n\n</details>\n\n---\n<!-- kilo-usage -->\n<sub>Reviewed by claude-4.6-opus-20260205 · 372,661 tokens</sub>"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/.github/workflows/lint.yml b/.github/workflows/lint.yml\nnew file mode 100644\nindex 00000000..f5a86d68\n--- /dev/null\n+++ b/.github/workflows/lint.yml\n@@ -0,0 +1,29 @@\n+name: Lint\n+\n+on:\n+  pull_request:\n+  push:\n+    branches: [main]\n+\n+jobs:\n+  python-lint:\n+    runs-on: ubuntu-latest\n+    steps:\n+      - name: Checkout\n+        uses: actions/checkout@v4\n+\n+      - name: Setup Python\n+        uses: actions/setup-python@v5\n+        with:\n+          python-version: \"3.10\"\n+\n+      - name: Install lint dependencies\n+        run: |\n+          python -m pip install --upgrade pip\n+          pip install ruff==0.15.6\n+\n+      - name: Run Ruff\n+        run: ruff check .\n+\n+      - name: Check argparse help strings\n+        run: python scripts/lint_argparse_help.py\ndiff --git a/.pre-commit-config.yaml b/.pre-commit-config.yaml\nnew file mode 100644\nindex 00000000..95140fd8\n--- /dev/null\n+++ b/.pre-commit-config.yaml\n@@ -0,0 +1,13 @@\n+repos:\n+  - repo: https://github.com/astral-sh/ruff-pre-commit\n+    rev: v0.15.6\n+    hooks:\n+      - id: ruff\n+\n+  - repo: local\n+    hooks:\n+      - id: argparse-help-percent-check\n+        name: argparse help % check\n+        entry: python scripts/lint_argparse_help.py\n+        language: system\n+        pass_filenames: false\ndiff --git a/scripts/benchmark.py b/scripts/benchmark.py\nindex 22193202..f037f3f4 100644\n--- a/scripts/benchmark.py\n+++ b/scripts/benchmark.py\n@@ -136,7 +136,7 @@ def run_benchmark(\n \n         # Print summary\n         total_time = sum(r[\"execution_time\"] for r in results)\n-        logger.info(f\"\\n📊 BENCHMARK SUMMARY\")\n+        logger.info(\"\\n📊 BENCHMARK SUMMARY\")\n         logger.info(f\"   Agent: {agent.agent_id}\")\n         logger.info(f\"   Tasks completed: {len(results)}\")\n         logger.info(f\"   Total execution time: {total_time:.2f}s\")\ndiff --git a/scripts/lib_grading.py b/scripts/lib_grading.py\nindex a345e8d6..46961bb8 100644\n--- a/scripts/lib_grading.py\n+++ b/scripts/lib_grading.py\n@@ -9,7 +9,7 @@\n import re\n from dataclasses import dataclass\n from pathlib import Path\n-from typing import Any, Dict, List, Optional\n+from typing import Any, Dict, List\n \n from lib_agent import ensure_agent_exists, run_openclaw_prompt, slugify_model\n from lib_tasks import Task\ndiff --git a/scripts/lint_argparse_help.py b/scripts/lint_argparse_help.py\nnew file mode 100644\nindex 00000000..6094b58c\n--- /dev/null\n+++ b/scripts/lint_argparse_help.py\n@@ -0,0 +1,75 @@\n+#!/usr/bin/env python3\n+\"\"\"Detect unescaped '%' in argparse help strings.\n+\n+argparse performs old-style '%' interpolation on help text. A literal percent\n+must be written as '%%' or help rendering can raise ValueError.\n+\"\"\"\n+\n+from __future__ import annotations\n+\n+import ast\n+import re\n+from pathlib import Path\n+\n+\n+UNESCAPED_PERCENT = re.compile(r\"(?<!%)%(?!(%|\\())\")  # skip %% and %(name)s\n+SKIP_DIRS = {\".git\", \".venv\", \"venv\", \"build\", \"dist\", \"__pycache__\"}\n+\n+\n+class ArgparseHelpVisitor(ast.NodeVisitor):\n+    def __init__(self, path: Path) -> None:\n+        self.path = path\n+        self.errors: list[str] = []\n+\n+    def visit_Call(self, node: ast.Call) -> None:  # noqa: N802 (AST API method name)\n+        # Match parser.add_argument(..., help=\"...\")-style calls.\n+        if isinstance(node.func, ast.Attribute) and node.func.attr == \"add_argument\":\n+            for kw in node.keywords:\n+                if kw.arg != \"help\":\n+                    continue\n+                if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):\n+                    help_text = kw.value.value\n+                    if UNESCAPED_PERCENT.search(help_text):\n+                        self.errors.append(\n+                            f\"{self.path}:{kw.value.lineno}:{kw.value.col_offset + 1} \"\n+                            f\"unescaped '%' in argparse help string: {help_text!r}\"\n+                        )\n+        self.generic_visit(node)\n+\n+\n+def _python_files(root: Path) -> list[Path]:\n+    paths: list[Path] = []\n+    for path in root.rglob(\"*.py\"):\n+        if any(part in SKIP_DIRS for part in path.parts):\n+            continue\n+        paths.append(path)\n+    return paths\n+\n+\n+def main() -> int:\n+    root = Path(\".\")\n+    errors: list[str] = []\n+\n+    for path in _python_files(root):\n+        try:\n+            tree = ast.parse(path.read_text(encoding=\"utf-8\"), filename=str(path))\n+        except (OSError, SyntaxError, UnicodeDecodeError):\n+            # Ignore unreadable/non-parseable files; CI will fail those elsewhere.\n+            continue\n+\n+        visitor = ArgparseHelpVisitor(path)\n+        visitor.visit(tree)\n+        errors.extend(visitor.errors)\n+\n+    if errors:\n+        print(\"Found argparse help formatting issues:\")\n+        for err in errors:\n+            print(f\" - {err}\")\n+        return 1\n+\n+    print(\"No argparse help '%' issues found.\")\n+    return 0\n+\n+\n+if __name__ == \"__main__\":\n+    raise SystemExit(main())\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-19T02:57:35Z",
+  "github_updated_at": "2026-03-19T13:56:53Z",
+  "github_author": "olearycrew",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-03-19T13:55:04Z",
+  "github_merged_at": "2026-03-19T13:55:04Z",
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The merged PR adds Ruff and an argparse help-string check to PinchBench CI and pre-commit. The two benchmark source edits remove an unnecessary f-string prefix from a constant log message and an unused typing import from the grader. PinchBench v2.0.0 retains the help-string check in its lint workflow. The diff shows preventive developer tooling and behavior-preserving cleanup.",
+  "reviewed_at": "2026-12-12T11:16:07Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/71",
+    "https://github.com/pinchbench/skill/pull/71#issuecomment-4087349386",
+    "https://github.com/pinchbench/skill/commit/e8e833b063a1dc89cb4dd22ca8fd4409cdb2e54a",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/.github/workflows/lint.yml",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lint_argparse_help.py"
+  ]
+}

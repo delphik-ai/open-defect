@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/web-arena-x/webarena/issues/151",
+  "repo": "web-arena-x/webarena",
+  "source_type": "github_issue",
+  "github_number": 151,
+  "title": "Using webarena in async environment?",
+  "body": "Is there a way to use the webarena `ScriptBrowserEnv` in an async context? For some context on my use case, I'm not using the bundled `run.py`, but rather building up my own eval loop (following `minimal_example.py` as a guideline). \r\n\r\nThe system I'm working on requires running as async, and it seems like WebArena is tightly coupled with the Sync API of Playwright (which in turn does not play nice with another asyncio loop running in parallel). I've done some digging and see that there's an `AsyncScriptBrowserEnv`, but this does not seem to match the API of `ScriptBrowserEnv`. Do you have any additional context as to how we might accomplish this?",
+  "comments": [
+    {
+      "url": "https://github.com/web-arena-x/webarena/issues/151#issuecomment-2195801255",
+      "user": "shuyanzhou",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2024-06-27T23:01:06Z",
+      "updated_at": "2024-06-27T23:01:14Z",
+      "body": "Hi, great question! `AsyncScriptBrowserEnv` was very half-baked. At this point, we do not have plans to support async environments but contributions are welcome! Curious about what scenarios you are working on. Would scripts like [this](https://github.com/web-arena-x/webarena/blob/main/parallel_run.sh), which launches parallel runs, be helpful to you?"
+    },
+    {
+      "url": "https://github.com/web-arena-x/webarena/issues/151#issuecomment-2195917727",
+      "user": "zhudotexe",
+      "author_association": "NONE",
+      "created_at": "2024-06-28T01:14:38Z",
+      "updated_at": "2024-06-28T01:14:38Z",
+      "body": "Got it. I think a workaround would be to run the core WebArena loop in a separate process and communicate with the system under test using HTTP -- I'll try this out and update my results here soon.\r\n\r\nIn particular, I'm the lead developer of the Kani library (GH: https://github.com/zhudotexe/kani; paper: https://aclanthology.org/2023.nlposs-1.8/), which provides an interface for function calling with LLMs. Right now I'm working on a multi-agent system project, which relies heavily on async for running agents in parallel without the need for multiprocessing/threading code (which trips up a lot of Python programmers - I could rant about this for quite some time).\r\n\r\nIt seems like the parallel run script is primarily a wrapper around tmux, so not quite what I'm looking for, but thanks for the pointer."
+    },
+    {
+      "url": "https://github.com/web-arena-x/webarena/issues/151#issuecomment-2197772811",
+      "user": "zhudotexe",
+      "author_association": "NONE",
+      "created_at": "2024-06-28T23:40:25Z",
+      "updated_at": "2024-06-28T23:43:51Z",
+      "body": "Seems like running it as an HTTP server won't work either, as frameworks like Flask process incoming requests in greenlets (which interfere with synchronous Playwright when the Playwright instance needs to be shared across multiple requests).\r\n\r\nI've had some success in running all the webarena code in a separate process launched by my main system, which then communicates using a multiprocessing Pipe:\r\n\r\n**main.py**\r\n```py\r\nimport multiprocessing\r\n\r\n(wa_send, wa_recv) = multiprocessing.Pipe()\r\nwa_process = multiprocessing.Process(target=wa_entrypoint, args=(wa_recv,))\r\nwa_process.start()\r\n\r\ndef send_command(cmd: str, **data):\r\n\t\"\"\"Send a command and retrieve its response.\"\"\"\r\n\tmsg = {\"cmd\": cmd, \"data\": data}\r\n\twa_send.send(msg)\r\n\tretval = wa_send.recv()\r\n\tif isinstance(retval, Exception):\r\n\t\traise retval\r\n\treturn retval\r\n\r\nfor task_config in task_configs:\r\n    # ... code to run system here\r\n    # pseudocode:\r\n\tsend_command(\"reset\", task_config=task_config)\r\n    while not done:\r\n\t\tprompt = send_command(\"get_prompt\", task=intent)\r\n\t\taction = system.do_work(prompt)\r\n\t\tsend_command(\"action\", action=action)\r\n\t\t# ...\r\n\tsend_command(\"end\", answer)\r\n\tscore = send_command(\"score\")\r\n\t# ...\r\nsend_command(\"stop\")\r\nwa_process.join()\r\n```\r\n\r\n**subprocess.py**\r\n```py\r\nfrom multiprocessing.connection import Connection\r\nfrom typing import Any, TypedDict\r\n\r\nfrom browser_env import Action, ScriptBrowserEnv, StateInfo, Trajectory, create_stop_action\r\nfrom evaluation_harness import evaluator_router\r\n\r\nfrom .utils import map_url_to_real\r\n\r\n# ===== wa config ====\r\nWA_HEADLESS = False\r\nWA_TRACE = True\r\n\r\n\r\n# ===== commands =====\r\nclass WASubprocessCommand(TypedDict, total=False):\r\n    cmd: str\r\n    data: Any\r\n\r\n\r\n# ===== state =====\r\nclass State:\r\n    \"\"\"Store the state of a trial in this class.\"\"\"\r\n\r\n    def __init__(self, env: ScriptBrowserEnv):\r\n        self.env = env\r\n        self.config_file = None\r\n        self.trajectory: Trajectory = []\r\n        self.obs = None\r\n        self.info = None\r\n        self.last_action_success = None\r\n\r\n    def save_state_to_trajectory(self):\r\n        \"\"\"Save the browser state to the trajectory. Called after setup and each action.\"\"\"\r\n        state_info: StateInfo = {\"observation\": self.obs, \"info\": self.info}\r\n        self.trajectory.append(state_info)\r\n\r\n    def reset(self, config_file: str):\r\n        \"\"\"Reset the WA env to the initial state for this trial.\"\"\"\r\n        self.config_file = config_file\r\n        self.trajectory = []\r\n        self.last_action_success = True\r\n        self.obs, self.info = self.env.reset(options={\"config_file\": config_file})\r\n        self.save_state_to_trajectory()\r\n\r\n    def action(self, action: Action):\r\n        \"\"\"Save the action to the trajectory, take it, save the resulting state, and return the result.\"\"\"\r\n        self.trajectory.append(action)\r\n        self.obs, self.last_action_success, _, _, self.info = self.env.step(action)\r\n        self.save_state_to_trajectory()\r\n        # return self.obs, self.last_action_success, self.info\r\n\r\n    def get_prompt(self, task: str) -> str:\r\n        \"\"\"Get the prompt at the current state:\r\n        {observation}\r\n        URL: {url}\r\n        OBJECTIVE: {objective}\r\n        [ERROR: {extra}] (if not last_action_success)\r\n        \"\"\"\r\n        obs = self.obs[\"text\"]\r\n        page = self.info[\"page\"]\r\n        url = map_url_to_real(page.url)\r\n\r\n        raw = f\"BROWSER STATE:\\n{obs}\\nURL: {url}\\nOBJECTIVE: {task}\"\r\n        if self.last_action_success:\r\n            return raw\r\n        error = self.info[\"fail_error\"]\r\n        return f\"{raw}\\nERROR: {error}\"\r\n\r\n    def end(self, answer: str):\r\n        \"\"\"Called once when the system finishes its task.\"\"\"\r\n        self.trajectory.append(create_stop_action(answer))\r\n\r\n    def get_score(self):\r\n        evaluator = evaluator_router(self.config_file)\r\n        score = evaluator(\r\n            trajectory=self.trajectory,\r\n            config_file=self.config_file,\r\n            page=self.env.page,\r\n            client=self.env.get_page_client(self.env.page),\r\n        )\r\n        return score\r\n\r\n    def save_trace(self, path: str):\r\n        if WA_TRACE:\r\n            self.env.save_trace(path)\r\n\r\n\r\ndef wa_entrypoint(pipe: Connection):\r\n    \"\"\"Main entrypoint for the subprocess.\r\n\r\n    Creates the environment and listens for commands from the pipe until a STOP command is received.\r\n\r\n    POSTCONDITION: Every received command will send back exactly one response.\r\n    RESTRICTION: No commands will be sent in parallel.\r\n    \"\"\"\r\n    wa_env = ScriptBrowserEnv(\r\n        headless=WA_HEADLESS,\r\n        observation_type=\"accessibility_tree\",\r\n        current_viewport_only=False,\r\n        viewport_size={\r\n            \"width\": 1280,\r\n            \"height\": 720,\r\n        },\r\n        save_trace_enabled=WA_TRACE,\r\n        sleep_after_execution=0.0,\r\n    )\r\n    state = State(wa_env)\r\n    running = True\r\n\r\n    while running:\r\n        # recv\r\n        retval = None\r\n        data: WASubprocessCommand = pipe.recv()\r\n\r\n        # process\r\n        try:\r\n            match data:\r\n                case {\"cmd\": \"stop\"}:\r\n                    running = False\r\n                case {\"cmd\": \"reset\", \"data\": {\"config_file\": config_file}}:\r\n                    retval = state.reset(config_file)\r\n                case {\"cmd\": \"action\", \"data\": {\"action\": action}}:\r\n                    retval = state.action(action)\r\n                case {\"cmd\": \"get_prompt\", \"data\": {\"task\": task}}:\r\n                    retval = state.get_prompt(task)\r\n                case {\"cmd\": \"end\", \"data\": {\"answer\": answer}}:\r\n                    retval = state.end(answer)\r\n                case {\"cmd\": \"score\"}:\r\n                    retval = state.get_score()\r\n                case {\"cmd\": \"save_trace\", \"data\": {\"path\": path}}:\r\n                    retval = state.save_trace(path)\r\n                case other:\r\n                    print(f\"!!! UNKNOWN COMMAND IN WA IPC !!!\\n{other}\")\r\n                    raise ValueError(\"Unknown command\")\r\n        except Exception as e:\r\n            retval = e\r\n\r\n        # return\r\n        pipe.send(retval)\r\n\r\n    # clean up\r\n    wa_env.close()\r\n```"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2024-06-27T22:46:48Z",
+  "github_updated_at": "2024-06-28T23:43:51Z",
+  "github_author": "zhudotexe",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "webarena"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "decision_note": "The reporter asks how to embed the original WebArena ScriptBrowserEnv in a custom asyncio evaluation loop. The project response says async environments are unsupported and describes AsyncScriptBrowserEnv as incomplete. The reporter subsequently describes running the synchronous environment in a separate process as a workaround. The request is for async integration support beyond the bundled WebArena runner.",
+  "reviewed_at": "2026-12-12T09:46:17Z",
+  "checked_urls": [
+    "https://github.com/web-arena-x/webarena/issues/151",
+    "https://github.com/web-arena-x/webarena/issues/151#issuecomment-2195801255",
+    "https://github.com/web-arena-x/webarena/issues/151#issuecomment-2197772811"
+  ]
+}

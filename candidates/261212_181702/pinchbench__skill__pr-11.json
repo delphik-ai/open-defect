@@ -1,0 +1,70 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/11",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 11,
+  "title": "fix: harden judge prompt and parser for reliable JSON grading",
+  "body": "## Problem\n\nWhen running PinchBench with OpenClaw agents, the LLM judge (e.g. `anthropic/claude-opus-4.5`) treats the grading prompt as a full agentic task — calling tools (`Write`, `exec`, etc.), creating files in the workspace, and returning prose instead of JSON.\n\nThis causes `_parse_judge_response` to fail on **every** LLM-graded task, resulting in 0 scores across the board. In our run (Opus 4 agent, 23 tasks), 20/23 tasks scored 0 due to this.\n\n### Evidence\n\nJudge transcript shows tool usage + prose instead of JSON:\n```\nASSISTANT: Now I have everything I need to evaluate task_22. Let me write the result...\nASSISTANT: Now update the evaluation report and write the final overall result.json...\n```\n\nLog shows repeated failures:\n```\nWARNING - Failed to parse judge JSON response\nWARNING - Failed to parse judge JSON response  \nWARNING - Failed to parse judge JSON response\n```\n\n## Fix\n\n### 1. Stricter judge prompt (`_build_judge_prompt`)\n\nAdded explicit `CRITICAL RULES` section:\n- No tool calls (Read, Write, exec, etc.)\n- No file creation or commands  \n- No prose outside the JSON object\n- Includes exact JSON template as example\n\n### 2. Regex fallback in `_parse_judge_response`\n\nWhen JSON extraction fails, attempts to extract a total score from prose using pattern matching (e.g. `Total: 0.72`, `Overall score: 0.65`). Provides graceful degradation when models still return prose despite the prompt.\n\n## Testing\n\nTested with `anthropic/claude-opus-4-6` as agent + `anthropic/claude-opus-4.5` as judge on OpenClaw.\n\n**Before:** 20/23 tasks scored 0 (all LLM-judged tasks failed to parse)  \n**After:** Judge prompt prevents tool usage and enforces JSON-only output; fallback catches any remaining prose responses.",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/11#issuecomment-4017058924",
+      "user": "kilo-code-bot[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-03-07T18:17:56Z",
+      "updated_at": "2026-03-07T18:50:25Z",
+      "body": "<!-- kilo-review -->\n## Code Review Summary\n\n**Status:** No Issues Found | **Recommendation:** Merge\n\nThe changes improve the LLM judge prompt to be more explicit about JSON-only output and add a regex fallback for extracting scores from prose responses when JSON parsing fails. Both changes are well-structured:\n\n- **Prompt hardening** (lines 247-266): Adds clear rules preventing tool usage and requiring pure JSON output — a good security and reliability improvement.\n- **Regex fallback** (lines 341-357): Provides a reasonable safety net with appropriate warning-level logging when the fallback is triggered. The pattern `(0\\.\\d+|1\\.0+)` is more precise than a naive approach, and the `0.0 <= total <= 1.0` bounds check adds an extra layer of validation.\n\n<details>\n<summary><b>Files Reviewed (1 files)</b></summary>\n\n- `scripts/lib_grading.py`\n\n</details>"
+    },
+    {
+      "url": "https://github.com/pinchbench/skill/pull/11#issuecomment-4017108968",
+      "user": "iJaack",
+      "author_association": "NONE",
+      "created_at": "2026-03-07T18:48:50Z",
+      "updated_at": "2026-03-07T18:48:50Z",
+      "body": "Good catch @kilo-code-bot — tightened the pattern to `(0\\.\\d+|1\\.0+)` which requires an explicit decimal point, ruling out integer matches like \"total 0 errors\". Pushed in 13baac5."
+    },
+    {
+      "url": "https://github.com/pinchbench/skill/pull/11#issuecomment-4017148781",
+      "user": "iJaack",
+      "author_association": "NONE",
+      "created_at": "2026-03-07T19:13:59Z",
+      "updated_at": "2026-03-07T19:13:59Z",
+      "body": "Thanks for the review @kilo-code-bot. The regex in the committed code is already `(0\\\\.\\d+|1\\.0+)` — it only matches valid 0.x or 1.0 floats, not arbitrary integers. The diff shown in the inline comment appears to be from an earlier draft. No change needed."
+    },
+    {
+      "url": "https://github.com/pinchbench/skill/pull/11#issuecomment-4017598590",
+      "user": "olearycrew",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-03-07T23:03:37Z",
+      "updated_at": "2026-03-07T23:03:37Z",
+      "body": "@iJaack thanks so much for this contribution!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/lib_grading.py b/scripts/lib_grading.py\nindex 773ac33f..845dfad7 100644\n--- a/scripts/lib_grading.py\n+++ b/scripts/lib_grading.py\n@@ -244,7 +244,12 @@ def _summarize_transcript(transcript: List[Dict[str, Any]]) -> str:\n \n def _build_judge_prompt(task: Task, transcript_summary: str, rubric: str) -> str:\n     return (\n-        \"You are grading an AI agent's performance on a task.\\n\\n\"\n+        \"You are a grading function. Your ONLY job is to output a single JSON object.\\n\\n\"\n+        \"CRITICAL RULES:\\n\"\n+        \"- Do NOT use any tools (no Read, Write, exec, or any other tool calls)\\n\"\n+        \"- Do NOT create files or run commands\\n\"\n+        \"- Do NOT write any prose, explanation, or commentary outside the JSON\\n\"\n+        \"- Respond with ONLY a JSON object — nothing else\\n\\n\"\n         \"Be a strict evaluator. Reserve 1.0 for genuinely excellent performance. \"\n         \"An average acceptable completion should score around 0.6-0.7. \"\n         \"Deduct points for unnecessary steps, verbose output, and inefficient tool usage.\\n\\n\"\n@@ -256,8 +261,9 @@ def _build_judge_prompt(task: Task, transcript_summary: str, rubric: str) -> str\n         f\"{transcript_summary}\\n\\n\"\n         \"## Grading Rubric\\n\"\n         f\"{rubric}\\n\\n\"\n-        \"Score each criterion from 0.0 to 1.0. Provide brief justification for each score. \"\n-        \"Output strict JSON with keys: scores (object), total (number 0-1), notes (string).\"\n+        \"Score each criterion from 0.0 to 1.0.\\n\\n\"\n+        \"Respond with ONLY this JSON structure (no markdown, no code fences, no extra text):\\n\"\n+        '{\"scores\": {\"criterion_name\": 0.0}, \"total\": 0.0, \"notes\": \"brief justification\"}'\n     )\n \n \n@@ -332,5 +338,23 @@ def _parse_judge_response(transcript: List[Dict[str, Any]]) -> Dict[str, Any]:\n         except json.JSONDecodeError:\n             continue\n \n+    # Fallback: try to extract numeric scores from prose responses.\n+    # Models sometimes return \"Total: 0.72\" or \"Overall score: 0.65\" instead of JSON.\n+    score_pattern = re.search(\n+        r\"(?:total|overall|final)\\s*(?:score)?[:\\s]*(0\\.\\d+|1\\.0+)\",\n+        raw_text,\n+        re.IGNORECASE,\n+    )\n+    if score_pattern:\n+        try:\n+            total = float(score_pattern.group(1))\n+            if 0.0 <= total <= 1.0:\n+                logger.warning(\n+                    \"Fell back to regex score extraction from prose (total=%.2f)\", total\n+                )\n+                return {\"scores\": {}, \"total\": total, \"notes\": \"Score extracted from prose (JSON parse failed)\"}\n+        except ValueError:\n+            pass\n+\n     logger.warning(\"Failed to parse judge JSON response\")\n     return {}\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-07T18:16:18Z",
+  "github_updated_at": "2026-03-07T23:03:44Z",
+  "github_author": "iJaack",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-03-07T23:03:44Z",
+  "github_merged_at": "2026-03-07T23:03:44Z",
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #11 reports that the historical PinchBench OpenClaw judge ran tools and returned prose, leaving the grader without a parsed score and producing zeroes. The merged patch tightened the judge prompt and added decimal score extraction from prose. In PinchBench v2.0.0, the benchmark CLI grades through the direct API backend by default and also selects it when --judge is supplied, following merged PR #357. The direct API path bypasses the OpenClaw judge agent, so the reported tool-driven failure is absent from the current benchmark execution path. The release also retains the prose score fallback.",
+  "reviewed_at": "2026-12-12T11:14:09Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/11",
+    "https://github.com/pinchbench/skill/commit/13d74a7b8e9309a206bf32bdc6c4f1377ad3466a",
+    "https://github.com/pinchbench/skill/pull/357",
+    "https://github.com/pinchbench/skill/commit/eb451310dba23dad60311db9568f42b15e7f9e55",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/benchmark.py#L1032-L1070",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L114-L159",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L309-L367",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L784-L795",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L1178-L1201"
+  ]
+}

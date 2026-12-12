@@ -1,0 +1,76 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/google-research/android_world/issues/347",
+  "repo": "google-research/android_world",
+  "source_type": "github_issue",
+  "github_number": 347,
+  "title": "ARM Mac image building failed",
+  "body": "I used the MAC M4 chip and built the image using the command docker buildx build --platform linux/amd64 -t android-emulator:latest . However, it got stuck at the => => # Downloading opencv-python stage. I also tried using github action to build the amd64 image but it also failed. here is logs.\n\n```\n=> [13/14] RUN uv pip install . --system                                                 36227.4s\n => => #  Downloading grpcio                                                                      \n => => #  Downloading pandas                                                                      \n => => #  Downloading pygame                                                                      \n => => #  Downloading google-api-python-client                                                     \n => => #  Downloading numpy                                                                        \n => => #  Downloading opencv-python                                                                \n```",
+  "comments": [
+    {
+      "url": "https://github.com/google-research/android_world/issues/347#issuecomment-3472873248",
+      "user": "Laz4rz",
+      "author_association": "NONE",
+      "created_at": "2025-10-31T12:26:11Z",
+      "updated_at": "2025-10-31T12:26:35Z",
+      "body": "same issue on M2, no luck in solving so far "
+    },
+    {
+      "url": "https://github.com/google-research/android_world/issues/347#issuecomment-3473953767",
+      "user": "Laz4rz",
+      "author_association": "NONE",
+      "created_at": "2025-10-31T16:43:41Z",
+      "updated_at": "2025-10-31T16:43:41Z",
+      "body": "Ok, below is a dirty Dockerfile that goes through the image creation quite quickly:\n\n```\n# syntax=docker/dockerfile:1.7\n\n# Credits to https://github.com/amrsa1/Android-Emulator-image\nFROM openjdk:18-jdk-slim\n\nENV DEBIAN_FRONTEND=noninteractive\nSHELL [\"/bin/bash\", \"-o\", \"pipefail\", \"-c\"]\n\n#=============================\n# Install Dependencies\n#=============================\nSHELL [\"/bin/bash\", \"-c\"]\nRUN apt update && apt install -y curl sudo wget unzip bzip2 libdrm-dev libxkbcommon-dev libgbm-dev libasound-dev libnss3 libxcursor1 libpulse-dev libxshmfence-dev xauth xvfb x11vnc fluxbox wmctrl libdbus-glib-1-2 ffmpeg\n\n#==============================\n# Android SDK ARGS\n#==============================\nARG ARCH=\"x86_64\"\nARG TARGET=\"google_apis\"\nARG API_LEVEL=\"33\"\nARG BUILD_TOOLS=\"33.0.0\"\nARG ANDROID_ARCH=\"x86_64\"\nARG ANDROID_API_LEVEL=\"android-${API_LEVEL}\"\nARG ANDROID_APIS=\"${TARGET};${ARCH}\"\nARG EMULATOR_PACKAGE=\"system-images;${ANDROID_API_LEVEL};${ANDROID_APIS}\"\nARG PLATFORM_VERSION=\"platforms;${ANDROID_API_LEVEL}\"\nARG BUILD_TOOL=\"build-tools;${BUILD_TOOLS}\"\nARG ANDROID_CMD=\"commandlinetools-linux-11076708_latest.zip\"\nARG ANDROID_SDK_PACKAGES=\"${EMULATOR_PACKAGE} ${PLATFORM_VERSION} ${BUILD_TOOL} platform-tools emulator\"\n\n#==============================\n# Set JAVA_HOME - SDK\n#==============================\nENV ANDROID_SDK_ROOT=/opt/android\nENV PATH=\"$PATH:$ANDROID_SDK_ROOT/cmdline-tools/tools:$ANDROID_SDK_ROOT/cmdline-tools/tools/bin:$ANDROID_SDK_ROOT/emulator:$ANDROID_SDK_ROOT/tools/bin:$ANDROID_SDK_ROOT/platform-tools:$ANDROID_SDK_ROOT/build-tools/${BUILD_TOOLS}\"\nENV DOCKER=\"true\"\n\n#============================================\n# Install required Android CMD-line tools\n#============================================\nRUN wget https://dl.google.com/android/repository/${ANDROID_CMD} -P /tmp && \\\n    unzip -d $ANDROID_SDK_ROOT /tmp/$ANDROID_CMD && \\\n    mkdir -p $ANDROID_SDK_ROOT/cmdline-tools/tools && cd $ANDROID_SDK_ROOT/cmdline-tools &&  mv NOTICE.txt source.properties bin lib tools/  && \\\n    cd $ANDROID_SDK_ROOT/cmdline-tools/tools && ls\n\n#============================================\n# Install required packages using SDK manager\n#============================================\nRUN yes Y | sdkmanager --licenses\nRUN yes Y | sdkmanager --verbose --no_https ${ANDROID_SDK_PACKAGES}\n#============================================\n# Create required emulator\n#============================================\nARG EMULATOR_NAME=\"Pixel_6_API_33\"\nARG EMULATOR_DEVICE=\"pixel_6\"\nENV EMULATOR_NAME=$EMULATOR_NAME\nENV DEVICE_NAME=$EMULATOR_DEVICE\nRUN echo \"no\" | avdmanager --verbose create avd --force --name \"${EMULATOR_NAME}\" --device \"${EMULATOR_DEVICE}\" --package \"${EMULATOR_PACKAGE}\"\n\n#====================================\n# Install uv, then Python 3.11 via uv\n#====================================\nRUN set -eux; \\\n    curl -LsSf https://astral.sh/uv/install.sh | sh\nENV PATH=\"/root/.local/bin:${PATH}\"\n\n# Create a seeded 3.11 venv and make it the default Python\nRUN set -eux; \\\n    uv python install 3.11; \\\n    PY311=\"$(uv python find 3.11)\"; \\\n    uv venv -p \"$PY311\" --seed /opt/py311\nENV VIRTUAL_ENV=/opt/py311\nENV PATH=\"${VIRTUAL_ENV}/bin:${PATH}\"\nRUN python -V && pip -V\n\n#=========================\n# Copy scripts (early so we can chmod)\n#=========================\nWORKDIR /\nCOPY docker_setup/ docker_setup/\n\n#====================================\n# Python deps & project install (fast path)\n#====================================\n# Use /app as project root; copy manifests first for better caching\nWORKDIR /app\n# Adjust these lines if your repo uses different filenames\nCOPY pyproject.toml requirements.txt ./\n\n# Upgrade build tooling once (cached) and install deps\n# Mount uv cache so wheels persist across builds\nRUN --mount=type=cache,target=/root/.cache/uv \\\n    uv pip install -U pip setuptools wheel && \\\n    uv pip install --only-binary=:all: -r requirements.txt\n\n# If you prefer headless OpenCV, ensure requirements/pyproject uses opencv-python-headless\n# (otherwise resolver will fetch full opencv again when installing the project)\n\n# Now copy the rest of the source and install the package WITHOUT re-resolving deps\nCOPY . .\n# Build wheel\nRUN --mount=type=cache,target=/root/.cache/uv \\\n    uv build --wheel --out-dir /wheels\n# Install your wheel without re-resolving deps\nRUN --mount=type=cache,target=/root/.cache/uv \\\n    uv pip install --no-deps /wheels/*.whl\n\nRUN uv pip list\n\n#=======================\n# framework entry point\n#=======================\nRUN chmod a+x docker_setup/start_emu.sh \\\n              docker_setup/start_emu_headless.sh \\\n              docker_setup/entrypoint.sh\n\nENTRYPOINT [ \"./docker_setup/entrypoint.sh\" ]\n```\n\nThe next issue is:\n```\n[2025-10-31 17:32:50] docker run --privileged -p 5001:5000 -it android-emulator:latest\nWARNING: The requested image's platform (linux/amd64) does not match the detected host platform (linux/arm64/v8) and no specific platform was requested\n* daemon not running; starting now at tcp:5037\n* daemon started successfully\nlinux-gnu: emulator @Pixel_6_API_33 -no-window -no-snapshot -no-boot-anim -memory 2048 Warning: no accelerator found. This Docker image is experimental and has only been tested on linux devices with KVM enabled.\n-accel off -grpc 8554 -gpu off\nnohup: appending output to 'nohup.out'\n==> Checking emulator booting up status 🧐\n==> Timeout after 300 seconds elapsed 🕛..  wait ⠼\nEmulator failed to start properly, exiting...\n```\n\nAnd after quickly going through similar issues I do not think its easily (not a very painful amount of work) fixable to run it properly on Mac. Also as heads up: changing the architecture to linux/arm64/v8 breaks the image creation process as \"emulator\" can't be found. "
+    },
+    {
+      "url": "https://github.com/google-research/android_world/issues/347#issuecomment-3477510279",
+      "user": "Jeffjeno",
+      "author_association": "NONE",
+      "created_at": "2025-11-02T06:58:17Z",
+      "updated_at": "2025-11-02T06:58:17Z",
+      "body": "It's also found in my Ubuntu 22.04"
+    },
+    {
+      "url": "https://github.com/google-research/android_world/issues/347#issuecomment-3477947671",
+      "user": "Laz4rz",
+      "author_association": "NONE",
+      "created_at": "2025-11-02T13:05:05Z",
+      "updated_at": "2025-11-02T13:05:05Z",
+      "body": "@Jeffjeno can you try with the dockerfile I've pasted above? It solves the issues of slow image building and then in Ubuntu you shouldn't have problems with emulator missing. "
+    },
+    {
+      "url": "https://github.com/google-research/android_world/issues/347#issuecomment-3477999963",
+      "user": "Jeffjeno",
+      "author_association": "NONE",
+      "created_at": "2025-11-02T14:18:40Z",
+      "updated_at": "2025-11-02T14:18:40Z",
+      "body": "> [@Jeffjeno](https://github.com/Jeffjeno) can you try with the dockerfile I've pasted above? It solves the issues of slow image building and then in Ubuntu you shouldn't have problems with emulator missing.\nyes，I tried，but when i start the container and try the python script，it says the port5000 is unhealthy，can you share more details about how you make it？\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2025-10-27T01:21:49Z",
+  "github_updated_at": "2025-11-02T14:18:40Z",
+  "github_author": "lyzhang1999",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "androidworld"
+  ],
+  "terminal_status": "unverified",
+  "audit_level": "L3",
+  "decision_note": "The report uses the documented Apple Silicon build command for AndroidWorld's shared experimental Docker environment. The current Dockerfile still invokes uv pip install . --system and the package still declares opencv-python. The issue log shows several concurrent downloads without an error that identifies the cause of the stall. The linux/amd64 base-image probe, equivalent to `docker run --rm --platform linux/amd64 docker.io/library/openjdk:18-jdk-slim java -version`, failed at image preparation. Docker Hub returned HTTP 404 MANIFEST_UNKNOWN for the tag used in the current Dockerfile. Issue #351 and PR #383 track that earlier build blocker. The PR's test excerpt ends before Python dependency installation. The probe did not reach the reported install step, so the download stall remains unverified. Harbor preflight was inapplicable to the image probe, and no benchmark tasks were sampled because the claim occurs during image build.",
+  "reviewed_at": "2026-12-12T11:05:17Z",
+  "checked_urls": [
+    "https://github.com/google-research/android_world/issues/347",
+    "https://github.com/google-research/android_world/issues/347#issuecomment-3473953767",
+    "https://github.com/google-research/android_world/issues/347#issuecomment-3477510279",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/README.md#L107-L141",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/Dockerfile#L1-L108",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/pyproject.toml#L14-L36",
+    "https://github.com/google-research/android_world/issues/351",
+    "https://github.com/google-research/android_world/pull/383"
+  ]
+}

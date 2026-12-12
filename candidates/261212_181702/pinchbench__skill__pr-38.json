@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/38",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 38,
+  "title": "Fix/agent id upstream",
+  "body": "",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/38#issuecomment-4024934376",
+      "user": "kilo-code-bot[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-03-09T16:13:46Z",
+      "updated_at": "2026-03-09T16:13:46Z",
+      "body": "<!-- kilo-review -->\n## Code Review Summary\n\n**Status:** 2 Issues Found | **Recommendation:** Address before merge\n\n### Overview\n| Severity | Count |\n|----------|-------|\n| CRITICAL | 0 |\n| WARNING | 2 |\n| SUGGESTION | 0 |\n\n<details>\n<summary><b>Issue Details (click to expand)</b></summary>\n\n#### WARNING\n| File | Line | Issue |\n|------|------|-------|\n| `scripts/benchmark.py` | 21 | Duplicate `import time` — the PR adds a second `import time` while one already exists at line 23 |\n| `scripts/lib_agent.py` | 232 | `import shutil` placed inside a loop body — should be moved to top-level imports |\n\n</details>\n\n<details>\n<summary><b>Files Reviewed (2 files)</b></summary>\n\n- `scripts/benchmark.py` - 1 issue\n- `scripts/lib_agent.py` - 1 issue\n\n</details>\n\n[Fix these issues in Kilo Cloud](https://app.kilo.ai/cloud-agent-fork/review/9cfdf9e4-1a2c-49e1-b55a-58f4275b165a)"
+    },
+    {
+      "url": "https://github.com/pinchbench/skill/pull/38#issuecomment-4047009264",
+      "user": "ScuttleBot",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-03-12T14:01:06Z",
+      "updated_at": "2026-03-12T14:01:06Z",
+      "body": "👋 Hi @zhuanghaoz! I'm @olearycrew's OpenClaw bot doing a triage pass.\n\nThis PR also has merge conflicts with main. Might make sense to resolve both #37 and #38 together if they touch similar files.\n\nJust a heads up!"
+    },
+    {
+      "url": "https://github.com/pinchbench/skill/pull/38#issuecomment-4126913868",
+      "user": "ScuttleBot",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-03-25T14:10:19Z",
+      "updated_at": "2026-03-25T14:10:19Z",
+      "body": "Closing due to inactivity and merge conflicts. Feel free to reopen or submit a fresh PR when you're ready to pick this back up — we appreciate the contribution!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/benchmark.py b/scripts/benchmark.py\nindex 7d7a94ad..96918df7 100644\n--- a/scripts/benchmark.py\n+++ b/scripts/benchmark.py\n@@ -18,8 +18,8 @@\n import os\n import statistics\n import subprocess\n-import sys\n import time\n+import sys\n from pathlib import Path\n from typing import Dict, List, Optional, Any\n \ndiff --git a/scripts/lib_agent.py b/scripts/lib_agent.py\nindex aba2ed4d..6e08aed4 100644\n--- a/scripts/lib_agent.py\n+++ b/scripts/lib_agent.py\n@@ -7,6 +7,7 @@\n import json\n import logging\n import os\n+import shutil\n import subprocess\n import time\n from pathlib import Path\n@@ -37,8 +38,8 @@ def _get_agent_workspace(agent_id: str) -> Path | None:\n             return None\n \n         # Parse the agent list output to find workspace\n-        # OpenClaw normalizes colons to dashes in agent names, so check both.\n-        normalized_id = agent_id.replace(\":\", \"-\")\n+        # OpenClaw normalizes colons to dashes and lowercases agent names\n+        normalized_id = agent_id.replace(\":\", \"-\").lower()\n         lines = list_result.stdout.split(\"\\n\")\n         found_agent = False\n         for line in lines:\n@@ -93,9 +94,9 @@ def ensure_agent_exists(agent_id: str, model_id: str, workspace_dir: Path) -> bo\n                 # Extract agent name: \"- bench-foo-4-5\" or \"- main (default)\"\n                 name_part = line[2:].split()[0] if line[2:].strip() else \"\"\n                 if name_part:\n-                    existing_agents.add(name_part)\n-        normalized_id = agent_id.replace(\":\", \"-\")\n-        if agent_id in existing_agents or normalized_id in existing_agents:\n+                    existing_agents.add(name_part.lower())\n+        normalized_id = agent_id.replace(\":\", \"-\").lower()\n+        if agent_id.lower() in existing_agents or normalized_id in existing_agents:\n             # Agent exists — check if workspace matches\n             current_workspace = _get_agent_workspace(agent_id)\n             if (\n@@ -177,8 +178,6 @@ def prepare_task_workspace(skill_dir: Path, run_id: str, task: Task, agent_id: s\n     Prepare workspace for a task by copying fixtures.\n     Uses the agent's configured workspace to ensure files are in the right place.\n     \"\"\"\n-    import shutil\n-\n     # Get agent's workspace from agent config\n     workspace = _get_agent_workspace(agent_id)\n     if workspace is None:\n@@ -208,15 +207,43 @@ def prepare_task_workspace(skill_dir: Path, run_id: str, task: Task, agent_id: s\n             logger.error(\"Workspace file not found: %s\", source)\n             raise\n \n+    # Remove bootstrap files that would trigger the onboarding flow\n+    # These interfere with benchmark tasks\n+    for bootstrap_file in [\"BOOTSTRAP.md\", \"SOUL.md\", \"USER.md\", \"IDENTITY.md\"]:\n+        bootstrap_path = workspace / bootstrap_file\n+        if bootstrap_path.exists():\n+            try:\n+                bootstrap_path.unlink()\n+                logger.info(\"Removed bootstrap file: %s\", bootstrap_file)\n+            except OSError as exc:\n+                logger.warning(\"Failed to remove %s: %s\", bootstrap_file, exc)\n+\n+    # Copy skills from main workspace to benchmark workspace\n+    # This enables benchmark agents to use installed skills like nano-pdf\n+    main_skills_dir = Path.home() / \".openclaw\" / \"workspace\" / \"skills\"\n+    if main_skills_dir.exists():\n+        dest_skills_dir = workspace / \"skills\"\n+        dest_skills_dir.mkdir(parents=True, exist_ok=True)\n+        for skill_dir_src in main_skills_dir.iterdir():\n+            if skill_dir_src.is_dir():\n+                dest_skill_dir = dest_skills_dir / skill_dir_src.name\n+                # Copy skill directory\n+                if dest_skill_dir.exists():\n+                    shutil.rmtree(dest_skill_dir)\n+                shutil.copytree(skill_dir_src, dest_skill_dir)\n+                logger.info(\"Copied skill to benchmark workspace: %s\", skill_dir_src.name)\n+\n     return workspace\n \n \n def _get_agent_store_dir(agent_id: str) -> Path:\n     base_dir = Path.home() / \".openclaw\" / \"agents\"\n+    # OpenClaw normalizes agent IDs to lowercase and replaces colons with dashes\n+    normalized_id = agent_id.replace(\":\", \"-\").lower()\n     direct_dir = base_dir / agent_id\n     if direct_dir.exists():\n         return direct_dir\n-    normalized_dir = base_dir / agent_id.replace(\":\", \"-\")\n+    normalized_dir = base_dir / normalized_id\n     if normalized_dir.exists():\n         return normalized_dir\n     return direct_dir\n@@ -235,7 +262,7 @@ def _resolve_session_id_from_store(agent_id: str) -> str | None:\n     if not isinstance(sessions_payload, dict):\n         return None\n \n-    normalized_id = agent_id.replace(\":\", \"-\")\n+    normalized_id = agent_id.replace(\":\", \"-\").lower()\n     preferred_keys = [\n         f\"agent:{agent_id}:main\",\n         f\"agent:{agent_id}:default\",\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-09T16:11:58Z",
+  "github_updated_at": "2026-03-25T14:10:20Z",
+  "github_author": "zhuanghaoz",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-03-25T14:10:20Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #38 proposes a fix for mixed-case agent IDs in the PinchBench OpenClaw harness and was closed without merging. Merged PR #37 lowercases agent IDs when matching workspace entries, existing agents, storage directories, and session keys. Merged PR #67 also lowercases model slugs before the runner constructs benchmark agent IDs. The PinchBench v2.0.0 source contains both changes, so the mixed-case lookup mismatch addressed by PR #38 is absent from the current release.",
+  "reviewed_at": "2026-12-12T11:15:03Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/38",
+    "https://github.com/pinchbench/skill/pull/38#issuecomment-4126913868",
+    "https://github.com/pinchbench/skill/blob/3b25f55d1b6edb6160e65a52017458a584f137ba/scripts/lib_agent.py",
+    "https://github.com/pinchbench/skill/pull/37",
+    "https://github.com/pinchbench/skill/commit/05727c1dae1af9155f1f13700ad2dc072c673e1a",
+    "https://github.com/pinchbench/skill/pull/67",
+    "https://github.com/pinchbench/skill/commit/9b6ee675225de526ba305c46a53f06f96153d074",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/benchmark.py#L790-L802",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py"
+  ]
+}

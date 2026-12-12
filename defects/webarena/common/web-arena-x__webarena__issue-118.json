@@ -1,0 +1,36 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "webarena__web-arena-x__webarena__issue-118",
+  "benchmark_name": "webarena",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "A failed WebArena browser reset leaves Playwright running and blocks subsequent tasks",
+  "summary": "When initial browser setup fails after starting Playwright, WebArena leaves the Playwright event loop running. The batch runner catches the first error and reuses the environment, so subsequent tasks fail during browser reset.",
+  "canonical_source_url": "https://github.com/web-arena-x/webarena/issues/118",
+  "evidence_urls": [
+    "https://github.com/web-arena-x/webarena/issues/118",
+    "https://github.com/web-arena-x/webarena/issues/118#issuecomment-2033363084",
+    "https://github.com/web-arena-x/webarena/issues/118#issuecomment-2055421320",
+    "https://github.com/web-arena-x/webarena/releases/tag/v0.2.0",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/run.py#L230-L244",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/run.py#L277-L284",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/run.py#L350-L365",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/run.py#L414-L438",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/browser_env/envs.py#L124-L170",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/browser_env/envs.py#L184-L229",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/config_files/test.raw.json#L1-L91",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/requirements.txt#L1-L10",
+    "https://github.com/web-arena-x/webarena/blob/dce04686a56253aefba7b18a4fa0937cf1dc987b/browser_env/envs.py#L184-L229"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2024-04-01T20:32:52Z",
+  "last_reviewed_at": "2026-12-12T09:44:52Z",
+  "decision_note": "The report runs the original WebArena CLI for task indices 0 through 2. The same runner and browser environment code are present in the latest public release of original WebArena, v0.2.0. The runner reuses one ScriptBrowserEnv and continues after task exceptions. ScriptBrowserEnv starts synchronous Playwright before opening the first page and only enables teardown after setup succeeds, so an exception during initial setup leaves the Playwright event loop active. Direct container setup and both control resets passed. The reproduction uses released task IDs 0, 1, and 2 with local start URLs and no saved login state. Task 0 failed with ERR_CONNECTION_REFUSED after Playwright started. Both subsequent resets failed with the reported Playwright Sync API asyncio error, while tasks 1 and 2 each reset successfully in a fresh environment. The running event loop and unset reset_finished flag confirmed the cleanup failure. The report does not establish what triggered its initial failure. The reset lifecycle is shared across tasks. The public thread and upstream history show no fix for this lifecycle defect.\n\nReproduction command:\n```sh\ndocker run --rm -i --platform linux/amd64 -w /testbed mcr.microsoft.com/playwright/python:v1.32.1-jammy bash -se <<'WEBARENA_REPRO'\nset -eu\ncurl -fsSL https://codeload.github.com/web-arena-x/webarena/tar.gz/e32b71e3f5b2463bb102457591bc06c0f2c93acf | tar -xz --strip-components=1\npython -m pip install -q playwright==1.32.1 gymnasium==0.29.1 numpy==1.26.4 beartype==0.12.0 Pillow==10.3.0\npython - <<'PY'\nimport asyncio\nimport json\nimport socket\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\n\nfrom playwright.sync_api import Error\nfrom browser_env import ScriptBrowserEnv\n\ndecoder = json.JSONDecoder()\nremaining = Path(\"config_files/test.raw.json\").read_text().lstrip()[1:]\ntasks = []\nfor _ in range(3):\n    task, end = decoder.raw_decode(remaining.lstrip(\" \\n\\r\\t,\"))\n    tasks.append(task)\n    remaining = remaining.lstrip(\" \\n\\r\\t,\")[end:]\nassert [task[\"task_id\"] for task in tasks] == [0, 1, 2]\n\ndef reset(env, path):\n    env.reset(options={\"config_file\": str(path)})\n\nwith TemporaryDirectory() as directory, socket.socket() as unserved:\n    unserved.bind((\"127.0.0.1\", 0))\n    paths = []\n    for task in tasks:\n        task_id = task[\"task_id\"]\n        task[\"storage_state\"] = None\n        task[\"start_url\"] = (\n            f\"http://127.0.0.1:{unserved.getsockname()[1]}/\" if task_id == 0\n            else \"about:blank\"\n        )\n        path = Path(directory) / f\"{task_id}.json\"\n        path.write_text(json.dumps(task))\n        paths.append(path)\n\n    for task_id in (1, 2):\n        control = ScriptBrowserEnv(observation_type=\"accessibility_tree\")\n        try:\n            reset(control, paths[task_id])\n            print(f\"control {task_id}: reset succeeded\", flush=True)\n        finally:\n            control.close()\n\n    env = ScriptBrowserEnv(observation_type=\"accessibility_tree\")\n    try:\n        error_signatures = (\n            \"net::ERR_CONNECTION_REFUSED\",\n            \"using Playwright Sync API inside the asyncio loop\",\n            \"using Playwright Sync API inside the asyncio loop\",\n        )\n        for task_id, signature in enumerate(error_signatures):\n            try:\n                reset(env, paths[task_id])\n            except Error as exc:\n                assert signature in str(exc), str(exc)\n                assert not env.reset_finished\n                print(f\"shared env {task_id}: {str(exc).splitlines()[0]}\", flush=True)\n            else:\n                raise AssertionError(f\"expected reset failure on task {task_id}\")\n        assert asyncio.get_running_loop().is_running()\n        print(\"shared env: Playwright left a running event loop after the failed setup\", flush=True)\n    finally:\n        env.playwright.stop()\nPY\nWEBARENA_REPRO\n```",
+  "reported_by": {
+    "login": "morganmcg1",
+    "association": "NONE",
+    "source_url": "https://github.com/web-arena-x/webarena/issues/118",
+    "reported_at": "2024-04-01T20:32:52Z"
+  }
+}

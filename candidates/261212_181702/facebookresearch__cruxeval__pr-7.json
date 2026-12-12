@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/facebookresearch/cruxeval/pull/7",
+  "repo": "facebookresearch/cruxeval",
+  "source_type": "github_pr",
+  "github_number": 7,
+  "title": "Add GPTQModel backend",
+  "body": "",
+  "comments": [
+    {
+      "url": "https://github.com/facebookresearch/cruxeval/pull/7#issuecomment-2563488670",
+      "user": "facebook-github-bot",
+      "author_association": "NONE",
+      "created_at": "2024-12-27T09:09:12Z",
+      "updated_at": "2024-12-27T09:09:12Z",
+      "body": "Hi @CL-ModelCloud! \n\nThank you for your pull request and welcome to our community. \n\n# Action Required\n\nIn order to merge **any pull request** (code, docs, etc.), we **require** contributors to sign our **Contributor License Agreement**, and we don't seem to have one on file for you.\n\n# Process\n\nIn order for us to review and merge your suggested changes, please sign at <https://code.facebook.com/cla>. **If you are contributing on behalf of someone else (eg your employer)**, the individual CLA may not be sufficient and your employer may need to sign the corporate CLA.\n\nOnce the CLA is signed, our tooling will perform checks and validations. Afterwards, the **pull request will be tagged** with `CLA signed`. The tagging process may take up to 1 hour after signing. Please give it that time before contacting us about it.\n\nIf you have received this in error or have any questions, please contact us at [cla@meta.com](mailto:cla@meta.com?subject=CLA%20for%20facebookresearch%2Fcruxeval%20%237). Thanks!"
+    },
+    {
+      "url": "https://github.com/facebookresearch/cruxeval/pull/7#issuecomment-2563503572",
+      "user": "Qubitium",
+      "author_association": "NONE",
+      "created_at": "2024-12-27T09:28:12Z",
+      "updated_at": "2024-12-27T09:28:12Z",
+      "body": "@minimario @sidaw @mdeff PR ready for review. Add [GPTQModel](https://github.com/modelcloud/gptqmodel) as optional backend in addition to `vllm` for benchmark inference:\r\n\r\n* Add new `backend` argument default to existing `vllm` backend\r\n* Add `gptqmodel` backend option\r\n* GPTQModel will allow the benchmark to inference gptq quantized models on Nvidia (CUDA), Intel XPU (XPU), Apple Silicon (MPS), Intel/AMD CPU hardware acceleration via IPEX (requires avx, amx, or xmx), and finally fallback to non-accelerated CPU inference using normal Torch code. \r\n"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/inference/generator.py b/inference/generator.py\nindex 9f86097..ea4bca4 100644\n--- a/inference/generator.py\n+++ b/inference/generator.py\n@@ -65,7 +65,7 @@ def generate(self, task_name):\n         ds_loader = DataLoader(ds_tokenized, batch_size=1)\n \n         generations, generations_raw = complete_code(\n-            task, self.model, sampling_params, ds_loader, self.args.batch_size, n_tasks\n+            task, self.model, sampling_params, ds_loader, self.args.batch_size, n_tasks, backend=self.args.backend, tokenizer=self.tokenizer\n         )\n \n         references = [task.get_reference(dataset[i]) for i in range(n_tasks)]\ndiff --git a/inference/main.py b/inference/main.py\nindex 35ee96e..5b9a73e 100644\n--- a/inference/main.py\n+++ b/inference/main.py\n@@ -148,6 +148,14 @@ def parse_args():\n         default=\"references.json\",\n         help=\"Path for saving the reference solutions/tests\",\n     )\n+\n+    parser.add_argument(\n+        \"--backend\",\n+        type=str,\n+        default=\"vllm\",\n+        help=\"Load Model on (default: `vllm`). Use `gptqmodel` for gptq quantized models.\",\n+    )\n+\n     args = parser.parse_args()\n \n     precision_map = {\n@@ -185,13 +193,32 @@ def main():\n     transformers.logging.set_verbosity_error()\n     datasets.logging.set_verbosity_error()\n \n-    model = LLM(\n-        model=args.model, \n-        dtype=args.precision, \n-        trust_remote_code=args.trust_remote_code, \n-        gpu_memory_utilization=0.98,\n-        tensor_parallel_size=args.tensor_parallel_size,\n-    )\n+    if args.backend == 'vllm':\n+        model = LLM(\n+            model=args.model,\n+            dtype=args.precision,\n+            trust_remote_code=args.trust_remote_code,\n+            gpu_memory_utilization=0.98,\n+            tensor_parallel_size=args.tensor_parallel_size,\n+        )\n+    elif args.backend == 'gptqmodel':\n+        try:\n+            from gptqmodel import GPTQModel\n+        except ModuleNotFoundError as exception:\n+            raise type(exception)(\n+                \"Tried to load gptqmodel, but gptqmodel is not installed \",\n+                \"please install gptqmodel via `pip install gptqmodel --no-build-isolation`\",\n+            )\n+\n+        kwargs = {\n+            \"model_id_or_path\": args.model,\n+            \"trust_remote_code\": args.trust_remote_code,\n+            \"torch_dtype\": args.precision\n+        }\n+        model = GPTQModel.load(**kwargs)\n+    else:\n+        raise ValueError(\"backend support: [vllm, gptqmodel]\")\n+\n \n     tokenizer = AutoTokenizer.from_pretrained(\n         args.model,\ndiff --git a/inference/utils.py b/inference/utils.py\nindex 6eb522d..176742f 100644\n--- a/inference/utils.py\n+++ b/inference/utils.py\n@@ -76,6 +76,8 @@ def complete_code(\n     n_tasks,\n     prefix=\"\",\n     postprocess=True,\n+    backend='vllm',\n+    tokenizer=None,\n ):\n     max_length_generation = sampling_params.max_tokens\n     code_gens = defaultdict(list)\n@@ -92,12 +94,55 @@ def complete_code(\n             )\n             continue\n         sampling_params.max_tokens = max_length_generation - num_tokens\n-        outputs = model.generate(\n-            prompt_token_ids=inputs, sampling_params=sampling_params, use_tqdm=False\n-        )\n \n         generated_tasks = batch[\"row_index\"].repeat(batch_size)\n-        generated_texts = [o.text for o in outputs[0].outputs]\n+        if backend == 'vllm':\n+            outputs = model.generate(\n+                prompt_token_ids=inputs, sampling_params=sampling_params, use_tqdm=False\n+            )\n+            generated_texts = [o.text for o in outputs[0].outputs]\n+        elif backend == 'gptqmodel':\n+            inputs_tensor = torch.tensor(inputs).to(model.device)\n+            model_kwargs = {\n+                \"input_ids\": inputs_tensor,\n+                \"max_new_tokens\": sampling_params.max_tokens,\n+                \"num_return_sequences\": sampling_params.n,\n+            }\n+\n+            # normalize stop_strings\n+            if sampling_params.stop is not None:\n+                if isinstance(sampling_params.stop, str):\n+                    sampling_params.stop = [sampling_params.stop]\n+\n+                # transformer require tokenizer to be passed when stop_strings is used\n+                model_kwargs[\"stop_strings\"] = sampling_params.stop\n+                model_kwargs[\"tokenizer\"] = tokenizer\n+\n+            do_sample = True if sampling_params.temperature != 1.0 else False\n+\n+            if do_sample:\n+                model_kwargs[\"temperature\"] = sampling_params.temperature\n+                model_kwargs[\"do_sample\"] = do_sample\n+\n+            if sampling_params.top_k > 0:\n+                model_kwargs[\"top_k\"] = sampling_params.top_k\n+\n+            if sampling_params.top_p != 1.0:\n+                model_kwargs[\"top_p\"] = sampling_params.top_p\n+\n+            outputs = model.generate(**model_kwargs)\n+            generated_texts = tokenizer.batch_decode(\n+                outputs[:, inputs_tensor.size(-1):],\n+                skip_special_tokens=True,\n+            )\n+\n+            # transformers will inlcude stop_string in output, normalize (strip) to align with vllm default\n+            if sampling_params.stop is not None:\n+                for stop_string in sampling_params.stop:\n+                    generated_texts = [generated_text.replace(stop_string, \"\") for generated_text in generated_texts]\n+        else:\n+            raise ValueError(\"backend support: [vllm, gptqmodel]\")\n+\n         combined_texts = [\n             batch[\"prompt\"][0] + generated_text for generated_text in generated_texts\n         ]\n@@ -109,4 +154,4 @@ def complete_code(\n             code_gens[task_idx].append(text_processed)\n             code_gens_raw[task_idx].append(text)\n \n-    return code_gens, code_gens_raw\n\\ No newline at end of file\n+    return code_gens, code_gens_raw\n",
+  "github_state": "open",
+  "github_created_at": "2024-12-27T09:09:06Z",
+  "github_updated_at": "2024-12-27T09:28:13Z",
+  "github_author": "CL-ModelCloud",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "cruxeval"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The PR proposes an optional GPTQModel backend for CRUXEval inference with GPTQ-quantized models. The patch preserves vLLM as the default and changes only model loading and generation code. The thread identifies no failure in the existing vLLM workflow, dataset, or scoring, so the request is a backend feature addition.",
+  "reviewed_at": "2026-12-12T09:55:49Z",
+  "checked_urls": [
+    "https://github.com/facebookresearch/cruxeval/pull/7",
+    "https://github.com/facebookresearch/cruxeval/pull/7#issuecomment-2563503572",
+    "https://github.com/facebookresearch/cruxeval/commit/cee9dd6dd4db221b7dcfb36835c552af4de79491",
+    "https://github.com/facebookresearch/cruxeval/blob/190faf16d175b5847b0af05d937872b1fb395942/inference/main.py"
+  ]
+}

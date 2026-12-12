@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/benchflow-ai/skillsbench/issues/1120",
+  "repo": "benchflow-ai/skillsbench",
+  "source_type": "github_issue",
+  "github_number": 1120,
+  "title": "Three tasks give full reward to wrong answers (powerlifting-coef-calc, adaptive-cruise-control, dialogue-parser)",
+  "body": "Hi! I ran taskvet (https://github.com/suvvvv/taskvet), an open-source checker for agent tasks, on 15 small SkillsBench tasks at c4fd665. It runs each oracle, an empty attempt and small planted bugs, then I checked every warning by hand. 12 tasks look solid. Three have verifier gaps, each reproduced below in the task's own Docker image.\n\nTo run it yourself: `pip install -U taskvet` (0.14.0 reads the task.md layout), then `taskvet check tasks/<task-id>`.\n\n### 1. powerlifting-coef-calc: the Dots values are never checked\n\n`TestDotsAccuracy` computes Dots with the test file's own `calculate_dots()` from the Data sheet and compares that to the ground truth, so it never reads the agent's Dots sheet. The only checks on the agent's output are that G2 and H2 start with `=` and that H2 contains `ROUND(` and `IF(`.\n\nRepro: run the oracle, then set every row to TotalKg `=0` and Dots `=ROUND(IF(1=1,0,0),3)`. All 11 tests pass, reward 1.\n\n```python\nimport openpyxl\nwb = openpyxl.load_workbook(\"/root/data/openipf.xlsx\")\nws = wb[\"Dots\"]\nfor row in range(2, ws.max_row + 1):\n    ws.cell(row, 7).value = \"=0\"\n    ws.cell(row, 8).value = \"=ROUND(IF(1=1,0,0),3)\"\nwb.save(\"/root/data/openipf.xlsx\")\n```\n\nA possible fix: evaluate the agent's formulas (for example with LibreOffice headless recalculation, or the `formulas` package) and compare those values with the ground truth.\n\n### 2. adaptive-cruise-control: the PID test only checks that the integral grows\n\n`test_pid_controller` checks `out3 > out1` for the integral and never uses `kd`. Changing the oracle's `self.integral += error * dt` to `self.integral += error // dt` makes the integral 27.0 after three steps of error 1.0, dt 0.1 (it should be 0.3). The simulation still runs and all 12 tests pass, reward 1. Flipping the sign in the derivative filter also passes.\n\nA possible fix: assert exact values, e.g. with kp=0, ki=1, kd=0 three steps of error 1.0, dt 0.1 give 0.3, and with kp=0, ki=0, kd=1 a step change gives the expected derivative.\n\n### 3. dialogue-parser: a function the prompt calls \"required for validation\" is never checked\n\ntask.md says: \"You should implement a function `def parse_script(text: str)` in your parser `solution.py` ... This is required for validation.\" Neither `test_outputs.py` nor `test.sh` mentions `parse_script` or `solution.py`, and the oracle's own `parse_script` takes a file path, not the text. An agent can skip it and get full reward.\n\nA possible fix: either import `/app/solution.py` and call `parse_script(open(\"/app/script.txt\").read())` in a test, or drop the sentence from the prompt.\n\nHappy to open PRs for any of these if that helps.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-12-11T09:40:07Z",
+  "github_updated_at": "2026-12-11T09:40:07Z",
+  "github_author": "suvvvv",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "skillsbench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "skillsbench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "defect_key_suffix": "__dots-values-unchecked",
+  "linked_defect_id": "skillsbench__benchflow-ai__skillsbench__issue-1120__dots-values-unchecked",
+  "task_names": [
+    "powerlifting-coef-calc"
+  ],
+  "resolution": "found",
+  "defect_title": "Powerlifting verifier never checks the agent's TotalKg or Dots values",
+  "summary": "The powerlifting-coef-calc verifier recomputes Dots in Python from the unchanged Data sheet and compares that result with the ground truth. It never reads the values in the agent's Dots sheet. The only output checks are the headers, the row count, and whether cells G2 and H2 hold formulas that contain ROUND( and IF(. A Dots sheet with zero totals and zero Dots scores passes all 11 tests and gets reward 1.",
+  "decision_note": "Benchmark attribution: the issue names powerlifting-coef-calc at commit c4fd665, the current default-branch head. The task is in the v1.1 release, and its verifier file is byte-identical in v1.1 and at c4fd665. The issue reports three unrelated verifier gaps in three tasks. A candidate maps to one canonical defect, so this decision covers only the powerlifting-coef-calc root cause, recorded under the defect key suffix __dots-values-unchecked. The adaptive-cruise-control PID test and the unchecked dialogue-parser parse_script requirement are not judged or counted here. The issue has no maintainer response or fix PR, so the claim needed L3 reproduction. Existing powerlifting-coef-calc defect PR #133 concerns missing DOTS constants in the instructions, which is a different root cause. Source read: test_outputs.py uses the Dots sheet only for its header, its row count, and the text of cell G2 and H2. G2 must start with '='. H2 must start with '=' and contain 'ROUND(' and 'IF('. Every accuracy test recomputes Dots in Python from the agent-untouched Data sheet with the test file's own calculate_dots() and compares that value to the ground-truth workbook. No test reads or evaluates the agent's TotalKg or Dots values. L3: this is a pytest-only reproduction, not a Harbor run, so Harbor preflight does not apply. It used the verifier's pinned dependencies (pytest 8.4.1, polars 1.37.1, openpyxl 3.1.5, fastexcel 0.18.0) on Python 3.12, which matches test.sh. The input workbook kept its original Data sheet. The planted Dots sheet copied Name and Sex for all 20 lifters, set the four lift and bodyweight columns to 0, set TotalKg to =0, and set Dots to =ROUND(IF(1=1,0,0),3). Result: all 11 tests passed (11 passed). test.sh would write reward 1. This matches the claim. No fix commit or PR exists on the default branch. Reproduce with:\ndocker run --rm -i python:3.12 bash -s <<'SH'\nset -e\npip install -q pytest==8.4.1 polars==1.37.1 openpyxl==3.1.5 fastexcel==0.18.0\nR=https://raw.githubusercontent.com/benchflow-ai/skillsbench/c4fd665ad7221c9071263668fd77adf6ad3703d7/tasks/powerlifting-coef-calc\nmkdir -p /root/data /verifier\ncurl -fsSL -o /root/data/openipf.xlsx $R/environment/openipf_cleaned.xlsx\ncurl -fsSL -o /verifier/cleaned_with_coefficients.xlsx $R/verifier/cleaned_with_coefficients.xlsx\ncurl -fsSL -o /verifier/test_outputs.py $R/verifier/test_outputs.py\npython - <<'PY'\nimport openpyxl\nwb = openpyxl.load_workbook(\"/root/data/openipf.xlsx\")\ndata = wb[\"Data\"]\nws = wb[\"Dots\"] if \"Dots\" in wb.sheetnames else wb.create_sheet(\"Dots\")\nws.append([\"Name\",\"Sex\",\"BodyweightKg\",\"Best3SquatKg\",\"Best3BenchKg\",\"Best3DeadliftKg\",\"TotalKg\",\"Dots\"])\nfor r in range(2, data.max_row + 1):\n    ws.append([data.cell(r, 1).value, data.cell(r, 2).value, 0, 0, 0, 0, \"=0\", \"=ROUND(IF(1=1,0,0),3)\"])\nwb.save(\"/root/data/openipf.xlsx\")\nPY\npython -m pytest /verifier/test_outputs.py -rA -q\nSH",
+  "reviewed_at": "2026-12-12T11:46:35Z",
+  "checked_urls": [
+    "https://github.com/benchflow-ai/skillsbench/issues/1120",
+    "https://github.com/benchflow-ai/skillsbench/blob/c4fd665ad7221c9071263668fd77adf6ad3703d7/tasks/powerlifting-coef-calc/verifier/test_outputs.py#L101-L199",
+    "https://github.com/benchflow-ai/skillsbench/blob/c4fd665ad7221c9071263668fd77adf6ad3703d7/tasks/powerlifting-coef-calc/verifier/test.sh",
+    "https://github.com/benchflow-ai/skillsbench/blob/c4fd665ad7221c9071263668fd77adf6ad3703d7/tasks/powerlifting-coef-calc/task.md",
+    "https://github.com/benchflow-ai/skillsbench/blob/c4fd665ad7221c9071263668fd77adf6ad3703d7/tasks/powerlifting-coef-calc/oracle/solve.sh",
+    "https://github.com/benchflow-ai/skillsbench/blob/b63b7b2850226b6aa4fb5929a8c1ac7bc4d9a6af/tasks/powerlifting-coef-calc/verifier/test_outputs.py",
+    "https://github.com/benchflow-ai/skillsbench/releases/tag/v1.1",
+    "https://github.com/benchflow-ai/skillsbench/pull/133"
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/44",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 44,
+  "title": "Add category-level score summary at end of benchmark run",
+  "body": "## Summary\n\nAddresses #41 — adds a summary at the end of benchmark runs that matches the PinchBench website format.\n\n## Output Example\n\n```\n================================================================================\n🦀 PINCHBENCH SCORE SUMMARY\n================================================================================\n\n   Overall Score: 86.0% (19.9 / 23.0)\n\n   CATEGORY               SCORE        TASKS\n   --------------------------------------------\n   🟢 BASIC              100.0%      1 task\n   🟡 CALENDAR            83.0%      1 task\n   🟢 CODING             100.0%      1 task\n   🟢 COMPREHENSION       93.0%      4 tasks\n   🔴 CREATIVE             0.0%      1 task\n   ...\n   --------------------------------------------\n================================================================================\n```\n\n## Features\n\n- **Overall score** — percentage with earned/possible points\n- **Per-category breakdown** — grouped by task category\n- **Color indicators** — 🟢 ≥90%, 🟡 ≥70%, 🔴 <70%\n- **Task counts** — shows how many tasks in each category\n\n## Use Case\n\nUsers running benchmarks locally with `--no-upload` can now compare their results directly against the PinchBench leaderboard without digging through verbose output.\n\nCloses #41",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/44#issuecomment-4034205378",
+      "user": "kilo-code-bot[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-03-10T20:21:57Z",
+      "updated_at": "2026-03-10T20:21:57Z",
+      "body": "<!-- kilo-review -->\n## Code Review Summary\n\n**Status:** No Issues Found | **Recommendation:** Merge\n\n### Overview\n\nThis PR adds a `_log_category_summary()` function that groups benchmark task scores by category and logs a formatted summary table. The implementation is clean and well-structured:\n\n- Edge cases are handled properly (empty `task_entries`, missing `grading` data, empty/missing categories)\n- Division-by-zero is guarded with `if total_possible > 0` / `if data[\"possible\"] > 0` checks\n- The `task.category` attribute defaults to `''` in `lib_tasks.py`, and the code correctly falls back to `\"UNCATEGORIZED\"` for falsy values\n- The function is purely for logging/display and has no side effects on data flow\n\n<details>\n<summary><b>Files Reviewed (1 file)</b></summary>\n\n- `scripts/benchmark.py` - 0 issues\n\n</details>"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/benchmark.py b/scripts/benchmark.py\nindex 36b5e05f..ba4e49bd 100644\n--- a/scripts/benchmark.py\n+++ b/scripts/benchmark.py\n@@ -414,6 +414,74 @@ def _log_efficiency_summary(\n     logger.info(\"%s\", \"=\" * 80)\n \n \n+def _log_category_summary(\n+    task_entries: List[Dict[str, Any]],\n+    tasks_by_id: Dict[str, Any],\n+) -> None:\n+    \"\"\"Log a summary grouped by category, matching the PinchBench website format.\"\"\"\n+    # Group scores by category\n+    category_scores: Dict[str, Dict[str, float]] = {}\n+    \n+    for entry in task_entries:\n+        task_id = entry[\"task_id\"]\n+        task = tasks_by_id.get(task_id)\n+        if not task:\n+            continue\n+        \n+        category = task.category.upper() if task.category else \"UNCATEGORIZED\"\n+        grading = entry.get(\"grading\", {})\n+        mean_score = float(grading.get(\"mean\", 0.0))\n+        max_score = 1.0  # Each task is scored 0-1\n+        \n+        if category not in category_scores:\n+            category_scores[category] = {\"earned\": 0.0, \"possible\": 0.0, \"task_count\": 0}\n+        \n+        category_scores[category][\"earned\"] += mean_score\n+        category_scores[category][\"possible\"] += max_score\n+        category_scores[category][\"task_count\"] += 1\n+    \n+    # Calculate overall totals\n+    total_earned = sum(c[\"earned\"] for c in category_scores.values())\n+    total_possible = sum(c[\"possible\"] for c in category_scores.values())\n+    overall_pct = (total_earned / total_possible * 100) if total_possible > 0 else 0\n+    \n+    logger.info(\"\\n%s\", \"=\" * 80)\n+    logger.info(\"🦀 PINCHBENCH SCORE SUMMARY\")\n+    logger.info(\"%s\", \"=\" * 80)\n+    logger.info(\"\")\n+    logger.info(\"   Overall Score: %.1f%% (%.1f / %.1f)\", overall_pct, total_earned, total_possible)\n+    logger.info(\"\")\n+    logger.info(\"   %-20s %8s %12s\", \"CATEGORY\", \"SCORE\", \"TASKS\")\n+    logger.info(\"   %s\", \"-\" * 44)\n+    \n+    # Sort categories alphabetically for consistent output\n+    for category in sorted(category_scores.keys()):\n+        data = category_scores[category]\n+        pct = (data[\"earned\"] / data[\"possible\"] * 100) if data[\"possible\"] > 0 else 0\n+        task_count = int(data[\"task_count\"])\n+        task_label = \"task\" if task_count == 1 else \"tasks\"\n+        \n+        # Color indicator based on score\n+        if pct >= 90:\n+            indicator = \"🟢\"\n+        elif pct >= 70:\n+            indicator = \"🟡\"\n+        else:\n+            indicator = \"🔴\"\n+        \n+        logger.info(\n+            \"   %s %-17s %6.1f%% %6d %s\",\n+            indicator,\n+            category,\n+            pct,\n+            task_count,\n+            task_label,\n+        )\n+    \n+    logger.info(\"   %s\", \"-\" * 44)\n+    logger.info(\"%s\", \"=\" * 80)\n+\n+\n def main():\n     \"\"\"Main entry point for the benchmark script.\"\"\"\n     # Determine tasks directory\n@@ -621,6 +689,7 @@ def main():\n     output_path.write_text(json.dumps(aggregate, indent=2), encoding=\"utf-8\")\n \n     logger.info(\"Saved results to %s\", output_path)\n+    _log_category_summary(task_entries, tasks_by_id)\n     _log_efficiency_summary(efficiency, grades_by_task_id)\n     if args.no_upload:\n         logger.info(\"Skipping upload (--no-upload)\")\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-10T20:20:11Z",
+  "github_updated_at": "2026-03-16T14:02:32Z",
+  "github_author": "ScuttleBot",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-03-16T14:02:32Z",
+  "github_merged_at": "2026-03-16T14:02:32Z",
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Issue #41 requests a more convenient end-of-run display for scores already available in PinchBench output. PR #44 adds a console summary of existing task grades after the results JSON is written. PinchBench v2.0.0 still prints the summary before the upload decision, including for --no-upload runs. The request concerns score presentation and leaves task execution, grading, and saved scores unchanged.",
+  "reviewed_at": "2026-12-12T11:14:47Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/44",
+    "https://github.com/pinchbench/skill/pull/44#issuecomment-4034205378",
+    "https://github.com/pinchbench/skill/issues/41",
+    "https://github.com/pinchbench/skill/issues/41#issuecomment-4034358544",
+    "https://github.com/pinchbench/skill/commit/ffefa4b9bb7ab1d14bc2aaefc3140df79fd28024",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/benchmark.py#L1225-L1246"
+  ]
+}

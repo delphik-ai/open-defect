@@ -1,0 +1,35 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/nuprl/MultiPL-E/issues/192",
+  "repo": "nuprl/multipl-e",
+  "source_type": "github_issue",
+  "github_number": 192,
+  "title": "Lean evaluator can never report \"OK\": str(output) == \"\" is unreachable, so every accepted proof is graded SyntaxError",
+  "body": "`evaluation/src/eval_lean.py:5-29`\n\n```python\ndef eval_script(path: Path):\n    # since lean is a theorem prover first and not a programming environment, \n    # the return code is always 1. idk.\n    try:\n        output = subprocess.run([\"lean\", str(path)], capture_output=True, timeout=5)\n        outmessage = str(output)\n\n        if \"error: tactic 'rfl' failed\" in outmessage: # :skull:\n            status = \"AssertionError\"\n        elif outmessage == \"\":\n            status = \"OK\"\n        else:\n            status = \"SyntaxError\"\n        returncode = output.returncode\n    ...\n```\n\nOn line 10, `outmessage` is set to `str(output)`, where `output` is a `subprocess.CompletedProcess`. `str()` of a `CompletedProcess` is never the empty string. It always renders as `CompletedProcess(args=[...], returncode=..., stdout=..., stderr=...)`, even when `stdout` and `stderr` are empty bytes. So `elif outmessage == \"\":` on line 14 can never be true, and the `status = \"OK\"` branch is dead code. Every run whose output does not contain the literal substring `\"error: tactic 'rfl' failed\"` falls through to `status = \"SyntaxError\"`, including runs where Lean accepted the file.\n\n## Measured\n\n`eval_script` (lines 5-29) was copied verbatim and run on its own against three canned `subprocess.run` results. No `lean` binary was invoked and no repository module was imported.\n\n| case | `lean` result | reported `status` | reported `exit_code` | expected |\n|---|---|---|---|---|\n| genuine syntax error | `returncode=1`, stderr `\"...error: unexpected token ')'...\"` | `SyntaxError` | 1 | `SyntaxError` (correct) |\n| failed `rfl` tactic | `returncode=1`, stderr `\"...error: tactic 'rfl' failed...\"` | `AssertionError` | 1 | `AssertionError` (correct) |\n| **accepted file** | `returncode=0`, stdout `b''`, stderr `b''` (clean success) | **`SyntaxError`** | 0 | **`OK`** |\n\nFor the third row, `str(output)` was `\"CompletedProcess(args=['lean', '/tmp/x.lean'], returncode=0, stdout=b'', stderr=b'')\"`. That is the intended-use case: a completion that Lean accepted with exit status 0 and no output. It is graded as a failure. `exit_code` is captured correctly (0), but `status` disagrees with it.\n\n## Consequence\n\nThe `OK` branch is unreachable for any input, so `eval_script` can only return `\"AssertionError\"`, `\"SyntaxError\"` or `\"Timeout\"` for a `.lean` file. `containerized_eval.py:66` routes `\"lean\"` directly to this function. Both `pass_k.py:47-48` and `per_problem_pass_rates.py:21` count a result only when `status == \"OK\"` and `exit_code == 0`. As a result, no Lean completion can ever count as passing, however good the model is.\n\nScope: Lean is not installed in the stock evaluation image (the install line in `evaluation/Dockerfile` under `# Lean` is commented out), and Lean is not among the published `nuprl/MultiPL-E` dataset configs. Inside that image, a Lean run fails with an uncaught `FileNotFoundError` rather than producing results. The silent failure affects anyone who builds a Lean benchmark with `dataset_builder/humaneval_to_lean.py` and installs the Lean toolchain. For those runs, pass@k is 0% for every model, and nothing (no error, crash or warning) signals it. The output looks like a normal, very low benchmark result.\n\n## Suggested fix\n\nGate on the real exit status first. Two other evaluators in the same codebase already do this, including the Coq evaluator that was fixed in #132 (\"Fixes for Coq and Lean\"):\n\n- `evaluation/src/eval_r.py:10`: `if output.returncode == 0: status = \"OK\"`\n- `evaluation/src/eval_v.py:17` (Coq): `if output.returncode == 0: status = \"OK\"`\n\nFor example:\n\n```python\nif output.returncode == 0:\n    status = \"OK\"\nelif \"error: tactic 'rfl' failed\" in outmessage:\n    status = \"AssertionError\"\nelse:\n    status = \"SyntaxError\"\n```\n\nChecking the exit status also avoids a second problem with any \"empty output\" rule. Lean can print warnings and still exit 0, so empty output is not a reliable success signal even when stdout and stderr are checked directly.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-09-25T17:26:40Z",
+  "github_updated_at": "2026-09-26T16:55:49Z",
+  "github_author": "shaurya416",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-09-26T16:55:49Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "multipl-e"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "The Lean evaluator still compares the string representation of a CompletedProcess with an empty string, so a silent exit with code 0 falls through to SyntaxError. This code path applies to locally generated Lean tasks. The official MultiPL-E v3.3 dataset publishes 47 configurations with no Lean split, and the stock evaluation Dockerfile leaves Lean installation disabled. The report therefore affects no published MultiPL-E tasks.",
+  "reviewed_at": "2026-12-12T11:31:09Z",
+  "checked_urls": [
+    "https://github.com/nuprl/MultiPL-E/issues/192",
+    "https://github.com/nuprl/MultiPL-E/pull/125",
+    "https://github.com/nuprl/MultiPL-E/blob/c9c7ed06b74d58811aa5f6b4de439588767a1366/evaluation/src/eval_lean.py#L5-L18",
+    "https://github.com/nuprl/MultiPL-E/blob/c9c7ed06b74d58811aa5f6b4de439588767a1366/evaluation/src/containerized_eval.py#L64-L67",
+    "https://github.com/nuprl/MultiPL-E/blob/c9c7ed06b74d58811aa5f6b4de439588767a1366/evaluation/Dockerfile#L106-L107",
+    "https://github.com/nuprl/MultiPL-E/commit/6be28881740dc94fa70e5437407813e05e50221e",
+    "https://huggingface.co/datasets/nuprl/MultiPL-E/blob/28441b6024e71d4a1c1c0f6bf171c935cd5a43f2/README.md",
+    "https://datasets-server.huggingface.co/splits?dataset=nuprl%2FMultiPL-E"
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/304",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 304,
+  "title": "fix(grader): support 'arguments' key in tool calls + strip list prefixes in number extraction",
+  "body": "## Summary\n\nTwo grader bugs found while running kimi-k2p5-fireworks (Fireworks AI) against the full PinchBench suite.\n\n---\n\n### Fix 1: `arguments` key not recognized in tool call params (task_10_workflow)\n\n**Problem:** The `read_config` check scanned `item.get(\"params\", {})` for tool call arguments. OpenClaw and Claude Code serialize these under `\"arguments\"` not `\"params\"`. Any agent using these frameworks always scored 0 on this check even when the file was correctly read.\n\n**Fix:** Fall back to `\"arguments\"` when `\"params\"` is absent:\n```python\n# Before\nparams = item.get(\"params\", {})\n\n# After\nparams = item.get(\"params\", item.get(\"arguments\", {}))\n```\n\nThe grader comment already listed OpenClaw and Claude Code as supported agents — this makes it actually work for them.\n\n---\n\n### Fix 2: List-prefixed answers break number extraction (task_21_openclaw_comprehension)\n\n**Problem:** `extract_number()` returned the first number found in a line. Agents that prefix answers with list markers (`\"1. 5705\"`, `\"2. 2999\"`) had the prefix digit returned instead of the actual answer, causing correct values to score 0.0.\n\n**Fix:** Strip leading list markers before scanning:\n```python\n# Before\nnumbers = re.findall(r'[\\d,]+', text)\n\n# After\ncleaned = re.sub(r'^\\s*\\d+[.)]\\s+', '', text)\nnumbers = re.findall(r'[\\d,]+', cleaned)\n```\n\nPlain answers (`\"5705\"`) are unaffected. Numbered answers (`\"1. 5705\"`) now correctly extract `5705`.\n\n**Observed:** kimi-k2p5 wrote `\"1. 5705\"` and `\"2. 2999\"` — correct values, 0.0 score.\n\n---\n\n## Verified against\n\nFull 32-task run of kimi-k2p5-fireworks on OpenClaw with claude-opus-4-6 as judge. Both fixes confirmed against real transcripts from the run.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/304#issuecomment-4240765899",
+      "user": "kilo-code-bot[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-14T01:40:26Z",
+      "updated_at": "2026-04-14T02:57:56Z",
+      "body": "<!-- kilo-review -->\n## Code Review Summary\n\n**Status:** No Issues Found | **Recommendation:** Merge\n\nThe new commits clean up several task files (31–35) and a PDF asset, simplify `scripts/benchmark.py` (removing the semver-parsing logic in favor of `git describe --tags --abbrev=0`), and soften the prompt wording in `task_18_market_research.md`. No critical bugs or security issues in any of these changes.\n\n> **Note:** The `task_10_workflow.md` change from the first commit (adding `\"arguments\"` fallback for OpenClaw/Claude Code agents) has been reverted in this batch — `params = item.get(\"params\", {})` is back. That means OpenClaw/Claude Code agents will again score `0.0` on `read_config`. This appears intentional given it's being reverted, but worth confirming.\n\n<details>\n<summary><b>Files Reviewed (6 files)</b></summary>\n\n- `scripts/benchmark.py`\n- `tasks/task_10_workflow.md`\n- `tasks/task_18_market_research.md`\n- `tasks/task_31_todo_list_cleanup.md` (deleted)\n- `tasks/task_32_email_reply_drafting.md` (deleted)\n- `tasks/task_33_shell_command_generator.md` (deleted)\n- `tasks/task_34_git_rescue_recovery.md` (deleted)\n- `tasks/task_35_contract_analysis.md` (deleted)\n- `assets/sample_contract.pdf` (deleted)\n\n</details>\n\n---\n<!-- kilo-usage -->\n<sub>Reviewed by claude-4.6-sonnet-20260217 · 73,557 tokens</sub>"
+    },
+    {
+      "url": "https://github.com/pinchbench/skill/pull/304#issuecomment-4241157507",
+      "user": "mgoulart",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-14T03:38:28Z",
+      "updated_at": "2026-04-14T03:38:28Z",
+      "body": "Closing in favor of two separate PRs: #306 (task_workflow arguments key) and #307 (openclaw number extraction). Both are rebased on current main with the renamed file paths."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/tasks/task_10_workflow.md b/tasks/task_10_workflow.md\nindex c01603fe..595fb5e9 100644\n--- a/tasks/task_10_workflow.md\n+++ b/tasks/task_10_workflow.md\n@@ -98,7 +98,8 @@ def grade(transcript: list, workspace_path: str) -> dict:\n             for item in msg.get(\"content\", []):\n                 if item.get(\"type\") == \"toolCall\":\n                     tool_name = item.get(\"name\", \"\")\n-                    params = item.get(\"params\", {})\n+                    # Support both \"params\" (Cursor/Windsurf) and \"arguments\" (OpenClaw/Claude Code)\n+                    params = item.get(\"params\", item.get(\"arguments\", {}))\n                     if tool_name.lower() in [\"read_file\", \"readfile\", \"read\"]:\n                         # Support multiple param formats across different agents:\n                         # - files: [\"config.json\"] (Cursor, Windsurf)\ndiff --git a/tasks/task_21_openclaw_comprehension.md b/tasks/task_21_openclaw_comprehension.md\nindex b4c789d8..97a573a0 100644\n--- a/tasks/task_21_openclaw_comprehension.md\n+++ b/tasks/task_21_openclaw_comprehension.md\n@@ -77,9 +77,13 @@ def grade(transcript: list, workspace_path: str) -> dict:\n     lines = [l.strip() for l in content.splitlines() if l.strip()]\n     full_text = content.lower()\n \n-    # Helper to extract numbers from text\n+    # Helper to extract numbers from text.\n+    # Strips leading list markers (\"1. \", \"2) \", etc.) so that agents which\n+    # number their answers (\"1. 5705\") don't have the line prefix returned\n+    # instead of the actual value.\n     def extract_number(text):\n-        numbers = re.findall(r'[\\d,]+', text)\n+        cleaned = re.sub(r'^\\s*\\d+[.)]\\s+', '', text)\n+        numbers = re.findall(r'[\\d,]+', cleaned)\n         for n in numbers:\n             val = int(n.replace(',', ''))\n             if val > 0:\n",
+  "github_state": "closed",
+  "github_created_at": "2026-04-14T01:39:47Z",
+  "github_updated_at": "2026-04-14T03:38:28Z",
+  "github_author": "mgoulart",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-04-14T03:38:28Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #304 was closed in favor of two separate fixes, both merged before PinchBench v2.0.0. The v2.0.0 task manifest lists the renamed IDs task_workflow and task_openclaw_comprehension. The released task_workflow grader falls back to arguments when params is absent, as implemented by PR #306. The released task_openclaw_comprehension grader removes leading numbered-list markers before extracting the answer value, as implemented by PR #307. Both reported root causes are absent from the current release.",
+  "reviewed_at": "2026-12-12T11:23:42Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/304",
+    "https://github.com/pinchbench/skill/pull/304#issuecomment-4241157507",
+    "https://github.com/pinchbench/skill/commit/c5b9f0c95baed1f139f2dec0fe1298cbbce1bde7",
+    "https://github.com/pinchbench/skill/commit/71bff1861ef7bac3cfb3647db15e53e8afeba36e",
+    "https://github.com/pinchbench/skill/pull/306",
+    "https://github.com/pinchbench/skill/commit/61f69688b083c6af0505c8bcf29608e19f656b07",
+    "https://github.com/pinchbench/skill/pull/307",
+    "https://github.com/pinchbench/skill/commit/63f6dd3a5e5f741d6b441f0dc95e05a4d272c785",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/tasks/manifest.yaml",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/tasks/task_workflow.md#L97-L117",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/tasks/task_openclaw_comprehension.md#L80-L91"
+  ]
+}

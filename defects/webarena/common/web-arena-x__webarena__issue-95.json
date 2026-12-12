@@ -1,0 +1,36 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "webarena__web-arena-x__webarena__issue-95",
+  "benchmark_name": "webarena",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "WebArena aborts prompt-agent startup for OpenAI model IDs absent from tiktoken",
+  "summary": "WebArena v0.2.0 raises a KeyError when the OpenAI prompt agent uses a model ID that tiktoken cannot map, including custom IDs served by OpenAI-compatible endpoints. Initialization fails before any task runs, even with observation truncation disabled.",
+  "canonical_source_url": "https://github.com/web-arena-x/webarena/issues/95",
+  "evidence_urls": [
+    "https://github.com/web-arena-x/webarena/issues/95",
+    "https://github.com/web-arena-x/webarena/issues/95#issuecomment-2026143981",
+    "https://github.com/web-arena-x/webarena/releases/tag/v0.2.0",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/README.md#L98-L107",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/run.py#L93-L133",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/run.py#L414-L439",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/agent/agent.py#L160-L182",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/llms/lm_config.py#L33-L44",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/llms/tokenizers.py#L7-L18",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/agent/prompts/prompt_constructor.py#L227-L233",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/requirements.txt#L5-L7",
+    "https://github.com/web-arena-x/webarena/blob/dce04686a56253aefba7b18a4fa0937cf1dc987b/agent/agent.py#L160-L177",
+    "https://github.com/web-arena-x/webarena/blob/dce04686a56253aefba7b18a4fa0937cf1dc987b/llms/tokenizers.py#L7-L18"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2024-01-24T16:32:06Z",
+  "last_reviewed_at": "2026-12-12T09:42:10Z",
+  "decision_note": "The report matches the original WebArena evaluation runner in v0.2.0, the latest published release. The runner constructs one prompt agent before entering the task loop. Its OpenAI tokenizer resolves the supplied --model through tiktoken.encoding_for_model without a fallback, even when --max_obs_length=0 disables observation truncation. The closure comment addresses gpt-4 and Hugging Face models. The default branch retains the same lookup with no fix for unmapped IDs. Harbor preflight was inapplicable because the reproduction ran directly in a Python container. The probe ran the release's construct_agent function, language-model config, and OpenAI tokenizer with tiktoken 0.5.2, using an in-memory prompt fixture and substituting the downstream constructors and the unused Hugging Face import. No tasks were sampled because the failure occurs before the task loop. The probe exited successfully after observing KeyError for gpt4 and private-example-model, matching the reported startup failure for unmapped IDs. The canonical gpt-4 spelling initialized cl100k_base in the control case.\n\ndocker run --rm -i --platform linux/amd64 python:3.10-slim sh -ec 'python -m pip install --quiet tiktoken==0.5.2 && python -' <<'PY'\nimport argparse, ast, io, json, sys, types\nfrom urllib.request import urlopen\n\nbase = \"https://raw.githubusercontent.com/web-arena-x/webarena/e32b71e3f5b2463bb102457591bc06c0f2c93acf/\"\ndef source(path):\n    return urlopen(base + path).read().decode()\n\ndef load(name, path):\n    module = types.ModuleType(name)\n    sys.modules[name] = module\n    exec(compile(source(path), path, \"exec\"), module.__dict__)\n    return module\n\ntransformers = types.ModuleType(\"transformers\")\ntransformers.LlamaTokenizer = None\nsys.modules[\"transformers\"] = transformers\ntokenizers = load(\"webarena_tokenizers\", \"llms/tokenizers.py\")\nlm_config = load(\"webarena_lm_config\", \"llms/lm_config.py\")\nconstruct_agent = next(node for node in ast.parse(source(\"agent/agent.py\")).body if isinstance(node, ast.FunctionDef) and node.name == \"construct_agent\")\nenv = dict(argparse=argparse, json=json, Agent=object, Tokenizer=tokenizers.Tokenizer, lm_config=lm_config,\n           open=lambda path: io.StringIO(json.dumps({\"meta_data\": {\"prompt_constructor\": \"ProbePrompt\"}})),\n           ProbePrompt=lambda *args, **kwargs: kwargs[\"tokenizer\"], PromptAgent=lambda **kwargs: kwargs[\"prompt_constructor\"])\nexec(compile(ast.Module(body=[construct_agent], type_ignores=[]), \"agent/agent.py\", \"exec\"), env)\n\nfor model, expect_key_error in [(\"gpt-4\", False), (\"gpt4\", True), (\"private-example-model\", True)]:\n    args = argparse.Namespace(agent_type=\"prompt\", provider=\"openai\", model=model, mode=\"chat\",\n                              instruction_path=\"probe.json\", action_set_tag=\"id_accessibility_tree\",\n                              temperature=1.0, top_p=0.9, context_length=0, max_tokens=384,\n                              stop_token=None, max_obs_length=0, max_retry=1)\n    try:\n        tokenizer = env[\"construct_agent\"](args)\n    except KeyError as error:\n        assert expect_key_error and model in str(error)\n        print(f\"{model}: KeyError: {error}\")\n    else:\n        assert not expect_key_error\n        print(f\"{model}: initialized {tokenizer.tokenizer.name}\")\nPY",
+  "reported_by": {
+    "login": "tdene",
+    "association": "NONE",
+    "source_url": "https://github.com/web-arena-x/webarena/issues/95",
+    "reported_at": "2024-01-24T16:32:06Z"
+  }
+}

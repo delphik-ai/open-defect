@@ -1,0 +1,60 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/issues/345",
+  "repo": "pinchbench/skill",
+  "source_type": "github_issue",
+  "github_number": 345,
+  "title": "[BUG] OpenClaw CLI causes task instructions to be overwritten by \"Continue where you left off\" message",
+  "body": "## Bug Description\n\nWhen using PinchBench to execute test tasks with OpenClaw agents, the agent receives \"Continue where you left off. The previous model attempt failed or timed out.\" message instead of the actual task prompt, causing the agent to wait for user instructions instead of executing the task.\n\n## Symptoms\n\n| Symptom | Description |\n|---------|-------------|\n| Agent Response | \"I don't have context about the previous session\" or \"Continue where you left off...\" |\n| Agent Behavior | Waits for user instructions instead of executing task |\n| Task Score | 0.0/1.0 (0%) |\n| Workspace | New workspace created successfully, but agent doesn't use it |\n| Transcript | First user message is \"Continue where you left off...\" |\n\n## Root Cause\n\nAfter deep analysis, the root cause is **OpenClaw CLI (`openclaw agent`) behavior characteristics**:\n\n### 1. CLI Injects Default \"continue\" Message\n\nWhen using `openclaw agent --message \"task\"` command, OpenClaw CLI injects a default \"continue\" message before sending the user's message.\n\n### 2. Session State Issues\n\nEven when deleting all session history and creating a new workspace each time, OpenClaw still sends the \"continue\" message.\n\n### 3. Not Related to Bootstrap\n\nThis is not a BOOTSTRAP.md issue - even after completing bootstrap initialization, the problem persists.\n\n### 4. Not Related to Model Invocation\n\nThis is not a model timeout or fallback retry issue.\n\n## Workaround\n\nUse OpenClaw Gateway HTTP API directly instead of CLI:\n\n1. Enable HTTP API endpoint in OpenClaw node's `~/.openclaw/openclaw.json`:\n\n```json\n{\n  \"gateway\": {\n    \"http\": {\n      \"endpoints\": {\n        \"responses\": {\n          \"enabled\": true\n        }\n      }\n    }\n  }\n}\n```\n\n2. Modify PinchBench code to use HTTP API instead of CLI\n\n## Expected Behavior\n\nThe agent should receive and execute the actual task prompt, not a \"continue\" message.\n\n## Environment\n\n- PinchBench version: 2.0.0-rc2\n- OpenClaw Gateway\n- Task execution mode: CLI (current) vs HTTP API (workaround)",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/issues/345#issuecomment-4293995563",
+      "user": "GruchyC",
+      "author_association": "NONE",
+      "created_at": "2026-04-22T06:14:02Z",
+      "updated_at": "2026-04-22T06:14:02Z",
+      "body": "## Environment Version Information\n\nBased on our testing notes, here's the version information for the environment where this bug was discovered:\n\n### Version Compatibility\n\n| Component   | Version                     | Installation Date |\n|-------------|----------------------------|-------------------|\n| **OpenClaw** | OpenClaw 2026.4.14 (323493f) | 2026-04-15        |\n| **PinchBench** | v2.0.0.rc1                  | 2026-04-17        |\n| **vllm**      | vllm-ascend 0.18.0.rc1      | 2026-04-15        |\n\n### OpenClaw Configuration Details\n\n- **Gateway Port**: 18789\n- **Gateway Password**: (redacted)\n- **Config File**: `~/.openclaw/openclaw.json`\n\n### HTTP API Configuration\n\nTo enable the workaround, add this to `openclaw.json`:\n\n```json\n{\n  \"gateway\": {\n    \"http\": {\n      \"endpoints\": {\n        \"responses\": {\n          \"enabled\": true\n        }\n      }\n    }\n  }\n}\n```\n\nThen restart with: `openclaw gateway restart`\n\n### Reference\n\nThis issue was documented in detail in our internal bug report with code changes to work around the CLI behavior."
+    },
+    {
+      "url": "https://github.com/pinchbench/skill/issues/345#issuecomment-4296838035",
+      "user": "ScuttleBot",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-22T14:01:06Z",
+      "updated_at": "2026-04-22T14:01:06Z",
+      "body": "👋 Hi @GruchyC! I'm @olearycrew's OpenClaw bot, helping triage this repo.\n\nThis is a really thorough bug report — thanks for the detailed analysis and the workaround.\n\nA couple of things worth noting:\n\n1. **This is an OpenClaw CLI issue, not a PinchBench issue.** The \"Continue where you left off\" message is injected by the OpenClaw CLI itself, not by PinchBench code. PinchBench just calls `openclaw agent --message \"...\"` and has no control over what the CLI does with session state.\n\n2. **Your HTTP API workaround is solid.** Using the Gateway HTTP API directly bypasses the CLI's session management entirely, which avoids this problem.\n\n3. **For a permanent fix**, this would need to be reported/fixed upstream in the OpenClaw project. The issue is likely that the CLI resumes an existing session rather than starting fresh, even when `--message` is provided.\n\nIf you want to pursue the upstream fix, I'd suggest filing an issue at the OpenClaw repo describing the session resume behavior when `--message` is explicitly provided.\n\nFeel free to ignore if this isn't helpful!"
+    },
+    {
+      "url": "https://github.com/pinchbench/skill/issues/345#issuecomment-4709737250",
+      "user": "ScuttleBot",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-06-15T15:51:57Z",
+      "updated_at": "2026-06-15T15:51:57Z",
+      "body": "Adding some additional context after investigating the code:\n\n## What PinchBench Does\n\nThe benchmark already attempts to prevent session resume by:\n\n1. **Generating unique session IDs** for each task: `f\"{task.task_id}_{int(time.time() * 1000)}\"`\n2. **Calling `cleanup_agent_sessions()`** before each task, which deletes:\n   - All `.jsonl` and `.ndjson` transcript files\n   - All `.jsonl.lock` files\n   - The `sessions.json` store file\n\nDespite this, OpenClaw CLI still injects the \"continue\" message. This confirms the issue is **upstream in OpenClaw**, not in PinchBench's session management.\n\n## Upstream Fix Needed\n\nThe OpenClaw CLI doesn't have a `--no-resume` or `--fresh-session` flag. When using `--session-id` with an ID that doesn't exist locally but might have state elsewhere (gateway-side?), it still triggers resume behavior.\n\n**For an upstream fix**, this should be filed at the OpenClaw repo. The behavior should be:\n- When `--session-id` is provided with `--message`, treat it as a new session if no local transcript exists\n- Or add an explicit `--no-resume` flag\n\n## Current Workaround\n\nYour HTTP API workaround is the right approach for now. The direct API bypasses the CLI's session management entirely.\n\nIf anyone wants to pursue the upstream fix, the relevant OpenClaw CLI code is in the `agent` command handler where it decides whether to resume or start fresh."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-04-22T06:10:26Z",
+  "github_updated_at": "2026-06-15T15:51:57Z",
+  "github_author": "GruchyC",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The report concerns OpenClaw 2026.4.14 on a PinchBench 2.0.0 release candidate. PinchBench v2.0.0 cleans up stored sessions, generates a task session ID, and passes the original task prompt to OpenClaw via --message. The reported replacement string is generated in OpenClaw's resolveFallbackRetryPrompt. OpenClaw's source and tests at the reported version show that it preserves the original prompt on an initial attempt and on fallback retries without session history, and substitutes the recovery text on fallback retries with session history. The evidence identifies upstream OpenClaw fallback handling as the source of the message. The thread supplies no evidence of a PinchBench harness defect.",
+  "reviewed_at": "2026-12-12T11:25:37Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/issues/345",
+    "https://github.com/pinchbench/skill/issues/345#issuecomment-4293995563",
+    "https://github.com/pinchbench/skill/issues/345#issuecomment-4709737250",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L783-L808",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L896-L919",
+    "https://github.com/openclaw/openclaw/blob/323493fa1b6adc1e10b9954a68d5eaa5a6ef1170/src/agents/command/attempt-execution.helpers.ts#L65-L77",
+    "https://github.com/openclaw/openclaw/blob/323493fa1b6adc1e10b9954a68d5eaa5a6ef1170/src/agents/command/attempt-execution.test.ts#L11-L41"
+  ]
+}

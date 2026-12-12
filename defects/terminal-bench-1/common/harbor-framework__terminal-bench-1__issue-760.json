@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "terminal-bench-1__harbor-framework__terminal-bench-1__issue-760",
+  "benchmark_name": "terminal-bench-1",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "A missing asciinema recording aborts TB1 Terminus agent runs",
+  "summary": "When recording is enabled and agent.cast is missing, the shared TB1 harness tries to parse the timestamp helper's error message as a float. The resulting ValueError aborts the Terminus agent loop before it can execute the model's commands.",
+  "canonical_source_url": "https://github.com/harbor-framework/terminal-bench-1/issues/760",
+  "evidence_urls": [
+    "https://github.com/harbor-framework/terminal-bench-1/issues/760",
+    "https://github.com/harbor-framework/terminal-bench-1/issues/760#issuecomment-3332086924",
+    "https://github.com/harbor-framework/terminal-bench-1/issues/1406",
+    "https://github.com/harbor-framework/terminal-bench-1/pull/439",
+    "https://github.com/harbor-framework/terminal-bench-1/pull/265#issuecomment-2917456584",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/registry.json#L97-L112",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/91e10457b5410f16c44364da1a34cb6de8c488a5/tasks/build-linux-kernel-qemu/Dockerfile#L15-L29",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/91e10457b5410f16c44364da1a34cb6de8c488a5/tasks/build-linux-kernel-qemu/docker-compose.yaml#L1-L12",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/agents/agent_factory.py#L55-L61",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/agents/terminus_1.py#L198-L206",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/agents/terminus_1.py#L238-L240",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/terminal/tmux_session.py#L128-L145",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/terminal/tmux_session.py#L237-L247",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/terminal/get-asciinema-timestamp.sh#L13-L19",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/harness/harness.py#L697-L701"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2025-08-26T03:30:35Z",
+  "last_reviewed_at": "2026-12-12T11:11:58Z",
+  "decision_note": "Issue #760 runs build-linux-kernel-qemu from the public terminal-bench-core v0.1.1 registry pin. Issue #1406 reports the same exception on hello-world in that release. The shared timestamp helper prints the missing-file error and exits with status 1. TmuxSession ignores the exit code and passes the output to float(). The Terminus marker call runs before the model's commands, and the harness catches the exception as UNKNOWN_AGENT_ERROR. PR #439 addresses a test-session startup timeout. PR #265 concerns a missing log directory, which the v0.1.1 task Compose configuration supplies through a volume mount.\n\nL3 used a focused container test for the reported build-linux-kernel-qemu environment, using its published base image and the current TB1 tmux session, timestamp helper, and Terminus marker method. Harbor preflight did not apply to this direct container test. With asciinema 2.4.0 and a writable log directory, the cast existed and the marker received a numeric timestamp. With a present but unwritable log directory for the recorder, the cast was absent, the helper exited 1, and Terminus raised the exact ValueError reported in #760. Disabling recording returned 0.0 and allowed the marker call to complete. The experiment reproduces the marker failure once the cast is missing. The reporter's reason for the missing cast remains unknown. The test exercised the marker path directly without a model call or a QEMU build.\n\nReplay with Docker:\n```sh\ngit clone https://github.com/harbor-framework/terminal-bench-1.git terminal-bench-1\ngit -C terminal-bench-1 archive d28711d0da2675d0bb1d56de45ae5df6082438a3 terminal_bench/terminal/tmux_session.py terminal_bench/terminal/get-asciinema-timestamp.sh terminal_bench/agents/terminus_1.py | docker run --rm -i --platform=linux/amd64 --network none -w /testbed --entrypoint bash ghcr.io/laude-institute/t-bench/ubuntu-24-04:latest -ec 'tar -x\nmkdir -p /logs\nchmod 755 /logs\nTERM=xterm python3 - <<'\\''PY'\\''\nimport ast, logging, os, re, subprocess, time\nfrom pathlib import Path\nfrom types import SimpleNamespace\n\ntmux = Path(\"terminal_bench/terminal/tmux_session.py\").resolve()\nagent = Path(\"terminal_bench/agents/terminus_1.py\")\ndef load(path, name, env):\n    node = next(node for node in ast.parse(path.read_text()).body if getattr(node, \"name\", None) == name)\n    unit = ast.parse(\"from __future__ import annotations\")\n    unit.body.append(node)\n    exec(compile(unit, str(path), \"exec\"), env)\n\nclass LocalContainer:\n    def exec_run(self, cmd, user=\"\"):\n        result = subprocess.run(([\"runuser\", \"-u\", user, \"--\", \"env\", \"HOME=/var/tmp\", \"SHELL=/bin/bash\", \"LANG=C.UTF-8\"] if user else []) + cmd,\n                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)\n        return SimpleNamespace(exit_code=result.returncode, output=result.stdout)\n\nenv = dict(globals(), __file__=str(tmux), logger=logging.getLogger(\"repro\"), DockerComposeManager=SimpleNamespace(CONTAINER_SESSION_LOGS_PATH=\"/logs\"))\nload(tmux, \"TmuxSession\", env)\nterminus = next(node for node in ast.parse(agent.read_text()).body\n                if getattr(node, \"name\", None) == \"Terminus\")\nmarker = next(method for method in terminus.body\n              if getattr(method, \"name\", None) == \"_record_asciinema_marker\")\nunit = ast.parse(\"from __future__ import annotations\")\nunit.body.append(marker)\nexec(compile(unit, str(agent), \"exec\"), env)\n\nclass Session(env[\"TmuxSession\"]):\n    def copy_to_container(self, **kwargs):\n        self._GET_ASCIINEMA_TIMESTAMP_SCRIPT_CONTAINER_PATH = tmux.with_name(\"get-asciinema-timestamp.sh\")\n\ndef exercise(label, mode, disabled):\n    os.chmod(\"/logs\", mode)\n    session = Session(\"agent\", LocalContainer(), disable_recording=disabled, user=\"nobody\")\n    markers = SimpleNamespace(_timestamped_markers=[])\n    cast = Path(\"/logs/agent.cast\")\n    try:\n        session.start()\n        print(label, \"cast exists:\", cast.is_file(), flush=True)\n        if not cast.is_file() and not disabled:\n            result = session._exec_run([\"bash\", str(session._GET_ASCIINEMA_TIMESTAMP_SCRIPT_CONTAINER_PATH), str(cast)])\n            print(\"timestamp helper:\", result.exit_code, result.output.decode().strip(), flush=True)\n            print(\"pane:\", session.capture_pane().strip(), flush=True)\n        env[\"_record_asciinema_marker\"](markers, \"parsed agent response\", session)\n        print(\"marker:\", markers._timestamped_markers, flush=True)\n        assert label != \"missing cast\"\n        assert markers._timestamped_markers[0][0] >= 0\n        if not disabled:\n            assert cast.is_file()\n    except ValueError as error:\n        print(type(error).__name__ + \":\", error, flush=True)\n        assert label == \"missing cast\" and \"Error: File '\\''/logs/agent.cast'\\'' does not exist.\" in str(error)\n    finally:\n        session._exec_run([\"tmux\", \"kill-session\", \"-t\", \"agent\"])\n        cast.unlink(missing_ok=True)\n\nsubprocess.run([\"runuser\", \"-u\", \"nobody\", \"--\", \"env\", \"HOME=/var/tmp\", \"SHELL=/bin/bash\", \"LANG=C.UTF-8\", \"asciinema\", \"--version\"], check=True)\nexercise(\"normal recording\", 0o777, False)\nexercise(\"missing cast\", 0o755, False)\nexercise(\"recording disabled\", 0o755, True)\nPY'\n```",
+  "reported_by": {
+    "login": "LilHOliang",
+    "association": "NONE",
+    "source_url": "https://github.com/harbor-framework/terminal-bench-1/issues/760",
+    "reported_at": "2025-08-26T03:30:35Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "Geniusyingmanji",
+      "source_url": "https://github.com/harbor-framework/terminal-bench-1/issues/1406",
+      "reported_at": "2026-01-27T08:37:42Z"
+    }
+  ]
+}

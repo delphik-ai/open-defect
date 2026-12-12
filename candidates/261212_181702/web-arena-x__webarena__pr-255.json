@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/web-arena-x/webarena/pull/255",
+  "repo": "web-arena-x/webarena",
+  "source_type": "github_pr",
+  "github_number": 255,
+  "title": "Handle missing HuggingFace model tag",
+  "body": "## Summary\n- avoid `KeyError` when a HuggingFace config does not define `model_tag`\n- fall back to the configured model name in the unsupported-model error\n- add a regression test for HuggingFace configs missing `model_tag`\n- clean small lint issues in the touched prompt constructor\n\nFixes #221\n/claim #221\n\n## Bounty\n- Algora: https://algora.io/PrimeIntellect-ai/bounties/U3xSkpanaVo8u1sT\n\n## Validation\n- `python -m pytest tests/test_prompt_constructor.py -q`\n- `python -m ruff check agent/prompts/prompt_constructor.py tests/test_prompt_constructor.py`\n- `python -m compileall agent/prompts/prompt_constructor.py tests/test_prompt_constructor.py`\n- `git diff --check`",
+  "comments": [
+    {
+      "url": "https://github.com/web-arena-x/webarena/pull/255#issuecomment-4417734802",
+      "user": "poofeth",
+      "author_association": "NONE",
+      "created_at": "2026-05-11T05:04:23Z",
+      "updated_at": "2026-05-11T05:04:23Z",
+      "body": "Local validation passed on Python 3.12.7:\\n- `python -m pytest tests/test_prompt_constructor.py -q`: passed\\n- `python -m ruff check agent/prompts/prompt_constructor.py tests/test_prompt_constructor.py`: passed\\n- `python -m compileall agent/prompts/prompt_constructor.py tests/test_prompt_constructor.py`: passed\\n- `git diff --check`: passed\\n\\nScope note: this does not add Phi-2 prompt support; it converts the unhandled `KeyError('model_tag')` into a clear unsupported-model `ValueError` that includes the configured model."
+    },
+    {
+      "url": "https://github.com/web-arena-x/webarena/pull/255#issuecomment-4423517986",
+      "user": "poofeth",
+      "author_association": "NONE",
+      "created_at": "2026-05-11T18:16:11Z",
+      "updated_at": "2026-05-11T18:16:11Z",
+      "body": "Closing this to keep my open review queue focused on bounty claims that clearly resolve their linked issue. On review, #221 is asking for support/how-to around other Hugging Face model families, while this PR only turns the missing metadata case into a clearer unsupported-model error. The hardening may be useful, but it is not enough to claim the issue."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/agent/prompts/prompt_constructor.py b/agent/prompts/prompt_constructor.py\nindex a0ca4084..48a75a67 100644\n--- a/agent/prompts/prompt_constructor.py\n+++ b/agent/prompts/prompt_constructor.py\n@@ -3,7 +3,7 @@\n from pathlib import Path\n from typing import Any, TypedDict\n \n-from browser_env import Action, ActionParsingError, Trajectory\n+from browser_env import ActionParsingError, Trajectory\n from browser_env.env_config import URL_MAPPINGS\n from browser_env.utils import StateInfo\n from llms import lm_config\n@@ -103,8 +103,10 @@ def get_lm_api_input(\n                 else:\n                     raise ValueError(\"Only chat mode is supported for Llama-2\")\n             else:\n+                model_tag = self.lm_config.gen_config.get(\"model_tag\", self.lm_config.model)\n                 raise ValueError(\n-                    f\"Huggingface models do not support model_tag {self.lm_config.gen_config['model_tag']}\"\n+                    \"Huggingface models only support Llama-2 chat prompts in \"\n+                    f\"this prompt constructor, got model_tag {model_tag}\"\n                 )\n         else:\n             raise NotImplementedError(\n@@ -187,7 +189,7 @@ def construct(\n         )\n \n         # make sure all keywords are replaced\n-        assert all([f\"{{k}}\" not in current for k in keywords])\n+        assert all([\"{k}\" not in current for k in keywords])\n         prompt = self.get_lm_api_input(intro, examples, current)\n         return prompt\n \n@@ -242,7 +244,7 @@ def construct(\n             previous_action=previous_action_str,\n         )\n \n-        assert all([f\"{{k}}\" not in current for k in keywords])\n+        assert all([\"{k}\" not in current for k in keywords])\n \n         prompt = self.get_lm_api_input(intro, examples, current)\n         return prompt\ndiff --git a/tests/test_prompt_constructor.py b/tests/test_prompt_constructor.py\nnew file mode 100644\nindex 00000000..1e6ebf6d\n--- /dev/null\n+++ b/tests/test_prompt_constructor.py\n@@ -0,0 +1,46 @@\n+import importlib.util\n+import os\n+from pathlib import Path\n+import sys\n+import types\n+from types import SimpleNamespace\n+\n+import pytest\n+\n+\n+def _load_prompt_constructor():\n+    for env_var in [\n+        \"REDDIT\",\n+        \"SHOPPING\",\n+        \"SHOPPING_ADMIN\",\n+        \"GITLAB\",\n+        \"WIKIPEDIA\",\n+        \"MAP\",\n+        \"HOMEPAGE\",\n+    ]:\n+        os.environ.setdefault(env_var, f\"http://{env_var.lower()}.example\")\n+\n+    module_path = Path(\"agent/prompts/prompt_constructor.py\")\n+    tokenizers_module = types.ModuleType(\"llms.tokenizers\")\n+    tokenizers_module.Tokenizer = object\n+    sys.modules[\"llms.tokenizers\"] = tokenizers_module\n+\n+    spec = importlib.util.spec_from_file_location(\"prompt_constructor_under_test\", module_path)\n+    assert spec and spec.loader\n+    module = importlib.util.module_from_spec(spec)\n+    spec.loader.exec_module(module)\n+    return module.PromptConstructor\n+\n+\n+def test_huggingface_prompt_constructor_without_model_tag_raises_value_error() -> None:\n+    prompt_constructor = _load_prompt_constructor()\n+    constructor = prompt_constructor.__new__(prompt_constructor)\n+    constructor.lm_config = SimpleNamespace(\n+        provider=\"huggingface\",\n+        model=\"microsoft/phi-2\",\n+        mode=\"chat\",\n+        gen_config={},\n+    )\n+\n+    with pytest.raises(ValueError, match=\"microsoft/phi-2\"):\n+        constructor.get_lm_api_input(\"intro\", [(\"observation\", \"action\")], \"current\")\n",
+  "github_state": "closed",
+  "github_created_at": "2026-05-11T04:00:05Z",
+  "github_updated_at": "2026-05-11T18:16:12Z",
+  "github_author": "poofeth",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-05-11T18:16:12Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "webarena"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "webarena",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "webarena__web-arena-x__webarena__issue-221",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "PR #255 proposed replacing the missing model_tag KeyError in WebArena's Hugging Face prompt constructor with a ValueError that names the configured model. The PR closed unmerged. PR #266 is open with another patch for the same error.",
+  "decision_note": "Issue #221 reports the intent of task 0 from WebArena v0.2.0, the latest published release. The Hugging Face configuration builder omits model_tag, and the prompt constructor indexes that key while formatting the unsupported-model error for non-Llama-2 models. PR #255 changes the same branch to fall back to the configured model name. This is duplicate evidence for the shared prompt constructor defect. PR #255 closed unmerged. PR #266 is open and proposes generic completion prompts and an actionable chat-mode error.\n\nHarbor preflight was inapplicable because the probe ran directly in a Python container. The probe used the release configuration builder and the unmodified prompt method at both pinned revisions with the intent of task 0 and a fixture observation. The release raised KeyError('model_tag') with microsoft/phi-2 in both chat and completion modes, matching the report. The PR revision raised ValueError naming microsoft/phi-2 in both modes, matching the proposed error handling.\n\ndocker run --rm -i --platform linux/amd64 python:3.10-slim python - <<'PY'\nimport argparse\nimport ast\nimport json\nimport sys\nimport types\nfrom urllib.request import urlopen\n\nrelease = \"e32b71e3f5b2463bb102457591bc06c0f2c93acf\"\nproposed = \"3bf043061c1dbcee09acb20be0870f6720dc48a3\"\nbase = \"https://raw.githubusercontent.com/web-arena-x/webarena\"\n\ndef read(commit, path):\n    with urlopen(f\"{base}/{commit}/{path}\") as response:\n        return response.read().decode()\n\ndef prompt_method(commit):\n    path = \"agent/prompts/prompt_constructor.py\"\n    tree = ast.parse(read(commit, path))\n    constructor = next(node for node in tree.body\n                       if isinstance(node, ast.ClassDef) and node.name == \"PromptConstructor\")\n    method = next(node for node in constructor.body\n                  if isinstance(node, ast.FunctionDef) and node.name == \"get_lm_api_input\")\n    env = {\"APIInput\": str}\n    exec(compile(ast.Module(body=[method], type_ignores=[]), path, \"exec\"), env)\n    return env[\"get_lm_api_input\"]\n\nconfig = types.ModuleType(\"probe_lm_config\")\nsys.modules[config.__name__] = config\nexec(read(release, \"llms/lm_config.py\"), config.__dict__)\nrows = read(release, \"config_files/test.raw.json\")\ntask, _ = json.JSONDecoder().raw_decode(rows.lstrip()[1:].lstrip())\nassert task[\"task_id\"] == 0\n\nfor commit, expected in ((release, KeyError), (proposed, ValueError)):\n    make_prompt = prompt_method(commit)\n    for mode in (\"chat\", \"completion\"):\n        args = argparse.Namespace(provider=\"huggingface\", model=\"microsoft/phi-2\",\n                                  mode=mode, temperature=1.0, top_p=0.9,\n                                  max_tokens=384, stop_token=None, max_obs_length=1920,\n                                  model_endpoint=\"\", max_retry=1)\n        settings = config.construct_llm_config(args)\n        assert \"model_tag\" not in settings.gen_config\n        constructor = types.SimpleNamespace(lm_config=settings)\n        try:\n            make_prompt(constructor, \"Follow the instruction.\",\n                        [(\"Example observation\", \"click [1]\")], task[\"intent\"])\n        except expected as error:\n            if expected is KeyError:\n                assert error.args == (\"model_tag\",)\n            else:\n                assert \"microsoft/phi-2\" in str(error)\n            print(f\"{commit} task {task['task_id']} {mode}: {error!r}\")\n        else:\n            raise AssertionError(f\"Expected {expected.__name__}\")\nPY",
+  "checked_urls": [
+    "https://github.com/web-arena-x/webarena/pull/255",
+    "https://github.com/web-arena-x/webarena/pull/255#issuecomment-4423517986",
+    "https://github.com/web-arena-x/webarena/issues/221",
+    "https://github.com/web-arena-x/webarena/releases/tag/v0.2.0",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/config_files/test.raw.json#L2-L27",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/llms/lm_config.py#L33-L57",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/agent/prompts/prompt_constructor.py#L78-L108",
+    "https://github.com/web-arena-x/webarena/commit/3bf043061c1dbcee09acb20be0870f6720dc48a3",
+    "https://github.com/web-arena-x/webarena/blob/3bf043061c1dbcee09acb20be0870f6720dc48a3/agent/prompts/prompt_constructor.py#L103-L110",
+    "https://github.com/web-arena-x/webarena/blob/3bf043061c1dbcee09acb20be0870f6720dc48a3/tests/test_prompt_constructor.py#L33-L46",
+    "https://github.com/web-arena-x/webarena/pull/266",
+    "https://github.com/web-arena-x/webarena/blob/de58d2b19dfd826b06756c3f9844002fc9591704/agent/prompts/prompt_constructor.py#L78-L123"
+  ],
+  "reviewed_at": "2026-12-12T11:27:15Z"
+}

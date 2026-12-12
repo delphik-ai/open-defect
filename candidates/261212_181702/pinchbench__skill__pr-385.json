@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/385",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 385,
+  "title": "fix(judge): keep full workspace file context",
+  "body": "- Preserve full workspace file contents in LLM judge prompts\r\n- Invalidate judge cache when workspace content changes\r\n- Add regression tests for untruncated judge inputs\r\n\r\nFixes #96, which has serious implications on the validity of benchmark results.",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/385#issuecomment-4440690574",
+      "user": "kilo-code-bot[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-13T11:57:21Z",
+      "updated_at": "2026-05-13T11:57:35Z",
+      "body": "<!-- kilo-review -->\n## Code Review Summary\n\n**Status:** No Issues Found | **Recommendation:** Merge\n\nSolid fix. The cache invalidation logic is correct, the truncation removal is well-motivated (fixes #96), and binary/oversized file safety is already handled by `UnicodeDecodeError` catching and the `skip_dirs` filter. Tests cover both changed behaviors.\n\n<details>\n<summary><b>Files Reviewed (2 files)</b></summary>\n\n- `scripts/lib_grading.py`\n- `tests/test_lib_grading.py`\n\n</details>\n\n---\n<!-- kilo-usage -->\n<sub>Reviewed by claude-4.6-sonnet-20260217 · 150,490 tokens</sub>"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/lib_grading.py b/scripts/lib_grading.py\nindex 60746ec9..268d5e21 100644\n--- a/scripts/lib_grading.py\n+++ b/scripts/lib_grading.py\n@@ -26,7 +26,7 @@\n DEFAULT_JUDGE_TIMEOUT_SECONDS = 300\n \n # Judge result cache: maps cache_key -> GradeResult dict\n-# Cache key = hash of (task_id, transcript_summary, rubric, judge_model)\n+# Cache key = hash of (task_id, transcript_summary, rubric, judge_model, workspace_content)\n _judge_cache: Dict[str, Dict[str, Any]] = {}\n _judge_cache_dir: Optional[Path] = None\n \n@@ -65,9 +65,15 @@ def _save_judge_cache() -> None:\n         logger.warning(f\"Failed to save judge cache: {e}\")\n \n \n-def _compute_cache_key(task_id: str, transcript: str, rubric: str, model: str) -> str:\n+def _compute_cache_key(\n+    task_id: str,\n+    transcript: str,\n+    rubric: str,\n+    model: str,\n+    workspace_content: str = \"\",\n+) -> str:\n     \"\"\"Compute a cache key from grading inputs.\"\"\"\n-    content = f\"{task_id}|{transcript}|{rubric}|{model}\"\n+    content = f\"{task_id}|{transcript}|{rubric}|{model}|{workspace_content}\"\n     return hashlib.sha256(content.encode()).hexdigest()[:16]\n \n \n@@ -288,7 +294,13 @@ def _grade_llm_judge(\n     rubric = task.llm_judge_rubric or _format_grading_criteria(task)\n     \n     # Check cache before calling judge\n-    cache_key = _compute_cache_key(task.task_id, transcript_summary, rubric, judge_model)\n+    cache_key = _compute_cache_key(\n+        task.task_id,\n+        transcript_summary,\n+        rubric,\n+        judge_model,\n+        workspace_content,\n+    )\n     if cache_key in _judge_cache:\n         cached = _judge_cache[cache_key]\n         if verbose:\n@@ -534,7 +546,7 @@ def _read_workspace_files(workspace_path: str) -> str:\n             continue\n         try:\n             content = f.read_text(encoding=\"utf-8\")\n-            file_contents.append(f\"### File: {rel}\\n{content[:3000]}\")\n+            file_contents.append(f\"### File: {rel}\\n{content}\")\n         except (OSError, UnicodeDecodeError):\n             pass\n     return \"\\n\\n\".join(file_contents)\ndiff --git a/tests/test_lib_grading.py b/tests/test_lib_grading.py\nindex 4271c563..60ec8e8e 100644\n--- a/tests/test_lib_grading.py\n+++ b/tests/test_lib_grading.py\n@@ -3,6 +3,7 @@\n import sys\n import unittest\n from pathlib import Path\n+from tempfile import TemporaryDirectory\n \n \n ROOT = Path(__file__).resolve().parents[1]\n@@ -12,8 +13,10 @@\n \n from lib_grading import (  # noqa: E402\n     _combine_grades,\n+    _compute_cache_key,\n     _normalize_judge_response,\n     _parse_judge_response,\n+    _read_workspace_files,\n     GradeResult,\n )\n \n@@ -147,5 +150,37 @@ def test_parse_judge_response_ignores_waiting_messages_before_final_json(self) -\n         self.assertEqual(parsed[\"total\"], 0.8)\n \n \n+class WorkspaceFilesForJudgeTests(unittest.TestCase):\n+    def test_read_workspace_files_preserves_full_text_file_content(self) -> None:\n+        with TemporaryDirectory() as tmp_dir:\n+            workspace = Path(tmp_dir)\n+            long_content = \"A\" * 3000 + \"TAIL_MARKER\"\n+            (workspace / \"report.md\").write_text(long_content, encoding=\"utf-8\")\n+\n+            content = _read_workspace_files(str(workspace))\n+\n+        self.assertIn(\"### File: report.md\", content)\n+        self.assertIn(\"TAIL_MARKER\", content)\n+        self.assertIn(long_content, content)\n+\n+    def test_compute_cache_key_changes_when_workspace_content_changes(self) -> None:\n+        first_key = _compute_cache_key(\n+            \"task_report\",\n+            \"same transcript\",\n+            \"same rubric\",\n+            \"same model\",\n+            \"workspace version one\",\n+        )\n+        second_key = _compute_cache_key(\n+            \"task_report\",\n+            \"same transcript\",\n+            \"same rubric\",\n+            \"same model\",\n+            \"workspace version two\",\n+        )\n+\n+        self.assertNotEqual(first_key, second_key)\n+\n+\n if __name__ == \"__main__\":\n     unittest.main()\n",
+  "github_state": "closed",
+  "github_created_at": "2026-05-13T11:56:04Z",
+  "github_updated_at": "2026-05-14T14:58:57Z",
+  "github_author": "shssoichiro",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-05-14T14:58:57Z",
+  "github_merged_at": "2026-05-14T14:58:57Z",
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "pinchbench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "pinchbench__pinchbench__skill__issue-96",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "PR #385 removes the 3,000-character cutoff that can hide rubric-relevant workspace output from the PinchBench LLM judge.",
+  "decision_note": "The latest published PinchBench release, v2.0.0, still slices each included workspace text file at 3,000 characters before building the shared judge prompt for LLM-only and hybrid grading. PR #385 explicitly closes issue #96 and removes that slice. Its regression test checks that a marker beyond character 3,000 survives. The fix merged on May 14, 2026, after the May 6 release.",
+  "reviewed_at": "2026-12-12T11:27:16Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/385",
+    "https://github.com/pinchbench/skill/issues/96",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L130-L161",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L282-L309",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L508-L569",
+    "https://github.com/pinchbench/skill/commit/d92851847c09cae62036bd0d9a111a082003b195",
+    "https://github.com/pinchbench/skill/commit/f8c243f965276b69ba4575e1755261565b29c6d4",
+    "https://github.com/pinchbench/skill/blob/f8c243f965276b69ba4575e1755261565b29c6d4/tests/test_lib_grading.py#L153-L164"
+  ]
+}

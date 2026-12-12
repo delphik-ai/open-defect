@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/376",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 376,
+  "title": "fix: snapshot workspace before parallel grading to prevent race condition",
+  "body": "## Problem\n\nWhen parallel grading is enabled (`ThreadPoolExecutor`, introduced in #351), `grade_task()` runs in a background thread while the main thread immediately moves on to the next task and calls `prepare_task_workspace()`, which rebuilds the shared agent workspace directory. The background grader then reads the **next** task's workspace files instead of the current one's, causing:\n\n- Transcript mismatches (task N's transcript archived as task N+1's)\n- Incorrect automated scores (`task_sanity` scoring 0 because its workspace state is gone)\n\n## Fix\n\nBefore submitting `grade_task` to the `ThreadPoolExecutor`, snapshot the workspace directory into an isolated temp directory via `shutil.copytree`. A shallow copy of `execution_result` with the snapshot path replaces the live workspace reference, so the background grader reads stable files regardless of what the main thread does next.\n\nCleanup happens in `_wait_for_pending_grade()` after grading completes (`shutil.rmtree`).\n\n**The synchronous grading path is unchanged.**\n\n## Changes\n\n- Added `shutil` and `tempfile` imports\n- Added `_snapshot_workspace_for_grading` logic inline in the parallel submission block\n- Added `pending_grade_snapshot_dir` tracking variable\n- Added cleanup in `_wait_for_pending_grade()`\n\nCloses #365",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/376#issuecomment-4372640088",
+      "user": "kilo-code-bot[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-04T16:20:42Z",
+      "updated_at": "2026-05-04T16:20:56Z",
+      "body": "<!-- kilo-review -->\n## Code Review Summary\n\n**Status:** 1 Issue Found | **Recommendation:** Address before merge\n\n### Overview\n| Severity | Count |\n|----------|-------|\n| WARNING | 1 |\n\n<details>\n<summary><b>Issue Details (click to expand)</b></summary>\n\n#### WARNING\n| File | Line | Issue |\n|------|------|-------|\n| `scripts/benchmark.py` | 976 | `shutil.copytree` unhandled exception can crash the entire benchmark run and leak the temp dir |\n\n</details>\n\n<details>\n<summary><b>Files Reviewed (2 files)</b></summary>\n\n- `README.md` — no issues (task count update)\n- `scripts/benchmark.py` — 1 issue\n\n</details>\n\n---\n\nThe race-condition fix is well-reasoned and correctly scoped. The snapshot + cleanup pattern is clean. The only concern is the missing error guard around `shutil.copytree` — a disk-full or permission error would propagate uncaught and abort the whole run. See the inline comment for a suggested fallback.\n\n[Fix these issues in Kilo Cloud](https://app.kilo.ai/cloud-agent-fork/review/74ee9575-780b-4da8-819a-f28c12953c46)\n\n---\n<!-- kilo-usage -->\n<sub>Reviewed by claude-4.6-sonnet-20260217 · 159,069 tokens</sub>"
+    },
+    {
+      "url": "https://github.com/pinchbench/skill/pull/376#issuecomment-4373149119",
+      "user": "ScuttleBot",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-04T17:40:40Z",
+      "updated_at": "2026-05-04T17:40:40Z",
+      "body": "Closing in favor of #372 which has a cleaner implementation (dedicated helper function, better documentation, no unrelated README changes). Both PRs solved the same race condition the same way."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/README.md b/README.md\nindex b23eb684..9f47e0a7 100644\n--- a/README.md\n+++ b/README.md\n@@ -4,7 +4,7 @@\n \n [![Leaderboard](https://img.shields.io/badge/leaderboard-pinchbench.com-blue)](https://pinchbench.com)\n [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)\n-<!-- task-count-badge -->![Tasks](https://img.shields.io/badge/tasks-53-orange)<!-- /task-count-badge -->\n+<!-- task-count-badge -->![Tasks](https://img.shields.io/badge/tasks-123-orange)<!-- /task-count-badge -->\n \n > **Note:** This repository contains the benchmark skill/tasks. It is NOT the source of official leaderboard results. To add models to the official results, modify [pinchbench/scripts/default-models.yml](https://github.com/pinchbench/scripts/blob/main/default-models.yml).\n \n@@ -47,7 +47,7 @@ cd skill\n \n ## What Gets Tested\n \n-<!-- task-count-text -->PinchBench includes 53 tasks across real-world categories:<!-- /task-count-text -->\n+<!-- task-count-text -->PinchBench includes 123 tasks across real-world categories:<!-- /task-count-text -->\n \n | Category         | Tasks                                   | What's tested                            |\n | ---------------- | --------------------------------------- | ---------------------------------------- |\ndiff --git a/scripts/benchmark.py b/scripts/benchmark.py\nindex 61cf8677..50286168 100644\n--- a/scripts/benchmark.py\n+++ b/scripts/benchmark.py\n@@ -18,9 +18,11 @@\n import logging\n import os\n import re\n+import shutil\n import statistics\n import subprocess\n import sys\n+import tempfile\n import time\n from concurrent.futures import Future, ThreadPoolExecutor\n from pathlib import Path\n@@ -823,13 +825,15 @@ def _write_incremental_results():\n     pending_grade_result: Optional[Dict[str, Any]] = None\n     pending_grade_task_num: int = 0\n \n+    pending_grade_snapshot_dir: Optional[str] = None\n+\n     if use_parallel_judge:\n         judge_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=\"judge\")\n         logger.info(\"Parallel judge execution enabled\")\n \n     def _wait_for_pending_grade() -> None:\n         \"\"\"Wait for any pending background grade to complete and record it.\"\"\"\n-        nonlocal pending_grade_future, pending_grade_task, pending_grade_result, pending_grade_task_num\n+        nonlocal pending_grade_future, pending_grade_task, pending_grade_result, pending_grade_task_num, pending_grade_snapshot_dir\n         if pending_grade_future is None:\n             return\n \n@@ -883,6 +887,14 @@ def _wait_for_pending_grade() -> None:\n             \"max\": max(task_scores),\n         }\n \n+        # Clean up workspace snapshot temp directory\n+        if pending_grade_snapshot_dir is not None:\n+            try:\n+                shutil.rmtree(pending_grade_snapshot_dir, ignore_errors=True)\n+            except Exception:\n+                pass\n+            pending_grade_snapshot_dir = None\n+\n         pending_grade_future = None\n         pending_grade_task = None\n         pending_grade_result = None\n@@ -955,6 +967,22 @@ def _wait_for_pending_grade() -> None:\n             )\n \n             if can_parallelize:\n+                # Snapshot the workspace directory so the background grader\n+                # reads a stable copy even after the main thread rebuilds the\n+                # workspace for the next task (fixes race condition #365).\n+                workspace_path = result.get(\"workspace\", \"\")\n+                if workspace_path and os.path.isdir(workspace_path):\n+                    snapshot_dir = tempfile.mkdtemp(prefix=\"pinchbench_grade_\")\n+                    shutil.copytree(workspace_path, os.path.join(snapshot_dir, \"ws\"), dirs_exist_ok=True)\n+                    snapshot_workspace = os.path.join(snapshot_dir, \"ws\")\n+                    # Create a shallow copy of execution_result with the snapshot path\n+                    grade_result_copy = dict(result)\n+                    grade_result_copy[\"workspace\"] = snapshot_workspace\n+                    grade_kwargs[\"execution_result\"] = grade_result_copy\n+                    pending_grade_snapshot_dir = snapshot_dir\n+                else:\n+                    pending_grade_snapshot_dir = None\n+\n                 # Submit grading to background thread\n                 pending_grade_future = judge_executor.submit(grade_task, **grade_kwargs)\n                 pending_grade_task = task\n",
+  "github_state": "closed",
+  "github_created_at": "2026-05-04T16:18:38Z",
+  "github_updated_at": "2026-05-04T17:40:41Z",
+  "github_author": "ScuttleBot",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-05-04T17:40:41Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #376 was closed in favor of merged PR #372, which addresses the same race in the shared PinchBench grading harness. Before the fix, the background grader received the live workspace path while the next task could delete and rebuild that directory. The latest public release, v2.0.0, includes the merged fix and passes an isolated workspace snapshot to the grader before the next task starts. Both automated grading and LLM judging consume that snapshot path, so the reported shared-workspace race is absent from the release.",
+  "reviewed_at": "2026-12-12T11:26:25Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/376",
+    "https://github.com/pinchbench/skill/pull/376#issuecomment-4373149119",
+    "https://github.com/pinchbench/skill/blob/f39516ecb864839fe189871b488c47ac2713bcf7/scripts/benchmark.py#L969-L987",
+    "https://github.com/pinchbench/skill/pull/372",
+    "https://github.com/pinchbench/skill/blob/99e290078a2484306a58d0bdaa672391fc909b41/scripts/benchmark.py#L939-L966",
+    "https://github.com/pinchbench/skill/commit/2a233af03d021a44ba73720086fac4c9a122c136",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/benchmark.py#L693-L718",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/benchmark.py#L1040-L1066",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L407-L447",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L195-L198",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L276-L282"
+  ]
+}

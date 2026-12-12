@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/google-research/android_world/pull/148",
+  "repo": "google-research/android_world",
+  "source_type": "github_pr",
+  "github_number": 148,
+  "title": "Add support for real devices in AndroidWorld.",
+  "body": "Add support for real devices in AndroidWorld.\n",
+  "comments": [
+    {
+      "url": "https://github.com/google-research/android_world/pull/148#issuecomment-2432998276",
+      "user": "google-cla[bot]",
+      "author_association": "NONE",
+      "created_at": "2024-10-23T17:48:45Z",
+      "updated_at": "2024-10-23T17:48:45Z",
+      "body": "Thanks for your pull request! It looks like this may be your first contribution to a Google open source project. Before we can look at your pull request, you'll need to sign a Contributor License Agreement (CLA).\n\nView this [failed invocation](https://github.com/google-research/android_world/pull/148/checks?check_run_id=31965220432) of the CLA check for more information.\n\nFor the most up to date status, view the checks section at the bottom of the pull request."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/android_world/agents/random_agent.py b/android_world/agents/random_agent.py\nindex 785ea0ca5..d04505248 100644\n--- a/android_world/agents/random_agent.py\n+++ b/android_world/agents/random_agent.py\n@@ -68,6 +68,8 @@ def _generate_random_action(\n       action_details['text'] = ''.join(\n           random.choices(text_characters, k=10)\n       )  # Random text of length 10\n+    elif action_type == json_action.SWIPE:\n+      action_details['direction'] = random.choice(scroll_directions)\n   elif action_type == json_action.SCROLL:\n     action_details['direction'] = random.choice(scroll_directions)\n \ndiff --git a/android_world/env/android_world_controller.py b/android_world/env/android_world_controller.py\nindex bd11ac5a2..01fa187de 100644\n--- a/android_world/env/android_world_controller.py\n+++ b/android_world/env/android_world_controller.py\n@@ -287,22 +287,39 @@ def get_controller(\n     console_port: int = 5554,\n     adb_path: str = DEFAULT_ADB_PATH,\n     grpc_port: int = 8554,\n+    real_device_name: str | None = None,\n ) -> AndroidWorldController:\n   \"\"\"Creates a controller by connecting to an existing Android environment.\"\"\"\n \n-  config = config_classes.AndroidEnvConfig(\n-      task=config_classes.FilesystemTaskConfig(\n-          path=_write_default_task_proto()\n-      ),\n-      simulator=config_classes.EmulatorConfig(\n-          emulator_launcher=config_classes.EmulatorLauncherConfig(\n-              emulator_console_port=console_port,\n-              adb_port=console_port + 1,\n-              grpc_port=grpc_port,\n-          ),\n-          adb_controller=config_classes.AdbControllerConfig(adb_path=adb_path),\n-      ),\n-  )\n+  if real_device_name:\n+    config = config_classes.AndroidEnvConfig(\n+        task=config_classes.FilesystemTaskConfig(\n+            path=_write_default_task_proto()\n+        ),\n+        simulator=config_classes.RealDeviceConfig(\n+            device_name=real_device_name,\n+            adb_controller_config=config_classes.AdbControllerConfig(\n+                adb_path=adb_path,\n+                device_name=real_device_name,\n+            ),\n+        ),\n+    )\n+  else:\n+    config = config_classes.AndroidEnvConfig(\n+        task=config_classes.FilesystemTaskConfig(\n+            path=_write_default_task_proto()\n+        ),\n+        simulator=config_classes.EmulatorConfig(\n+            emulator_launcher=config_classes.EmulatorLauncherConfig(\n+                emulator_console_port=console_port,\n+                adb_port=console_port + 1,\n+                grpc_port=grpc_port,\n+            ),\n+            adb_controller=config_classes.AdbControllerConfig(\n+                adb_path=adb_path\n+            ),\n+        ),\n+    )\n   android_env_instance = loader.load(config)\n   logging.info('Setting up AndroidWorldController.')\n   return AndroidWorldController(android_env_instance)\ndiff --git a/android_world/env/env_launcher.py b/android_world/env/env_launcher.py\nindex 168ad00ed..64e056cda 100644\n--- a/android_world/env/env_launcher.py\n+++ b/android_world/env/env_launcher.py\n@@ -30,11 +30,14 @@\n \n \n def _get_env(\n-    console_port: int, adb_path: str, grpc_port: int\n+    console_port: int,\n+    adb_path: str,\n+    grpc_port: int,\n+    real_device_name: str | None = None,\n ) -> interface.AsyncEnv:\n   \"\"\"Creates an AsyncEnv by connecting to an existing Android environment.\"\"\"\n   controller = android_world_controller.get_controller(\n-      console_port, adb_path, grpc_port\n+      console_port, adb_path, grpc_port, real_device_name\n   )\n   return interface.AsyncAndroidEnv(controller)\n \n@@ -99,6 +102,7 @@ def load_and_setup_env(\n     freeze_datetime: bool = True,\n     adb_path: str = android_world_controller.DEFAULT_ADB_PATH,\n     grpc_port: int = 8554,\n+    real_device_name: str | None = None,\n ) -> interface.AsyncEnv:\n   \"\"\"Create environment with `get_env()` and perform env setup and validation.\n \n@@ -118,10 +122,11 @@ def load_and_setup_env(\n       2023, to ensure consistent benchmarking.\n     adb_path: The location of the adb binary.\n     grpc_port: The port for gRPC communication with the emulator.\n+    real_device_name: The name of the real device to use.\n \n   Returns:\n     An interactable Android environment.\n   \"\"\"\n-  env = _get_env(console_port, adb_path, grpc_port)\n+  env = _get_env(console_port, adb_path, grpc_port, real_device_name)\n   setup_env(env, emulator_setup, freeze_datetime)\n   return env\ndiff --git a/run.py b/run.py\nindex dcaa4e0bd..33139e544 100644\n--- a/run.py\n+++ b/run.py\n@@ -149,6 +149,12 @@ def _find_adb_directory() -> str:\n     ),\n ]\n \n+_REAL_DEVICE_NAME = flags.DEFINE_string(\n+    'real_device_name',\n+    None,\n+    'The real device name as shown in `adb devices` to run the agent on.',\n+)\n+\n \n def _get_agent(\n     env: interface.AsyncEnv,\n@@ -200,6 +206,7 @@ def _main() -> None:\n       console_port=_DEVICE_CONSOLE_PORT.value,\n       emulator_setup=_EMULATOR_SETUP.value,\n       adb_path=_ADB_PATH.value,\n+      real_device_name=_REAL_DEVICE_NAME.value,\n   )\n   env_launcher.verify_api_level(env)\n \n",
+  "github_state": "closed",
+  "github_created_at": "2024-10-23T17:47:58Z",
+  "github_updated_at": "2025-05-20T20:37:03Z",
+  "github_author": "copybara-service[bot]",
+  "github_author_association": "NONE",
+  "github_closed_at": "2025-05-20T20:37:03Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "androidworld"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "PR #148 proposes an optional physical-device backend for AndroidWorld. Its launcher patch adds a device-name flag and preserves the emulator path used by the documented benchmark setup. The patch also includes a RandomAgent swipe-direction change that already landed separately in merged PR #146 and is present in the current source.",
+  "reviewed_at": "2026-12-12T09:53:21Z",
+  "checked_urls": [
+    "https://github.com/google-research/android_world/pull/148",
+    "https://github.com/google-research/android_world/commit/0fe5dbeedd3adb1105567c7c426de11abd32ad9e",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/README.md",
+    "https://github.com/google-research/android_world/pull/146",
+    "https://github.com/google-research/android_world/commit/1226c410507f0f249e496fe0c93e3ff33b37c399",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/agents/random_agent.py"
+  ]
+}

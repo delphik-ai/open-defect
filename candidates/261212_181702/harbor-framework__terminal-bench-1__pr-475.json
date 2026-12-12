@@ -1,0 +1,67 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench-1/pull/475",
+  "repo": "harbor-framework/terminal-bench-1",
+  "source_type": "github_pr",
+  "github_number": 475,
+  "title": "Bugfix for non-root tmux",
+  "body": "Realized that we actually do need to pass the user to all tmux commands.\r\n\r\nI'm not thrilled with hardcoding \"root\" in as the default root user, but it seems reasonably robust? ",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-1/pull/475#issuecomment-3076765986",
+      "user": "alexgshaw",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-07-16T05:07:42Z",
+      "updated_at": "2025-07-16T05:07:42Z",
+      "body": "Wait really? The harness is working for me?"
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-1/pull/475#issuecomment-3076802130",
+      "user": "li-boxuan",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-07-16T05:23:26Z",
+      "updated_at": "2025-07-16T05:24:06Z",
+      "body": "I don't know, but this might make security-related tasks easier? If not, it probably makes some potential tasks not applicable (e.g. exploiting sudo misconfigurations to gain root access)."
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench-1/pull/475#issuecomment-3079540133",
+      "user": "TheMikeMerrill",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-07-16T17:20:39Z",
+      "updated_at": "2025-07-16T17:20:39Z",
+      "body": "@alexgshaw this just applies to tasks where the there's a non-root USER specified in the dockerfile and we still want the tests to run under root"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/terminal_bench/terminal/terminal.py b/terminal_bench/terminal/terminal.py\nindex c04d6765e3..9dcd17ad5e 100644\n--- a/terminal_bench/terminal/terminal.py\n+++ b/terminal_bench/terminal/terminal.py\n@@ -73,7 +73,7 @@ def create_session(\n         if as_configured_user:\n             user = self.container.attrs[\"Config\"].get(\"User\", \"\")\n         else:\n-            user = \"\"\n+            user = \"root\"\n \n         session = TmuxSession(\n             session_name=session_name,\ndiff --git a/terminal_bench/terminal/tmux_session.py b/terminal_bench/terminal/tmux_session.py\nindex 032b814af6..deb0da389c 100644\n--- a/terminal_bench/terminal/tmux_session.py\n+++ b/terminal_bench/terminal/tmux_session.py\n@@ -4,7 +4,7 @@\n from typing import Optional\n \n import docker\n-from docker.models.containers import Container\n+from docker.models.containers import Container, ExecResult\n \n from terminal_bench.terminal.docker_compose_manager import DockerComposeManager\n from terminal_bench.terminal.models import TerminalCommand\n@@ -40,7 +40,7 @@ def __init__(\n         self._previous_buffer: Optional[str] = None\n         self._user = user\n \n-        result = self.container.exec_run([\"tmux\", \"-V\"])\n+        result = self._exec_run([\"tmux\", \"-V\"])\n         if result.exit_code != 0:\n             raise RuntimeError(\n                 \"tmux is not installed in the container. \"\n@@ -48,7 +48,7 @@ def __init__(\n             )\n \n         if self._recording_path:\n-            result = self.container.exec_run([\"asciinema\", \"--version\"])\n+            result = self._exec_run([\"asciinema\", \"--version\"])\n             if result.exit_code != 0:\n                 raise RuntimeError(\n                     \"Recording is enabled but asciinema is not \"\n@@ -125,7 +125,7 @@ def _tmux_capture_pane(self, capture_entire: bool = False) -> list[str]:\n         ]\n \n     def start(self) -> None:\n-        self.container.exec_run(self._tmux_start_session, user=self._user)\n+        self._exec_run(self._tmux_start_session)\n \n         if self._recording_path:\n             self._logger.debug(\"Starting recording.\")\n@@ -209,9 +209,9 @@ def _send_blocking_keys(\n         max_timeout_sec: float,\n     ):\n         start_time_sec = time.time()\n-        self.container.exec_run(self._tmux_send_keys(keys))\n+        self.container.exec_run(self._tmux_send_keys(keys), user=self._user)\n \n-        result = self.container.exec_run(\n+        result = self._exec_run(\n             [\"timeout\", f\"{max_timeout_sec}s\", \"tmux\", \"wait\", \"done\"]\n         )\n         if result.exit_code != 0:\n@@ -226,7 +226,7 @@ def _send_non_blocking_keys(\n         min_timeout_sec: float,\n     ):\n         start_time_sec = time.time()\n-        self.container.exec_run(self._tmux_send_keys(keys))\n+        self._exec_run(self._tmux_send_keys(keys))\n \n         elapsed_time_sec = time.time() - start_time_sec\n \n@@ -236,12 +236,12 @@ def _send_non_blocking_keys(\n     def get_asciinema_timestamp(self) -> float:\n         if self._recording_path is None:\n             return 0.0  # Return 0 when recording is disabled\n-        result = self.container.exec_run(\n+        result = self._exec_run(\n             [\n                 \"bash\",\n                 str(self._GET_ASCIINEMA_TIMESTAMP_SCRIPT_CONTAINER_PATH),\n                 str(self._recording_path),\n-            ]\n+            ],\n         )\n         return float(result.output.decode())\n \n@@ -305,17 +305,18 @@ def send_command(self, command: TerminalCommand) -> None:\n             max_timeout_sec=command.max_timeout_sec,\n         )\n \n+    def _exec_run(self, cmd: list[str]) -> ExecResult:\n+        return self.container.exec_run(cmd, user=self._user)\n+\n     def is_session_alive(self) -> bool:\n         \"\"\"Check if the tmux session is still alive.\"\"\"\n-        result = self.container.exec_run(\n+        result = self._exec_run(\n             [\"tmux\", \"has-session\", \"-t\", self._session_name]\n         )\n         return result.exit_code == 0\n \n     def capture_pane(self, capture_entire: bool = False) -> str:\n-        result = self.container.exec_run(\n-            self._tmux_capture_pane(capture_entire=capture_entire)\n-        )\n+        result = self._exec_run(self._tmux_capture_pane(capture_entire=capture_entire))\n         return result.output.decode(errors=\"replace\")\n \n     def get_incremental_output(self) -> str:\n@@ -392,9 +393,7 @@ def copy_to_container(\n \n     def clear_history(self) -> None:\n         \"\"\"Clear the session's history/buffer.\"\"\"\n-        result = self.container.exec_run(\n-            [\"tmux\", \"clear-history\", \"-t\", self._session_name]\n-        )\n+        result = self._exec_run([\"tmux\", \"clear-history\", \"-t\", self._session_name])\n         if result.exit_code != 0:\n             self._logger.warning(\n                 f\"Failed to clear tmux history for session {self._session_name}. \"\n",
+  "github_state": "closed",
+  "github_created_at": "2025-07-15T23:00:01Z",
+  "github_updated_at": "2025-07-24T23:39:44Z",
+  "github_author": "TheMikeMerrill",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2025-07-24T23:39:43Z",
+  "github_merged_at": "2025-07-24T23:39:43Z",
+  "candidate_benchmark_names": [
+    "terminal-bench-1"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The upstream README identifies Terminal-Bench-Core v0.1.1 as the TB1 leaderboard dataset served by this harness. Before merged PR #475, the separate test session passed an empty Docker exec user. Docker Engine resolves an empty exec user to the container-configured user, so a task image configured with a non-root user also ran the separate test session under that user. The current harness requests a root user for a separate test session, and tmux startup, key delivery, completion waits, and pane capture all use the session user. The reported user-selection defect is absent from the current harness.",
+  "reviewed_at": "2026-12-12T10:22:53Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench-1/pull/475",
+    "https://github.com/harbor-framework/terminal-bench-1/pull/475#issuecomment-3079540133",
+    "https://github.com/harbor-framework/terminal-bench-1/commit/f0bef157751e02527e41bb50666c36647db278b0",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/45a2213230877eee93c0c950e19400b0d8f22331/terminal_bench/harness/harness.py#L496-L499",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/45a2213230877eee93c0c950e19400b0d8f22331/terminal_bench/terminal/terminal.py#L63-L84",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/45a2213230877eee93c0c950e19400b0d8f22331/terminal_bench/terminal/tmux_session.py#L127-L128",
+    "https://github.com/docker/docker-py/blob/a3652028b1ead708bd9191efb286f909ba6c2a49/docker/api/exec_api.py#L7-L54",
+    "https://github.com/moby/moby/blob/af898abe44662d9554fb15ee4d4a7307f1b8e315/daemon/exec.go#L120-L130",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/README.md#L75-L84",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/registry.json#L97-L105",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/harness/harness.py#L766-L777",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/terminal/terminal.py#L63-L84",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/terminal/tmux_session.py#L128-L129",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/terminal/tmux_session.py#L208-L230",
+    "https://github.com/harbor-framework/terminal-bench-1/blob/d28711d0da2675d0bb1d56de45ae5df6082438a3/terminal_bench/terminal/tmux_session.py#L309-L319"
+  ]
+}

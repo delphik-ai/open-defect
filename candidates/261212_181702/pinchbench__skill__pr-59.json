@@ -1,0 +1,36 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/59",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 59,
+  "title": "fix: clean OpenClaw template files from judge workspace to prevent grading failures",
+  "body": "## Problem\n\nWhen `openclaw agents add` creates the judge agent, it scaffolds `AGENTS.md`, `SOUL.md`, `BOOTSTRAP.md` and other template files into the workspace. These files instruct the agent to perform a bootstrap/personality flow (read SOUL.md, introduce itself, etc.) before processing any prompt.\n\nThis causes the **judge agent to ignore the grading prompt entirely** and output bootstrap text like `I'm Claw 🦾, bootstrap complete...` instead of the expected JSON scores. The JSON parser then fails with `Failed to parse judge JSON response`, giving **0 scores to all `llm_judge` and `hybrid` tasks** — regardless of how well the tested model actually performed.\n\n## Impact\n\nIn our testing with `doubao-seed-2.0-pro`:\n- **13 out of 23 tasks** were affected (7 pure `llm_judge` + 6 `hybrid`)\n- Reported score: **40%** (9.19/23)\n- Estimated actual score: **70%+** (after excluding judge failures)\n- All affected tasks had `breakdown: {}` and `notes: \"\"` — the judge never evaluated them\n\n## Root Cause\n\n```\nopenclaw agents add judge-agent\n→ scaffolds AGENTS.md, SOUL.md, BOOTSTRAP.md into workspace\n→ AGENTS.md says: \"Before doing anything, read SOUL.md, USER.md...\"\n→ Judge receives grading prompt but executes bootstrap flow instead\n→ Outputs personality text, not JSON\n→ _parse_judge_response finds no JSON → returns {}\n→ score = 0.0 for all judge-graded tasks\n```\n\nNote: `prepare_task_workspace` (for the tested agent) does `shutil.rmtree` before each task, so the tested agent is unaffected. Only the judge workspace persists these template files.\n\n## Fix\n\nAdd `_clean_judge_workspace()` that removes OpenClaw-scaffolded template files (`AGENTS.md`, `SOUL.md`, `BOOTSTRAP.md`, etc.) after agent creation, ensuring the judge operates as a pure grading function.\n\nThe cleanup runs on every `_ensure_judge_agent` call (idempotent), so it also handles cases where the agent already exists but the workspace was previously polluted.\n\n## Testing\n\n- Verified that after cleaning template files mid-run, subsequent `llm_judge` tasks received proper JSON scores\n- The fix is backward-compatible — if the workspace is already clean, it's a no-op",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/scripts/lib_grading.py b/scripts/lib_grading.py\nindex a345e8d6..5a789152 100644\n--- a/scripts/lib_grading.py\n+++ b/scripts/lib_grading.py\n@@ -296,10 +296,40 @@ def _ensure_judge_agent(judge_agent_prefix: str, judge_model: str, skill_dir: Pa\n     model_slug = slugify_model(judge_model)\n     agent_id = f\"{judge_agent_prefix}-{model_slug}\"\n     workspace = Path(\"/tmp/pinchbench/judge/workspace\")\n-    ensure_agent_exists(agent_id, judge_model, workspace)\n+    created = ensure_agent_exists(agent_id, judge_model, workspace)\n+    # OpenClaw `agents add` scaffolds AGENTS.md, SOUL.md, BOOTSTRAP.md, etc.\n+    # into the workspace. These template files instruct the agent to perform a\n+    # bootstrap / personality flow (read SOUL.md, do introductions, etc.)\n+    # instead of acting as a pure grading function. Remove them so the judge\n+    # only responds to the grading prompt with JSON.\n+    _clean_judge_workspace(workspace)\n     return agent_id\n \n \n+def _clean_judge_workspace(workspace: Path) -> None:\n+    \"\"\"Remove OpenClaw-scaffolded template files that interfere with judge grading.\"\"\"\n+    import shutil\n+\n+    template_files = (\n+        \"AGENTS.md\", \"SOUL.md\", \"BOOTSTRAP.md\", \"HEARTBEAT.md\",\n+        \"IDENTITY.md\", \"TOOLS.md\", \"USER.md\", \"MEMORY.md\",\n+    )\n+    template_dirs = (\".git\", \"memory\")\n+    removed = 0\n+    for name in template_files:\n+        p = workspace / name\n+        if p.exists():\n+            p.unlink()\n+            removed += 1\n+    for name in template_dirs:\n+        d = workspace / name\n+        if d.is_dir():\n+            shutil.rmtree(d, ignore_errors=True)\n+            removed += 1\n+    if removed:\n+        logger.info(\"Cleaned %d template files/dirs from judge workspace\", removed)\n+\n+\n def _parse_judge_response(transcript: List[Dict[str, Any]]) -> Dict[str, Any]:\n     content_chunks: List[str] = []\n     for event in transcript:\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-16T15:27:19Z",
+  "github_updated_at": "2026-03-18T16:48:56Z",
+  "github_author": "JackyCSer",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-03-18T16:48:55Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #59 reports that OpenClaw bootstrap files caused the shared PinchBench judge to return onboarding text instead of JSON, yielding zero judge scores. The PR proposed cleaning the judge workspace and closed without merging. Merged PR #87 corroborates the failure and adds direct API judging. Merged PR #357 makes the API backend the default. In the latest public release, PinchBench v2.0.0, both synchronous and parallel grading use the direct API for llm_judge and hybrid tasks, with or without the --judge option. The OpenClaw judge code remains in a separate backend branch, but the released runner never selects it, so the reported bootstrap files cannot affect the benchmark's judge responses.",
+  "reviewed_at": "2026-12-12T11:22:16Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/59",
+    "https://github.com/pinchbench/skill/blob/ea4f93ecf2e884c2fb63464bec8398a222555212/scripts/lib_grading.py#L295-L330",
+    "https://github.com/pinchbench/skill/pull/87",
+    "https://github.com/pinchbench/skill/pull/357",
+    "https://github.com/pinchbench/skill/commit/c66617753b59d09d4b3fcc12ff20457fb0289a28",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/benchmark.py#L1032-L1070",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L114-L161",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L311-L349"
+  ]
+}

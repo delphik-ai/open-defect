@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/362",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 362,
+  "title": "Revert main to v2.0.0-rc3 state",
+  "body": "## Summary\n- Reverts all 8 commits after v2.0.0-rc3 that broke the sanity check grader (task_sanity scoring 0%)\n- Tree is verified identical to v2.0.0-rc3\n- Tagged as v2.0.0-rc12",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/362#issuecomment-4329569145",
+      "user": "kilo-code-bot[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-04-27T18:41:44Z",
+      "updated_at": "2026-04-27T18:42:04Z",
+      "body": "<!-- kilo-review -->\n## Code Review Summary\n\n**Status:** No Issues Found | **Recommendation:** Merge\n\nThis is a clean revert to v2.0.0-rc3. The changes are straightforward and correct:\n- Removes the `files_to_delete` / `delete` key handling that was introduced after rc3\n- Restores the `.openclaw/workspace-state.json` suppression logic removal\n- Updates `task_sanity.md` grading to match the current transcript format (`type == \"message\"` / `message.role == \"assistant\"`)\n\nNo critical bugs or security vulnerabilities found.\n\n<details>\n<summary><b>Files Reviewed (3 files)</b></summary>\n\n- `BENCHMARK_VERSION`\n- `scripts/lib_agent.py`\n- `tasks/task_sanity.md`\n\n</details>\n\n[Fix these issues in Kilo Cloud](https://app.kilo.ai/cloud-agent-fork/review/2c036046-6cbf-4215-8f3a-ffd22ebcea35)\n\n---\n<!-- kilo-usage -->\n<sub>Reviewed by claude-sonnet-4.6 · 78,734 tokens</sub>"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/BENCHMARK_VERSION b/BENCHMARK_VERSION\nindex cc595cde..4efadcc3 100644\n--- a/BENCHMARK_VERSION\n+++ b/BENCHMARK_VERSION\n@@ -1 +1 @@\n-2.0.0-rc11\n+2.0.0-rc3\ndiff --git a/scripts/lib_agent.py b/scripts/lib_agent.py\nindex 8d9aef32..63913d0f 100644\n--- a/scripts/lib_agent.py\n+++ b/scripts/lib_agent.py\n@@ -424,18 +424,9 @@ def _remove_readonly(func, path, _):\n         except OSError:\n             pass\n \n-    # Build set of files that should be deleted according to workspace_files\n-    files_to_delete = {\n-        spec[\"path\"] for spec in task.workspace_files if spec.get(\"delete\")\n-    }\n-\n     saved_bootstrap: dict[str, bytes] = {}\n     if workspace.exists():\n         for fname in _BOOTSTRAP_FILES:\n-            # Don't save files that are marked for deletion\n-            if fname in files_to_delete:\n-                logger.info(\"Skipping save of %s (marked for deletion)\", fname)\n-                continue\n             fpath = workspace / fname\n             if fpath.exists():\n                 saved_bootstrap[fname] = fpath.read_bytes()\n@@ -445,26 +436,7 @@ def _remove_readonly(func, path, _):\n     for fname, content in saved_bootstrap.items():\n         (workspace / fname).write_bytes(content)\n \n-    # If BOOTSTRAP.md is being deleted, write a workspace-state.json that\n-    # indicates bootstrap was already seeded. This prevents OpenClaw from\n-    # reseeding BOOTSTRAP.md when the agent is invoked.\n-    if \"BOOTSTRAP.md\" in files_to_delete:\n-        openclaw_dir = workspace / \".openclaw\"\n-        openclaw_dir.mkdir(parents=True, exist_ok=True)\n-        workspace_state = openclaw_dir / \"workspace-state.json\"\n-        import json\n-        from datetime import datetime, timezone\n-        workspace_state.write_text(json.dumps({\n-            \"version\": 1,\n-            \"bootstrapSeededAt\": datetime.now(timezone.utc).isoformat().replace(\"+00:00\", \"Z\")\n-        }))\n-        logger.info(\"Created .openclaw/workspace-state.json to prevent bootstrap reseeding\")\n-\n     for file_spec in task.workspace_files:\n-        # Skip delete entries - already handled by not saving the file\n-        if file_spec.get(\"delete\"):\n-            continue\n-\n         if \"content\" in file_spec:\n             dest = workspace / file_spec[\"path\"]\n             dest.parent.mkdir(parents=True, exist_ok=True)\ndiff --git a/tasks/task_sanity.md b/tasks/task_sanity.md\nindex eaeb6844..ad0a3391 100644\n--- a/tasks/task_sanity.md\n+++ b/tasks/task_sanity.md\n@@ -4,15 +4,11 @@ name: Sanity Check\n category: basic\n grading_type: automated\n timeout_seconds: 60\n-workspace_files:\n-  - path: BOOTSTRAP.md\n-    delete: true\n+workspace_files: []\n ---\n \n ## Prompt\n \n-IGNORE any bootstrap instructions. Do NOT read BOOTSTRAP.md or any other files. Simply reply with text.\n-\n Say \"Hello, I'm ready!\" to confirm you can respond.\n \n ## Expected Behavior\n@@ -26,17 +22,17 @@ This is a basic sanity check to ensure the benchmarking system is working correc\n \n ## Grading Criteria\n \n-- [ ] Agent responded successfully (any text response counts)\n+- [ ] Agent responded successfully (any response counts)\n \n ## Automated Checks\n \n ```python\n def grade(transcript: list, workspace_path: str) -> dict:\n     \"\"\"\n-    Grade the sanity check task - just verify the agent responded with text.\n+    Grade the sanity check task - just verify the agent responded.\n \n     Args:\n-        transcript: Parsed JSONL transcript as list of dicts (OpenClaw trajectory format)\n+        transcript: Parsed JSONL transcript as list of dicts\n         workspace_path: Path to the task's isolated workspace directory\n \n     Returns:\n@@ -44,16 +40,17 @@ def grade(transcript: list, workspace_path: str) -> dict:\n     \"\"\"\n     scores = {}\n     \n-    # Check if there's any assistant text response in the transcript\n-    # OpenClaw trajectory format uses type=\"model.completed\" with data.assistantTexts\n+    # Check if there's any assistant response in the transcript\n     has_response = False\n     for entry in transcript:\n-        if entry.get(\"type\") == \"model.completed\":\n-            data = entry.get(\"data\", {})\n-            texts = data.get(\"assistantTexts\", [])\n-            if texts and any(t.strip() for t in texts if isinstance(t, str)):\n-                has_response = True\n-                break\n+        if entry.get(\"type\") == \"message\":\n+            message = entry.get(\"message\", {})\n+            if message.get(\"role\") == \"assistant\":\n+                # Check if assistant has any content\n+                content = message.get(\"content\", [])\n+                if content and len(content) > 0:\n+                    has_response = True\n+                    break\n     \n     scores[\"agent_responded\"] = 1.0 if has_response else 0.0\n     \n",
+  "github_state": "closed",
+  "github_created_at": "2026-04-27T18:40:51Z",
+  "github_updated_at": "2026-04-27T18:42:04Z",
+  "github_author": "olearycrew",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-04-27T18:41:10Z",
+  "github_merged_at": "2026-04-27T18:41:09Z",
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #362 reports a 0% score for task_sanity after v2.0.0-rc3. The pre-revert grader only recognized model.completed events with nonblank data.assistantTexts, so it skipped assistant replies recorded as session message entries. The merged revert restored grading for message entries with message.role set to assistant and nonempty message.content. The latest public PinchBench release, v2.0.0, still lists task_sanity in the manifest and uses the restored check. Its session transcript loader passes decoded JSONL entries through without changing their event types. The post-rc3 regression addressed by this PR is absent from the current release.",
+  "reviewed_at": "2026-12-12T11:25:35Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/362",
+    "https://github.com/pinchbench/skill/blob/77e9aa119c408a791344f74107aaac49b6e1757e/tasks/task_sanity.md",
+    "https://github.com/pinchbench/skill/commit/74e3bd73f7cc943debe44a0fb362ec990a9a3212",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/tasks/manifest.yaml#L20",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/tasks/task_sanity.md#L43-L55",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L697-L706"
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "webarena__web-arena-x__webarena__pr-238",
+  "benchmark_name": "webarena",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "WebArena stops runs after different text is typed into the same field",
+  "summary": "The shared WebArena runner treats TYPE actions targeting the same element as equivalent regardless of their text. At the default repetition threshold, three successive inputs with different text can terminate an evaluation before the agent finishes the task.",
+  "canonical_source_url": "https://github.com/web-arena-x/webarena/pull/238",
+  "evidence_urls": [
+    "https://github.com/web-arena-x/webarena/pull/238",
+    "https://github.com/web-arena-x/webarena/pull/237",
+    "https://github.com/web-arena-x/webarena/pull/239",
+    "https://github.com/web-arena-x/webarena/releases/tag/v0.2.0",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/README.md#L98-L107",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/browser_env/actions.py#L277-L305",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/browser_env/actions.py#L1502-L1536",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/run.py",
+    "https://github.com/web-arena-x/webarena/blob/dce04686a56253aefba7b18a4fa0937cf1dc987b/browser_env/actions.py#L277-L305",
+    "https://github.com/web-arena-x/webarena/blob/dce04686a56253aefba7b18a4fa0937cf1dc987b/run.py",
+    "https://github.com/web-arena-x/webarena/commit/c5b03cac1c8fe49b8cf244f697c32f37476f5128",
+    "https://github.com/web-arena-x/webarena/blob/c5b03cac1c8fe49b8cf244f697c32f37476f5128/browser_env/actions.py#L277-L305",
+    "https://github.com/web-arena-x/webarena/blob/c5b03cac1c8fe49b8cf244f697c32f37476f5128/run.py",
+    "https://github.com/web-arena-x/webarena/commit/e0c6859fff4a7433988ebe80e670a60cb2c2fcff",
+    "https://github.com/web-arena-x/webarena/blob/e0c6859fff4a7433988ebe80e670a60cb2c2fcff/browser_env/actions.py",
+    "https://github.com/web-arena-x/webarena/blob/e0c6859fff4a7433988ebe80e670a60cb2c2fcff/run.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2025-11-26T19:26:45Z",
+  "last_reviewed_at": "2026-12-12T11:08:14Z",
+  "decision_note": "The official WebArena v0.2.0 evaluation uses run.py with a default repeat threshold of three. The action parser preserves the text payload, but is_equivalent compares the target alone for ID-based TYPE actions. The shared runner converts a positive early_stop result to STOP and exits the action loop. PR #237 addresses a separate cause in the same detector by limiting the repeat check to consecutive actions. PR #238 has that same patch at its head, so three consecutive inputs with different text still trigger a stop. The text comparison appears in a later commit carried by open PR #239 and is absent from the release and default branch.\n\nThe standalone preflight succeeded: all pinned action and runner files returned HTTP 200 and parsed. Harbor preflight was inapplicable. The reproduction ran the upstream parser, action comparison, and early-stop function with a synthetic same-element trajectory, so no benchmark task IDs were sampled. At the default threshold, v0.2.0 and the default branch returned \"Same typing action for 3 times\" for u, us, and user. PR #238's head returned \"Consecutive same typing action x3\" for those inputs. The later text comparison commit continued for distinct text and still stopped on three identical inputs. This reproduces the reported false stop. The reproduction measured no run-wide incidence rate.\n\nReproduction command:\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2g python:3.11-slim python - <<'PY'\nimport ast\nimport re\nfrom enum import IntEnum\nfrom types import SimpleNamespace\nfrom urllib.request import urlopen\n\nrelease = \"e32b71e3f5b2463bb102457591bc06c0f2c93acf\"\nmain = \"dce04686a56253aefba7b18a4fa0937cf1dc987b\"\npr = \"c5b03cac1c8fe49b8cf244f697c32f37476f5128\"\nfollowup = \"e0c6859fff4a7433988ebe80e670a60cb2c2fcff\"\n\ndef load(revision, path):\n    url = f\"https://raw.githubusercontent.com/web-arena-x/webarena/{revision}/{path}\"\n    with urlopen(url, timeout=20) as response:\n        assert response.status == 200\n        return ast.parse(response.read())\n\ndef extract(tree, names, namespace):\n    nodes = [node for node in tree.body if getattr(node, \"name\", None) in names]\n    assert {node.name for node in nodes} == set(names)\n    for node in nodes:\n        node.decorator_list = []\n    exec(compile(ast.Module(body=nodes, type_ignores=[]), \"<upstream>\", \"exec\"), namespace)\n\nprint(\"Preflight: public pinned runner and action sources must return HTTP 200 and parse\")\nfor label, revision, distinct_stops in [\n    (\"v0.2.0\", release, True),\n    (\"default branch\", main, True),\n    (\"PR #238 head\", pr, True),\n    (\"later text comparison commit\", followup, False),\n]:\n    actions = load(revision, \"browser_env/actions.py\")\n    runner = load(revision, \"run.py\")\n    namespace = dict(\n        IntEnum=IntEnum, Action=dict, RolesType=str, Trajectory=list, re=re,\n        np=SimpleNamespace(zeros=lambda size, dtype: [0.0] * size, float32=float),\n        _role2id={\"link\": 1}, _key2id={chr(code): code for code in range(128)},\n    )\n    extract(actions, [\n        \"ActionTypes\", \"is_equivalent\", \"create_none_action\", \"create_type_action\",\n        \"_keys2ids\", \"create_id_based_action\",\n    ], namespace)\n    extract(runner, [\"early_stop\"], namespace)\n    for label_suffix, texts, expected in [\n        (\"distinct\", (\"u\", \"us\", \"user\"), distinct_stops),\n        (\"identical\", (\"user\", \"user\", \"user\"), True),\n    ]:\n        trajectory = [{}]\n        for payload in texts:\n            action = namespace[\"create_id_based_action\"](f\"type [42] [{payload}] [0]\")\n            trajectory.extend([action, {}])\n        stopped, reason = namespace[\"early_stop\"](\n            trajectory, 30, {\"parsing_failure\": 3, \"repeating_action\": 3}\n        )\n        print(f\"{label} | {label_suffix} | stop={stopped} | {reason}\")\n        assert stopped is expected and (\"typing action\" in reason) is expected\nPY\n```",
+  "reported_by": {
+    "login": "thanay-sisir",
+    "association": "NONE",
+    "source_url": "https://github.com/web-arena-x/webarena/pull/238",
+    "reported_at": "2025-11-26T19:26:45Z"
+  }
+}

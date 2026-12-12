@@ -1,0 +1,73 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/nuprl/MultiPL-E/issues/47",
+  "repo": "nuprl/multipl-e",
+  "source_type": "github_issue",
+  "github_number": 47,
+  "title": "Java transpiled test failing with optional output",
+  "body": "For example, with HumanEval_90_next_smallest, the java transpiled signature is \r\n\r\n```java\r\npublic static Optional<Long> nextSmallest(ArrayList<Long> lst) {\r\n```\r\n\r\nHowever, in the unit test below, it is not testing for `Optional.of` kind when output is not null\r\n```java\r\n    public static void main(String[] args) {\r\n    assert(nextSmallest((new ArrayList<Long>(Arrays.asList((long)1l, (long)2l, (long)3l, (long)4l, (long)5l)))).equals(2l));\r\n    assert(nextSmallest((new ArrayList<Long>(Arrays.asList((long)5l, (long)1l, (long)4l, (long)3l, (long)2l)))).equals(2l));\r\n    assert(nextSmallest((new ArrayList<Long>(Arrays.asList()))).equals(Optional.empty()));\r\n    assert(nextSmallest((new ArrayList<Long>(Arrays.asList((long)1l, (long)1l)))).equals(Optional.empty()));\r\n    assert(nextSmallest((new ArrayList<Long>(Arrays.asList((long)1l, (long)1l, (long)1l, (long)1l, (long)0l)))).equals(1l));\r\n    assert(nextSmallest((new ArrayList<Long>(Arrays.asList((long)1l, (long)1l)))).equals(Optional.empty()));\r\n    assert(nextSmallest((new ArrayList<Long>(Arrays.asList((long)-35l, (long)34l, (long)12l, (long)-45l)))).equals(-35l));\r\n    }\r\n```\r\n\r\nwhere the first assert should have been \r\n```java\r\nassert(nextSmallest((new ArrayList<Long>(Arrays.asList((long)1l, (long)2l, (long)3l, (long)4l, (long)5l)))).equals(Optional.of(2l)));\r\n```\r\n\r\nOtherwise, no generated function with output type `Optional<Long>` can satisfy any of these unit tests. I believe there are (at least) 5 instances of this error:\r\n```\r\nHumanEval_90_next_smallest\r\nHumanEval_162_string_to_md5\r\nHumanEval_136_largest_smallest_integers\r\nHumanEval_12_longest\r\nHumanEval_128_prod_signs\r\n```\r\n\r\nThe looks like it may get into the cpp transpiler, so maybe best if the author can make some quick corrections here.\r\n\r\nThanks so much!\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/issues/47#issuecomment-1487393507",
+      "user": "abhijangda",
+      "author_association": "COLLABORATOR",
+      "created_at": "2023-03-28T18:13:48Z",
+      "updated_at": "2023-03-28T18:13:48Z",
+      "body": "Thank you for reporting this. I will soon have a fix for this."
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/issues/47#issuecomment-1519138036",
+      "user": "arjunguha",
+      "author_association": "MEMBER",
+      "created_at": "2023-04-23T19:25:08Z",
+      "updated_at": "2023-04-23T19:51:19Z",
+      "body": "A little update on this. I have not yet updated the MultiPL-E dataset on the HF Hub. However, I have updated them in this repo. I have a little script that identifies cases where the test cases in completions files are not the same as the test cases in this repo:\r\n\r\nhttps://github.com/nuprl/MultiPL-E/blob/main/check_test_consistency.py\r\n\r\nOn Java, it correctly identifies exactly the files that @PootieT  reports.\r\n\r\nOn a certain model, this improved pass@1 from 25.83% to ~25.97%~ 27.21%."
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/issues/47#issuecomment-6357018663",
+      "user": "GhuumiRuma",
+      "author_association": "NONE",
+      "created_at": "2026-10-23T03:57:56Z",
+      "updated_at": "2026-10-23T03:57:56Z",
+      "body": "`HumanEval_136_largest_smallest_integers` is still broken in Java after #48. At revision 28441b6 (2025-07-15) of `nuprl/MultiPL-E`, config `humaneval-java`, none of its 11 expected values has the declared type `Pair<Optional<Long>, Optional<Long>>`. Each applies `Optional.of` at the wrong level:\r\n\r\n```java\r\nassert(largestSmallestIntegers(…).equals(Pair.with(Optional.of(Optional.empty()), Optional.of(1l))));   // (None, 1)\r\nassert(largestSmallestIntegers(…).equals(Optional.of(Pair.with(-2l, 1l))));                            // (-2, 1)\r\nassert(largestSmallestIntegers(…).equals(Pair.with(Optional.of(-1l), Optional.of(Optional.empty())))); // (-1, None)\r\n```\r\n\r\nA `Pair` never equals an `Optional`, and the first assertion already fails for a correct answer, so no completion can pass. All 50 `starcoder2_15b` completions for this problem in `nuprl/MultiPL-E-completions` end in `java.lang.AssertionError`. The prompt's examples show the same values.\r\n\r\n`dataset_builder/humaneval_to_java.py` on `main` still writes them, in two places:\r\n\r\n- `gen_tuple`, inherited from `humaneval_to_cpp.py`, wraps each element of a tuple that holds `None` with `gen_optional`. In C++ that gives `std::optional<long>(std::nullopt)`, which is empty. Java's `gen_optional` gives `Optional.of(Optional.empty())` instead.\r\n- `update_type` wraps the value in `Optional.of` whenever `expected_type.find(self.optional_type) != -1`. That also matches `Pair<Optional<Long>, Optional<Long>>`, so a pair without `None` is wrapped whole.\r\n\r\nThe expected values should be:\r\n\r\n```java\r\nPair.with(Optional.empty(), Optional.of(1l))   // (None, 1)\r\nPair.with(Optional.of(-2l), Optional.of(1l))   // (-2, 1)\r\nPair.with(Optional.empty(), Optional.empty())  // (None, None)\r\nPair.with(Optional.of(-1l), Optional.empty())  // (-1, None)\r\n```\r\n\r\nFound while adding MultiPL-E to [Kumaru](https://github.com/monicarivera-work/kumaru_agent)'s benchmarks.\r\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2023-03-28T15:03:03Z",
+  "github_updated_at": "2026-10-23T03:57:56Z",
+  "github_author": "PootieT",
+  "github_author_association": "NONE",
+  "github_closed_at": "2023-03-29T23:39:40Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "multipl-e"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "multipl-e",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "multipl-e__nuprl__multipl-e__issue-47",
+  "task_names": [
+    "HumanEval_136_largest_smallest_integers"
+  ],
+  "resolution": "found",
+  "defect_title": "Misplaced Java Optional wrappers make HumanEval 136 reject correct solutions",
+  "summary": "In MultiPL-E's humaneval-java split, all 11 assertions for HumanEval_136_largest_smallest_integers compare the declared Pair<Optional<Long>, Optional<Long>> result against malformed expected values. The tests wrap the whole pair in Optional.of when both components are present and wrap Optional.empty() in Optional.of when a component is absent. A correct implementation fails the first assertion.",
+  "decision_note": "Merged PR #48 corrected the four reported Java tasks with top-level Optional returns: HumanEval_12_longest, HumanEval_90_next_smallest, HumanEval_128_prod_signs, and HumanEval_162_string_to_md5. Their assertions in the latest public nuprl/MultiPL-E release (revision 28441b6024e71d4a1c1c0f6bf171c935cd5a43f2) use Optional.of for present values and Optional.empty() for absent values. The humaneval-java test row for HumanEval_136_largest_smallest_integers still has six assertions with nested Optional.empty() values and five with Optional.of around an entire Pair. The Java translator's update_type matches Optional anywhere in the declared return type, and the inherited C++ gen_tuple invokes Java's gen_optional on every element of a tuple containing None. Java's gen_optional wraps an already-empty Optional, so the first expected value is Pair.with(Optional.of(Optional.empty()), Optional.of(1l)) where the original test requires an empty first component. Issue #195 corroborates the remaining Java defect. The current Java translator still emits these expectations.",
+  "reviewed_at": "2026-12-12T09:33:54Z",
+  "checked_urls": [
+    "https://github.com/nuprl/MultiPL-E/issues/47",
+    "https://github.com/nuprl/MultiPL-E/issues/47#issuecomment-6357018663",
+    "https://github.com/nuprl/multipl-e/pull/48",
+    "https://github.com/nuprl/multipl-e/commit/7a07610546a011af98c1dc202ed50d074b1527f7",
+    "https://github.com/nuprl/multipl-e/commit/2922a5e8ac6cfbe16fcaee3d054c6162c517425a",
+    "https://github.com/nuprl/multipl-e/issues/195",
+    "https://github.com/nuprl/multipl-e/blob/c9c7ed06b74d58811aa5f6b4de439588767a1366/dataset_builder/humaneval_to_java.py#L81-L89",
+    "https://github.com/nuprl/multipl-e/blob/c9c7ed06b74d58811aa5f6b4de439588767a1366/dataset_builder/humaneval_to_java.py#L209-L228",
+    "https://github.com/nuprl/multipl-e/blob/c9c7ed06b74d58811aa5f6b4de439588767a1366/dataset_builder/humaneval_to_cpp.py#L340-L357",
+    "https://github.com/nuprl/multipl-e/blob/c9c7ed06b74d58811aa5f6b4de439588767a1366/datasets/originals/HumanEval_136_largest_smallest_integers.py#L21-L35",
+    "https://huggingface.co/datasets/nuprl/MultiPL-E/blob/28441b6024e71d4a1c1c0f6bf171c935cd5a43f2/humaneval-java/test-00000-of-00001.parquet",
+    "https://huggingface.co/datasets/nuprl/MultiPL-E/blob/28441b6024e71d4a1c1c0f6bf171c935cd5a43f2/humaneval-cpp/test-00000-of-00001.parquet"
+  ]
+}

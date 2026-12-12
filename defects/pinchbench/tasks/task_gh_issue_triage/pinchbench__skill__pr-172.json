@@ -1,0 +1,36 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "pinchbench__pinchbench__skill__pr-172",
+  "benchmark_name": "pinchbench",
+  "scope": "task_specific",
+  "task_names": [
+    "task_gh_issue_triage"
+  ],
+  "resolution": "found",
+  "title": "PinchBench drops the mock GitHub token for the issue triage task",
+  "summary": "The PinchBench runner drops the fws-provided GH_TOKEN before launching OpenClaw for task_gh_issue_triage. On a runner with no existing GitHub credentials, gh cannot authenticate to the mock service for the issue and pull request operations required by the task.",
+  "canonical_source_url": "https://github.com/pinchbench/skill/pull/172",
+  "evidence_urls": [
+    "https://github.com/pinchbench/skill/pull/172",
+    "https://github.com/pinchbench/skill/pull/172#issuecomment-4216419925",
+    "https://github.com/pinchbench/skill/pull/172#issuecomment-4224449061",
+    "https://github.com/pinchbench/skill/commit/4bafe7449b8e83a24b16fd009f15181e0642828f",
+    "https://github.com/pinchbench/skill/commit/64dfa4608a098de45bccec4e0311a600a8526cf5",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/tasks/manifest.yaml#L215-L226",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/tasks/task_gh_issue_triage.md",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_fws.py#L16-L86",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_agent.py#L895-L920",
+    "https://github.com/pinchbench/skill/blob/819384ae830492365b8363fc26bc2602e73f216d/scripts/lib_fws.py#L16-L86"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-04-08T04:09:47Z",
+  "last_reviewed_at": "2026-12-12T11:21:46Z",
+  "decision_note": "PR #172 reported that gh lacked the mock token. Its merged --local change lets the OpenClaw process inherit the runner environment and the follow-up test confirmed that Google Workspace calls reached the mock. PR #308 renamed the GitHub task to task_gh_issue_triage, which appears in the PinchBench v2.0.0 manifest. Its instructions require the fws environment, and its grader checks the gh operations used to list and read issues and pull requests and to comment. The released start_fws function omits GH_TOKEN from the environment keys it imports. The default branch retains that filter.\n\nA standalone Docker reproduction required no Harbor preflight. It covered task_gh_issue_triage using the released start_fws function, fws 0.3.1, and the real gh CLI with an empty credential configuration. fws server env exported GH_TOKEN. With the environment supplied by start_fws, GH_TOKEN was absent and gh auth token exited 1 with a missing-token message. The control added the exports from fws server env, and gh auth token exited 0 and returned the mock token. This reproduces the authentication failure reported in PR #172 at the launcher-to-CLI boundary.\n\n```sh\ndocker run --rm -i --cpus 1 --memory 2048m --workdir / node:22-bookworm bash -euc 'apt-get update -qq && apt-get install -y -qq gh python3 >/dev/null && npm install --silent -g @juppytt/fws@0.3.1 && mkdir pinchbench-release && curl -fsSL https://codeload.github.com/pinchbench/skill/tar.gz/47efe9bf5e14ae52dd9764c5e831317442b054a5 | tar xz --strip-components=1 -C pinchbench-release && python3 -' <<'PY'\nimport os\nimport pathlib\nimport shlex\nimport subprocess\nimport tempfile\nimport types\n\nroot = pathlib.Path(\"pinchbench-release\")\nsource = (root / \"scripts/lib_fws.py\").read_text()\ntask = (root / \"tasks/task_gh_issue_triage.md\").read_text()\nassert \"npm:@juppytt/fws\" in task and \"cli:gh\" in task\nassert 'cmd.insert(2, \"--local\")' in (root / \"scripts/lib_agent.py\").read_text()\nfws = types.ModuleType(\"lib_fws\")\nexec(compile(source, \"scripts/lib_fws.py\", \"exec\"), fws.__dict__)\n\nwith tempfile.TemporaryDirectory() as home:\n    for key in (\"GH_TOKEN\", \"GITHUB_TOKEN\", \"GH_ENTERPRISE_TOKEN\", \"GITHUB_ENTERPRISE_TOKEN\", \"GH_HOST\", \"GH_CONFIG_DIR\", \"XDG_CONFIG_HOME\"):\n        os.environ.pop(key, None)\n    os.environ[\"HOME\"] = home\n    os.environ[\"GH_CONFIG_DIR\"] = home\n    assert fws.is_fws_task({\"category\": \"skills\", \"prerequisites\": [\"npm:@juppytt/fws\", \"cli:gh\"]})\n    original = fws.start_fws()\n    try:\n        exports = subprocess.check_output([\"fws\", \"server\", \"env\"], text=True)\n        mock = {}\n        for line in exports.splitlines():\n            if line.startswith(\"export \") and \"=\" in line:\n                key, _, value = line[7:].partition(\"=\")\n                words = shlex.split(value)\n                if len(words) == 1:\n                    mock[key] = words[0]\n        with_mock = dict(os.environ, **mock)\n        assert mock.get(\"GH_TOKEN\")\n        cmd = [\"gh\", \"auth\", \"token\", \"--hostname\", \"github.com\"]\n        actual = subprocess.run(cmd, capture_output=True, text=True)\n        control = subprocess.run(cmd, env=with_mock, capture_output=True, text=True)\n        print(\"task_gh_issue_triage: fws exports GH_TOKEN =\", bool(mock.get(\"GH_TOKEN\")))\n        print(\"released launcher: GH_TOKEN present =\", \"GH_TOKEN\" in os.environ, \"; gh auth token exit =\", actual.returncode, \"; no token message =\", \"no oauth token\" in actual.stderr.lower())\n        print(\"control with fws exports: gh auth token exit =\", control.returncode, \"; token matches mock =\", control.stdout.strip() == mock[\"GH_TOKEN\"])\n        assert \"GH_TOKEN\" not in os.environ and actual.returncode != 0\n        assert control.returncode == 0 and control.stdout.strip() == mock[\"GH_TOKEN\"]\n    finally:\n        fws.stop_fws(original)\nPY\n```",
+  "reported_by": {
+    "login": "juppytt",
+    "association": "CONTRIBUTOR",
+    "source_url": "https://github.com/pinchbench/skill/pull/172",
+    "reported_at": "2026-04-08T04:09:47Z"
+  }
+}

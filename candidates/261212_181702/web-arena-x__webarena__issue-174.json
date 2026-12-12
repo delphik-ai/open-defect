@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/web-arena-x/webarena/issues/174",
+  "repo": "web-arena-x/webarena",
+  "source_type": "github_issue",
+  "github_number": 174,
+  "title": "Task 447 evaluation seems incorrect",
+  "body": "The test asserts that the page content (program_html) of `__GITLAB__/dashboard/issues?scope=all&state=opened&assignee_username=Seirdy` contains \"linking to an accessibility statement\". I can verify that the task has been correctly completed by going to the url (see screenshot below). This page, although it visually looks correct, is failing the test.\r\n<img width=\"1422\" alt=\"Screen Shot 2024-09-03 at 3 35 04 PM\" src=\"https://github.com/user-attachments/assets/7f5771c3-f08e-45d0-a7f2-2d2bd0e3c45b\">\r\n(I presume this is an issue with other tasks for the same template.) Please let me know what I might be doing wrong.",
+  "comments": [
+    {
+      "url": "https://github.com/web-arena-x/webarena/issues/174#issuecomment-2367225454",
+      "user": "shuyanzhou",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2024-09-23T04:40:08Z",
+      "updated_at": "2024-09-23T04:40:08Z",
+      "body": "Thank you for reporting it. The screenshot looks right to me as well. The checker in this case is supposed to simply check if `linking to an accessibility statement` is in the HTML. \r\n![image](https://github.com/user-attachments/assets/e70d8172-1a99-4dc2-b565-496ab3b3c81e)\r\n\r\nI was wondering if this may be an issue of not retrieving the full HTML during one evaluation. Can you see what is the value of `selected_element` [here](https://github.com/web-arena-x/webarena/blob/main/evaluation_harness/evaluators.py#L277)?\r\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2024-09-03T22:39:19Z",
+  "github_updated_at": "2024-09-23T04:40:09Z",
+  "github_author": "allanraventos",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "webarena"
+  ],
+  "terminal_status": "unverified",
+  "audit_level": "L3",
+  "decision_note": "The prompt, GitLab dashboard URL, and expected issue-title fragment identify task 447 in original WebArena v0.2.0. The release and default-branch task rows retain the same dashboard check. The report and reply screenshots show Rohan Kumar's filtered dashboard listing issue 71 in byteblaze/a11y-webring.club. The reply asks for the HTML captured during the failing evaluation, and the thread contains no such capture. The source reads page.content() after a three-second wait and searches the serialized HTML for the title fragment.\n\nHarbor preflight was inapplicable to the direct container checks. The GitLab registry image startup probe was stopped after about five minutes while the sandbox was still being provisioned. The probe never ran inside the image. The standalone Chromium check sampled task 447 and ran the released evaluator logic against a dashboard fixture reconstructed from the screenshots. With the issue row present, the captured HTML contained the fragment and the score was 1.0. With the row omitted, the fragment was absent and the score was 0.0. The controls did not reproduce the reported false negative on a seeded GitLab dashboard or establish a shared defect in other tasks.\n\nGitLab image startup probe:\n\n```sh\ndocker run --rm --platform linux/amd64 --cpus 2 --memory 8192m docker.io/webarenaimages/gitlab-populated-final@sha256:5e367035617c9419c2123a8319b77a26cdeb1525fbd82913ba8fcfc12d7e2d57 /bin/bash -lc 'test -x /opt/gitlab/embedded/bin/runsvdir-start && gitlab-ctl status'\n```\n\nChromium control:\n\n```sh\ndocker run --rm --platform linux/amd64 -i mcr.microsoft.com/playwright/python:v1.32.1-jammy bash -se <<'WEBARENA_447_CONTROL'\nset -eu\npython -m pip -q install playwright==1.32.1\npython - <<'PY'\nimport ast\nimport html\nimport json\nimport re\nimport threading\nimport time\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom urllib.request import urlopen\n\nfrom playwright.sync_api import sync_playwright\n\nrelease = \"https://raw.githubusercontent.com/web-arena-x/webarena/e32b71e3f5b2463bb102457591bc06c0f2c93acf/\"\ndef read(path):\n    with urlopen(release + path, timeout=30) as response:\n        return response.read().decode()\n\nraw = read(\"config_files/test.raw.json\")\ntask_offset = re.search(r'^    \"task_id\": 447,', raw, re.M).start()\nrow, _ = json.JSONDecoder().raw_decode(raw[raw.rfind(\"\\n  {\", 0, task_offset) + 3:])\ntarget = row[\"eval\"][\"program_html\"][0]\nphrase = target[\"required_contents\"][\"must_include\"][0]\ntitle = \"[Feature suggestion] Support linking to an accessibility statement\"\n\ntree = ast.parse(read(\"evaluation_harness/evaluators.py\"))\nclasses = []\nfor node in tree.body:\n    if isinstance(node, ast.ClassDef) and node.name in {\"StringEvaluator\", \"HTMLContentEvaluator\"}:\n        node.bases = []\n        if node.name == \"StringEvaluator\":\n            node.body = [member for member in node.body if getattr(member, \"name\", \"\") in {\"clean_answer\", \"must_include\"}]\n        for member in node.body:\n            if isinstance(member, ast.FunctionDef):\n                member.decorator_list = [\n                    decorator for decorator in member.decorator_list\n                    if getattr(decorator, \"id\", \"\") != \"beartype\"\n                ]\n        classes.append(node)\nfuture = ast.parse(\"from __future__ import annotations\").body\nexec(compile(ast.Module(body=future + classes, type_ignores=[]), \"<released evaluators>\", \"exec\"))\n\nclass Dashboard(BaseHTTPRequestHandler):\n    show_issue = False\n\n    def do_GET(self):\n        assert self.path == \"/dashboard/issues?scope=all&state=opened&assignee_username=Seirdy\"\n        body = (\n            f'<li data-qa-issue-title=\"{html.escape(title)}\">{html.escape(title)}</li>'\n            if self.show_issue else \"\"\n        )\n        self.send_response(200)\n        self.send_header(\"Content-Type\", \"text/html; charset=utf-8\")\n        self.end_headers()\n        self.wfile.write((\"<html><body><ul>\" + body + \"</ul></body></html>\").encode())\n\nwith HTTPServer((\"127.0.0.1\", 0), Dashboard) as server, TemporaryDirectory() as scratch:\n    threading.Thread(target=server.serve_forever, daemon=True).start()\n    target[\"url\"] = target[\"url\"].replace(\"__GITLAB__\", f\"http://127.0.0.1:{server.server_port}\")\n    config = Path(scratch) / \"447.json\"\n    config.write_text(json.dumps(row))\n    with sync_playwright() as playwright:\n        browser = playwright.chromium.launch()\n        page = browser.new_page()\n        for show_issue in (True, False):\n            Dashboard.show_issue = show_issue\n            score = HTMLContentEvaluator()([], config, page)\n            present = phrase in page.content()\n            print(f\"task=447 fixture_shows_issue={show_issue} phrase_in_html={present} score={score}\", flush=True)\n            assert present == show_issue and score == float(show_issue)\n        browser.close()\n    server.shutdown()\nPY\nWEBARENA_447_CONTROL\n```",
+  "reviewed_at": "2026-12-12T09:57:21Z",
+  "checked_urls": [
+    "https://github.com/web-arena-x/webarena/issues/174",
+    "https://github.com/web-arena-x/webarena/issues/174#issuecomment-2367225454",
+    "https://github.com/user-attachments/assets/7f5771c3-f08e-45d0-a7f2-2d2bd0e3c45b",
+    "https://github.com/user-attachments/assets/e70d8172-1a99-4dc2-b565-496ab3b3c81e",
+    "https://github.com/web-arena-x/webarena/releases/tag/v0.2.0",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/config_files/test.raw.json#L14123-L14158",
+    "https://github.com/web-arena-x/webarena/blob/dce04686a56253aefba7b18a4fa0937cf1dc987b/config_files/test.raw.json#L14121-L14156",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/evaluation_harness/evaluators.py#L241-L308",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/evaluation_harness/evaluators.py#L77-L110",
+    "https://github.com/web-arena-x/webarena/blob/e32b71e3f5b2463bb102457591bc06c0f2c93acf/environment_docker/README.md#L57-L68",
+    "https://hub.docker.com/layers/webarenaimages/gitlab-populated-final/latest/images/sha256-5e367035617c9419c2123a8319b77a26cdeb1525fbd82913ba8fcfc12d7e2d57"
+  ]
+}

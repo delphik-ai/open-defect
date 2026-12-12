@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/pinchbench/skill/pull/372",
+  "repo": "pinchbench/skill",
+  "source_type": "github_pr",
+  "github_number": 372,
+  "title": "fix: snapshot workspace before parallel grading to prevent race condition",
+  "body": "Closes #365\n\n## Problem\n\nWhen parallel grading is enabled (`ThreadPoolExecutor` submitting `grade_task()` to a background thread), a race condition occurs:\n\n1. Main thread finishes task A, submits grading to background thread\n2. Main thread moves to task B, calls `prepare_task_workspace()` which **wipes and rebuilds** the shared agent workspace\n3. Background grader for task A calls `_read_workspace_files()` and reads **task B's** files instead of task A's\n\nThis causes transcript mismatches and incorrect grading scores.\n\n## Fix\n\nBefore submitting `grade_task` to the background thread, snapshot the workspace directory into an isolated temp directory (`tempfile.mkdtemp`). The snapshot copy is passed to the background grader via `execution_result[\"workspace\"]`, so it reads stable files regardless of what the main thread does next.\n\nKey changes:\n- Added `_snapshot_workspace_for_grading()` helper that copies the workspace tree and returns a patched `execution_result`\n- Snapshot temp directories are cleaned up in `_wait_for_pending_grade()` after grading completes\n- No behavior change when parallel grading is disabled (`--no-parallel-judge`)\n\n---\n🤖 This PR was opened by @olearycrew's OpenClaw bot. Please review carefully!",
+  "comments": [
+    {
+      "url": "https://github.com/pinchbench/skill/pull/372#issuecomment-4359663051",
+      "user": "kilo-code-bot[bot]",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-05-01T14:06:04Z",
+      "updated_at": "2026-05-01T14:06:23Z",
+      "body": "<!-- kilo-review -->\n## Code Review Summary\n\n**Status:** No Issues Found | **Recommendation:** Merge\n\nThe fix cleanly addresses the race condition by snapshotting the workspace into an isolated temp directory before submitting to the background grader. Cleanup is properly guarded and the no-parallel-judge path is unaffected.\n\n<details>\n<summary><b>Files Reviewed (1 file)</b></summary>\n\n- `scripts/benchmark.py`\n\n</details>\n\n---\n<!-- kilo-usage -->\n<sub>Reviewed by claude-4.6-sonnet-20260217 · 79,829 tokens</sub>"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/benchmark.py b/scripts/benchmark.py\nindex 61cf8677..499b4918 100644\n--- a/scripts/benchmark.py\n+++ b/scripts/benchmark.py\n@@ -18,9 +18,11 @@\n import logging\n import os\n import re\n+import shutil\n import statistics\n import subprocess\n import sys\n+import tempfile\n import time\n from concurrent.futures import Future, ThreadPoolExecutor\n from pathlib import Path\n@@ -652,6 +654,34 @@ def _log_category_summary(\n     return category_scores\n \n \n+def _snapshot_workspace_for_grading(execution_result: Dict[str, Any]) -> Dict[str, Any]:\n+    \"\"\"Snapshot the workspace directory so a background grader reads stable files.\n+\n+    When parallel grading is enabled, the main thread moves on to the next task\n+    and calls ``prepare_task_workspace`` which wipes and rebuilds the shared\n+    agent workspace.  If the background grader reads the live workspace it will\n+    see the *next* task's files instead of the current one's.\n+\n+    This function copies the workspace tree into an isolated temp directory and\n+    returns a shallow copy of *execution_result* whose ``workspace`` key points\n+    to the snapshot.  The caller is responsible for cleaning up the temp\n+    directory once grading is complete.\n+    \"\"\"\n+    workspace_path = execution_result.get(\"workspace\", \"\")\n+    snapshot_result = dict(execution_result)  # shallow copy\n+\n+    if workspace_path:\n+        src = Path(workspace_path)\n+        if src.exists() and src.is_dir():\n+            snapshot_dir = tempfile.mkdtemp(prefix=\"pinchbench_grade_snapshot_\")\n+            shutil.copytree(src, Path(snapshot_dir) / \"workspace\", dirs_exist_ok=True)\n+            snapshot_result[\"workspace\"] = str(Path(snapshot_dir) / \"workspace\")\n+            # Stash the root temp dir so we can clean it up later\n+            snapshot_result[\"_snapshot_tmpdir\"] = snapshot_dir\n+\n+    return snapshot_result\n+\n+\n def main():\n     \"\"\"Main entry point for the benchmark script.\"\"\"\n     # Determine tasks directory\n@@ -822,6 +852,7 @@ def _write_incremental_results():\n     pending_grade_task: Optional[Task] = None\n     pending_grade_result: Optional[Dict[str, Any]] = None\n     pending_grade_task_num: int = 0\n+    pending_grade_snapshot_dir: Optional[str] = None  # temp dir to clean up after grading\n \n     if use_parallel_judge:\n         judge_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=\"judge\")\n@@ -829,7 +860,7 @@ def _write_incremental_results():\n \n     def _wait_for_pending_grade() -> None:\n         \"\"\"Wait for any pending background grade to complete and record it.\"\"\"\n-        nonlocal pending_grade_future, pending_grade_task, pending_grade_result, pending_grade_task_num\n+        nonlocal pending_grade_future, pending_grade_task, pending_grade_result, pending_grade_task_num, pending_grade_snapshot_dir\n         if pending_grade_future is None:\n             return\n \n@@ -883,6 +914,11 @@ def _wait_for_pending_grade() -> None:\n             \"max\": max(task_scores),\n         }\n \n+        # Clean up workspace snapshot temp directory\n+        if pending_grade_snapshot_dir:\n+            shutil.rmtree(pending_grade_snapshot_dir, ignore_errors=True)\n+            pending_grade_snapshot_dir = None\n+\n         pending_grade_future = None\n         pending_grade_task = None\n         pending_grade_result = None\n@@ -955,12 +991,19 @@ def _wait_for_pending_grade() -> None:\n             )\n \n             if can_parallelize:\n+                # Snapshot workspace so the background grader reads stable\n+                # files even after the main thread rebuilds the workspace for\n+                # the next task.\n+                snapshot_result = _snapshot_workspace_for_grading(result)\n+                grade_kwargs[\"execution_result\"] = snapshot_result\n+\n                 # Submit grading to background thread\n                 pending_grade_future = judge_executor.submit(grade_task, **grade_kwargs)\n                 pending_grade_task = task\n                 pending_grade_result = result\n                 pending_grade_task_num = i\n-                logger.info(\"   Grading submitted to background thread\")\n+                pending_grade_snapshot_dir = snapshot_result.get(\"_snapshot_tmpdir\")\n+                logger.info(\"   Grading submitted to background thread (workspace snapshotted)\")\n                 # Don't wait - continue to next task\n                 # Results will be recorded when we call _wait_for_pending_grade()\n                 continue\n",
+  "github_state": "closed",
+  "github_created_at": "2026-05-01T14:05:06Z",
+  "github_updated_at": "2026-05-04T17:40:35Z",
+  "github_author": "ScuttleBot",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-05-04T17:40:35Z",
+  "github_merged_at": "2026-05-04T17:40:35Z",
+  "candidate_benchmark_names": [
+    "pinchbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "Before PR #372, the PinchBench runner submitted grading with the live agent workspace, which the next task could delete and rebuild while the grader was reading it. The merged fix is included in PinchBench v2.0.0, the latest public release. The release runner copies the workspace before submitting background grading, and the grader reads the copied workspace path from the submitted execution result.",
+  "reviewed_at": "2026-12-12T11:26:12Z",
+  "checked_urls": [
+    "https://github.com/pinchbench/skill/pull/372",
+    "https://github.com/pinchbench/skill/commit/2a233af03d021a44ba73720086fac4c9a122c136",
+    "https://github.com/pinchbench/skill/blob/99e290078a2484306a58d0bdaa672391fc909b41/scripts/benchmark.py#L957-L966",
+    "https://github.com/pinchbench/skill/blob/99e290078a2484306a58d0bdaa672391fc909b41/scripts/lib_agent.py#L404-L453",
+    "https://github.com/pinchbench/skill/releases/tag/v2.0.0",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/benchmark.py#L693-L718",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/benchmark.py#L1050-L1065",
+    "https://github.com/pinchbench/skill/blob/47efe9bf5e14ae52dd9764c5e831317442b054a5/scripts/lib_grading.py#L276-L288"
+  ]
+}
