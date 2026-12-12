@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/vis-nlp/ChartQAPro/issues/4",
+  "repo": "vis-nlp/chartqapro",
+  "source_type": "github_issue",
+  "github_number": 4,
+  "title": "Problem(s) with the evaluation script",
+  "body": "Hello,\n\nThe current evaluation script (`evaluate_predictions.py`) falls back to ANLS (which is character-level edit distance) for non-numeric answers:\n\n```\ndef evaluate_single_answer(\n    target: str,\n    prediction: str,\n    max_relative_change: float = 0.05\n) -> float:\n    \"\"\"\n    Evaluates a single target-prediction pair:\n    - Numeric within tolerance or exact year match inside this helper.\n    - Falls back to ANLS for text.\n    \"\"\"\n    t = target.strip().strip('%').strip()\n    p = prediction.strip().strip('%').strip()\n    #print(\"Stripped\", t, p)\n    # Attempt numeric\n    t_f = to_float(t)\n    p_f = to_float(p)\n    if t_f is not None and p_f is not None:\n        if t_f == 0.0:\n            return 1.0 if p_f == 0.0 else 0.0\n        change = abs(p_f - t_f) / abs(t_f)\n        return 1.0 if change <= max_relative_change else 0.0\n    # Fallback text\n    #print(\"P:\", p, \"T: \", t)\n    return anls_score(prediction=p.lower(), gold_labels=[t.lower()], threshold=0.5)\n```\n\nBecause ANLS is purely string-based, it awards high similarity to antonyms that share many characters. Example:\n\nGround-Truth (GT): Likely\n\nPrediction: Unlikely\n\nScore: 0.75\n\nPrinted via: `print(gt, pred, year_flags_per_row, score)` → `likely Unlikely ['NO'] 0.75`\n\nI built a small visualizer to display the chart, model output, and the script’s score. In that UI, anything >50% was marked “Correct” (ignore that label, it’s crude), but the underlying 0.75 similarity is still misleading for evaluation.\n\n**Screenshots**\n\n1. Opposite-label case (“Likely” vs “Unlikely”):\n<img width=\"1372\" height=\"1294\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/69a88a76-2195-4243-8a67-f73f561ed01e\" />\n\n2. Similar issue on another chart:\n<img width=\"1354\" height=\"570\" alt=\"Image\" src=\"https://github.com/user-attachments/assets/73a80948-6c12-4992-ad53-02835c853b02\" />\n\n**Why this is a problem**\n- Character overlap ≠ semantic agreement. For categorical/ordinal labels (“Likely”, “Unlikely”, “Yes”, “No”), edit distance can invert reality.\n\n- Inflated scores distort overall metrics and mask real model errors.\n\n**Steps to Reproduce**\n- Run `evaluate_single_answer`(\"Likely\", \"Unlikely\").\n\n- Observe score ~0.75 (depending on threshold).\n\n- Repeat with other near-antonym pairs that share substrings (“increase” vs “decrease”, “present” vs “absent”, etc.).\n\n**Expected Behavior**\n- Semantically opposite categorical answers should score 0 (or near 0).\n\n- Only genuinely equivalent/synonymous strings (case/whitespace variants, minor typos) should pass the threshold.\n\n**Actual Behavior**\n- ANLS returns high similarity for antonyms because it measures edit distance, not meaning.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2025-07-24T20:39:30Z",
+  "github_updated_at": "2025-08-01T18:58:38Z",
+  "github_author": "utkuu-cerebras",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "chartqapro"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "chartqapro",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "chartqapro__vis-nlp__chartqapro__issue-4",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "ChartQAPro evaluator gives 0.75-0.8 ANLS credit to opposite directional answers such as Increase vs Decrease",
+  "summary": "The official ChartQAPro evaluator (evaluate_predictions.py) scores every non-numeric answer outside year questions with ANLS at threshold 0.5, i.e. character edit distance. Opposite categorical answers that share most characters therefore earn large partial credit: gold \"Likely\" vs prediction \"Unlikely\" scores 0.75, \"Decrease\" vs \"Increase\" 0.75, \"Decreasing\" vs \"Increasing\" 0.8, \"Decreased\" vs \"Increased\" 0.78, \"More likely\" vs \"Less likely\" 0.64. The public test split has gold answers of exactly this kind (Increasing, Decreased, Decrease, decreasing, likely, More likely in Factoid, Conversational and Hypothetical questions), so a model that answers the opposite direction is scored as mostly correct and accuracy is inflated.",
+  "decision_note": "Benchmark: the issue is about evaluate_predictions.py in the official vis-nlp/ChartQAPro repo, the scorer for the ChartQAPro test set, so it is attributed to chartqapro; the evaluator is shared by all questions, so scope is benchmark_level. No maintainer reply or fix exists (issue open with no comments; evaluate_predictions.py has not changed since it was added in 8911d1b), so with no social proof for an evaluator-wide claim this was audited at L3. Source read at f0c861b: evaluate_single_answer falls back to anls_score(prediction=p.lower(), gold_labels=[t.lower()], threshold=0.5) for any non-numeric answer; only items with Year=YES use exact match. Side note, not counted here: evaluate_predictions_chartqapro computes always_use_exact_match for Fact Checking/Multi Choice but never passes it to relaxed_correctness_chartqapro; in the current data those answers are single letters or True/False, where ANLS already behaves like exact match. Reproduction (deterministic): docker run --rm python:3.11-slim sh -c 'pip install -q anls pandas && python -c \"import urllib.request; src=urllib.request.urlopen(\\\"https://raw.githubusercontent.com/vis-nlp/ChartQAPro/f0c861b695adce63ffc76e247a49919d2dcaed8b/evaluate_predictions.py\\\").read().decode(); ns={}; exec(src, ns); f=ns[\\\"relaxed_correctness_chartqapro\\\"]; print(f(\\\"Likely\\\",\\\"Unlikely\\\",year_flags=[\\\"NO\\\"]), f(\\\"Decrease\\\",\\\"Increase\\\",year_flags=[\\\"NO\\\"]), f(\\\"Decreasing\\\",\\\"Increasing\\\",year_flags=[\\\"NO\\\"]))\"'. Observed with anls 0.0.2: Likely/Unlikely 0.75, Decrease/Increase 0.75, Decreasing/Increasing 0.8, Increasing/Decreasing 0.8, Decreased/Increased 0.778, More likely/Less likely 0.636; evaluate_predictions_chartqapro on a single Hypothetical item with gold Decrease and prediction Increase reports 75% accuracy. This matches the claim. Dataset check: the public test split (https://huggingface.co/datasets/ahmed-masry/ChartQAPro, 1948 rows) has gold answers Increasing (row 468), Decreased (484), Increasing (1084), decrease (1139), Decreasing (1293), Decrease (1317, 1392, 1407, 1417), decreasing (1356), More likely (1412) and likely (1414), all with Year=NO, so they are scored by ANLS and an opposite answer earns 0.64-0.8. Resolution found: no fix exists.",
+  "reviewed_at": "2026-12-12T14:50:09Z",
+  "checked_urls": [
+    "https://github.com/vis-nlp/ChartQAPro/issues/4",
+    "https://github.com/vis-nlp/ChartQAPro/blob/f0c861b695adce63ffc76e247a49919d2dcaed8b/evaluate_predictions.py",
+    "https://github.com/vis-nlp/ChartQAPro/commits/f0c861b695adce63ffc76e247a49919d2dcaed8b/evaluate_predictions.py",
+    "https://huggingface.co/datasets/ahmed-masry/ChartQAPro",
+    "https://datasets-server.huggingface.co/rows?dataset=ahmed-masry/ChartQAPro&config=default&split=test&offset=1400&length=100"
+  ]
+}

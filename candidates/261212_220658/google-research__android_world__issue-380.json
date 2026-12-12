@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/google-research/android_world/issues/380",
+  "repo": "google-research/android_world",
+  "source_type": "github_issue",
+  "github_number": 380,
+  "title": "check_agent_answer is not one-to-one: repeating one correct item N times passes an N-item information-retrieval task",
+  "body": "`android_world/task_evals/information_retrieval/proto_utils.py:176-180`\n\n```python\n  if len(type_cast_answers) != len(expected_answers):\n    return False\n  return all(\n      any(comparator(x, y) for y in expected_answers) for x in type_cast_answers\n  )\n```\n\nThe multi-answer check only requires (a) the agent's comma-separated list to have the right length and (b) each agent item to match *some* expected item. It never consumes the matched expected item, so the same expected value can satisfy every agent item. 13 of the 25 tasks in `proto/tasks.textproto` prompt for \"a comma separated list\" (SimpleCalendarEventsOnDate, SimpleCalendarEventsInNextWeek, TasksHighPriorityTasks, TasksCompletedTasksForDate, SportsTracker activities on date, etc.), and every one of them is graded by this function via `information_retrieval.py:114`.\n\nWith `STRING_MATCH` the comparator is `fuzzy_match_lib.fuzzy_match` (difflib ratio >= 0.9), so trivially perturbed repeats (\"Dentist appointment.\" vs \"Dentist appointment\") also collapse onto one expected item. With `NUMBER_MATCH` the comparator is `==`, and `'5, 5'` still passes against `[5.0, 7.0]`.\n\n## What happens\n\ncheck_agent_answer (android_world/task_evals/information_retrieval/proto_utils.py:176-179) enforces only the count of comma-separated items, not their identity: after the length check it returns all(any(comparator(x, y) for y in expected) for x in answers), so one correct item repeated N times, or near-duplicate phrasings within fuzzy_match's 0.9 ratio, is scored 1.0. This affects the 6 information-retrieval tasks whose relevant_state has more than one item (SimpleCalendarAnyEventsOnDate, SimpleCalendarEventsInNextWeek, TasksDueOnDate, TasksCompletedTasksForDate, TasksIncompleteTasksOnDate, SportsTrackerActivitiesOnDate); their expected items are drawn without replacement so they are always distinct, making a repeated answer a real false positive. Reproduced on the real module with compiled protos: 'Meet with Sam, Meet with Sam' vs ['Meet with Sam','Dentist appointment'] returns True. The other 7 list-prompt tasks have a single expected item and are unaffected; NUMBER_MATCH tasks and the empty-answer case are unreachable with the shipped tasks.textproto. Fix: consume each matched expected item (one-to-one matching, order-insensitive, same comparators); verified that this rejects the repeated-answer cases and keeps all 37 tests in proto_utils_test.py passing. Add a test row ('Meet with Sam, Meet with Sam', two-event fixture, False) to pin it.\n\n## Measured\n\nFunction copied verbatim into plain Python 3.12 (the compiled `task_pb2` is not in a source checkout, so the enum and `task` were stubbed with the same member names and `get_expected_answer` was replaced by a stub returning the list that the real `STRING_MATCH` branch returns, `list(field_values)`). Expected list is the one the repo's own test fixture produces (`proto_utils_test.py`, two events on Oct 15 2023).\n\n| agent_answer | expected_answers | returns | correct verdict |\n|---|---|---|---|\n| `Dentist appointment, Meet with Sam` | `[Meet with Sam, Dentist appointment]` | True | True (control, intended use) |\n| `Meet with Sam` | same | False | False (control, length check) |\n| `Meet with Sam, Lunch` | same | False | False (control) |\n| `Meet with Sam, Meet with Sam` | same | **True** | False |\n| `Dentist appointment, Dentist appointment.` | same | **True** | False |\n| `Meet with Sam, Meet with Sam, Meet with Sam` | `[Meet with Sam, Dentist appointment, Standup]` | **True** | False |\n| `` (empty) | `['']` | **True** | False |\n| `5, 5` (NUMBER_MATCH) | `[5.0, 7.0]` | **True** | False |\n\n`proto_utils_test.py::test_check_agent_answer` has the first three shapes and nothing with a repeated answer, so the current tests pass on this behaviour without pinning it.\n\nHappy to open the PR.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-23T19:57:19Z",
+  "github_updated_at": "2026-09-23T19:57:19Z",
+  "github_author": "shaurya416",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "androidworld"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "androidworld",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "androidworld__google-research__android_world__issue-380",
+  "defect_title": "Information-retrieval answer check accepts one correct item repeated in place of a multi-item list",
+  "task_names": [
+    "SimpleCalendarAnyEventsOnDate",
+    "SimpleCalendarEventsInNextWeek",
+    "SportsTrackerActivitiesOnDate",
+    "TasksCompletedTasksForDate",
+    "TasksDueOnDate",
+    "TasksIncompleteTasksOnDate"
+  ],
+  "resolution": "fixing",
+  "summary": "AndroidWorld grades multi-item information-retrieval answers with proto_utils.check_agent_answer. This function checks only the item count and that each answer item matches some expected item. It never consumes the matched items, so repeating one correct title N times (or near-duplicates within the 0.9 fuzzy-match ratio) scores 1.0 on tasks that expect N distinct titles. Six tasks are affected: calendar, Tasks-app, and SportsTracker tasks that expect 2-3 distinct titles. Open PR #382 switches to one-to-one matching.",
+  "decision_note": "L3. Benchmark: AndroidWorld information-retrieval tasks graded by proto_utils.check_agent_answer (information_retrieval.py is_successful). At HEAD 55ddaf5edc6f6c25673aed343907d5b9dca66f84, check_agent_answer (proto_utils.py) only checks that the number of comma-separated answer items equals the number of expected items, then returns all(any(comparator(x, y) for y in expected) for x in answers). Matched expected items are never consumed, so one correct item repeated N times passes. For STRING_MATCH the comparator is fuzzy_match (difflib ratio >= 0.9), so near-duplicate phrasings collapse onto the same item too. Affected tasks, read from proto/tasks.textproto at that commit: the six STRING_MATCH/IDENTITY tasks whose relevant_state holds more than one item: SimpleCalendarAnyEventsOnDate (3 events), SimpleCalendarEventsInNextWeek (2), TasksDueOnDate (3), TasksCompletedTasksForDate (3), TasksIncompleteTasksOnDate (3), SportsTrackerActivitiesOnDate (2). Titles are drawn *_without_replacement, so the expected items are distinct. Single-item list prompts and the COUNT/SUM NUMBER_MATCH tasks are not affected. There is no social proof (no maintainer reply; fix PR #382 is open and from an outside contributor), so this was reproduced against the real module. No Harbor preflight was needed because this was a pure-Python reproduction, not a Harbor run. Command: docker run --rm python:3.11 bash -c 'git clone https://github.com/google-research/android_world.git /aw && cd /aw && git checkout 55ddaf5edc6f6c25673aed343907d5b9dca66f84 && pip install grpcio-tools && python -m grpc_tools.protoc -I. --python_out=. android_world/task_evals/information_retrieval/proto/state.proto android_world/task_evals/information_retrieval/proto/task.proto && python -c \"<build a task_pb2.Task with calendar events titled Meet with Sam and Dentist appointment, IDENTITY title STRING_MATCH expectation as in proto_utils_test.py, then call proto_utils.check_agent_answer>\"'. Observed: 'Dentist appointment, Meet with Sam' -> True (control); 'Meet with Sam' -> False; 'Meet with Sam, Lunch' -> False; 'Meet with Sam, Meet with Sam' -> True; 'Dentist appointment, Dentist appointment.' -> True; 'Meet with Sam, Meet with Sam, Meet with Sam' vs three events -> True. The result matches the claim: repeated answers are scored as successes. No existing androidworld artifact has this root cause; the defect closest to it, pr-273, is about weekday prompt ambiguity. Resolution is fixing because open PR #382 adds one-to-one matching plus tests.",
+  "reviewed_at": "2026-12-12T15:18:06Z",
+  "checked_urls": [
+    "https://github.com/google-research/android_world/issues/380",
+    "https://github.com/google-research/android_world/pull/382",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/information_retrieval/proto_utils.py",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/information_retrieval/information_retrieval.py",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/information_retrieval/proto/tasks.textproto",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/information_retrieval/proto_utils_test.py",
+    "https://github.com/google-research/android_world/commit/55ddaf5edc6f6c25673aed343907d5b9dca66f84"
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/princeton-nlp/HELMET/pull/44",
+  "repo": "princeton-nlp/helmet",
+  "source_type": "github_pr",
+  "github_number": 44,
+  "title": "Seed few-shot demo sampling in narrativeqa and multi_lexsum",
+  "body": "Fixes #43.\n\n`load_narrativeqa` and `load_multi_lexsum` pick demos with `Dataset.shuffle()` and no seed. Without a seed, `datasets` derives one from numpy's global RNG, which `--seed` doesn't set (eval.py only calls `random.seed`). So whether runs are reproducible depends on the backend: `HFModel` calls `transformers.set_seed`, which seeds numpy, but the API models (OpenAI, Anthropic, Gemini, Together, TGI) and SGLang don't, so each fresh run gets different demos for the same seed. A warm `datasets` cache hides it on one machine since the `map` result is reused; it shows up across machines or after clearing the cache. `longqa` and `summ` both use `shots: 2`, so the standard configs are affected.\n\nThe fix follows the ICL loader: each example gets its own seed (sha256 of its id plus `--seed`), so demos still vary across examples but are fixed for a given seed on any backend.\n\nTested both loaders on small local stand-in datasets, fresh process and cache per run: the same seed now gives identical demos with and without numpy seeded, seed 42 vs 43 gives different demos, and each example still gets its own set. One side effect: `HFModel` runs will get different (now fixed) demos than before for these two tasks, so scores may shift slightly vs. older runs.\n",
+  "comments": [
+    {
+      "url": "https://github.com/princeton-nlp/HELMET/pull/44#issuecomment-5739903288",
+      "user": "howard-yen",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-09-19T06:22:18Z",
+      "updated_at": "2026-09-19T06:22:18Z",
+      "body": "Looks good to me, thanks! "
+    }
+  ],
+  "linked_pr_diff": "diff --git a/data.py b/data.py\nindex 3add50d..6481301 100644\n--- a/data.py\n+++ b/data.py\n@@ -181,6 +181,12 @@ def filter_length(data, min_length, key):\n     return data\n \n \n+def demo_seed(key, seed):\n+    # a different seed for every sample, but deterministic and affected by the set seed\n+    # hashlib is deterministic while hash() is not in Python>=3.3, the seed has to be a positive integer\n+    return (int(hashlib.sha256(key.encode(\"utf-8\")).hexdigest(), 16) + seed) % 2**31\n+\n+\n def load_narrativeqa(dataset, shots=0, max_samples=None, seed=42):\n     user_template = \"You are given a story, which can be either a novel or a movie script, and a question. Answer the question as concisely as you can, using a single phrase if possible.\\n\\n{demo}{context}\\n\\nQuestion: {question}\"\n     system_template = \"Answer:\"\n@@ -199,7 +205,7 @@ def load_narrativeqa(dataset, shots=0, max_samples=None, seed=42):\n         \"context\": example[\"document\"][\"text\"],\n         \"question\": example[\"question\"][\"text\"],\n         \"answer\": [ex[\"text\"] for ex in example[\"answers\"]],\n-        \"demo\": \"\" if shots == 0 else \"For example:\\n\\n\" + \"\\n\\n\".join([f\"Question: {ex['question']['text']}\\nAnswer: {ex['answers'][0]['text']}\" for ex in all_data[\"train\"].shuffle().select(range(shots))]) + \"\\n\\nNow, use the following story to answer the question:\\n\\n\"\n+        \"demo\": \"\" if shots == 0 else \"For example:\\n\\n\" + \"\\n\\n\".join([f\"Question: {ex['question']['text']}\\nAnswer: {ex['answers'][0]['text']}\" for ex in all_data[\"train\"].shuffle(seed=demo_seed(example[\"document\"][\"id\"] + example[\"question\"][\"text\"], seed)).select(range(shots))]) + \"\\n\\nNow, use the following story to answer the question:\\n\\n\"\n     }, remove_columns=[\"document\", \"answers\"])\n \n     data = filter_length(data, 131072, \"context\")\n@@ -226,7 +232,7 @@ def load_multi_lexsum(dataset, shots=0, max_samples=None, seed=42):\n \n     all_data = all_data.map(lambda x: {\n         \"context\": '\\n\\n'.join(x[\"sources\"]),\n-        \"demo\": \"\" if shots == 0 else \"Example summaries:\\n\\n\" + \"\\n\\n\".join([\"Summary: {}\".format(ex[\"summary/short\"]) for ex in train_data.shuffle().select(range(shots))]) + \"\\n\\nNow, write a summary of the following legal documents.\\n\",\n+        \"demo\": \"\" if shots == 0 else \"Example summaries:\\n\\n\" + \"\\n\\n\".join([\"Summary: {}\".format(ex[\"summary/short\"]) for ex in train_data.shuffle(seed=demo_seed(x[\"id\"], seed)).select(range(shots))]) + \"\\n\\nNow, write a summary of the following legal documents.\\n\",\n         \"answer\": x[\"summary/short\"],\n         \"question\": \"\",\n     })\n",
+  "github_state": "closed",
+  "github_created_at": "2026-09-12T19:28:00Z",
+  "github_updated_at": "2026-09-19T06:22:31Z",
+  "github_author": "Vedant-Agarwal",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-09-19T06:22:31Z",
+  "github_merged_at": "2026-09-19T06:22:31Z",
+  "candidate_benchmark_names": [
+    "helmet"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "helmet",
+  "scope": "task_specific",
+  "task_names": [
+    "narrativeqa_130772",
+    "multi_lexsum_130372"
+  ],
+  "linked_defect_id": "helmet__princeton-nlp__helmet__pr-44",
+  "resolution": "fixed",
+  "defect_title": "HELMET narrativeqa and multi_lexsum few-shot demos are sampled with an unseeded shuffle, so --seed does not make them reproducible",
+  "summary": "HELMET narrativeqa and multi_lexsum picked their few-shot demos with an unseeded datasets Dataset.shuffle(), so --seed did not fix the demos. Runs on backends that do not seed numpy (API models, SGLang) could get different demos for the same seed. Fixed in PR #44 by seeding each example from a hash of its id plus --seed.",
+  "decision_note": "Benchmark: helmet (single-benchmark repo princeton-nlp/HELMET; no GitHub releases, so the current artifact is default-branch HEAD aeadacc6593e9a222a84b0660b186a4e23d2efda). Before this PR, load_narrativeqa and load_multi_lexsum drew few-shot demos with an unseeded Hugging Face Dataset.shuffle() (https://github.com/princeton-nlp/HELMET/blob/af609c4d51b97fc35012099380aa889da961c42d/data.py#L202 and #L229). eval.py only calls random.seed(args.seed), which does not govern Dataset.shuffle(), so with shots > 0 the demos in these prompts were not fixed by --seed. On backends that do not seed numpy (the API models and SGLang), each fresh run got different demos for the same seed. The standard configs use shots: 2 for these tasks (https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/configs/longqa.yaml and configs/summ.yaml). The PR commit https://github.com/princeton-nlp/HELMET/commit/9f3750df8d04bff324055abb5f5501eaf28ad2ae adds demo_seed(key, seed), a SHA-256 seed per example offset by --seed, and passes it to both shuffle() calls. Collaborator howard-yen approved (\"Looks good to me, thanks!\") and merged it as https://github.com/princeton-nlp/HELMET/commit/aeadacc6593e9a222a84b0660b186a4e23d2efda on 2026-09-19. This closed issue #43, which reports the same root cause. At HEAD both demo draws are seeded (https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/data.py#L208 and #L235). The merged, maintainer-approved fix plus the source read is enough for L2; no L3 run. Scope is task_specific to the two affected HELMET datasets in the main 128K configs. The same loaders also serve the shorter-length variants in configs/longqa_short.yaml and configs/summ_short.yaml. No existing HELMET defect covers this root cause: the other confirmed HELMET candidates in this run, issue-31 and pr-39, cover RAG context duplication and the clinic150 dataset id. Resolution: fixed.",
+  "reviewed_at": "2026-12-12T15:14:10Z",
+  "checked_urls": [
+    "https://github.com/princeton-nlp/HELMET/pull/44",
+    "https://github.com/princeton-nlp/HELMET/pull/44#issuecomment-5739903288",
+    "https://github.com/princeton-nlp/HELMET/issues/43",
+    "https://github.com/princeton-nlp/HELMET/commit/9f3750df8d04bff324055abb5f5501eaf28ad2ae",
+    "https://github.com/princeton-nlp/HELMET/commit/aeadacc6593e9a222a84b0660b186a4e23d2efda",
+    "https://github.com/princeton-nlp/HELMET/blob/af609c4d51b97fc35012099380aa889da961c42d/data.py#L202",
+    "https://github.com/princeton-nlp/HELMET/blob/af609c4d51b97fc35012099380aa889da961c42d/data.py#L229",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/data.py#L184-L235",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/configs/longqa.yaml",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/configs/summ.yaml"
+  ]
+}

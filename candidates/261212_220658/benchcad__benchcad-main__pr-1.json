@@ -1,0 +1,58 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/BenchCAD/BenchCAD-main/pull/1",
+  "repo": "benchcad/benchcad-main",
+  "source_type": "github_pr",
+  "github_number": 1,
+  "title": "Fix camera labels in CodeGen system prompt (labels are antipodal to the rendered views)",
+  "body": "Hi folks! Thanks a lot for creating this benchmark, it's a great contribution! \r\n\r\nI believe there's a small typo in the prompt for `CodeGen`, that causes the images and their labels (top left / top right) to appear swapped. A model that follows the prompt's instruction to \"Match orientation exactly\" from the stated camera positions will reconstruct the part rotated 180° relative to the ground truth. In my testing, all models score noticeably better with the corrected labels, especially in agentic settings.\r\n\r\n| model            | mode              | original labels | corrected labels |\r\n|------------------|-------------------|-----------------|------------------|\r\n| Claude Opus 4.8  | thinking          | 0.269           | **0.289**            |\r\n| Claude Opus 4.8  | thinking + python | 0.262           | **0.518**            |\r\n| Gemini 3.5 Flash | thinking          | 0.222           | **0.254**            |\r\n| Gemini 3.5 Flash | thinking + python | 0.218           | **0.398**            |\r\n\r\n## Summary\r\n\r\nThe four camera labels in `CodeGen/pipeline/prompt.py`'s `SYSTEM_PROMPT` describe the *opposite* octant of where each camera actually sits, with TL/TR swapped and BL/BR swapped. This PR corrects the labels to match the renderer.\r\n\r\n## Derivation (from `CodeGen/scoring/views.py`)\r\n\r\n```python\r\nCAMERA_FRONTS = [(1, 1, 1), (-1, -1, -1), (-1, 1, -1), (1, -1, 1)]\r\nLOOKAT = np.array([0.5, 0.5, 0.5], dtype=np.float64)\r\nCAMERA_DISTANCE = -0.9\r\n...\r\neye = LOOKAT + front_arr * CAMERA_DISTANCE\r\n...\r\ncam.SetPosition(*eye); cam.SetFocalPoint(*LOOKAT); cam.SetViewUp(*true_up)\r\n```\r\n\r\nBecause `CAMERA_DISTANCE` is **negative**, the eye lands on the opposite side of the look-at point from the front vector. For the first tile (top-left, `front = (1, 1, 1)`):\r\n\r\n```\r\neye = [0.5, 0.5, 0.5] + (1, 1, 1) * (-0.9) = (-0.4, -0.4, -0.4)\r\n```\r\n\r\ni.e. the top-left tile is rendered from the `[-1, -1, -1]` octant, not `[ 1, 1, 1]` as the prompt states. Tiles composite in `CAMERA_FRONTS` order (TL, TR, BL, BR), so the true camera octants are:\r\n\r\n```\r\n- Top-left:     [-1, -1, -1]\r\n- Top-right:    [ 1,  1,  1]\r\n- Bottom-left:  [ 1, -1,  1]\r\n- Bottom-right: [-1,  1, -1]\r\n```\r\n\r\nThe current labels are exactly these with TL↔TR and BL↔BR swapped (the four vectors are closed under negation, so mislabeling fronts as positions amounts to the pairwise swap).\r\n\r\n## Why it matters for scoring\r\n\r\nAll four cameras lie in the plane x = z, where this pairwise swap is precisely a 180° rotation about the (1, 0, −1) axis. A model that follows the prompt's instruction to \"Match orientation exactly\" from the stated camera positions will reconstruct the part rotated 180° relative to the ground truth. The voxel-IoU metric normalizes only center and scale — there is no rotation alignment — so a faithful-but-rotated reconstruction is penalized even when the geometry is correct.\r\n\r\nOn a set of ~100 samples, models score noticeably better with the corrected labels, especially in agentic settings.\r\n\r\n## Change\r\n\r\nOne block in `CodeGen/pipeline/prompt.py`: the four label lines now give the actual camera octants. Formatting/spacing unchanged.\r\n\r\nAn equally valid alternative would be to keep the original vectors but relabel them as *view directions* (camera-to-part) rather than camera positions.",
+  "comments": [
+    {
+      "url": "https://github.com/BenchCAD/BenchCAD-main/pull/1#issuecomment-4637253376",
+      "user": "BenchCAD",
+      "author_association": "OWNER",
+      "created_at": "2026-06-06T03:40:08Z",
+      "updated_at": "2026-06-06T03:40:08Z",
+      "body": "Thanks so much for the careful catch and this PR! Verified and merging right away.\r\n\r\nYou are spot on. The root cause is a legacy camera-distance convention in the renderer: the rendered views themselves were correct and deterministic, but the textual camera-octant labels in the Vision2Code prompt did not match the actual tile positions. The old prompt labels were misaligned with the actual rendering:\r\n\r\n| Tile | Old Label (Prompted) | Actual Camera Octant |\r\n| --- | --- | --- |\r\n| Top-left | `[ 1, 1, 1]` | `[-1,-1,-1]` |\r\n| Top-right | `[-1,-1,-1]` | `[ 1, 1, 1]` |\r\n| Bottom-left | `[-1, 1,-1]` | `[ 1,-1, 1]` |\r\n| Bottom-right | `[ 1,-1, 1]` | `[-1, 1,-1]` |\r\n\r\nYour label-only fix is exactly the right approach. It corrects the alignment without altering the underlying renderer, which is crucial for keeping our image-conditioned transfer models in-distribution.\r\n\r\nWe will propagate this to the README and re-run the `img2cq` baselines to update the scores. We will keep you posted.\r\n\r\nAwesome find, and really appreciate the rigorous check! 🚀🚀🚀"
+    },
+    {
+      "url": "https://github.com/BenchCAD/BenchCAD-main/pull/1#issuecomment-4714301327",
+      "user": "BenchCAD",
+      "author_association": "OWNER",
+      "created_at": "2026-06-16T02:31:55Z",
+      "updated_at": "2026-06-16T02:31:55Z",
+      "body": "@alexsax Thanks for the suggestions!\r\n\r\nI just finished running the latest evals with the patched version. I've dropped the corrected visualizations below.\r\n<img width=\"1765\" height=\"891\" alt=\"image\" src=\"https://github.com/user-attachments/assets/df6ab5af-649b-458d-9cbe-ce45c15bec99\" />\r\n\r\nAlso, I'm really curious about the Python method you mentioned — why does it boost the score so much? The performance gains are massive. If you're up for it, we’d love for you to open a PR and contribute this to our baselines. It would be an awesome addition to the benchmark.\r\n\r\nLet me know what you think!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/CodeGen/pipeline/prompt.py b/CodeGen/pipeline/prompt.py\nindex 50c239c..e221e4a 100644\n--- a/CodeGen/pipeline/prompt.py\n+++ b/CodeGen/pipeline/prompt.py\n@@ -11,10 +11,10 @@\n SYSTEM_PROMPT = \"\"\"You are an expert CAD engineer. Given a 2x2 composite of 4 diagonal views of a mechanical part, write a CadQuery Python program that reproduces the geometry.\n \n Views (cameras at, all looking at part center [0.5, 0.5, 0.5]):\n-- Top-left:     [ 1,  1,  1]\n-- Top-right:    [-1, -1, -1]\n-- Bottom-left:  [-1,  1, -1]\n-- Bottom-right: [ 1, -1,  1]\n+- Top-left:     [-1, -1, -1]\n+- Top-right:    [ 1,  1,  1]\n+- Bottom-left:  [ 1, -1,  1]\n+- Bottom-right: [-1,  1, -1]\n \n Renders are normalized: bbox centered at [0.5, 0.5, 0.5], longest side maps to [0,1]. Match orientation exactly — world XYZ in your code must match world XYZ in the renders.\n \n",
+  "github_state": "closed",
+  "github_created_at": "2026-06-03T19:46:39Z",
+  "github_updated_at": "2026-06-16T02:31:55Z",
+  "github_author": "alexsax",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-06-06T03:40:25Z",
+  "github_merged_at": "2026-06-06T03:40:25Z",
+  "candidate_benchmark_names": [
+    "benchcad"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "benchcad",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "benchcad__benchcad__benchcad-main__pr-1",
+  "task_names": [],
+  "resolution": "fixed",
+  "defect_title": "CodeGen system prompt labels each of the four rendered views with the antipodal camera position",
+  "summary": "The CodeGen (Vision2Code) system prompt told models the 2x2 composite views were taken from cameras at [1,1,1], [-1,-1,-1], [-1,1,-1], [1,-1,1] (TL, TR, BL, BR), but the renderer places each eye at LOOKAT + front * CAMERA_DISTANCE with CAMERA_DISTANCE = -0.9, so every camera actually sits in the opposite octant (TL [-1,-1,-1], TR [1,1,1], BL [1,-1,1], BR [-1,1,-1]). A model following the prompt instruction to match orientation exactly reconstructs the part rotated 180 degrees, and the voxel-IoU scorer has no rotation alignment, so correct geometry was penalized on every CodeGen task. Fixed upstream by correcting the prompt labels; the renderer was left unchanged.",
+  "decision_note": "Benchmark attribution: BenchCAD/BenchCAD-main is the benchcad repository and the PR changes the shared CodeGen system prompt used for every CodeGen task, so the defect is benchmark_level. L2 with social proof: the repository owner verified and merged the PR, confirming the old labels were misaligned with the rendered tiles (https://github.com/BenchCAD/BenchCAD-main/pull/1#issuecomment-4637253376), and later re-ran evals with the patched prompt. Source read: pre-fix prompt https://github.com/BenchCAD/BenchCAD-main/blob/483b8dfbc09c395b3824ab70c53715d933d1ae7a/CodeGen/pipeline/prompt.py lists TL [1,1,1] / TR [-1,-1,-1] / BL [-1,1,-1] / BR [1,-1,1]; the renderer https://github.com/BenchCAD/BenchCAD-main/blob/483b8dfbc09c395b3824ab70c53715d933d1ae7a/CodeGen/scoring/views.py uses CAMERA_FRONTS in that tile order with CAMERA_DISTANCE = -0.9 and eye = LOOKAT + front * CAMERA_DISTANCE, so each camera is at the negated octant. Fix commit https://github.com/BenchCAD/BenchCAD-main/commit/fe0018b59d2f24844f358be563c7a91cabd7497c. The current default branch prompt https://github.com/BenchCAD/BenchCAD-main/blob/77fd16a80a4e5fc39964ee23b6cc3225beefac8f/Vision2Code/pipeline/prompt.py carries the corrected labels (and the anchor/perturb variants state Top-right at [1,1,1]), while https://github.com/BenchCAD/BenchCAD-main/blob/77fd16a80a4e5fc39964ee23b6cc3225beefac8f/benchcad_core/scoring/views.py keeps the same negative-distance renderer, so resolution is fixed. No existing benchcad defect artifact or same-run confirmed candidate has this root cause (PR #2 is a separate scorer export bug).",
+  "reviewed_at": "2026-12-12T14:58:35Z",
+  "checked_urls": [
+    "https://github.com/BenchCAD/BenchCAD-main/pull/1",
+    "https://github.com/BenchCAD/BenchCAD-main/pull/1#issuecomment-4637253376",
+    "https://github.com/BenchCAD/BenchCAD-main/blob/483b8dfbc09c395b3824ab70c53715d933d1ae7a/CodeGen/pipeline/prompt.py",
+    "https://github.com/BenchCAD/BenchCAD-main/blob/483b8dfbc09c395b3824ab70c53715d933d1ae7a/CodeGen/scoring/views.py",
+    "https://github.com/BenchCAD/BenchCAD-main/commit/fe0018b59d2f24844f358be563c7a91cabd7497c",
+    "https://github.com/BenchCAD/BenchCAD-main/blob/77fd16a80a4e5fc39964ee23b6cc3225beefac8f/Vision2Code/pipeline/prompt.py",
+    "https://github.com/BenchCAD/BenchCAD-main/blob/77fd16a80a4e5fc39964ee23b6cc3225beefac8f/benchcad_core/scoring/views.py"
+  ]
+}

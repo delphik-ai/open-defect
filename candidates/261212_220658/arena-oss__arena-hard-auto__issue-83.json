@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Arena-OSS/arena-hard-auto/issues/83",
+  "repo": "arena-oss/arena-hard-auto",
+  "source_type": "github_issue",
+  "github_number": 83,
+  "title": "Bootstrapping choice",
+  "body": "Hello!\n\nI was looking at theoretical foundation for BT models as well as bootstrapping and got really curious about one thing\n\nWhat is better (with better meaning more correct in general evaluation sense) to use as a bootstrapping basis:\n\n- Battle samples (current implementation)\n\n- or Question samples (meaning sampling with replacement from the pool of 500 questions and not battles)?\n\nBoth questions and rows are independent in their categories so it should be fine to do both, I am just curious if maybe there are some caveats about using question-based bootstrapping and whether you have considered it at some point",
+  "comments": [
+    {
+      "url": "https://github.com/Arena-OSS/arena-hard-auto/issues/83#issuecomment-6966091209",
+      "user": "buzzedaldrinx86-creator",
+      "author_association": "NONE",
+      "created_at": "2026-11-18T01:21:53Z",
+      "updated_at": "2026-11-18T01:21:53Z",
+      "body": "Some numbers on this question, from the published v2.0 judgments.\n\n**What the code resamples.** For one judge, `load_judgments` turns each retained judgment of a model on a question (judgments with a missing game score are dropped) into 2, 4 or 6 rows: one per game, with a `>>` verdict counted three times ([show_result.py#L31-L54](https://github.com/Arena-OSS/arena-hard-auto/blob/196f6b826783b3da7310e361a805fa36f0be83f3/show_result.py#L31-L54)). The bootstrap then draws rows independently ([math_utils.py#L168-L171](https://github.com/Arena-OSS/arena-hard-auto/blob/196f6b826783b3da7310e361a805fa36f0be83f3/utils/math_utils.py#L168-L171); [show_result.py#L107-L110](https://github.com/Arena-OSS/arena-hard-auto/blob/196f6b826783b3da7310e361a805fa36f0be83f3/show_result.py#L107-L110) without style control). So the copies of one verdict, and the two games of one question, are resampled as if independent. If the 500 questions are the sampled units, a question-level bootstrap is the matching one, and it gives wider intervals. (The printed bounds are 5th and 95th percentiles, i.e. 90% intervals: [show_result.py#L215-L217](https://github.com/Arena-OSS/arena-hard-auto/blob/196f6b826783b3da7310e361a805fa36f0be83f3/show_result.py#L215-L217).)\n\n**Effect on the README table** (\"Hard Prompt, Style Control, and GPT-4.1 as Judge\"). A re-implementation of `show_result.py --judge-names gpt-4.1 --control-features markdown length` at 196f6b8, run on the public HF judgments and answers, reproduces all 27 README scores within 0.5 points (baseline o3-mini-2025-01-31 excluded throughout, so 27 models and 26 adjacent pairs). Changing only the resampling unit: each round draws 500 question ids with replacement, keeps every row of each drawn question, and refits the same model (100 rounds, seed 20261118).\n\n- 90% intervals are wider than the re-implementation's row-bootstrap intervals by a median 1.9x (range 1.4x to 2.5x).\n- With README scores and order held fixed, the README's printed intervals separate 11 of 26 adjacent pairs; question-level intervals separate 4. The 7 that no longer separate:\n\n| Adjacent pair (README order) | README scores | Printed: lower bound of higher / upper bound of lower | Question-level: same |\n|---|---|---|---|\n| o4-mini-2025-04-16-high > o4-mini-2025-04-16 | 81.7 / 78.0 | 80.5 / 79.4 | 79.6 / 80.7 |\n| o3-mini-2025-01-31-high > o1-2024-12-17-high | 64.8 / 58.7 | 62.7 / 60.8 | 61.0 / 61.7 |\n| gpt-4.5-preview > QwQ-32B | 43.0 / 36.1 | 41.1 / 38.3 | 40.0 / 40.3 |\n| Qwen3-32B > Qwen3-30B-A3B | 35.8 / 28.7 | 33.7 / 30.8 | 31.8 / 32.5 |\n| claude-3-5-sonnet-20241022 > s1.1-32B | 25.8 / 18.3 | 24.1 / 20.5 | 21.9 / 23.5 |\n| gpt-4.1-nano > Athene-V2-Chat | 15.4 / 12.6 | 14.3 / 13.9 | 12.7 / 15.2 |\n| llama4-maverick-instruct-basic > gemma-3-27b-it | 12.0 / 9.7 | 11.0 / 10.8 | 10.4 / 11.0 |\n\nThe bootstrap median is the printed score, so the question-level run also moves scores slightly (at most 0.7 points; three adjacent pairs swap order). Over 6 seeds, comparing re-run row-level and question-level intervals in one fixed order (the row-bootstrap scores at seed 20261118), 4 to 7 separations are lost. Without style control (2,000 rounds, pairs adjacent in plain sample-mean order), 7 of 26 adjacent pairs separate with row resampling and 3 with question resampling.\n\n**Suggested change.** `bootstrap_pairwise_model` would need each row's question id from the caller (`row_uids`, aligned with `features` after filtering); then:\n\n```python\n# instead of np.random.randint(0, features.shape[0], size=(num_round, features.shape[0]))\nrow_uids = np.asarray(row_uids)                                          # plain array; needs `import pandas as pd`\ngroups = pd.Series(np.arange(len(row_uids))).groupby(row_uids).indices   # uid -> row positions\nuids = np.array(list(groups))\nboot_idxs = [np.concatenate([groups[u] for u in np.random.choice(uids, len(uids))])\n             for _ in range(num_round)]\n```\n\nThe plain path is the same idea with a per-model mean. Labelling the column \"90% CI\" would also help readers.\n\n**Not measured:** the Gemini-judged official table and creative writing; coverage of either interval (this compares widths only); a paired test (separation here is interval non-overlap, the README's own rule). If #104 lands, the style-controlled table would need re-running.\n\nAI assistance was used to inspect the code, run the re-implementation and prepare this comment. The figures come from those runs on the public files; no new LLM inference was run to produce them.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2025-08-04T17:02:46Z",
+  "github_updated_at": "2026-11-18T01:21:53Z",
+  "github_author": "TsenreD",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "arena-hard-v2"
+  ],
+  "terminal_status": "unverified",
+  "audit_level": "L2",
+  "decision_note": "Thread is a methodology question (row-level vs question-level bootstrap); a later third-party comment argues the row bootstrap understates the reported intervals. L2 source read at HEAD 48e797c1eea94d4307f4fe2af00cc2e21cbfd10f confirms the described mechanics: load_judgments explodes each judgment into one row per game with strong verdicts repeated 'weight' times (show_result.py), and both the plain bootstrap (groupby model sample frac=1.0 replace=True) and bootstrap_pairwise_model (np.random.randint over rows, utils/math_utils.py) resample rows independently, not questions. However this is a statistical-reporting design choice affecting only the confidence intervals, not the point scores, and it has no social proof: no maintainer acknowledgement, fix PR, or upstream change; in the earlier related discussion (issue #15) a maintainer defended the row-level bootstrap as the intended method shared with Chatbot Arena. As a benchmark-wide (high-fanout) claim without social proof it would require an L3 re-run of the CI computation on the public judgments, which was not performed; the commenter's numbers come from their own re-implementation and were not independently reproduced. Ended as unverified.",
+  "reviewed_at": "2026-12-12T14:29:54Z",
+  "checked_urls": [
+    "https://github.com/Arena-OSS/arena-hard-auto/issues/83",
+    "https://github.com/Arena-OSS/arena-hard-auto/issues/15",
+    "https://github.com/arena-oss/arena-hard-auto/blob/48e797c1eea94d4307f4fe2af00cc2e21cbfd10f/show_result.py",
+    "https://github.com/arena-oss/arena-hard-auto/blob/48e797c1eea94d4307f4fe2af00cc2e21cbfd10f/utils/math_utils.py"
+  ]
+}

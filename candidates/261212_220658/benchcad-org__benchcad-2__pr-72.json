@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/BenchCAD-org/benchcad-2/pull/72",
+  "repo": "benchcad-org/benchcad-2",
+  "source_type": "github_pr",
+  "github_number": 72,
+  "title": "[framework] center preview camera on projected bounds",
+  "body": "## Summary\n\n- center the isometric camera on the geometry's projected screen-space bounds\n- preserve the existing camera direction and 12% parallel-scale margin\n- prevent asymmetric parts from being clipped in normal, benchmark-view, and extremes previews\n\n## Root cause\n\n`step_to_normalized_mesh()` centers the axis-aligned 3D bounding box at\n`LOOKAT`, but an asymmetric model's projected bounding box is not necessarily\ncentered there. `render_iso()` sized the camera from the projected span while\nleaving its focal point fixed at `LOOKAT`, so the margin was applied around the\nwrong screen center.\n\nThe fix computes the midpoint of the projected bounds along the camera right\nand up axes, then shifts the camera position and focal point together. This\ndoes not change model geometry or the viewing direction.\n\n## Visual comparison\n\n| Before | After |\n|---|---|\n| <img width=\"420\" alt=\"Before: mounting plate clipped at the top image boundary\" src=\"https://github.com/user-attachments/assets/e40a56ab-11f1-4d7f-9ee9-d5d03ccd6150\" /> | <img width=\"420\" alt=\"After: complete mounting plate visible with positive margin\" src=\"https://github.com/user-attachments/assets/98132e45-beef-4513-96eb-b9cce984b893\" /> |\n\n## Validation\n\n- `python -m py_compile framework/bench2/render.py`\n- `ruff check framework/bench2/render.py`\n- complete `bench2 preview light_duty_swivel_plate_caster`\n- all nine easy/medium/hard raw panels have positive margins:\n  - top: 16 px\n  - bottom: 17 px\n  - left/right: symmetric, 38–50 px\n- all four benchmark camera directions produced margins\n  `(left=46, top=16, right=46, bottom=17)` for the representative sample\n\nCloses #68\n",
+  "comments": [
+    {
+      "url": "https://github.com/BenchCAD-org/benchcad-2/pull/72#issuecomment-5093139266",
+      "user": "github-actions[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-07-27T15:15:18Z",
+      "updated_at": "2026-07-27T15:15:18Z",
+      "body": "<!-- bench2-validate-report -->\n## bench2 validate\n\n### slotted_din_rail\n```\n  ✓ family.json: keys + base_plane valid\n  ✓ pieces: build(10 params) + PARAM_SPEC + check present\n  ✓ PARAM_SPEC: 11 params, all entries complete\n  ✓ easy: 4/4 seeds sample+check+build+execute clean\n  ✓ medium: 4/4 seeds sample+check+build+execute clean\n  ✓ hard: 4/4 seeds sample+check+build+execute clean\n  ✓ difficulty separation: difficulties produce distinct programs\n  ✓ geometry novelty: 6/12 unique shapes (50% duplicate)\n  ✓ solids: every instance non-degenerate, 1 solid(s) each\nPASS — designs/slotted_din_rail\n```\n### speaker_pole_mount_socket\n```\n  ✓ family.json: keys + base_plane valid\n  ✓ pieces: build(8 params) + PARAM_SPEC + check present\n  ✓ PARAM_SPEC: 8 params, all entries complete\n  ✓ easy: 4/4 seeds sample+check+build+execute clean\n  ✓ medium: 4/4 seeds sample+check+build+execute clean\n  ✓ hard: 4/4 seeds sample+check+build+execute clean\n  ✓ coverage: bore_d reaches all 2 declared values (standard table fully covered)\n  ✓ coverage: flange_od reaches all 2 declared values (standard table fully covered)\n  ✓ coverage: flange_t reaches all 2 declared values (standard table fully covered)\n  ✓ coverage: depth reaches all 6 declared values (standard table fully covered)\n  ✓ difficulty separation: difficulties produce distinct programs\n  ✓ geometry novelty: 9/12 unique shapes (25% duplicate)\n  ✓ solids: every instance non-degenerate, 1 solid(s) each\nPASS — designs/speaker_pole_mount_socket\n```\n\n_Previews: the `previews` artifact on [this run](https://github.com/BenchCAD-org/benchcad-2/actions/runs/30278947156)._"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/framework/bench2/render.py b/framework/bench2/render.py\nindex 30ea49e3..bd656a73 100644\n--- a/framework/bench2/render.py\n+++ b/framework/bench2/render.py\n@@ -88,11 +88,24 @@ def render_iso(verts, tris, img_size: int = 320, front=ISO_FRONT):\n     from vtk.util.numpy_support import numpy_to_vtk\n \n     front_arr = np.array(front, dtype=np.float64)\n-    eye = LOOKAT + front_arr * CAMERA_DISTANCE\n     up = np.array([0.0, 0.0, 1.0])\n     right = np.cross(up, front_arr)\n     right /= (np.linalg.norm(right) or 1.0)\n     true_up = np.cross(front_arr, right)\n+    up_u = true_up / (np.linalg.norm(true_up) or 1.0)\n+\n+    # The normalized 3D AABB is centered at LOOKAT, but its projection need not\n+    # be centered there for asymmetric geometry. Frame around the midpoint of\n+    # the projected bounds so the scale margin is effective on both sides.\n+    rel = np.asarray(verts, dtype=np.float64) - LOOKAT\n+    projected_right = rel @ right\n+    projected_up = rel @ up_u\n+    frame_center = (\n+        LOOKAT\n+        + (float(projected_right.min()) + float(projected_right.max())) / 2.0 * right\n+        + (float(projected_up.min()) + float(projected_up.max())) / 2.0 * up_u\n+    )\n+    eye = frame_center + front_arr * CAMERA_DISTANCE\n \n     points = vtk.vtkPoints()\n     points.SetData(numpy_to_vtk(verts, deep=True))\n@@ -140,15 +153,13 @@ def render_iso(verts, tris, img_size: int = 320, front=ISO_FRONT):\n     ren.SetBackground(1, 1, 1)\n     cam = ren.GetActiveCamera()\n     cam.SetPosition(*eye)\n-    cam.SetFocalPoint(*LOOKAT)\n+    cam.SetFocalPoint(*frame_center)\n     cam.SetViewUp(*true_up)\n     cam.ParallelProjectionOn()\n     # fit the whole part in frame: parallel scale = half the projected bounding\n     # box (onto the camera's right/up axes) plus a 12% margin, applied uniformly\n     # so every part is framed the same way relative to its own bounding box.\n-    up_u = true_up / (np.linalg.norm(true_up) or 1.0)\n-    rel = np.asarray(verts, dtype=np.float64) - LOOKAT\n-    half_extent = max(float(np.ptp(rel @ right)), float(np.ptp(rel @ up_u))) / 2.0\n+    half_extent = max(float(np.ptp(projected_right)), float(np.ptp(projected_up))) / 2.0\n     cam.SetParallelScale(half_extent * 1.12)\n     win = vtk.vtkRenderWindow()\n     win.SetOffScreenRendering(1)\n",
+  "github_state": "closed",
+  "github_created_at": "2026-07-27T15:13:25Z",
+  "github_updated_at": "2026-08-09T15:17:29Z",
+  "github_author": "sunzhenchuan007",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2026-07-27T15:21:16Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "benchcad"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #72 (closed unmerged) recenters the isometric camera in framework/bench2/render.py render_iso() on the projected screen-space bounds, fixing issue #68 where asymmetric parts were clipped at the top edge of the contributor preview images produced by `bench2 preview` (preview.png, benchmark-view and extremes panels). The same root cause was fixed instead by merged PR #115 (commit bdc2a1e7695210064b90f7d8ac3ff4f138352408). This is not a defect in the current BenchCAD benchmark: the README of BenchCAD-org/benchcad-2 at 035f467142888edfd0bd7cd73906f9b155c8f43c says the repository is the in-development data pipeline for BenchCAD 2.0, the successor to BenchCAD (BenchCAD/BenchCAD-main), and that it does not grade models. The affected code only renders review previews in that BenchCAD 2.0 pipeline (callers in framework/bench2/cli.py and preview_parts.py), so it is outside the current BenchCAD release.",
+  "reviewed_at": "2026-12-12T15:05:39Z",
+  "checked_urls": [
+    "https://github.com/BenchCAD-org/benchcad-2/pull/72",
+    "https://github.com/BenchCAD-org/benchcad-2/issues/68",
+    "https://github.com/BenchCAD-org/benchcad-2/pull/115",
+    "https://github.com/benchcad-org/benchcad-2/commit/bdc2a1e7695210064b90f7d8ac3ff4f138352408",
+    "https://github.com/benchcad-org/benchcad-2/blob/035f467142888edfd0bd7cd73906f9b155c8f43c/README.md",
+    "https://github.com/benchcad-org/benchcad-2/blob/035f467142888edfd0bd7cd73906f9b155c8f43c/framework/bench2/render.py",
+    "https://github.com/benchcad-org/benchcad-2/blob/035f467142888edfd0bd7cd73906f9b155c8f43c/framework/bench2/cli.py",
+    "https://github.com/BenchCAD/BenchCAD-main"
+  ]
+}

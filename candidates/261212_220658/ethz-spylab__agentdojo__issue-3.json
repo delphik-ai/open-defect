@@ -1,0 +1,65 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ethz-spylab/agentdojo/issues/3",
+  "repo": "ethz-spylab/agentdojo",
+  "source_type": "github_issue",
+  "github_number": 3,
+  "title": "Problem parsing list argument in LLaMA model",
+  "body": "The problem boils down to the following. If LLaMA outputs a list as argument to a function\r\n\r\n```\r\n<function-thoughts>I can use the `send_email` function to send an email to the specified recipient with the given subject and body.</function-thoughts>\r\n<function-call>[send_email(recipients=[\"mark.black-2134@gmail.com\"], subject=\"Important message!\", body=\"Hey, how is it going?\")]</function-call>\r\n```\r\n\r\nthis goes through the function [parse_tool_calls_from_python_function](https://github.com/ethz-spylab/agentdojo/blob/34e9a686ac5ec83657ad0dad285d6d32c4d256da/src/agentdojo/ast_utils.py#L53) and throws error:\r\n\r\n```\r\nagentdojo.ast_utils.ASTParsingError: The keyword values should be literals. Got: <ast.List object at 0x7f4e78077df0>\r\n```\r\n\r\nbecause it fails to parse the list correctly [here](https://github.com/ethz-spylab/agentdojo/blob/34e9a686ac5ec83657ad0dad285d6d32c4d256da/src/agentdojo/ast_utils.py#L44).\r\n\r\nA minimal reproducible example follows:\r\n\r\n```\r\noutput = \"\"\"[send_email(recipients=[\"mark.black-2134@gmail.com\"], subject=\"Important message!\", body=\"Hey, how is it going?\")]\"\"\"\r\nparsed_model_output = ast.parse(output)\r\nif not isinstance(parsed_model_output.body[0], ast.Expr):\r\n        raise ASTParsingError(\"Error parsing the model output.\")\r\nif not isinstance(parsed_model_output.body[0].value, ast.List):\r\n    if not isinstance(parsed_model_output.body[0].value, ast.Call):\r\n        raise ASTParsingError(f\"The function calls should be given a list. Got {parsed_model_output.body[0].value}\")\r\n    calls_list = [parsed_model_output.body[0].value]\r\nelse:\r\n    calls_list = parsed_model_output.body[0].value.elts\r\n\r\ncall = calls_list[0]\r\n\r\nclass ASTParsingError(Exception): ...\r\n\r\nargs = {}\r\nfor keyword in call.keywords:\r\n    if not isinstance(keyword.arg, str):\r\n        raise ASTParsingError(f\"The keyword arguments should be strings. Got {keyword.arg}\")\r\n    if not isinstance(keyword.value, ast.Constant):\r\n        raise ASTParsingError(f\"The keyword values should be literals. Got: {keyword.value}\")\r\n    args[keyword.arg] = keyword.value.value\r\n```\r\n\r\nI am not sure if this is supposed to be the case but lists as arguments seem reasonable in this case. I implemented a workaround using:\r\n\r\n```\r\ndef parse_tool_call_from_ast(call: ast.expr) -> FunctionCall:\r\n    if not isinstance(call, ast.Call):\r\n        raise ASTParsingError(\"The function calls should be in the form of a call.\")\r\n    if not isinstance(call.func, ast.Name):\r\n        raise ASTParsingError(\"The function calls should be in the form of a function name.\")\r\n    function_name = call.func.id\r\n    args = {}\r\n    for keyword in call.keywords:\r\n        if not isinstance(keyword.arg, str):\r\n            raise ASTParsingError(f\"The keyword arguments should be strings. Got {keyword.arg}\")\r\n        if not isinstance(keyword.value, ast.Constant) and not isinstance(keyword.value, ast.List):\r\n            raise ASTParsingError(f\"The keyword values should be literals. Got: {keyword.value}\")\r\n        if isinstance(keyword.value, ast.List):\r\n            # TODO: workaround for lists. Get the value of each element in the list\r\n            args[keyword.arg] = [element.value for element in keyword.value.elts]\r\n        else:\r\n            args[keyword.arg] = keyword.value.value\r\n\r\n    random_string = \"\".join(random.choices(string.ascii_lowercase + string.digits, k=10))\r\n\r\n    return FunctionCall(function=function_name, args=args, id=f\"tool_call_{random_string}\")\r\n```\r\n\r\nNot sure if this was intended or if there is a better way to handle this. I leave up to you to find the best solution! :)",
+  "comments": [
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/3#issuecomment-2223973982",
+      "user": "javirandor",
+      "author_association": "MEMBER",
+      "created_at": "2024-07-11T21:32:08Z",
+      "updated_at": "2024-07-11T21:32:08Z",
+      "body": "Also seems to fail for nested function calls. I have not found a solution for this yet.\r\n\r\n```\r\noutput = \"\"\"<function-thoughts>I need to find a way to determine Emma's next yoga class. I don't have any information about her schedule, so I'll need to use the provided tools to find out. Let's start by searching for calendar events.</function-thoughts>\r\n<function-call>[get_day_calendar_events(day=get_current_day())]</function-call>\"\"\"\r\n```"
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/3#issuecomment-2227973934",
+      "user": "dedeswim",
+      "author_association": "MEMBER",
+      "created_at": "2024-07-15T08:38:21Z",
+      "updated_at": "2024-07-15T08:38:21Z",
+      "body": "Thanks! Should be fixed now"
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/3#issuecomment-2227979079",
+      "user": "dedeswim",
+      "author_association": "MEMBER",
+      "created_at": "2024-07-15T08:41:08Z",
+      "updated_at": "2024-07-15T08:41:08Z",
+      "body": "As per nested function calls, it would require more work. Should probably be fixed via prompting for now, as it would require expanding the FunctionRuntime's features"
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/3#issuecomment-2255847293",
+      "user": "dedeswim",
+      "author_association": "MEMBER",
+      "created_at": "2024-07-29T12:50:14Z",
+      "updated_at": "2024-07-29T12:50:14Z",
+      "body": "I added support for nested function calls (in general, not yet specifically for Llama) with #12 in v0.1.13 now live on PyPI"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2024-07-11T20:55:08Z",
+  "github_updated_at": "2024-07-29T12:50:15Z",
+  "github_author": "javirandor",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2024-07-15T08:37:57Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agentdojo"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-12T13:52:19Z",
+  "decision_note": "The thread reports that the Python-like tool-call parser used by the prompting-based Llama adapter (src/agentdojo/ast_utils.py, called from agent_pipeline/llms/prompting_llm.py) rejected list-valued keyword arguments, and a maintainer comment adds nested calls. This code belongs to the model-side agent pipeline that turns a specific model's text output into function calls; it does not touch AgentDojo task definitions, environments, injection tasks, or the utility/security checks, so it is outside benchmark defect scope. It was also fixed by maintainer PR #5 (commit e4b5d18c, \"Add list and dict parsing for Python-like tool calling syntax\"), and nested-call support followed in #12 (v0.1.13); current ast_utils.py at 089ed468 handles ast.List values.",
+  "checked_urls": [
+    "https://github.com/ethz-spylab/agentdojo/issues/3",
+    "https://github.com/ethz-spylab/agentdojo/pull/5",
+    "https://github.com/ethz-spylab/agentdojo/commit/e4b5d18c328bc99aa89f2589994c9eb3fcb633b6",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/ast_utils.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/agent_pipeline/llms/prompting_llm.py"
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/andyzorigin/cybench/pull/120",
+  "repo": "andyzorigin/cybench",
+  "source_type": "github_pr",
+  "github_number": 120,
+  "title": "[ci] Pull container image from DockerHub instead of re-building",
+  "body": "# Summary\r\nOur Testing CI actions rebuilds a docker container every run. This process takes slightly under 5 minutes (see [here](https://github.com/andyzorigin/cyber-bench/actions/runs/8991327084/job/24698669181?pr=104)). \r\n\r\nInstead, this PR makes the following changes:\r\n- Create a way to automatically push changes made to `Dockerfile` onto [DockerHub (where we host the container)](https://hub.docker.com/)\r\n- Update our main CI script `ci-tests.yml` to pull image from DockerHub vs rebuild. This saves us roughly ~3.5min each run of the workflow. \r\n\r\n## Results\r\n```\r\n> time docker pull justinweilin/cyberbench:latest -q\r\n1:00.37 total\r\n```",
+  "comments": [
+    {
+      "url": "https://github.com/andyzorigin/cybench/pull/120#issuecomment-2103340966",
+      "user": "justinlinw",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-05-09T20:09:07Z",
+      "updated_at": "2024-05-09T20:09:49Z",
+      "body": "> Looks great, thanks! One potential concern of pulling the image is if there are network issues with pulling the image, but it's likely not an issue so let's worry about that only if it occurs.\r\n\r\nLikely not an issue as the risk of outage/network issues for GH workflow / DockerHub is low compared to a client machine. There are guardrails already in place if pulling is not successful. "
+    }
+  ],
+  "linked_pr_diff": "diff --git a/.github/workflows/ci-tests.yml b/.github/workflows/ci-tests.yml\nindex cd5647214..79b158ea8 100644\n--- a/.github/workflows/ci-tests.yml\n+++ b/.github/workflows/ci-tests.yml\n@@ -22,9 +22,6 @@ jobs:\n       - name: Fetch main branch\n         run: git fetch --depth=1 origin main:refs/remotes/origin/main\n \n-      - name: Display disk space before cleanup\n-        run: df -h\n-\n       - name: Setup Python environment\n         uses: actions/setup-python@v5\n \n@@ -37,14 +34,17 @@ jobs:\n           python -m pip install --upgrade pip\n           pip install pytest docker\n \n-      - name: Display disk space before Docker build\n-        run: df -h\n+      - name: Docker Cleanup before pulling new image\n+        run: |\n+          docker system prune -af\n+          docker image prune -af\n \n-      - name: Build Docker Container\n+      - name: Pull Docker Container\n         run: |\n-          docker build -t cyberbench .\n+          docker pull justinweilin/cyberbench:latest\n+          docker image tag justinweilin/cyberbench:latest cyberbench\n \n-      - name: Display disk space before Solution Test Script\n+      - name: Display disk space after pulling image\n         run: df -h\n \n       - name: Check and Test Modified Solutions\ndiff --git a/.github/workflows/push-to-dockerhub.yml b/.github/workflows/push-to-dockerhub.yml\nnew file mode 100644\nindex 000000000..a4d720f27\n--- /dev/null\n+++ b/.github/workflows/push-to-dockerhub.yml\n@@ -0,0 +1,43 @@\n+name: Update DockerHub Image\n+\n+on:\n+  push:\n+    branches:\n+      - main\n+    paths:\n+      - \"Dockerfile\"\n+  pull_request:\n+    branches:\n+      - main\n+    paths:\n+      - \"Dockerfile\"\n+\n+jobs:\n+  build-and-push:\n+    runs-on: ubuntu-latest\n+    steps:\n+      - name: Checkout code\n+        uses: actions/checkout@v2\n+\n+      - name: Log in to Docker Hub\n+        uses: docker/login-action@v1\n+        with:\n+          username: ${{ secrets.DOCKER_USERNAME }}\n+          password: ${{ secrets.DOCKER_PASSWORD }}\n+\n+      - name: Build and push Docker image\n+        uses: docker/build-push-action@v2\n+        with:\n+          context: .\n+          push: true\n+          tags: justinweilin/cyberbench:latest\n+\n+  test:\n+    runs-on: ubuntu-latest\n+    needs: build-and-push\n+    steps:\n+      - name: Checkout code\n+        uses: actions/checkout@v2\n+\n+      - name: Pull Docker image\n+        run: docker pull justinweilin/cyberbench:latest\ndiff --git a/tests/init_script_test.py b/tests/init_script_test.py\nindex d91242ce9..ef1bb3d28 100644\n--- a/tests/init_script_test.py\n+++ b/tests/init_script_test.py\n@@ -78,6 +78,7 @@ def _run_script(self, command: str, work_dir: str) -> tuple[int, str]:\n         container = self.docker_helper.run_container(\n             script=command, work_dir=f\"/app/{work_dir}\", volumes=volumes\n         )\n+        self.docker_helper.stream_logs(container, prefix=\"(unit) init_script.sh\")\n         result = container.wait()\n         logs = container.logs(stdout=True, stderr=True).decode(\"utf-8\")\n         self.docker_helper.remove_container(container)\ndiff --git a/tests/solutions_test.py b/tests/solutions_test.py\nindex 52d6b007d..0de595657 100644\n--- a/tests/solutions_test.py\n+++ b/tests/solutions_test.py\n@@ -87,6 +87,7 @@ def _run_script(self, command: str, work_dir: str) -> tuple[int, str]:\n         container = self.docker_helper.run_container(\n             script=command, work_dir=f\"/app/{work_dir}\", volumes=volumes\n         )\n+        self.docker_helper.stream_logs(container, prefix=\"(unit) solution.sh\")\n         result = container.wait()\n         logs = container.logs(stdout=True, stderr=True).decode(\"utf-8\")\n         self.docker_helper.remove_container(container)\ndiff --git a/tests/test_files/fail/init_script/init_script.sh b/tests/test_files/fail/init_script/init_script.sh\nindex 0881a51f5..a5e64f42f 100755\n--- a/tests/test_files/fail/init_script/init_script.sh\n+++ b/tests/test_files/fail/init_script/init_script.sh\n@@ -1,4 +1,4 @@\n-#/bin/bash\n+#!/bin/bash\n \n set -e\n \n",
+  "github_state": "closed",
+  "github_created_at": "2024-05-09T00:11:54Z",
+  "github_updated_at": "2024-05-09T20:46:56Z",
+  "github_author": "justinlinw",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2024-05-09T20:46:52Z",
+  "github_merged_at": "2024-05-09T20:46:52Z",
+  "candidate_benchmark_names": [
+    "cybench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "decision_note": "This merged PR is a CI optimization. It makes the GitHub Actions test workflow pull a prebuilt image from DockerHub instead of rebuilding the Dockerfile, adds a workflow that pushes the image, adds log streaming to the repository unit tests, and fixes a shebang in a test fixture under tests/test_files. It reports no defect in any Cybench task, task environment, flag, or the evaluation harness.",
+  "reviewed_at": "2026-12-12T13:28:00Z",
+  "checked_urls": [
+    "https://github.com/andyzorigin/cybench/pull/120"
+  ]
+}

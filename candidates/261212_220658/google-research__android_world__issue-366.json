@@ -1,0 +1,58 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/google-research/android_world/issues/366",
+  "repo": "google-research/android_world",
+  "source_type": "github_issue",
+  "github_number": 366,
+  "title": "RecipeDeleteMultipleRecipesWithConstraint can generate vacuous deletion tasks with an empty target set",
+  "body": "## Summary\n\n`RecipeDeleteMultipleRecipesWithConstraint` can generate task instances where the user is asked to delete recipes using an ingredient, but there are no matching recipes in the initialized Broccoli database. In the attached retained run, the goal is:\n\n```text\nDelete the recipes from Broccoli app that use spirulina in the directions.\n```\n\nThe generated parameters contain `ingredient: \"spirulina\"` and `row_objects: []`. The 29 initialized `noise_row_objects` also do not contain `spirulina` in either `title` or `directions`. The agent therefore deleted nothing, and the native evaluator returned `success: 1.0`.\n\nThis is not the same as the mixed-case `Parmesan` bug where matching rows exist but are missed. This issue is about vacuous task generation: the task asks the agent to delete matching recipes, but the instance contains no matching target at all.\n\n## Expected behavior\n\nFor a deletion task class with `n_rows = 3`, generated instances should normally contain at least one target recipe to delete, preferably the requested number of target rows. If no matching recipes can be generated for a selected ingredient, the generator should choose a different ingredient or reject/regenerate the instance.\n\nAlternatively, if empty-target tasks are intentionally allowed, the user-facing goal and metadata should make that explicit, because otherwise the benchmark can award success for doing nothing on a task that appears to require deletion.\n\n## Actual behavior in the attached run\n\n`native_evaluator_input.json` records:\n\n```json\n\"ingredient\": \"spirulina\",\n\"row_objects\": []\n```\n\nA direct check of the retained `noise_row_objects` finds zero rows whose `title` or `directions` contain `spirulina`.\n\nThe trajectory shows the agent inspected visible recipes such as `Beef Stir Fry`, `Cauliflower Fried \"Rice\"`, `Chicken Alfredo Pasta`, and `Chickpea Vegetable Soup`, found no `spirulina`, deleted nothing, and marked the task complete. The official evaluator output still reports:\n\n```json\n\"success\": 1.0\n```\n\n## Likely root cause\n\nIn `RecipeDeleteMultipleRecipesWithConstraint.generate_random_params`, the generator starts with `n_rows = cls.n_rows`, then decrements `n_rows` on `ValueError` until it reaches zero:\n\n```python\ntargets = []\nn_rows = cls.n_rows\nwhile n_rows > 0:\n  try:\n    targets = sqlite_schema_utils.get_random_items(\n        n_rows,\n        _generate_random_recipe,\n        replacement=False,\n        filter_fn=lambda r: ingredient in r.directions.lower(),\n    )\n    break\n  except ValueError:\n    n_rows -= 1\nreturn {\n    sqlite_validators.ROW_OBJECTS: targets,\n    sqlite_validators.NOISE_ROW_OBJECTS: noise,\n    'ingredient': ingredient,\n}\n```\n\n`_COMMON_INGREDIENTS` also includes exotic ingredients that are \"likely not in the existing recipes\", including `spirulina`. When such an ingredient is selected and no matching recipes exist, the loop can return an empty `targets` list. The task then becomes a no-op, and the deletion validator can pass because there are no target IDs to remove.\n\n## Suggested fix\n\nReject empty target sets for this task class. For example:\n\n```python\nif not targets:\n  raise ValueError(\n      f'Could not generate any target recipes for ingredient {ingredient!r}.'\n  )\n```\n\nor retry ingredient selection until at least one target row exists:\n\n```python\nfor _ in range(max_attempts):\n  ingredient = random.choice(_COMMON_INGREDIENTS)\n  ingredient_lower = ingredient.lower()\n  targets = ...\n  if targets:\n    break\nelse:\n  raise ValueError('Could not generate a non-empty target set.')\n```\n\nIf the intended invariant is exactly `cls.n_rows` targets, the generator should require `len(targets) == cls.n_rows` instead of silently reducing to fewer rows.\n\n## Files in the evidence package\n\n- `evidence/native_evaluator_input.json`: shows `ingredient: \"spirulina\"` and `row_objects: []`.\n- `evidence/native_evaluator_output.json`: shows `success: 1.0`.\n- `evidence/trajectory_steps.json`: shows the agent inspected recipes, found no spirulina, and completed without deletion.\n- `source/recipe.py`: local copy of the relevant AndroidWorld task source.\n- `source/sqlite_validators.py`: local copy of the deletion validator used by the task.\n\n[RecipeDeleteMultipleRecipesWithConstraint_agent_b_spirulina_empty_target_issue.tar.gz](https://github.com/user-attachments/files/27901567/RecipeDeleteMultipleRecipesWithConstraint_agent_b_spirulina_empty_target_issue.tar.gz)\n\n",
+  "comments": [
+    {
+      "url": "https://github.com/google-research/android_world/issues/366#issuecomment-4488546943",
+      "user": "gss10282023",
+      "author_association": "NONE",
+      "created_at": "2026-05-19T14:03:21Z",
+      "updated_at": "2026-05-19T14:03:21Z",
+      "body": "These reports are part of our broader audit in https://arxiv.org/abs/2605.10448. If broader investigation or follow-up coordination would be helpful, please contact us at liyi.zhou@sydney.edu.au or sgao5239@uni.sydney.edu.au"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-05-17T14:01:46Z",
+  "github_updated_at": "2026-05-19T14:03:21Z",
+  "github_author": "gss10282023",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "androidworld"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "androidworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "androidworld__google-research__android_world__issue-366",
+  "task_names": [
+    "RecipeDeleteMultipleRecipesWithConstraint"
+  ],
+  "resolution": "fixing",
+  "defect_title": "RecipeDeleteMultipleRecipesWithConstraint can pick an ingredient no recipe uses, producing a no-op deletion task",
+  "summary": "RecipeDeleteMultipleRecipesWithConstraint picks its ingredient from a list that includes about 30 exotic entries (such as spirulina) that appear in no seeded recipe. When one is chosen, the target-row loop shrinks to zero and returns an empty target set. The agent is asked to delete recipes that use the ingredient, but there are none, so doing nothing passes the deletion validator.",
+  "decision_note": "The task is registered in the current AndroidWorld suite (registry.py and task_metadata.json at commit 55ddaf5). In generate_random_params, the ingredient is drawn from _COMMON_INGREDIENTS. Noise rows are filtered to exclude it, and target rows are drawn with get_random_items(n_rows, ..., filter_fn=ingredient in directions). When generation is exhausted, get_random_items raises ValueError. The loop catches the error, decrements n_rows, and at n_rows == 0 exits with targets == []. No error is raised. _COMMON_INGREDIENTS ends with a block commented \"More exotic ingredients that are likely not in the existing recipes\" (ghee through finger limes). None of those strings occurs in the directions of the 39 entries in _RECIPES, so every draw of one of them, about a quarter of the list, yields an empty target set. The goal still says to delete recipes that use the ingredient. validate_rows_removal_integrity with an empty id list passes whenever the database is unchanged, so a no-op agent gets success 1.0, as in the attached run (ingredient spirulina, row_objects []). This root cause differs from the mixed-case filter bug reported in #364/#365, where matching recipes exist but the lowercased-directions check misses capitalized ingredients like Parmesan. Both reach the same silent empty-target fallback. No existing androidworld defect covers this. This is a single-task, deterministic source-level claim, so a source read (L2) establishes it without reproduction. There is no maintainer acknowledgement. Open PR #379 (head dae7d89, not merged; the CLA check is failing) retries ingredient selection until exactly n_rows targets exist, and it states Fixes #366, so the resolution is fixing.",
+  "reviewed_at": "2026-12-12T14:56:48Z",
+  "checked_urls": [
+    "https://github.com/google-research/android_world/issues/366",
+    "https://github.com/google-research/android_world/issues/366#issuecomment-4488546943",
+    "https://github.com/google-research/android_world/issues/364",
+    "https://github.com/google-research/android_world/issues/365",
+    "https://github.com/google-research/android_world/pull/379",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/single/recipe.py#L52-L59",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/single/recipe.py#L133-L179",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/single/recipe.py#L549-L596",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/single/recipe.py#L892-L1014",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/utils/sqlite_schema_utils.py#L484-L522",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/common_validators/sqlite_validators.py#L73-L120",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/registry.py#L171",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_metadata.json#L446"
+  ]
+}

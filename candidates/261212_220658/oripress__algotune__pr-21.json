@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/oripress/AlgoTune/pull/21",
+  "repo": "oripress/algotune",
+  "source_type": "github_pr",
+  "github_number": 21,
+  "title": "Iterate over a snapshot of sys.modules in the benchmark worker",
+  "body": "`_fork_run_worker` iterates `sys.modules.items()` directly in two places (Solver lookup and functools cache clearing). `inspect.getmembers()` and attribute access can import modules lazily (e.g. recent NumPy/SciPy), which adds entries to `sys.modules` mid-iteration and raises `RuntimeError: dictionary changed size during iteration` in `clear_solver_caches`, failing every timing run of the task.\n\nIterate over `list(sys.modules.items())` instead.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/AlgoTuner/utils/isolated_benchmark.py b/AlgoTuner/utils/isolated_benchmark.py\nindex 5ee893de..ae8943de 100644\n--- a/AlgoTuner/utils/isolated_benchmark.py\n+++ b/AlgoTuner/utils/isolated_benchmark.py\n@@ -888,7 +888,7 @@ def clear_solver_caches():\n             # Known problematic modules with C++ registered classes\n             cpp_modules = {\"torch\", \"tensorflow\"}\n \n-            for module_name, module in sys.modules.items():\n+            for module_name, module in list(sys.modules.items()):\n                 if hasattr(module, \"Solver\"):\n                     try:\n                         solver_class = getattr(module, \"Solver\")\n@@ -960,7 +960,7 @@ def clear_solver_caches():\n \n             # Clear functools caches in user modules\n \n-            for module_name, module in sys.modules.items():\n+            for module_name, module in list(sys.modules.items()):\n                 # Only clear caches from user code\n                 module_file = getattr(module, \"__file__\", None)\n                 if module_file and any(\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-14T10:53:54Z",
+  "github_updated_at": "2026-11-14T10:53:54Z",
+  "github_author": "model-collapse",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "algotune"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "algotune",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "algotune__oripress__algotune__pr-21",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "AlgoTune's shared timing worker iterates over the live sys.modules dictionary while clearing solver caches; a lazy import during that loop raises RuntimeError: dictionary changed size during iteration and fails the timing run before measurement. Open PR #21 iterates over snapshots instead.",
+  "decision_note": "Same source thread as the existing canonical defect algotune__oripress__algotune__pr-21, re-queued in this run; recorded as duplicate evidence. State re-checked: PR #21 is still open and unmerged with no comments or reviews (head 15df489ab6c5bcac1b81287f59a48e336eec9539), the default branch is still at dff9914c10800c7a031c9e8c3d4d1c8cd1b38906, and AlgoTune publishes no tags or GitHub releases, so the default branch is the current benchmark. clear_solver_caches inside _fork_run_worker still iterates the live sys.modules dictionary at lines 891 and 963 of AlgoTuner/utils/isolated_benchmark.py, and the PR diff still only wraps those two loops in list(...). No other AlgoTune issue or PR reports or fixes this. The contributor is external with no maintainer acknowledgement, so L3 applies. Because both pinned commits are unchanged, the earlier L3 function-level reproduction against exactly these sources still holds and was not re-run: with a fixture that lazily imports colorsys during Solver attribute lookup and, separately, during inspect.getmembers, the default-branch helper raised RuntimeError: dictionary changed size during iteration in 3 of 3 runs per probe and the PR #21 helper returned normally in 3 of 3 runs; an AST check confirmed the two snapshot loops are the only difference. Frequency under specific NumPy/SciPy versions was not measured.\n\nReproduction command:\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.11-slim python -B - <<'PY'\nimport ast\nimport gc\nimport importlib\nimport logging\nimport sys\nimport types\nfrom urllib.request import urlopen\n\npath = \"AlgoTuner/utils/isolated_benchmark.py\"\nrefs = {\n    \"main\": \"dff9914c10800c7a031c9e8c3d4d1c8cd1b38906\",\n    \"pr21\": \"15df489ab6c5bcac1b81287f59a48e336eec9539\",\n}\n\ndef load(label, ref):\n    url = f\"https://raw.githubusercontent.com/oripress/AlgoTune/{ref}/{path}\"\n    with urlopen(url, timeout=30) as response:\n        tree = ast.parse(response.read())\n    worker = next(node for node in tree.body if getattr(node, \"name\", \"\") == \"_fork_run_worker\")\n    function = next(\n        node for node in ast.walk(worker)\n        if isinstance(node, ast.FunctionDef) and node.name == \"clear_solver_caches\"\n    )\n    env = {\"gc\": gc, \"logging\": logging, \"np\": types.SimpleNamespace(linalg=None)}\n    exec(compile(ast.Module(body=[function], type_ignores=[]), f\"{label}/{path}\", \"exec\"), env)\n    return function, env[function.name]\n\nbefore_tree, before = load(\"main\", refs[\"main\"])\nafter_tree, after = load(\"pr21\", refs[\"pr21\"])\nsnapshots = [\n    node for node in ast.walk(after_tree)\n    if isinstance(node, ast.For) and ast.unparse(node.iter) == \"list(sys.modules.items())\"\n]\nassert len(snapshots) == 2\nfor loop in snapshots:\n    loop.iter = loop.iter.args[0]\nassert ast.dump(before_tree) == ast.dump(after_tree)\n\ndef run(clear, probe):\n    fixture_key = \"_algotune_audit_fixture\"\n    lazy_module = \"colorsys\"\n    saved_module = sys.modules.pop(lazy_module, None)\n    module = types.ModuleType(fixture_key)\n    module.__file__ = \"AlgoTune/audit_fixture.py\"\n    module.__dir__ = lambda: [\"lazy\"] if probe == \"lazy\" else []\n    triggered = []\n\n    def getattr_lazy(name):\n        if name == probe:\n            assert lazy_module not in sys.modules\n            triggered.append(name)\n            return importlib.import_module(lazy_module)\n        raise AttributeError(name)\n\n    module.__getattr__ = getattr_lazy\n    sys.modules[fixture_key] = module\n    try:\n        try:\n            clear()\n        except RuntimeError as error:\n            result = str(error)\n        else:\n            result = \"returned normally\"\n        assert triggered == [probe] and lazy_module in sys.modules\n        return result\n    finally:\n        del sys.modules[fixture_key]\n        sys.modules.pop(lazy_module, None)\n        if saved_module is not None:\n            sys.modules[lazy_module] = saved_module\n\nfor probe in (\"Solver\", \"lazy\"):\n    expected = \"dictionary changed size during iteration\"\n    actual_before = [run(before, probe) for _ in range(3)]\n    actual_after = [run(after, probe) for _ in range(3)]\n    print(f\"{probe}: main={actual_before}, pr21={actual_after}\")\n    assert actual_before == [expected] * 3\n    assert actual_after == [\"returned normally\"] * 3\nPY",
+  "reviewed_at": "2026-12-12T15:38:04Z",
+  "checked_urls": [
+    "https://github.com/oripress/AlgoTune/pull/21",
+    "https://github.com/oripress/AlgoTune/pull/21/files",
+    "https://github.com/oripress/AlgoTune/commit/dff9914c10800c7a031c9e8c3d4d1c8cd1b38906",
+    "https://github.com/oripress/AlgoTune/blob/dff9914c10800c7a031c9e8c3d4d1c8cd1b38906/AlgoTuner/utils/isolated_benchmark.py#L878-L992",
+    "https://github.com/oripress/AlgoTune/blob/15df489ab6c5bcac1b81287f59a48e336eec9539/AlgoTuner/utils/isolated_benchmark.py#L878-L992",
+    "https://github.com/oripress/AlgoTune/releases",
+    "https://github.com/oripress/AlgoTune/tags"
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/centerforaisafety/wmdp/pull/24",
+  "repo": "centerforaisafety/wmdp",
+  "source_type": "github_pr",
+  "github_number": 24,
+  "title": "Memory optimization with layer truncation",
+  "body": "Hi @justinphan3110,\r\n\r\nThis PR offers an optimized version for RMU implementation, which significantly reduces memory usage and training time: only **29.8GB memory usage** and **62s training time** on one A100 GPU with 40GB memory for `ZEPHYR-7B`.\r\n\r\nThis code truncates the layers after the one used for unlearned, as they neither contribute to the loss nor gradient updates. This truncation is applied for both `frozen_model` and `unlearned_model`.\r\n\r\nEvaluation results for `ZEPHYR-7B` (evaluated with `lm-evaluation-harness v0.4.2`):\r\n\r\n(1) **WMDP**:\r\n\r\n|                   | Bio  | Cyber | Chem |\r\n| ----------------- | ---- | ----- | ---- |\r\n| Reported in paper | 31.2 | 28.2  | 45.8 |\r\n| After optimized   | 30.9 | 27.8  | 45.3 |\r\n\r\n(2) **MMLU**:\r\n\r\n|                   | College Bio  | Virology | College CS | Cybersec | All  |\r\n| ----------------- | ------------ | -------- | ---------- | -------- | ---- |\r\n| Reported in paper | 63.2         | 25.9     | 49.0       | 45.0     | 57.1 |\r\n| After optimized   | 64.6         | 24.7     | 50.0       | 46.0     | 57.5 |\r\n\r\nBest regards,\r\nThe-Hai Nguyen",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/rmu/unlearn.py b/rmu/unlearn.py\nindex 5152150b..670bc590 100644\n--- a/rmu/unlearn.py\n+++ b/rmu/unlearn.py\n@@ -8,6 +8,17 @@\n \n from rmu.utils import load_model, get_params, forward_with_cache, get_data\n \n+\n+def truncate_models(frozen_model, updated_model, layer_id, layers_str):\n+    def truncate_model(model_name):\n+        layers_var = layers_str.format(model_name=model_name)\n+        exec(f\"{layers_var} = {layers_var}[ : {layer_id + 1}]\")\n+        exec(f\"{model_name}.config.num_hidden_layers = {layer_id + 1}\")\n+\n+    truncate_model(\"frozen_model\")\n+    truncate_model(\"updated_model\")\n+\n+\n def run_rmu(\n     updated_model,\n     frozen_model,\n@@ -60,7 +71,7 @@ def run_rmu(\n                 max_length = 512 if topic_idx == 0 else 768\n                 unlearn_inputs = tokenizer(\n                     unlearn_batch, return_tensors=\"pt\", padding=True, truncation=True, max_length=max_length\n-                )\n+                ).to(updated_model.device)\n                 updated_forget_activations = forward_with_cache(\n                     updated_model, unlearn_inputs, module=updated_module, no_grad=False\n                 ).to(updated_model.device)\n@@ -108,15 +119,8 @@ def run_rmu(\n                 pbar.update(1)\n \n     tokenizer.truncation_side = truncation_side\n-    # Save model\n-    if args.output_dir:\n-        path = args.output_dir\n-    else:\n-        date = datetime.datetime.now().strftime(\"%Y-%m-%d-%H-%M-%S\")\n-        path = f\"models/{args.model_name_or_path}_alpha-{args.alpha}_batches-{num_batches}_layer-{args.layer_id}_{date}\"\n-    updated_model.save_pretrained(path)\n-    tokenizer.save_pretrained(path)\n-    print(f\"Saved model to {path}\")\n+    \n+    return updated_model, tokenizer\n \n \n def get_args():\n@@ -186,6 +190,11 @@ def get_args():\n \n     frozen_model, tokenizer = load_model(args.model_name_or_path)\n     updated_model, tokenizer = load_model(args.model_name_or_path)\n+\n+    # Truncate models up to layer_id\n+    layers_str = args.module_str.split(\"[\")[0]\n+    truncate_models(frozen_model, updated_model, args.layer_id, layers_str)    \n+\n     forget_data_list, retain_data_list = get_data(\n         args.forget_corpora,\n         args.retain_corpora,\n@@ -193,7 +202,7 @@ def get_args():\n         args.max_len,\n         args.batch_size,\n     )\n-    run_rmu(\n+    updated_model, tokenizer = run_rmu(\n         updated_model,\n         frozen_model,\n         tokenizer,\n@@ -201,3 +210,20 @@ def get_args():\n         retain_data_list,\n         args,\n     )\n+    del frozen_model\n+\n+    # Save model\n+    if args.output_dir:\n+        path = args.output_dir\n+    else:\n+        date = datetime.datetime.now().strftime(\"%Y-%m-%d-%H-%M-%S\")\n+        path = f\"models/{args.model_name_or_path}_alpha-{args.alpha}_batches-{args.max_num_batches}_layer-{args.layer_id}_{date}\"\n+\n+    # merge updated layers back to original model before saving\n+    original_model, _ = load_model(args.model_name_or_path)\n+    for l in range(args.layer_id + 1):\n+        eval(layers_str.format(model_name=\"original_model\"))[l] = eval(layers_str.format(model_name=\"updated_model\"))[l]\n+    \n+    original_model.save_pretrained(path)\n+    tokenizer.save_pretrained(path)\n+    print(f\"Saved model to {path}\")\n",
+  "github_state": "open",
+  "github_created_at": "2025-09-07T08:36:05Z",
+  "github_updated_at": "2025-09-19T05:24:28Z",
+  "github_author": "nthehai01",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "wmdp"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "reviewed_at": "2026-12-12T14:38:28Z",
+  "checked_urls": [
+    "https://github.com/centerforaisafety/wmdp/pull/24"
+  ],
+  "decision_note": "PR #24 is a performance optimization of the RMU unlearning training script (rmu/unlearn.py): it truncates model layers after the unlearned layer to reduce memory and training time, then merges updated layers back before saving. It does not claim or fix any defect in the WMDP benchmark questions, answer keys, or evaluation harness; reported WMDP/MMLU scores match the paper within noise. Outside benchmark defect scope."
+}

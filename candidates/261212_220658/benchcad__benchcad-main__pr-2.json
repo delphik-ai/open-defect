@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/BenchCAD/BenchCAD-main/pull/2",
+  "repo": "benchcad/benchcad-main",
+  "source_type": "github_pr",
+  "github_number": 2,
+  "title": "CodeGen scoring: export fallback accepts raw Shape bound to result, not just Workplane",
+  "body": "Hi! One other suggestion for the grader. Currently it expects the result as a `Workplane`, but seems this is not specified in the prompt. So this PR updates the grader to accept non-workplane results.\n\n---\n\n### Problem\n\nThe CodeGen prompt says:\n\n> store the final solid in `result`\n\nIt never asks for a `Workplane`. But when the generated code contains no `.exportStep(...)` call, `_patch_export` appends:\n\n```python\nresult.val().exportStep(...)\n```\n\n`.val()` only exists on `Workplane`. A model that binds a raw shape — e.g.\n\n```python\nresult = cq.Solid.makeSolid(cq.Shell.makeShell(faces))\n```\n\n— crashes the subprocess with `AttributeError`, and a prompt-compliant (and possibly geometrically correct) answer scores 0.\n\nThis matters for cross-model comparison: some models strongly prefer constructing raw `Solid`/`Compound` objects, while others habitually emit `Workplane` chains. In my testing, one frontier model bound a non-Workplane `result` in most of its answers — its leaderboard score reflects answer *style*, not geometry.\n\n### Fix\n\nOne line. Raw `Shape`s (`Solid`, `Compound`, ...) already have `.exportStep()` — only `Workplane` needs `.val()` first:\n\n```python\npatched += f'\\n(result.val() if hasattr(result, \"val\") else result).exportStep(\"{out_lit}\")\\n'\n```\n\nEverything else is unchanged: code that already calls `.exportStep` is path-rewritten as before (fallback not appended), `Workplane` bindings behave identically, and a missing `result` still fails the subprocess loudly. `Assembly` bindings are deliberately NOT auto-converted (they have placement semantics the grader shouldn't guess at) and keep failing exactly as they do today — in practice models don't bind assemblies for single-part reconstruction.\n\n### Testing\n\nRan `execute_cq_to_step` on each binding style in a cadquery 2.x container, then re-imported every produced STEP and checked the volume of a 1×2×3 box:\n\n| case | before | after |\n|---|---|---|\n| `result = cq.Workplane('XY').box(1,2,3)` | STEP, vol 6.0 | STEP, vol 6.0 (unchanged) |\n| `result = cq.Solid.makeBox(1,2,3)` | crash (`AttributeError`) | STEP, vol 6.0 |\n| `result = cq.Compound.makeCompound([...])` | crash | STEP, vol 6.0 |\n| `result = cq.Assembly(); ...` | crash | crash (unchanged, intentional) |\n| explicit `.exportStep(...)` in code | rewritten, exported | unchanged |\n| no `result`, no export | RuntimeError | RuntimeError (unchanged) |",
+  "comments": [
+    {
+      "url": "https://github.com/BenchCAD/BenchCAD-main/pull/2#issuecomment-4637477757",
+      "user": "BenchCAD",
+      "author_association": "OWNER",
+      "created_at": "2026-06-06T05:08:36Z",
+      "updated_at": "2026-06-06T05:08:36Z",
+      "body": "Thanks for catching this — merged! 🙏 This was a migration artifact: when CodeGen was split out, the export fallback got rewritten to `result.val().exportStep(...)`, which breaks on raw `Shape`/`Solid`/`Compound` results. \r\n\r\nI've also applied the same fix to the duplicated fallback in `CodeEdit/scoring/exec_cq.py` so both scorers stay in sync."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/CodeGen/scoring/exec_cq.py b/CodeGen/scoring/exec_cq.py\nindex 6ad945b..85ab87a 100644\n--- a/CodeGen/scoring/exec_cq.py\n+++ b/CodeGen/scoring/exec_cq.py\n@@ -53,7 +53,10 @@ def _patch_export(code: str, out_step: Path) -> str:\n         code,\n     )\n     if \".exportStep\" not in patched:\n-        patched += f'\\nresult.val().exportStep(\"{out_lit}\")\\n'\n+        # The prompt asks for \"the final solid in `result`\", not for a Workplane:\n+        # raw Shapes (Solid/Compound/...) have .exportStep directly, only\n+        # Workplane needs .val() first.\n+        patched += f'\\n(result.val() if hasattr(result, \"val\") else result).exportStep(\"{out_lit}\")\\n'\n     return _OCP_HASHCODE_FIX + \"\\n\" + patched\n \n \n",
+  "github_state": "closed",
+  "github_created_at": "2026-06-04T04:52:26Z",
+  "github_updated_at": "2026-06-06T05:09:21Z",
+  "github_author": "alexsax",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-06-06T05:09:21Z",
+  "github_merged_at": "2026-06-06T05:09:21Z",
+  "candidate_benchmark_names": [
+    "benchcad"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "benchcad",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "benchcad__benchcad__benchcad-main__pr-2",
+  "task_names": [],
+  "resolution": "fixed",
+  "defect_title": "CodeGen scorer export fallback calls result.val() and scores raw CadQuery Shape results as 0",
+  "summary": "When generated CodeGen code has no .exportStep call, the scorer appended `result.val().exportStep(...)`. The prompt only asks for \"the final solid in `result`\", but `.val()` exists only on cq.Workplane, so prompt-compliant answers binding a raw Solid/Compound crashed with AttributeError and scored 0 regardless of geometry. Fixed upstream by exporting `result` directly when it has no `.val()`; the maintainer applied the same fix to the CodeEdit scorer.",
+  "decision_note": "Benchmark attribution: BenchCAD/BenchCAD-main is the benchcad repository and the PR changes the shared CodeGen scoring code (CodeGen/scoring/exec_cq.py), so the defect affects every CodeGen task rather than a specific one (benchmark_level). L2 with social proof: the repository owner merged the PR and acknowledged it as a migration artifact, also applying the fix to the duplicated CodeEdit fallback (https://github.com/BenchCAD/BenchCAD-main/pull/2#issuecomment-4637477757). Source read: pre-fix code at https://github.com/BenchCAD/BenchCAD-main/blob/483b8dfbc09c395b3824ab70c53715d933d1ae7a/CodeGen/scoring/exec_cq.py appended `result.val().exportStep(...)`; the fix is commit https://github.com/BenchCAD/BenchCAD-main/commit/69f39adf96e6f8a6a1658250d26c34f0420e1df9 and the CodeEdit mirror is commit https://github.com/BenchCAD/BenchCAD-main/commit/9916f5be9041125dd62287848102c2b270d0a698. The current default branch (https://github.com/BenchCAD/BenchCAD-main/blob/77fd16a80a4e5fc39964ee23b6cc3225beefac8f/benchcad_core/scoring/exec_cq.py, after the task dirs were renamed and scoring moved into benchcad_core) keeps the `hasattr(result, \"val\")` fallback, so resolution is fixed. No existing benchcad defect artifact has this root cause; PR #3 (CodeEdit mirror) is the same root cause and should link here.",
+  "reviewed_at": "2026-12-12T14:58:13Z",
+  "checked_urls": [
+    "https://github.com/BenchCAD/BenchCAD-main/pull/2",
+    "https://github.com/BenchCAD/BenchCAD-main/pull/2#issuecomment-4637477757",
+    "https://github.com/BenchCAD/BenchCAD-main/blob/483b8dfbc09c395b3824ab70c53715d933d1ae7a/CodeGen/scoring/exec_cq.py",
+    "https://github.com/BenchCAD/BenchCAD-main/commit/69f39adf96e6f8a6a1658250d26c34f0420e1df9",
+    "https://github.com/BenchCAD/BenchCAD-main/commit/9916f5be9041125dd62287848102c2b270d0a698",
+    "https://github.com/BenchCAD/BenchCAD-main/blob/77fd16a80a4e5fc39964ee23b6cc3225beefac8f/benchcad_core/scoring/exec_cq.py"
+  ]
+}

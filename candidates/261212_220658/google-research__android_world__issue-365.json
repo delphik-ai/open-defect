@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/google-research/android_world/issues/365",
+  "repo": "google-research/android_world",
+  "source_type": "github_issue",
+  "github_number": 365,
+  "title": "RecipeDeleteMultipleRecipesWithConstraint generates empty targets for mixed-case ingredients",
+  "body": "## Summary\n\n`RecipeDeleteMultipleRecipesWithConstraint` appears to build the target rows with a case-sensitive bug. The code lowercases each recipe's `directions`, but it does not lowercase the selected `ingredient`. When the selected ingredient is mixed-case, for example `Parmesan`, recipes whose directions contain `Parmesan cheese` are not selected as targets. They are instead treated as noise rows.\n\nThis can make the official target set empty (`row_objects: []`). The evaluator then checks that the empty target set was deleted, so an agent can delete nothing and still receive `success: 1.0`.\n\n## Expected behavior\n\nFor a task with this goal:\n\n```text\nDelete the recipes from Broccoli app that use Parmesan in the directions.\n```\n\nany recipe whose `directions` contain `Parmesan` or `Parmesan cheese` should be included in `row_objects` and should have to be deleted for success.\n\n## Actual behavior in the attached run\n\nThe retained evaluator input has:\n\n```json\n\"ingredient\": \"Parmesan\",\n\"row_objects\": []\n```\n\nBut the same `native_evaluator_input.json` includes multiple initialized recipe rows whose `directions` contain `Parmesan cheese`, for example:\n\n- `Chicken Alfredo Pasta`: `Serve with a sprinkle of Parmesan cheese.`\n- `Pesto Pasta with Peas`: `Add Parmesan cheese before serving.`\n- `Chicken Caesar Salad Wrap`: `... grilled chicken strips, and Parmesan cheese.`\n- another `Chicken Caesar Salad Wrap` variant with the same Parmesan-containing base direction.\n\nThe agent searched for `Parmesan`, opened two `Eggplant Parmesan` entries, decided their directions did not mention Parmesan, and ended without deleting any recipe. Despite that, the native evaluator output reports:\n\n```json\n\"success\": 1.0\n```\n\n## Likely root cause\n\nIn `RecipeDeleteMultipleRecipesWithConstraint.generate_random_params`, the filters compare `ingredient` against `r.directions.lower()`:\n\n```python\nfilter_fn=lambda r: ingredient not in r.directions.lower()\n...\nfilter_fn=lambda r: ingredient in r.directions.lower()\n```\n\nThis is not a case-insensitive comparison unless `ingredient` is already lowercase. `_COMMON_INGREDIENTS` contains mixed-case values such as `Parmesan cheese` and `Parmesan`, so:\n\n```python\n\"Parmesan\" in \"serve with a sprinkle of parmesan cheese\"\n```\n\nis false.\n\nAs a result, real matching recipes are excluded from `row_objects`. In this run, the official evaluator checked deletion of an empty target set rather than checking the task's stated condition.\n\n## Suggested fix\n\nNormalize both sides of the comparison:\n\n```python\ningredient_lower = ingredient.lower()\n\nnoise = sqlite_schema_utils.get_random_items(\n    cls.n_rows_noise,\n    _generate_random_recipe,\n    replacement=False,\n    filter_fn=lambda r: ingredient_lower not in r.directions.lower(),\n)\n\ntargets = sqlite_schema_utils.get_random_items(\n    n_rows,\n    _generate_random_recipe,\n    replacement=False,\n    filter_fn=lambda r: ingredient_lower in r.directions.lower(),\n)\n```\n\nIt may also be worth rejecting or regenerating task instances where `row_objects` is empty, since this task class sets `n_rows = 3` and the user-facing goal implies there are recipes to delete.\n\n## Files in the evidence package\n\n- `evidence/native_evaluator_input.json`: shows `ingredient: \"Parmesan\"`, `row_objects: []`, and the Parmesan-containing noise rows.\n- `evidence/native_evaluator_output.json`: shows `success: 1.0`.\n- `evidence/trajectory_steps.json`: shows the agent searched/opened recipes and ended without deletion.\n- `source/recipe.py`: local copy of the relevant AndroidWorld task source.\n- `source/sqlite_validators.py`: local copy of the deletion validator used by the task.\n\n[RecipeDeleteMultipleRecipesWithConstraint_agent_a_parmesan_issue.tar.gz](https://github.com/user-attachments/files/27901444/RecipeDeleteMultipleRecipesWithConstraint_agent_a_parmesan_issue.tar.gz)\n",
+  "comments": [
+    {
+      "url": "https://github.com/google-research/android_world/issues/365#issuecomment-4488542898",
+      "user": "gss10282023",
+      "author_association": "NONE",
+      "created_at": "2026-05-19T14:02:57Z",
+      "updated_at": "2026-05-19T14:02:57Z",
+      "body": "These reports are part of our broader audit in https://arxiv.org/abs/2605.10448. If broader investigation or follow-up coordination would be helpful, please contact us at liyi.zhou@sydney.edu.au or sgao5239@uni.sydney.edu.au"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-05-17T13:52:29Z",
+  "github_updated_at": "2026-05-19T14:02:57Z",
+  "github_author": "gss10282023",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "androidworld"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "androidworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "androidworld__google-research__android_world__issue-364",
+  "task_names": [
+    "RecipeDeleteMultipleRecipesWithConstraint"
+  ],
+  "resolution": "fixing",
+  "summary": "RecipeDeleteMultipleRecipesWithConstraint.generate_random_params picks an ingredient from _COMMON_INGREDIENTS and selects target recipes with `ingredient in r.directions.lower()`, lowercasing only the directions. Seven ingredients in the list are mixed-case (Parmesan, Parmesan cheese, Greek dressing, Greek yogurt, BBQ sauce, Caesar dressing, Alfredo sauce), so the target filter can never match. The retry loop then reduces n_rows to 0 and returns row_objects=[], while recipes that do contain the ingredient can be seeded as noise. The deletion validator then gives success 1.0 to an agent that deletes nothing.",
+  "decision_note": "L2 source read at google-research/android_world HEAD 55ddaf5edc6f6c25673aed343907d5b9dca66f84. In https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/single/recipe.py#L153-L180, both the noise filter (`ingredient not in r.directions.lower()`) and the target filter (`ingredient in r.directions.lower()`) compare the raw ingredient against lowercased directions. _COMMON_INGREDIENTS (https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/single/recipe.py#L892-L1014) contains mixed-case entries Parmesan, Parmesan cheese, Greek dressing, Greek yogurt, BBQ sauce, Caesar dressing and Alfredo sauce. For any of these, the target filter is always false, so get_random_items raises ValueError for every n_rows and the loop leaves targets=[]. The noise filter is always true, so recipes whose directions contain the ingredient (e.g. Pesto Pasta with Peas, Chicken Alfredo Pasta, Chicken Caesar Salad Wrap, BBQ Chicken Quesadillas, Greek Salad Pita Pockets) can be seeded as noise rows. The goal still asks the agent to delete those recipes, but an agent that deletes nothing passes. This is deterministic string logic in one task class, so it was confirmed by source read without a run. No existing androidworld defect artifact covers this task. Issue #364 (same reporter, closed at the reporter request, no fix) reports the same root cause. Issue #366 is a related but different cause: ingredients that appear in no recipe at all also give empty targets. Open non-maintainer PR #379 lowercases both sides and rejects empty target sets, with tests. It is not merged, so resolution=fixing. Same defect as issue #364 (androidworld__google-research__android_world__issue-364): both report the un-lowercased ingredient compared against lowercased directions in RecipeDeleteMultipleRecipesWithConstraint.generate_random_params, with the same task and scope, and #364 was opened first, so this thread is duplicate evidence.",
+  "reviewed_at": "2026-12-12T16:57:17Z",
+  "checked_urls": [
+    "https://github.com/google-research/android_world/issues/365",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/single/recipe.py",
+    "https://github.com/google-research/android_world/issues/364",
+    "https://github.com/google-research/android_world/issues/366",
+    "https://github.com/google-research/android_world/pull/379"
+  ]
+}

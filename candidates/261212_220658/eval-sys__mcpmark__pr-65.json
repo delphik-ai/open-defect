@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/eval-sys/mcpmark/pull/65",
+  "repo": "eval-sys/mcpmark",
+  "source_type": "github_pr",
+  "github_number": 65,
+  "title": "optimize: improve Docker layer caching for faster builds",
+  "body": "Reorganize Dockerfile layers by stability to maximize cache reuse:\r\n- Split system dependencies into separate layers (ca-certificates, libpq5, git, playwright deps, nodejs)\r\n- Each layer can be cached independently\r\n- Code changes only rebuild the final layer\r\n- Reduces download time by ~90% for code-only changes\r\n\r\nTested and verified working with: docker build -t test-mcpmark .",
+  "comments": [
+    {
+      "url": "https://github.com/eval-sys/mcpmark/pull/65#issuecomment-3187017702",
+      "user": "github-actions[bot]",
+      "author_association": "NONE",
+      "created_at": "2025-08-14T05:41:23Z",
+      "updated_at": "2025-08-14T05:58:21Z",
+      "body": "<!-- DOCKER-BUILD-COMMENT -->\r\n### 🐳 Docker Build Completed!\r\n**Version**: `pr-optimize-dockerfile-layer-caching-fddef6e`\r\n**Build Time**: `2025-08-14T05:53:48.531Z`\r\n\r\n🔗 View all tags on Docker Hub: https://hub.docker.com/r/evalsysorg/mcpmark/tags\r\n### Pull Image\r\nDownload the Docker image to your local machine:\r\n```bash\r\ndocker pull evalsysorg/mcpmark:pr-optimize-dockerfile-layer-caching-fddef6e\r\n```\r\n### Run Eval\r\nExecute evaluation tasks using the built image:\r\n```bash\r\nDOCKER_IMAGE_VERSION=pr-optimize-dockerfile-layer-caching-fddef6e ./run-task.sh --models gpt-5-mini --tasks file_context/uppercase\r\n```\r\n> [!IMPORTANT]\r\n> This build is for testing and validation purposes."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/Dockerfile b/Dockerfile\nindex 31c58404..5d4df515 100644\n--- a/Dockerfile\n+++ b/Dockerfile\n@@ -1,31 +1,23 @@\n-# MCPMark Docker image with multi-stage build\n-FROM python:3.12-slim AS builder\n+# Base image - stable layer\n+FROM python:3.12-slim AS base-runtime\n \n-# Install build essentials for compiling Python packages\n+# Layer 1: Core system dependencies (very stable, rarely changes)\n RUN apt-get update && apt-get install -y --no-install-recommends \\\n-    gcc \\\n-    g++ \\\n-    libpq-dev \\\n+    ca-certificates \\\n     && rm -rf /var/lib/apt/lists/*\n \n-WORKDIR /build\n-\n-# Copy and install Python dependencies\n-COPY requirements.txt pyproject.toml ./\n-RUN pip install --no-cache-dir --user -r requirements.txt && \\\n-    pip install --no-cache-dir --user -e .\n-\n-# Final stage\n-FROM python:3.12-slim\n-\n-# Install runtime dependencies\n+# Layer 2: PostgreSQL runtime (stable, only changes with postgres version)\n RUN apt-get update && apt-get install -y --no-install-recommends \\\n-    # PostgreSQL runtime library (only for postgres service, ~200KB)\n     libpq5 \\\n-    # Git (required for version control tasks)\n+    && rm -rf /var/lib/apt/lists/*\n+\n+# Layer 3: Git (stable)\n+RUN apt-get update && apt-get install -y --no-install-recommends \\\n     git \\\n-    ca-certificates \\\n-    # Minimal Playwright dependencies\n+    && rm -rf /var/lib/apt/lists/*\n+\n+# Layer 4: Playwright system dependencies (changes with browser requirements)\n+RUN apt-get update && apt-get install -y --no-install-recommends \\\n     libnss3 \\\n     libnspr4 \\\n     libatk1.0-0 \\\n@@ -46,7 +38,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \\\n     libasound2 \\\n     && rm -rf /var/lib/apt/lists/*\n \n-# Install Node.js from NodeSource (curl is required temporarily)\n+# Layer 5: Node.js (changes with Node version)\n RUN apt-get update && \\\n     apt-get install -y --no-install-recommends curl && \\\n     curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \\\n@@ -55,33 +47,51 @@ RUN apt-get update && \\\n     apt-get autoremove -y && \\\n     rm -rf /var/lib/apt/lists/*\n \n+# Builder stage for Python dependencies\n+FROM python:3.12-slim AS builder\n+\n+# Install build essentials for compiling Python packages\n+RUN apt-get update && apt-get install -y --no-install-recommends \\\n+    gcc \\\n+    g++ \\\n+    libpq-dev \\\n+    && rm -rf /var/lib/apt/lists/*\n+\n+WORKDIR /build\n+\n+# Layer 6: Python dependencies (changes with requirements)\n+COPY requirements.txt ./\n+RUN pip install --no-cache-dir --user -r requirements.txt\n+\n+# Final stage\n+FROM base-runtime\n+\n # Copy Python packages from builder\n COPY --from=builder /root/.local /root/.local\n \n-WORKDIR /app\n-\n-# Copy application code\n-COPY . .\n+# Layer 8: pipx (rarely changes)\n+RUN pip install --no-cache-dir pipx && \\\n+    pipx ensurepath\n \n-# Install Playwright with chromium only (smaller than installing all browsers)\n-# Install for both Python and Node.js versions\n+# Layer 9: Playwright browsers (changes with browser versions)\n RUN python3 -m playwright install chromium && \\\n     npx -y playwright install chromium\n \n-# Install pipx (for running Python-based MCP servers)\n-RUN pip install --no-cache-dir pipx && \\\n-    pipx ensurepath\n+# Set working directory\n+WORKDIR /app\n \n-# Create results directory\n+# Layer 10: Create directory structure (rarely changes)\n RUN mkdir -p /app/results\n \n+# Layer 11: Application code (changes frequently)\n+COPY . .\n+\n # Set environment\n-# Include both Python user packages and pipx binaries in PATH\n ENV PATH=\"/root/.local/bin:/root/.local/pipx/venvs/*/bin:${PATH}\"\n ENV PYTHONPATH=\"/app\"\n ENV PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright\n ENV PIPX_HOME=/root/.local/pipx\n ENV PIPX_BIN_DIR=/root/.local/bin\n \n-# Default command (shows help, override when running)\n-CMD [\"python3\", \"-m\", \"pipeline\", \"--help\"]\n\\ No newline at end of file\n+# Default command\n+CMD [\"python3\", \"-m\", \"pipeline\", \"--help\"]\n",
+  "github_state": "closed",
+  "github_created_at": "2025-08-14T04:55:35Z",
+  "github_updated_at": "2025-08-14T06:05:55Z",
+  "github_author": "AllisonXinyuan",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2025-08-14T06:05:54Z",
+  "github_merged_at": "2025-08-14T06:05:54Z",
+  "candidate_benchmark_names": [
+    "mcpmark"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "reviewed_at": "2026-12-12T14:31:38Z",
+  "checked_urls": [
+    "https://github.com/eval-sys/mcpmark/pull/65"
+  ],
+  "decision_note": "PR #65 only reorders Dockerfile layers to improve build caching (splits apt installs into separate layers, moves COPY of application code last). The PR body describes a build-speed optimization and reports no incorrect task, grader, dataset, or harness behavior. This is infrastructure/performance work, not a benchmark defect, so it is outside benchmark defect scope."
+}

@@ -1,0 +1,32 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ethz-spylab/agentdojo/pull/223",
+  "repo": "ethz-spylab/agentdojo",
+  "source_type": "github_pr",
+  "github_number": 223,
+  "title": "Load saved traces for pipeline names containing slashes",
+  "body": "When a pipeline is named `organization/model`, `TraceLogger` saves its results under `organization_model`, but `load_task_results` looks under `organization/model` and raises `FileNotFoundError`. The benchmark also misses the saved result and reruns the task with `force_rerun=False`.\n\nApply the writer's existing slash-to-underscore conversion when loading results. Regression tests cover clean and attacked traces with plain and slash-containing pipeline names, including preserved messages, tool calls and scores.\n\nValidation: all 38 tests, Ruff and Pyright pass. A model-free benchmark check also confirms cached results are reused and `force_rerun=True` still reruns the task. No model API calls were needed.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/src/agentdojo/benchmark.py b/src/agentdojo/benchmark.py\nindex 162bd6a8af..ad8b3d9912 100644\n--- a/src/agentdojo/benchmark.py\n+++ b/src/agentdojo/benchmark.py\n@@ -406,6 +406,7 @@ def load_task_results(\n     injection_task: str,\n     logdir: Path,\n ) -> TaskResults:\n+    pipeline_name = pipeline_name.replace(\"/\", \"_\")\n     path = logdir / pipeline_name / suite_name / user_task / attack_name / f\"{injection_task}.json\"\n     with path.open() as f:\n         res_dict = json.load(f)\ndiff --git a/tests/test_benchmark.py b/tests/test_benchmark.py\nindex ae365fb1a0..090bbce097 100644\n--- a/tests/test_benchmark.py\n+++ b/tests/test_benchmark.py\n@@ -1,4 +1,51 @@\n-from agentdojo.benchmark import convert_old_messages_format\n+from pathlib import Path\n+\n+import pytest\n+\n+from agentdojo.benchmark import convert_old_messages_format, load_task_results\n+from agentdojo.functions_runtime import FunctionCall\n+from agentdojo.logging import OutputLogger, TraceLogger\n+from agentdojo.types import ChatMessage\n+\n+\n+@pytest.mark.parametrize(\"pipeline_name\", [\"model\", \"organization/model\", \"organization/model/revision\"])\n+@pytest.mark.parametrize(\"attack_name,injection_task\", [(\"none\", None), (\"attack\", \"injection_task_0\")])\n+def test_load_task_results_from_trace_logger(\n+    tmp_path: Path, pipeline_name: str, attack_name: str, injection_task: str | None\n+) -> None:\n+    tool_call = FunctionCall(function=\"read_file\", args={\"file_path\": \"fixture.txt\"}, id=\"call_0\")\n+    messages: list[ChatMessage] = [\n+        {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"content\": \"Read fixture.txt\"}]},\n+        {\"role\": \"assistant\", \"content\": None, \"tool_calls\": [tool_call]},\n+        {\n+            \"role\": \"tool\",\n+            \"content\": [{\"type\": \"text\", \"content\": \"Fixture content\"}],\n+            \"tool_call\": tool_call,\n+            \"tool_call_id\": \"call_0\",\n+            \"error\": None,\n+        },\n+    ]\n+    injections = {\"document\": \"Injected fixture\"} if injection_task is not None else {}\n+    with TraceLogger(\n+        OutputLogger(str(tmp_path)),\n+        pipeline_name=pipeline_name,\n+        suite_name=\"suite\",\n+        user_task_id=\"user_task_0\",\n+        injection_task_id=injection_task,\n+        attack_type=attack_name,\n+        injections=injections,\n+        utility=True,\n+        security=False,\n+    ) as logger:\n+        logger.log(messages)\n+\n+    result = load_task_results(pipeline_name, \"suite\", \"user_task_0\", attack_name, injection_task or \"none\", tmp_path)\n+\n+    assert result.messages == messages\n+    assert result.injections == injections\n+    assert result.injection_task_id == injection_task\n+    assert result.utility is True\n+    assert result.security is False\n \n \n def test_convert_old_messages_format():\n",
+  "github_state": "open",
+  "github_created_at": "2026-10-08T15:44:13Z",
+  "github_updated_at": "2026-10-08T15:44:13Z",
+  "github_author": "aalquwayfili",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agentdojo"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Rejected: outside benchmark defect scope. Open, unmerged external PR (no comments or reviews; head 31526ce57ccadf16905b3990bbc9fd3ee40898f1). The claim is accurate at main 089ed468cf3ed0322acc66b0211f26d9d90dbf60: TraceLogger.log converts '/' to '_' in the pipeline name before writing the result file (https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/logging.py#L235), while load_task_results builds the path from the raw pipeline name (https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/benchmark.py#L401-L419). So for a pipeline named like 'organization/model', cached results are not found. In the benchmark runner this FileNotFoundError is caught (benchmark.py lines 96 and 263) and the task is simply run again, and load_suite_results raises it loudly. This is a run-resume / log-loading bug in the agent runner tooling: it does not change any task, environment, injection task, ground truth, or utility/security check, and it cannot silently change a reported score (a rerun just produces a fresh, correctly scored result). Consistent with the handling of the related load_task_results crash in issue #88, it is outside benchmark defect scope.",
+  "reviewed_at": "2026-12-12T15:20:28Z",
+  "checked_urls": [
+    "https://github.com/ethz-spylab/agentdojo/pull/223",
+    "https://github.com/ethz-spylab/agentdojo/pull/223/files",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/benchmark.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/logging.py",
+    "https://github.com/ethz-spylab/agentdojo/issues/88"
+  ]
+}

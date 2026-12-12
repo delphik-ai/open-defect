@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/google-research/android_world/pull/378",
+  "repo": "google-research/android_world",
+  "source_type": "github_pr",
+  "github_number": 378,
+  "title": "Isolate temporary files during recipe uploads",
+  "body": "Fixes #367.\n\nStage each Markor upload in its own temporary directory while preserving the destination filename. This prevents overlapping tasks from overwriting or deleting each other's `recipes.txt`, and cleans up local files when a transfer fails.\n\nBoth new regression tests fail on upstream and pass with this change. All 23 related tests pass:\n\n```sh\npython -m unittest android_world.task_evals.utils.user_data_generation_test android_world.utils.file_utils_test android_world.task_evals.single.recipe_test\n```\n\nSyntax and diff checks also pass. Emulator integration was not run.\n",
+  "comments": [
+    {
+      "url": "https://github.com/google-research/android_world/pull/378#issuecomment-6038420529",
+      "user": "sylvesterkaczmarek",
+      "author_association": "NONE",
+      "created_at": "2026-10-07T12:58:57Z",
+      "updated_at": "2026-10-07T12:58:57Z",
+      "body": "@NingLi670 The current head is mergeable, all current checks are green, and there are no unresolved review threads. The change isolates temporary files during recipe uploads and includes focused regression coverage. Could you review it or point me to the right reviewer?"
+    },
+    {
+      "url": "https://github.com/google-research/android_world/pull/378#issuecomment-6199258264",
+      "user": "sylvesterkaczmarek",
+      "author_association": "NONE",
+      "created_at": "2026-10-15T18:23:50Z",
+      "updated_at": "2026-10-15T18:23:50Z",
+      "body": "Following up on the isolated recipe-upload temporary files. Is there a maintainer who could take a look?"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/android_world/task_evals/utils/user_data_generation.py b/android_world/task_evals/utils/user_data_generation.py\nindex 102a08598..93557782a 100644\n--- a/android_world/task_evals/utils/user_data_generation.py\n+++ b/android_world/task_evals/utils/user_data_generation.py\n@@ -21,6 +21,7 @@\n import random\n import re\n import string\n+import tempfile\n from android_env import env_interface\n from android_world.env import adb_utils\n from android_world.env import device_constants\n@@ -182,21 +183,16 @@ def write_to_gallery(\n def _copy_data_to_device(\n     data: str, file_name: str, location: str, env: interface.AsyncEnv\n ):\n-  \"\"\"Copies data to device by first writing locally, then copying..\"\"\"\n-  temp_storage_location = file_utils.convert_to_posix_path(_TMP, file_name)\n-  with open(temp_storage_location, \"w\") as temp_file:\n-    temp_file.write(data)\n-\n-  file_utils.copy_data_to_device(\n-      temp_storage_location,\n-      location,\n-      env.controller,\n-  )\n-  try:\n-    os.remove(temp_storage_location)\n-  except FileNotFoundError:\n-    logging.warning(\n-        \"Local file %s not found, so cannot remove it.\", temp_storage_location\n+  \"\"\"Copies data to the device using an isolated temporary directory.\"\"\"\n+  with tempfile.TemporaryDirectory(dir=_TMP) as temp_dir:\n+    temp_storage_location = file_utils.convert_to_posix_path(temp_dir, file_name)\n+    with open(temp_storage_location, \"w\") as temp_file:\n+      temp_file.write(data)\n+\n+    file_utils.copy_data_to_device(\n+        temp_storage_location,\n+        location,\n+        env.controller,\n     )\n \n \ndiff --git a/android_world/task_evals/utils/user_data_generation_test.py b/android_world/task_evals/utils/user_data_generation_test.py\nindex fb23d3e2f..a6cbd0adb 100644\n--- a/android_world/task_evals/utils/user_data_generation_test.py\n+++ b/android_world/task_evals/utils/user_data_generation_test.py\n@@ -12,7 +12,9 @@\n # See the License for the specific language governing permissions and\n # limitations under the License.\n \n+import os\n import tempfile\n+from unittest import mock\n from absl.testing import absltest\n from android_world.task_evals.utils import user_data_generation\n from android_world.utils import file_utils\n@@ -39,6 +41,58 @@ def get_video_properties(file_path: str) -> tuple[int, float]:\n   return total_frames, fps\n \n \n+class TestCopyDataToDevice(absltest.TestCase):\n+\n+  def setUp(self):\n+    super().setUp()\n+    self.temp_dir = self.enter_context(tempfile.TemporaryDirectory())\n+    self.enter_context(\n+        mock.patch.object(user_data_generation, \"_TMP\", self.temp_dir)\n+    )\n+    self.enter_context(\n+        mock.patch.object(user_data_generation.adb_utils, \"close_app\")\n+    )\n+\n+  def test_overlapping_uploads_keep_separate_files(self):\n+    first_env, second_env = mock.Mock(), mock.Mock()\n+    paths, contents = [], []\n+\n+    def copy(local_path, location, controller):\n+      paths.append(local_path)\n+      self.assertEqual(os.path.basename(local_path), \"recipes.txt\")\n+      self.assertEqual(\n+          location, user_data_generation.device_constants.MARKOR_DATA\n+      )\n+      if controller is first_env.controller:\n+        # Complete another upload while the first still needs its local file.\n+        user_data_generation.write_to_markor(\n+            \"second recipe\", \"recipes.txt\", second_env\n+        )\n+      with open(local_path) as f:\n+        contents.append(f.read())\n+\n+    with mock.patch.object(file_utils, \"copy_data_to_device\", side_effect=copy):\n+      user_data_generation.write_to_markor(\n+          \"first recipe\", \"recipes.txt\", first_env\n+      )\n+\n+    self.assertEqual(contents, [\"second recipe\", \"first recipe\"])\n+    self.assertLen(set(paths), 2)\n+    self.assertEmpty(os.listdir(self.temp_dir))\n+\n+  def test_failed_upload_cleans_up_local_file(self):\n+    with mock.patch.object(\n+        file_utils, \"copy_data_to_device\", side_effect=RuntimeError(\"push failed\")\n+    ) as copy:\n+      with self.assertRaisesRegex(RuntimeError, \"push failed\"):\n+        user_data_generation.write_to_markor(\n+            \"recipe contents\", \"recipes.txt\", mock.Mock()\n+        )\n+\n+    copy.assert_called_once()\n+    self.assertEmpty(os.listdir(self.temp_dir))\n+\n+\n class TestCreateMpegWithMessages(absltest.TestCase):\n \n   def test_video_properties(self):\n",
+  "github_state": "open",
+  "github_created_at": "2026-09-10T12:30:52Z",
+  "github_updated_at": "2026-10-15T18:23:50Z",
+  "github_author": "sylvesterkaczmarek",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "androidworld"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Third-party PR (open, no maintainer review or acknowledgement) that stages each Markor upload in its own tempfile.TemporaryDirectory to fix issue #367 (FileNotFoundError on /tmp/recipes.txt). At upstream HEAD 55ddaf5, _copy_data_to_device in user_data_generation.py writes the data to <local tmp>/<file_name>, pushes it via file_utils.copy_data_to_device, then removes it. copy_data_to_device checks os.path.exists before os.listdir, so the reported error needs another process to delete the same fixed-name file between those calls. That only happens when several AndroidWorld environments run concurrently on one host sharing a temp directory. The upstream runner (run.py via suite_utils._run_task_suite) runs task instances sequentially in one process, and the PR's own regression test simulates the overlap by calling write_to_markor re-entrantly from a mocked copy, which upstream code never does. The PR author states emulator integration was not run. In the supported sequential flow the temp file is written right before the copy and cannot go missing, so benchmark task setup and scoring are unaffected. This matches the rejected verdict on issue #367 in this run: the failure is limited to an unsupported concurrent harness and is outside benchmark defect scope.",
+  "reviewed_at": "2026-12-12T15:13:19Z",
+  "checked_urls": [
+    "https://github.com/google-research/android_world/pull/378",
+    "https://github.com/google-research/android_world/issues/367",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/utils/user_data_generation.py#L182-L216",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/utils/file_utils.py#L448-L488",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/task_evals/single/recipe.py#L442-L452",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/android_world/suite_utils.py#L319-L380",
+    "https://github.com/google-research/android_world/blob/55ddaf5edc6f6c25673aed343907d5b9dca66f84/run.py"
+  ]
+}

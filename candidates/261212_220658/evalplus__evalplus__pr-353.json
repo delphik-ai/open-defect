@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/353",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 353,
+  "title": "Read UTF-8 JSONL solutions from string and path objects",
+  "body": "`load_solutions()` accepts filesystem paths, but its JSONL reader called `endswith()` on `pathlib.Path` and crashed. Plain and gzip JSONL also used the default locale, so UTF-8 solutions containing non-ASCII text failed to decode under an ASCII locale. Normalize paths with `os.fspath` and use explicit UTF-8 in both reader paths. Directory-based `.py` I/O and dataset releases are unchanged.\n\nVerification: four offline regressions fail against `26d6d00` and pass with this patch (plain/gzip × locale/path objects); 12 repository tests passed on Python 3.12 and `git diff --check` passed. Prepared with AI assistance.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evalplus/data/utils.py b/evalplus/data/utils.py\nindex 2b5fab8735..f13ffc9e6c 100644\n--- a/evalplus/data/utils.py\n+++ b/evalplus/data/utils.py\n@@ -71,21 +71,14 @@ def write_jsonl(\n                 fp.write((json.dumps(x) + \"\\n\").encode(\"utf-8\"))\n \n \n-def stream_jsonl(filename: str) -> Iterable[Dict]:\n-    \"\"\"\n-    Parses each jsonl line and yields it as a dictionary\n-    \"\"\"\n-    if filename.endswith(\".gz\"):\n-        with open(filename, \"rb\") as gzfp:\n-            with gzip.open(gzfp, \"rt\") as fp:\n-                for line in fp:\n-                    if any(not x.isspace() for x in line):\n-                        yield json.loads(line)\n-    else:\n-        with open(filename, \"r\") as fp:\n-            for line in fp:\n-                if any(not x.isspace() for x in line):\n-                    yield json.loads(line)\n+def stream_jsonl(filename: PathLike) -> Iterable[Dict]:\n+    \"\"\"Yield JSON records from a plain or gzip-compressed UTF-8 file.\"\"\"\n+    filename = os.fspath(filename)\n+    opener = gzip.open if filename.endswith(\".gz\") else open\n+    with opener(filename, \"rt\", encoding=\"utf-8\") as fp:\n+        for line in fp:\n+            if line.strip():\n+                yield json.loads(line)\n \n \n def load_solutions(sample_path: PathLike) -> Iterable[Dict]:\ndiff --git a/tests/test_data_jsonl_encoding.py b/tests/test_data_jsonl_encoding.py\nnew file mode 100644\nindex 0000000000..8f91aec607\n--- /dev/null\n+++ b/tests/test_data_jsonl_encoding.py\n@@ -0,0 +1,45 @@\n+import os\n+import subprocess\n+import sys\n+\n+import pytest\n+\n+\n+@pytest.mark.parametrize(\"suffix\", [\".jsonl\", \".jsonl.gz\"])\n+def test_load_solutions_reads_utf8_under_legacy_locale(tmp_path, suffix):\n+    path = tmp_path / (\"solutions\" + suffix)\n+    script = r\"\"\"\n+import gzip\n+import json\n+import sys\n+from pathlib import Path\n+\n+from evalplus.data.utils import load_solutions\n+\n+path = Path(sys.argv[1])\n+solution = \"def f():\\n    return '\\u4e16\\u754c \\U0001f680'\\n\"\n+row = {\"task_id\": \"HumanEval/42\", \"solution\": solution}\n+data = (json.dumps(row, ensure_ascii=False) + \"\\n\").encode(\"utf-8\")\n+path.write_bytes(gzip.compress(data) if path.suffix == \".gz\" else data)\n+assert next(load_solutions(str(path)))[\"solution\"] == solution\n+\"\"\"\n+    subprocess.run(\n+        [sys.executable, \"-c\", script, str(path)],\n+        env={\n+            **os.environ,\n+            \"LC_ALL\": \"C\",\n+            \"PYTHONCOERCECLOCALE\": \"0\",\n+            \"PYTHONUTF8\": \"0\",\n+        },\n+        check=True,\n+    )\n+\n+\n+@pytest.mark.parametrize(\"suffix\", [\".jsonl\", \".jsonl.gz\"])\n+def test_load_solutions_accepts_path_objects(tmp_path, suffix):\n+    from evalplus.data.utils import load_solutions, write_jsonl\n+\n+    path = tmp_path / (\"solutions\" + suffix)\n+    row = {\"task_id\": \"HumanEval/42\", \"solution\": \"def f():\\n    return 42\\n\"}\n+    write_jsonl(path, [row])\n+    assert next(load_solutions(path))[\"solution\"] == row[\"solution\"]\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-12T09:32:05Z",
+  "github_updated_at": "2026-12-12T09:32:05Z",
+  "github_author": "KhanCold",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "evalplus",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "evalplus__evalplus__evalplus__pr-328",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "This open PR reports the JSONL branch of the same locale-dependent solution loading in EvalPlus load_solutions. In v0.3.1, stream_jsonl opens plain and gzip JSONL sample files without an explicit encoding, so raw UTF-8 non-ASCII solutions can fail to decode under a non-UTF-8 locale. PR #353 adds explicit UTF-8 decoding.",
+  "decision_note": "EvalPlus v0.3.1 evaluates HumanEval+ and MBPP+ samples through the shared load_solutions function. For a JSONL file, it calls stream_jsonl. That function opens plain files with open(filename, \"r\") and gzip files with gzip.open(..., \"rt\"), both without an encoding, so decoding follows the locale's preferred encoding. The default branch at 26d6d00 has the same code. The canonical defect from PR #328 reproduced this locale-dependent decoding on the directory branch of the same loader. This PR covers the JSONL branch of that loader. The root cause is the same: load_solutions reads solution input without explicit UTF-8. This PR adds evidence and a pending fix for that canonical defect and is not counted separately. Exposure on the JSONL branch is narrower. EvalPlus codegen and write_jsonl serialize with json.dumps defaults, which escape non-ASCII, so EvalPlus-produced JSONL decodes under any ASCII-compatible locale. The failure needs externally produced JSONL that contains raw UTF-8 characters. The pathlib.Path crash in stream_jsonl affects only callers using the Python API. The evaluate CLI passes the samples path as a string. That part is a usability issue and is not counted as a separate defect. PR #353 is open and unmerged, with no maintainer response yet, so the resolution is fixing.",
+  "reviewed_at": "2026-12-12T15:57:07Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/353",
+    "https://github.com/evalplus/evalplus/pull/328",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/utils.py#L74-L117",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/utils.py#L48-L71",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/codegen.py#L92-L100",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/data/utils.py#L74-L117",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/evaluate.py#L205-L216"
+  ]
+}

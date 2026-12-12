@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/mle-bench/pull/147",
+  "repo": "openai/mle-bench",
+  "source_type": "github_pr",
+  "github_number": 147,
+  "title": "Load JSONL answer files correctly in validate_submission",
+  "body": "Fixes #134.\n\n`validate_submission` in `mlebench/grade.py` reads the answers file with `read_csv`, but `grade_csv` reads the same file with `load_answers`, which dispatches on the file extension (`.csv` -> `read_csv`, `.jsonl` -> `read_jsonl`).\n\nFor competitions whose answers are stored as JSONL, currently `tensorflow2-question-answering` (`answers: .../test.jsonl`), `read_csv` mis-parses the file. The grader then iterates the answers expecting a `list[dict]` and raises, so `validate_submission` reports a perfectly valid submission as invalid. This is already catalogued as a known issue in the README and tracked in #134.\n\nRepro on `main` with a JSONL-answers competition and a valid submission:\n\n```\nis_valid: False\nmessage: Submission invalid! The attempt to grade the submission has resulted in the following error message:\nstring indices must be integers, not 'str'\n```\n\nFix: use `load_answers(competition.answers)` in `validate_submission`, matching `grade_csv`. After the change the same submission validates:\n\n```\nis_valid: True\nmessage: Submission is valid.\n```\n\nAdded `tests/unit/test_grade.py` with a self-contained regression test that builds a fixture competition with a `.jsonl` answers file and asserts `validate_submission` accepts a valid submission. The test fails on the old code (`read_csv`) and passes with the fix.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/mlebench/grade.py b/mlebench/grade.py\nindex 9b7e9f38..8fe5edfb 100644\n--- a/mlebench/grade.py\n+++ b/mlebench/grade.py\n@@ -114,7 +114,7 @@ def validate_submission(submission: Path, competition: Competition) -> tuple[boo\n         )\n \n     try:\n-        competition.grader.grade_fn(read_csv(submission), read_csv(competition.answers))\n+        competition.grader.grade_fn(read_csv(submission), load_answers(competition.answers))\n     except Exception as e:\n         return (\n             False,\ndiff --git a/tests/unit/test_grade.py b/tests/unit/test_grade.py\nnew file mode 100644\nindex 00000000..ebe57224\n--- /dev/null\n+++ b/tests/unit/test_grade.py\n@@ -0,0 +1,68 @@\n+import json\n+from pathlib import Path\n+from tempfile import TemporaryDirectory\n+\n+import pandas as pd\n+\n+import mlebench.grade as grade_module\n+from mlebench.grade import validate_submission\n+from mlebench.grade_helpers import Grader\n+from mlebench.registry import Competition\n+\n+\n+def _grade_expecting_jsonl_answers(submission: pd.DataFrame, answers: list) -> float:\n+    \"\"\"Grader that expects `answers` to be a list of dicts, as loaded from a JSONL file.\n+\n+    Mirrors how graders for competitions with `.jsonl` answer files (e.g.\n+    tensorflow2-question-answering) consume their answers.\n+    \"\"\"\n+    return float(len([row[\"example_id\"] for row in answers]))\n+\n+\n+def _make_competition(answers_path: Path, submission_path: Path, tmp: Path) -> Competition:\n+    grader = Grader(\n+        name=\"jsonl-answers-grader\",\n+        grade_fn=f\"{__name__}:_grade_expecting_jsonl_answers\",\n+    )\n+    return Competition(\n+        id=\"jsonl-answers-comp\",\n+        name=\"JSONL answers competition\",\n+        description=\"Fixture competition whose answers are stored as JSONL.\",\n+        grader=grader,\n+        answers=answers_path,\n+        gold_submission=answers_path,\n+        sample_submission=submission_path,\n+        competition_type=\"test\",\n+        prepare_fn=lambda raw, public, private: raw,\n+        raw_dir=tmp,\n+        private_dir=tmp,\n+        public_dir=tmp,\n+        checksums=tmp / \"checksums.yaml\",\n+        leaderboard=tmp / \"leaderboard.csv\",\n+    )\n+\n+\n+def test_validate_submission_handles_jsonl_answers(monkeypatch):\n+    \"\"\"validate_submission must load answers via load_answers so JSONL answer\n+    files are parsed correctly, matching grade_csv. Regression test for the bug\n+    where read_csv was used on `.jsonl` answers, failing every valid submission.\"\"\"\n+    monkeypatch.setattr(\n+        grade_module, \"is_dataset_prepared\", lambda competition, grading_only=False: True\n+    )\n+\n+    with TemporaryDirectory() as d:\n+        tmp = Path(d)\n+        answers_path = tmp / \"test.jsonl\"\n+        with answers_path.open(\"w\") as f:\n+            f.write(json.dumps({\"example_id\": \"a\"}) + \"\\n\")\n+            f.write(json.dumps({\"example_id\": \"b\"}) + \"\\n\")\n+\n+        submission_path = tmp / \"submission.csv\"\n+        submission_path.write_text(\"example_id,PredictionString\\na,\\nb,\\n\")\n+\n+        competition = _make_competition(answers_path, submission_path, tmp)\n+\n+        is_valid, message = validate_submission(submission_path, competition)\n+\n+    assert is_valid, message\n+    assert message == \"Submission is valid.\"\n",
+  "github_state": "closed",
+  "github_created_at": "2026-05-24T16:01:19Z",
+  "github_updated_at": "2026-06-06T05:07:20Z",
+  "github_author": "adityasingh2400",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-06T05:07:20Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mle-bench"
+  ],
+  "benchmark_name": "mle-bench",
+  "scope": "task_specific",
+  "task_names": [
+    "tensorflow2-question-answering"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "resolution": "fixing",
+  "linked_defect_id": "mle-bench__openai__mle-bench__pr-133",
+  "summary": "Unmerged fix PR for the known validate_submission bug (#134): validate_submission in mlebench/grade.py loads competition.answers with read_csv instead of load_answers, so for tensorflow2-question-answering, whose answers file is test.jsonl, the grader receives a mis-parsed frame and every valid submission is reported invalid. The PR swaps in load_answers and adds a regression test; it was closed without merge, and the bug is still present at HEAD.",
+  "decision_note": "Benchmark: openai/mle-bench maps only to mle-bench; tensorflow2-question-answering is a current competition. The PR body says \"Fixes #134\" and describes the same root cause as the canonical defect mle-bench__openai__mle-bench__issue-134: validate_submission calls read_csv(competition.answers) while grade_csv uses load_answers, which dispatches .jsonl to read_jsonl. Social proof is on the canonical issue (collaborator acknowledgement and the README Known Issues entry added by merged PR #133). Audit L2 at HEAD 3f3a50b15ed3a7362562dd3153bae373dde8f4d5: https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade.py#L117 still calls read_csv(competition.answers); https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/tensorflow2-question-answering/config.yaml#L21 sets answers to prepared/private/test.jsonl; https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/README.md still lists the issue under Known Issues. The PR diff changes only that line to load_answers and adds tests/unit/test_grade.py. PR #147 was closed on 2026-06-06 without merge and without comments, so it is not a fix. Another fix PR for the same line, #155, is still open, so resolution=fixing.",
+  "checked_urls": [
+    "https://github.com/openai/mle-bench/pull/147",
+    "https://github.com/openai/mle-bench/issues/134",
+    "https://github.com/openai/mle-bench/pull/133",
+    "https://github.com/openai/mle-bench/pull/155",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/utils.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/tensorflow2-question-answering/config.yaml",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/README.md"
+  ],
+  "reviewed_at": "2026-12-12T14:57:15Z"
+}

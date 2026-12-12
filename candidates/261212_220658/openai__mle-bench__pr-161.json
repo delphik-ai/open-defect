@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/mle-bench/pull/161",
+  "repo": "openai/mle-bench",
+  "source_type": "github_pr",
+  "github_number": 161,
+  "title": "Align NOMAD2018 predictions with material IDs before grading",
+  "body": "Addresses the NOMAD2018 finding in #160, reported by @Anuja-Khatri.\n\nThe competition specifies two energy predictions for each material ID. The grader paired the prediction and answer rows by position. With three synthetic materials, the CSV grading entry point gave a perfect submission 0.00000 in answer order and 0.98026 after a row permutation.\n\nThe change aligns predictions to the answer IDs before computing the two RMSLE terms. It rejects missing ID columns, duplicate IDs and mismatched ID sets through the existing invalid-submission path.\n\nThe five included regression cases failed on the base revision and pass with the fix. An additional synthetic four-material check exercised every ordering of both the predictions and the answers for two fixtures (1,152 combinations). All combinations matched the independently calculated scores of 0 and log(2)/4, rounded to five decimals. Historical competition runs were not regraded.\n\n`python -m pytest -q tests/unit/test_nomad_grading.py`\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/mlebench/competitions/nomad2018-predict-transparent-conductors/grade.py b/mlebench/competitions/nomad2018-predict-transparent-conductors/grade.py\nindex 4d61707c..ba0c7b7c 100644\n--- a/mlebench/competitions/nomad2018-predict-transparent-conductors/grade.py\n+++ b/mlebench/competitions/nomad2018-predict-transparent-conductors/grade.py\n@@ -22,6 +22,16 @@ def prepare_for_metric(\n             f\"Expected {len(answers)} rows in submission, got {len(submission)}\"\n         )\n \n+    assert \"id\" in answers.columns, \"Expected 'id' column in answers\"\n+    answer_ids = pd.Index(answers[\"id\"])\n+    assert answer_ids.is_unique and not answer_ids.hasnans, \"Expected unique, non-null answer ids\"\n+    if \"id\" not in submission.columns:\n+        raise InvalidSubmissionError(\"Expected 'id' column in submission\")\n+    submission = submission.set_index(\"id\")\n+    if not submission.index.is_unique or not answer_ids.isin(submission.index).all():\n+        raise InvalidSubmissionError(\"Expected exactly one prediction for each answer id\")\n+    submission = submission.loc[answer_ids]\n+\n     true_labels_formation, true_labels_bandgap = (\n         answers[\"formation_energy_ev_natom\"],\n         answers[\"bandgap_energy_ev\"],\ndiff --git a/tests/unit/test_nomad_grading.py b/tests/unit/test_nomad_grading.py\nnew file mode 100644\nindex 00000000..c9b3548e\n--- /dev/null\n+++ b/tests/unit/test_nomad_grading.py\n@@ -0,0 +1,39 @@\n+import math\n+\n+import pandas as pd\n+import pytest\n+\n+from mlebench.grade_helpers import Grader, InvalidSubmissionError\n+\n+\n+@pytest.fixture\n+def grader():\n+    return Grader(\n+        \"mean-column-wise-rmsle\",\n+        \"mlebench.competitions.nomad2018-predict-transparent-conductors.grade:grade\",\n+    )\n+\n+\n+@pytest.fixture\n+def answers():\n+    return pd.DataFrame(\n+        {\"id\": [30, 10, 20], \"formation_energy_ev_natom\": [0, 1, 3], \"bandgap_energy_ev\": [7, 3, 1]}\n+    )\n+\n+\n+def test_nomad_score_follows_material_ids(grader, answers):\n+    submission = answers.copy()\n+    submission.loc[0, \"formation_energy_ev_natom\"] = 1\n+    expected = math.log(2) / (2 * math.sqrt(3))\n+    for order in ([0, 1, 2], [2, 0, 1]):\n+        reordered = submission.iloc[order].reset_index(drop=True)\n+        assert grader(reordered, answers) == round(expected, 5)\n+\n+\n+@pytest.mark.parametrize(\"ids\", [[30, 30, 20], [30, 10, 99], [30, 10, None], None])\n+def test_nomad_rejects_invalid_material_ids(grader, answers, ids):\n+    submission = answers.drop(columns=\"id\")\n+    if ids is not None:\n+        submission[\"id\"] = ids\n+    with pytest.raises(InvalidSubmissionError):\n+        grader.grade_fn(submission, answers)\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-01T00:30:27Z",
+  "github_updated_at": "2026-12-01T00:32:31Z",
+  "github_author": "brownzlee",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mle-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "mle-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "mle-bench__openai__mle-bench__issue-160",
+  "task_names": [
+    "champs-scalar-coupling",
+    "nomad2018-predict-transparent-conductors",
+    "uw-madison-gi-tract-image-segmentation"
+  ],
+  "resolution": "fixing",
+  "summary": "Open fix PR for the nomad2018-predict-transparent-conductors part of the canonical grader defect from issue #160. The nomad2018 grader checks only the row count and pairs submission and answer columns by row position instead of by material id, so the same correct predictions in a different row order get a non-zero RMSLE. The PR aligns the submission to the answer ids and rejects missing, duplicate or mismatched ids as invalid submissions, with regression tests. It does not touch the champs-scalar-coupling or uw-madison-gi-tract-image-segmentation graders covered by the same canonical defect.",
+  "decision_note": "Benchmark: mle-bench; nomad2018-predict-transparent-conductors is a current task at HEAD 3f3a50b15ed3a7362562dd3153bae373dde8f4d5 (listed in experiments/splits/split75.txt, low.txt and systemcard.txt). Audit L3: the PR is by a non-maintainer (author association NONE), still open and unreviewed, so there is no social proof. Source: https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/nomad2018-predict-transparent-conductors/grade.py has been unchanged since the initial commit a0e3b23; prepare_for_metric checks columns and row count only and passes the prediction columns to root_mean_squared_log_error by position, ignoring id, and mlebench/grade.py grade_csv passes the CSV to the grader without sorting. Reproduction (no Harbor run, so l3:preflight not applicable): the pinned grade.py with mlebench.grade_helpers.InvalidSubmissionError stubbed, on synthetic answers ids 1-3, formation 0.1/0.2/0.3, bandgap 1/2/3. Command: docker run --rm python:3.11-slim sh -c \"pip install -q pandas scikit-learn && mkdir -p /w/mlebench && cd /w && python -c \\\"import urllib.request; open('g.py','wb').write(urllib.request.urlopen('https://raw.githubusercontent.com/openai/mle-bench/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/nomad2018-predict-transparent-conductors/grade.py').read())\\\" && touch mlebench/__init__.py && printf 'class InvalidSubmissionError(Exception):\\n    pass\\n' > mlebench/grade_helpers.py && python -c \\\"import pandas as pd, g; a=pd.DataFrame({'id':[1,2,3],'formation_energy_ev_natom':[0.1,0.2,0.3],'bandgap_energy_ev':[1.0,2.0,3.0]}); print(g.grade(a.copy(),a)); print(g.grade(a.iloc[::-1].reset_index(drop=True),a))\\\"\". Observed: 0.0 for the perfect submission in answer order and 0.3511757 for the same rows in reverse order, matching the claim. Same root cause as the canonical defect mle-bench__openai__mle-bench__issue-160 (confirmed in this run from issue https://github.com/openai/mle-bench/issues/160, which this PR says it addresses), so this is duplicate_evidence; task_names copy the canonical defect. Resolution fixing: this PR is an open, unmerged fix for the nomad2018 part only; champs-scalar-coupling and uw-madison-gi-tract-image-segmentation remain unaddressed.",
+  "reviewed_at": "2026-12-12T16:10:30Z",
+  "checked_urls": [
+    "https://github.com/openai/mle-bench/pull/161",
+    "https://github.com/openai/mle-bench/issues/160",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/nomad2018-predict-transparent-conductors/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/splits/split75.txt",
+    "https://github.com/openai/mle-bench/commit/a0e3b23"
+  ]
+}

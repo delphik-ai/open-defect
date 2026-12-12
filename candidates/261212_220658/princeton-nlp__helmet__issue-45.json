@@ -1,0 +1,53 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/princeton-nlp/HELMET/issues/45",
+  "repo": "princeton-nlp/helmet",
+  "source_type": "github_issue",
+  "github_number": 45,
+  "title": "Optional EvalPort export for HELMET's per-item results / averaged_metrics",
+  "body": "Hi HELMET team — I maintain [EvalPort](https://github.com/adhabnr-ux/evalport), an open, framework-agnostic JSON spec for portable LLM eval datasets and results (a `TestCase`/`Suite`/`ResultSet` schema with a validator, so a dataset or a graded run can move between tools without hand-writing a converter each time).\n\nI read `eval.py` rather than guessing before filing this. The `run_test()` output is already a clean, self-describing bundle:\n\n```python\nresult = {**test_item, **output}\n...\noutput = {\n    \"args\": args.__dict__,\n    \"data\": results,               # list of per-item results (question/answer/output/parsed_output/metrics)\n    \"metrics\": metrics,             # per-metric-key lists across all items\n    \"averaged_metrics\": averaged_metrics,  # e.g. \"acc: 57.3\" etc.\n    \"throughput\": len(results) / (end_time - start_time),\n}\n```\n\nwith each per-item `result` carrying the test item's own fields (`question`, `answer`, etc. — varies by dataset) plus `output`, `parsed_output`, `input_len`, `output_len`, and per-item `mets` (the dict returned by each dataset's `post_process()`).\n\nThat maps onto EvalPort fairly directly: the test item's question/context (from `data['data']`, loaded via `load_data()`) → `TestCase.input`, `answer` → `TestCase.expected_output`, and each dataset's own `post_process()` metric (there are quite a few across HELMET's long-context tasks — RAG/QA, summarization, ICL, RULER-style synthetic, re-ranking, generation) → a `custom` `GraderResult` per metric key, since the metrics genuinely differ per task family rather than being one uniform scorer. `averaged_metrics` maps onto the `ResultSet.summary` aggregate.\n\nTwo ways I could see this landing, no strong preference:\n\n1. A standalone `helmet-openeval-adapter` package in the EvalPort repo, consuming the `.score` / full output JSON this repo already writes. Zero footprint on this repo.\n2. A small optional export function inside `eval.py` if you'd rather it live here.\n\nEither way, real tests would validate against EvalPort's actual JSON Schema, not a mock. Let me know which direction you'd prefer, or if this isn't a fit for your roadmap right now — no worries either way.\n\n— Sahi, independent contributor (not affiliated with HELMET)",
+  "comments": [
+    {
+      "url": "https://github.com/princeton-nlp/HELMET/issues/45#issuecomment-5869564559",
+      "user": "modelpath-dev",
+      "author_association": "NONE",
+      "created_at": "2026-09-28T12:10:51Z",
+      "updated_at": "2026-09-28T12:10:51Z",
+      "body": "How does the current `run_test()` output align with the EvalPort spec? Are there any specific challenges in mapping the existing fields to EvalPort's schema?\n"
+    },
+    {
+      "url": "https://github.com/princeton-nlp/HELMET/issues/45#issuecomment-5870405047",
+      "user": "adhabnr-ux",
+      "author_association": "NONE",
+      "created_at": "2026-09-28T13:02:54Z",
+      "updated_at": "2026-09-28T13:02:54Z",
+      "body": "Thanks for asking — happy to get specific rather than staying abstract. I re-read `eval.py` again for this (I don't have `data.py`'s `load_data()`/`post_process()` internals in front of me, so I'm flagging what's confirmed vs. what's still genuinely open).\n\n**What aligns cleanly:**\n- `result = {**test_item, **output}` per data item is already the right atomic unit — it becomes one EvalPort `TestCase` + `Result` pair: `test_item`'s own fields → `TestCase` (id, input, expected_output, context), `output[\"output\"]`/`output[\"parsed_output\"]` → `Result.actual_output`, `output[\"input_len\"]`/`output[\"output_len\"]` → `Result.metadata` (they're not scores, so they don't belong in `grader_results`).\n- Per-item `mets` (each dataset's own `post_process()` dict) → one EvalPort `GraderResult` per metric key, type `custom` (`params.handler` = the metric key name), since the metrics genuinely differ per task family and none of them are the same computation as EvalPort's built-in `exact_match`/`semantic_similarity`/`llm_judge` types.\n- One concrete, non-obvious thing in the adapter's favor: I checked `averaged_metrics = {k: np.mean(v)*(100 if \"_len\" not in k else 1) for k, v in metrics.items()}` — the `*100` only happens at averaging time, which means the raw per-item metric values already live in `[0,1]`. That's exactly EvalPort's `GraderResult.score` requirement (`number, 0–1`), so no rescaling needed for whichever metric families follow this pattern.\n\n**Two real challenges, not fully resolved without `data.py`:**\n1. **No single `input` field name across task families.** `eval.py` is dataset-agnostic and just forwards whatever `load_data()` produces as `test_item` — RAG/QA, ICL, RULER-style synthetic, re-ranking, and generation tasks don't share a field name for \"the thing being asked.\" So there's no one generic `test_item → TestCase.input` rule; it needs a per-task-family mapping, verified against each dataset's actual loader rather than assumed from this file alone.\n2. **No native pass/fail.** EvalPort's `ResultSet` requires a boolean `passed` on every result and every grader result. HELMET never computes one — only continuous `averaged_metrics`. Defaulting to something like `passed = score >= 0.5` would be exactly the kind of fabricated threshold this project deliberately avoids elsewhere (see how the Arthur Bench and Evidently adapters handle the same problem in their READMEs) — so the honest path is either a caller-supplied per-metric threshold, or leaving `passed` unset/score-only except where a dataset's own semantics make a threshold obvious (e.g. true exact-match metrics).\n\nA third thing I want to confirm before writing any code, not assume: whether every dataset's `post_process()` actually returns scalar floats for every metric key, or whether some (re-ranking, generation) return non-numeric structures that wouldn't fit `GraderResult.score`. I'd read `data.py` directly to close that out rather than guess here.\n\nNet: option 1 from my original proposal — a standalone `helmet-openeval-adapter` package, zero footprint on this repo — still looks like the right call, since the two open design decisions above (per-family input shape, pass/fail policy) are easier to own and iterate on independently. Happy to build and test it for real against the installed package if that's still useful — I'd read `data.py` first to close out the open items above before writing any conversion code."
+    },
+    {
+      "url": "https://github.com/princeton-nlp/HELMET/issues/45#issuecomment-6382815747",
+      "user": "modelpath-dev",
+      "author_association": "NONE",
+      "created_at": "2026-10-24T09:58:02Z",
+      "updated_at": "2026-10-24T09:58:02Z",
+      "body": "Thanks @adhabnr-ux, that answers it. A separate adapter package makes sense to me, since the input fields differ per task and HELMET has no pass/fail of its own."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-22T05:18:13Z",
+  "github_updated_at": "2026-10-24T09:58:02Z",
+  "github_author": "adhabnr-ux",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "helmet"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "reviewed_at": "2026-12-12T15:16:00Z",
+  "checked_urls": [
+    "https://github.com/princeton-nlp/HELMET/issues/45"
+  ],
+  "decision_note": "Feature/integration proposal, not a defect report: the author offers an optional export of HELMET eval.py results (per-item data, averaged_metrics) to the third-party EvalPort JSON schema, and the comments only discuss field mapping and a standalone adapter package. No incorrect task, data, label, metric or harness behavior is claimed, so this is outside benchmark defect scope."
+}

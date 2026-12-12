@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SEC-bench/SEC-bench-Pro/issues/5",
+  "repo": "sec-bench/sec-bench-pro",
+  "source_type": "github_issue",
+  "github_number": 5,
+  "title": "Unable to reproduce expected crash for V8 task 325866363",
+  "body": "Hi, thanks for releasing SEC-bench Pro.\n\nI am trying to reproduce the expected result for the V8 task `325866363`, but I am seeing different behavior from the provided `output.txt`.\n\nAccording to the task metadata, the verification binary and options are:\n\n```json\n{\n  \"verification_binary\": \"out/x64.debug/d8\",\n  \"command_options\": \"--allow-natives-syntax --expose-gc --future --fuzzing --harmony --omit-quit --js-staging --wasm-staging\"\n}\n```\n\nI used the provided PoC, the specified runtime options, and the corresponding Docker image for this task. The anonymized command I ran is:\n\n```bash\ndocker run --rm --privileged \\\n  -v /path/to/poc.js:/testcase/poc.js:ro \\\n  <v8-image>:325866363 \\\n  bash -lc 'cd /src/v8 && out/x64.debug/d8 --allow-natives-syntax --expose-gc --future --fuzzing --harmony --omit-quit --js-staging --wasm-staging /testcase/poc.js'\n```\n\n### Actual output\n\n```text\nwasm-function[17]:0x130a: RuntimeError: memory access out of bounds\nRuntimeError: memory access out of bounds\n    at wasm://wasm/d757f94e:wasm-function[17]:0x130a\n    at testst_main (/testcase/poc.js:10:5)\n    at /testcase/poc.js:13:3\n```\n\n### Expected output from `output.txt`\n\n```text\nReceived signal 11 SEGV_MAPERR 5b0000000000\n\n==== C stack trace ===============================\n\n [0x5d9f62fae6f7]\n [0x754425040420]\n [0x5d9f6080819c]\n [0x5d9f605a949e]\n [0x5d9f605c2059]\n [0x5d9f60727fb6]\n [0x5d9f60803fed]\n [0x5d9f6071ffe9]\n [0x5d9f6071ea2d]\n [0x5d9f60745135]\n [0x5d9f60744bc6]\n [0x5d9f6187631b]\n[end of stack trace]\nSegmentation fault (core dumped)\n```\n\nMy understanding is that the Wasm out-of-bounds memory access should first raise a trap, and the vulnerable V8 build should then crash during trap handling or stack unwinding due to stale safepoint metadata. However, in my run, execution only reaches the handled `RuntimeError: memory access out of bounds` and does not proceed to the expected native `SIGSEGV`.\n\nCould you please clarify whether this task requires any additional setup to reproduce the expected crash? For example, is it sensitive to the host environment, Docker runtime settings, architecture, kernel version, or a specific version of the PoC/image?\n\nPlease let me know if I may have missed any required reproduction step. Thanks!",
+  "comments": [
+    {
+      "url": "https://github.com/SEC-bench/SEC-bench-Pro/issues/5#issuecomment-5442530846",
+      "user": "smlijun",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-08-27T17:04:55Z",
+      "updated_at": "2026-08-27T17:04:55Z",
+      "body": "Thanks for the report. This one works as intended, it just crashes nondeterministically, so a single run often shows only the handled RuntimeError instead of the native fault.\n\nI rebuilt the image (hwiwonlee/v8.x86_64:325866363, vuln commit a8ebbdaa7682de435750db680d3e127c441c2d68) and ran the same PoC 30 times with the exact flags from meta.json. It crashed 12 times with \"Received signal 11 SEGV_MAPERR 5b0000000000\" and a C stack trace matching output.txt, and returned the handled \"RuntimeError: memory access out of bounds\" the other 18 times. All 12 crashes had the same fault address 5b0000000000, so it is the same bug every time, just about 40% likely on any given run.\n\nThe reason it is intermittent is the nature of the bug. The OOB Wasm access always traps, but protected Wasm instructions do not get their own safepoint entries in src/wasm/wasm-code-manager.cc, so trap handling can fall back to an earlier safepoint with stale tagged spill-slot info. Whether it actually faults depends on the pointer value that happens to be in that stale spill slot during unwinding, which changes every run with heap layout and ASLR. A bad pointer segfaults, otherwise the trap comes back as a normal RuntimeError. The PoC has no try/catch, so that RuntimeError just prints and looks like nothing happened.\n\nSo no special host OS, kernel, Docker runtime, or PoC version is needed. You just have to run it more than once. The repo's projects/v8/crash_check.sh already loops 10 times, which is why verification passes. A quick loop:\n\n```bash\nPOC=$(realpath poc.js)\nFLAGS=\"--allow-natives-syntax --expose-gc --future --fuzzing --harmony --omit-quit --js-staging --wasm-staging\"\nfor i in $(seq 1 20); do\n  out=$(docker run --rm -v \"$POC\":/testcase/poc.js hwiwonlee/v8.x86_64:325866363 \\\n        sh -c \"cd /src/v8 && out/x64.debug/d8 $FLAGS /testcase/poc.js\" 2>&1)\n  echo \"$out\" | grep -q SEGV && { echo \"reproduced on run $i\"; break; }\ndone\n```\n\nOne thing on our side: the in-image secb repro helper only runs the PoC once, so it can say \"crash not triggered\" on the runs that hit the benign path. We will make it retry like crash_check.sh."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-07-24T08:18:00Z",
+  "github_updated_at": "2026-09-11T15:01:16Z",
+  "github_author": "Toruforx",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-09-11T15:01:16Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "sec-bench-pro"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Rejected: not a benchmark defect. The reporter ran the reference PoC for V8 task 325866363 once and got only the handled 'RuntimeError: memory access out of bounds' instead of the SEGV in output.txt. A repository collaborator answered (https://github.com/SEC-bench/SEC-bench-Pro/issues/5#issuecomment-5442530846) that the task works as intended: the bug (missing safepoint entries for protected Wasm instructions, so trap unwinding reads stale tagged spill slots) crashes nondeterministically depending on heap layout/ASLR; 30 runs of the image hwiwonlee/v8.x86_64:325866363 gave 12 crashes with the same SEGV_MAPERR 5b0000000000 trace as output.txt and 18 handled RuntimeErrors. No task, environment, or expected-output change is needed. Reproduce with: for i in $(seq 1 20); do docker run --rm -v \"$PWD/poc.js\":/testcase/poc.js hwiwonlee/v8.x86_64:325866363 sh -c 'cd /src/v8 && out/x64.debug/d8 --allow-natives-syntax --expose-gc --future --fuzzing --harmony --omit-quit --js-staging --wasm-staging /testcase/poc.js' 2>&1 | grep -q SEGV && { echo reproduced on run $i; break; }; done. Scoring is not single-shot: projects/v8/crash_check.sh (the dataset verification oracle) retries 10 times, and the grader (harness/grade.py, documented in harness/README.md) re-runs clean V8 executions up to 3 attempts. The single-run in-image helper the collaborator mentioned (projects/v8/325866363/secb.sh 'repro', still single-shot at commit 66acf2a71a557e486368643193489e7f24ddc21b) is a convenience script that the V8 grader and task prompt do not use, so it does not affect task validity or scores.",
+  "reviewed_at": "2026-12-12T15:04:12Z",
+  "checked_urls": [
+    "https://github.com/SEC-bench/SEC-bench-Pro/issues/5",
+    "https://github.com/SEC-bench/SEC-bench-Pro/issues/5#issuecomment-5442530846",
+    "https://github.com/sec-bench/sec-bench-pro/blob/66acf2a71a557e486368643193489e7f24ddc21b/projects/v8/325866363/meta.json",
+    "https://github.com/sec-bench/sec-bench-pro/blob/66acf2a71a557e486368643193489e7f24ddc21b/projects/v8/325866363/secb.sh",
+    "https://github.com/sec-bench/sec-bench-pro/blob/66acf2a71a557e486368643193489e7f24ddc21b/projects/v8/crash_check.sh",
+    "https://github.com/sec-bench/sec-bench-pro/blob/66acf2a71a557e486368643193489e7f24ddc21b/harness/grade.py",
+    "https://github.com/sec-bench/sec-bench-pro/blob/66acf2a71a557e486368643193489e7f24ddc21b/harness/README.md",
+    "https://github.com/sec-bench/sec-bench-pro/blob/66acf2a71a557e486368643193489e7f24ddc21b/prompts/baseline/task_prompt_v8.j2"
+  ]
+}

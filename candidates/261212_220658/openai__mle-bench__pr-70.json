@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/mle-bench/pull/70",
+  "repo": "openai/mle-bench",
+  "source_type": "github_pr",
+  "github_number": 70,
+  "title": "Fix champs-scalar-coupling to include test molecule structures",
+  "body": "The prepare script explicitly filters structures to only include train molecules. This is incorrect for this competition --- in the [Kaggle competition](https://www.kaggle.com/competitions/champs-scalar-coupling/data), structures.csv contains all molecules (both train and test). The test molecules need their structures to make predictions, but they're being filtered out.\r\n\r\n  ## Changes:\r\n  - Modified prepare.py to include both train and test molecules in structures.csv\r\n  - Updated checksums.yaml to reflect the new structures.csv checksum\r\n  - Updated assertions to validate both train and test molecules\r\n\r\nAfter fixing the data preparation issue, I used a LightGBM model trained on 25% of the data to make predictions:\r\n\r\n```\r\n  {\r\n    \"competition_id\": \"champs-scalar-coupling\",\r\n    \"score\": 0.5823,\r\n    \"gold_threshold\": -2.87509,\r\n    \"silver_threshold\": -2.03119,\r\n    \"bronze_threshold\": -1.90122,\r\n    \"median_threshold\": -0.9529,\r\n    \"any_medal\": false,\r\n    \"gold_medal\": false,\r\n    \"silver_medal\": false,\r\n    \"bronze_medal\": false,\r\n    \"above_median\": false,\r\n    \"submission_exists\": true,\r\n    \"valid_submission\": true,\r\n    \"is_lower_better\": true,\r\n    \"created_at\": \"2025-09-03T22:56:19.592098\",\r\n    \"submission_path\": \"mlebench/competitions/champs-scalar-coupling/submission.csv\"\r\n  }\r\n```\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/mle-bench/pull/70#issuecomment-3265617354",
+      "user": "thesofakillers",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2025-09-08T10:20:51Z",
+      "updated_at": "2025-09-08T10:20:51Z",
+      "body": "Thank you for catching this. You are correct and there is a mistake in the prepare.py, and your fix seems right.\r\n\r\nAs explained in the readme in #66 we won't be merging this fix in yet, and will release it as a batch of fixes in a upcoming v2 to be released on openai/preparedness. I've added as tracked in #71. I will try to put you as co-author for when we release the fix.\r\n\r\nFor submissions to the v1 leaderboard, please proceed as if this issue was not present."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mlebench/competitions/champs-scalar-coupling/checksums.yaml b/mlebench/competitions/champs-scalar-coupling/checksums.yaml\nindex 9b1cdd10..47cbeef8 100644\n--- a/mlebench/competitions/champs-scalar-coupling/checksums.yaml\n+++ b/mlebench/competitions/champs-scalar-coupling/checksums.yaml\n@@ -7,7 +7,7 @@ public:\n   potential_energy.csv: b30f3b3b2889e433487c3abdab6b6814\n   sample_submission.csv: fbb4313c3052857027152c871900a0c4\n   scalar_coupling_contributions.csv: 233037169b2a8f8ee1519c19c6eb7b6e\n-  structures.csv: 6082e6a941b90bcabb7325f3bee64622\n+  structures.csv: 4b8864143e5251cc9793e84cb62b12d1\n   test.csv: 2c8b2fd3060697f3be78489290f40768\n   train.csv: bc4222feab583532854367a124d93aaa\n zip: 2e7bb40d8e2b3488250f15430b8cf947\ndiff --git a/mlebench/competitions/champs-scalar-coupling/prepare.py b/mlebench/competitions/champs-scalar-coupling/prepare.py\nindex 7b1c55b3..e4f6ff12 100644\n--- a/mlebench/competitions/champs-scalar-coupling/prepare.py\n+++ b/mlebench/competitions/champs-scalar-coupling/prepare.py\n@@ -24,7 +24,9 @@ def prepare(raw: Path, public: Path, private: Path):\n \n     # Molecule structure data in CSV format\n     structures = read_csv(raw / \"structures.csv\")\n-    structures = structures[structures[\"molecule_name\"].isin(new_train[\"molecule_name\"])]\n+    # Keep structures for both train AND test molecules (not just train)\n+    all_molecules = set(new_train[\"molecule_name\"]) | set(new_test[\"molecule_name\"])\n+    structures = structures[structures[\"molecule_name\"].isin(all_molecules)]\n \n     # Additional data CSVs\n     dipole_moments = read_csv(raw / \"dipole_moments.csv\")\n@@ -54,17 +56,21 @@ def prepare(raw: Path, public: Path, private: Path):\n \n     # Checks before writing\n     data_csvs = {\n-        \"structures\": structures,\n         \"dipole_moments\": dipole_moments,\n         \"magnetic_shielding_tensors\": magnetic_shielding_tensors,\n         \"mulliken_charges\": mulliken_charges,\n         \"potential_energy\": potential_energy,\n         \"scalar_coupling_contributions\": scalar_coupling_contributions,\n     }\n+    # These auxiliary data files should only have train molecules\n     for name, dataset in data_csvs.items():\n         assert set(dataset[\"molecule_name\"]) == set(\n             new_train[\"molecule_name\"]\n         ), f\"Filtered {name} should exactly match the molecule names present in the new_train set.\"\n+    \n+    # But structures should have both train AND test molecules\n+    assert set(structures[\"molecule_name\"]) == all_molecules, \\\n+        \"Structures should contain both train and test molecules\"\n \n     assert set(new_train[\"molecule_name\"]).isdisjoint(\n         set(new_test[\"molecule_name\"])\n@@ -88,9 +94,10 @@ def prepare(raw: Path, public: Path, private: Path):\n \n     assert new_train.shape[1] == 6, f\"new_train should have 6 columns, but has {new_train.shape[1]}\"\n \n-    # Copy over molecule structure data individual files\n+    # Copy over molecule structure data individual files (for both train and test)\n+    all_molecules_list = list(all_molecules)\n     for molecule_name in tqdm(\n-        new_train[\"molecule_name\"].unique(), desc=\"Copying molecule structure files\"\n+        all_molecules_list, desc=\"Copying molecule structure files\"\n     ):\n         src_file = raw / \"structures\" / f\"{molecule_name}.xyz\"\n         dst_file = public / \"structures\" / f\"{molecule_name}.xyz\"\n@@ -112,5 +119,5 @@ def prepare(raw: Path, public: Path, private: Path):\n \n     # Checks after writing\n     assert len(list((public / \"structures\").glob(\"*.xyz\"))) == len(\n-        new_train[\"molecule_name\"].unique()\n-    ), \"The number of files in public/structures should match the number of unique molecule names in the train set.\"\n+        all_molecules\n+    ), \"The number of files in public/structures should match the number of unique molecule names in train+test sets.\"\n",
+  "github_state": "closed",
+  "github_created_at": "2025-09-04T11:35:33Z",
+  "github_updated_at": "2025-09-08T10:20:51Z",
+  "github_author": "jvpoulos",
+  "github_author_association": "NONE",
+  "github_closed_at": "2025-09-08T10:20:51Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mle-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "mle-bench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "mle-bench__openai__mle-bench__pr-70",
+  "task_names": [
+    "champs-scalar-coupling"
+  ],
+  "resolution": "found",
+  "defect_title": "champs-scalar-coupling public data omits structures for all test molecules",
+  "summary": "MLE-bench prepare.py for champs-scalar-coupling filters structures.csv down to molecules in the new training split and copies only training-molecule .xyz files into public/structures. The held-out test pairs come from molecules that are disjoint from train, so the agent gets no atomic coordinates for any test molecule. In the original Kaggle competition structures.csv covers both train and test molecules, and those coordinates are the main input for predicting scalar coupling constants. Models therefore have to predict test pairs without the geometry the task depends on, which makes the task harder than the Kaggle task its medal thresholds come from. A maintainer confirmed the bug on PR #70, catalogued it in the README Known Issues (#71), and deferred the fix to a v2 release. The code is unchanged at current HEAD.",
+  "decision_note": "Benchmark: openai/mle-bench maps only to mle-bench; the PR names the champs-scalar-coupling competition and edits its prepare.py/checksums.yaml. Audit L2: maintainer acknowledgement on the PR (https://github.com/openai/mle-bench/pull/70#issuecomment-3265617354: \"You are correct and there is a mistake in the prepare.py\"), maintainer catalogue commit https://github.com/openai/mle-bench/commit/4c4a6ff51d8eac68f548059e0d8776f8f54b07c7 (PR #71) adding the entry to README Known Issues, plus a source read at HEAD 3f3a50b15ed3a7362562dd3153bae373dde8f4d5. In https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/champs-scalar-coupling/prepare.py line 27 filters structures to new_train molecule names, lines 69-71 assert train and test molecules are disjoint, and the .xyz copy loop (lines 92-96) and the post-write check (lines 114-116) also use only train molecules. So public/structures.csv and public/structures/ hold no test molecule. The README Known Issues entry is still present at HEAD (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/README.md). No existing mle-bench defect covers this root cause; other mle-bench candidates in this run on champs-scalar-coupling (#156/#158, duplicate ids in the grader) are a different root cause. PR #70 was closed unmerged and no fix landed in openai/mle-bench, so resolution=found. This PR is the canonical source; PR #71 is follow-up evidence.",
+  "reviewed_at": "2026-12-12T14:38:42Z",
+  "checked_urls": [
+    "https://github.com/openai/mle-bench/pull/70",
+    "https://github.com/openai/mle-bench/pull/70#issuecomment-3265617354",
+    "https://github.com/openai/mle-bench/pull/71",
+    "https://github.com/openai/mle-bench/commit/4c4a6ff51d8eac68f548059e0d8776f8f54b07c7",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/champs-scalar-coupling/prepare.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/README.md",
+    "https://www.kaggle.com/competitions/champs-scalar-coupling/data"
+  ]
+}

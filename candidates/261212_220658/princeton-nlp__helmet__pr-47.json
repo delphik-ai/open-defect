@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/princeton-nlp/HELMET/pull/47",
+  "repo": "princeton-nlp/helmet",
+  "source_type": "github_pr",
+  "github_number": 47,
+  "title": "Fix crashes in eval_gpt4_longqa.py and record how many rows the judge scored",
+  "body": "Fixes #46.\n\n`check_metrics` in `scripts/eval_gpt4_longqa.py` has three crash paths in the judge-scoring loop, and the averaged score does not record how many rows it covers:\n\n- A judge reply that is valid JSON but has only one of `fluency` and `correctness` prints the warning and then raises `KeyError`, because the accumulation tests `scores` (the parsed reply) instead of `s` (the reply that passed the key check).\n- When a judge call returns `None`, printing one of the first ten rows does `o['output']` and raises `TypeError`.\n- When no reply parses, `sum_score / count_score` raises `ZeroDivisionError`.\n\nThis accumulates from `s`, guards the print, raises `Exception(\"No scores found\")` when nothing was scored (the same message `eval_gpt4_summ.py` uses), and writes `gpt-4-judged` and `gpt-4-judge_failed` next to `gpt-4-score` in `averaged_metrics`. `collect_results.py` reads only the metric names it asks for, so the extra keys do not change its output.\n\nNot changed: rows the judge could not score are still left out of the mean (as `eval_gpt4_summ.py` does on purpose), and `fluency` and `correctness` are still not range-checked.\n\n## Verification\n\nThe repo has no tests for the scripts, so I did not add one. I extracted `parse_output`, `parse_json`, the judge prompt and `check_metrics` verbatim with `ast` from `main` (aeadacc) and from this branch and ran `check_metrics` with a stand-in judge model whose `generate_batch` returns canned replies (no network, `OpenAIModel` and `tqdm` are not imported):\n\n| case | before | after |\n|---|---|---|\n| all four rows judged | `gpt-4-score` 3.0 | 3.0, judged 4, failed 0 |\n| one reply has no JSON (scores 3 and 2 remain) | `gpt-4-score` 2.5 | 2.5, judged 2, failed 1 |\n| reply with only `{\"correctness\": 3}` | `KeyError: 'fluency'` | judged 1, failed 1 |\n| a judge call returned `None` in the first ten rows | `TypeError` | judged 2, failed 1 |\n| no reply contains JSON | `ZeroDivisionError` | `Exception: No scores found` |\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/scripts/eval_gpt4_longqa.py b/scripts/eval_gpt4_longqa.py\nindex 77a7b33..c8c8a53 100644\n--- a/scripts/eval_gpt4_longqa.py\n+++ b/scripts/eval_gpt4_longqa.py\n@@ -85,8 +85,8 @@ def check_metrics(model, results_file, output_file):\n                 print(\"Warning! Couldn't get a score\")\n                 print(f\"GPT-4 output: {o['output']}\")\n \n-            if scores is not None:\n-                sum_score += scores[\"fluency\"] * scores[\"correctness\"]\n+            if s is not None:\n+                sum_score += s[\"fluency\"] * s[\"correctness\"]\n                 count_score += 1\n \n         d[\"gpt-4-scores\"] = s\n@@ -94,10 +94,15 @@ def check_metrics(model, results_file, output_file):\n         if idx < 10:\n             print(\"=====================================\")\n             print(f\"Prompt: {all_inputs[idx]}\")\n-            print(f\"Output: {o['output']}\")\n+            print(f\"Output: {o['output'] if o is not None else None}\")\n             print(f\"Final score: {s}\")\n \n+    if count_score == 0:\n+        raise Exception(\"No scores found\")\n+\n     results[\"averaged_metrics\"][\"gpt-4-score\"] = sum_score / count_score\n+    results[\"averaged_metrics\"][\"gpt-4-judged\"] = count_score\n+    results[\"averaged_metrics\"][\"gpt-4-judge_failed\"] = len(results[\"data\"]) - count_score\n     with open(output_file, \"w\") as f:\n         json.dump(results, f, indent=4)\n \n",
+  "github_state": "open",
+  "github_created_at": "2026-09-25T07:34:09Z",
+  "github_updated_at": "2026-09-25T07:34:09Z",
+  "github_author": "shaurya416",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "helmet"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L3",
+  "benchmark_name": "helmet",
+  "scope": "task_specific",
+  "task_names": [
+    "narrativeqa_130772"
+  ],
+  "linked_defect_id": "helmet__princeton-nlp__helmet__issue-46",
+  "resolution": "fixing",
+  "summary": "check_metrics in scripts/eval_gpt4_longqa.py, which computes the narrativeqa gpt-4-score, aborts the whole result file in three cases. A JSON reply missing fluency or correctness raises KeyError because the sum uses the unvalidated reply. A None judge reply among the first ten rows raises TypeError in a debug print. A file with no parseable reply raises ZeroDivisionError. Reproduced with a stubbed judge. Open PR #47 fixes all three.",
+  "decision_note": "Benchmark: helmet (single-benchmark repo princeton-nlp/HELMET; no GitHub releases, so the current artifact is default-branch HEAD aeadacc6593e9a222a84b0660b186a4e23d2efda). scripts/eval_gpt4_longqa.py is the GPT-4o judge that produces the narrativeqa gpt-4-score, which collect_results.py feeds into the LongQA category average. In check_metrics at HEAD (https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/scripts/eval_gpt4_longqa.py#L63-L105), the accumulation tests the raw parsed reply (scores) instead of the validated s, so a JSON reply missing fluency or correctness raises KeyError after the warning. The idx < 10 debug print reads o['output'] when the judge returned None and raises TypeError. If no reply parses, sum_score / count_score raises ZeroDivisionError. model_utils.py documents that generate_batch may return None, for example when the API provider denies a request (https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/model_utils.py#L119). Any one of these aborts judging for the whole result file. The PR has no maintainer response, so it has no social proof, and I ran an L3 check. Reproduction: extract parse_output, parse_json, judge_prompt and check_metrics verbatim (via ast) from scripts/eval_gpt4_longqa.py at aeadacc and run check_metrics with a stub model whose generate_batch returns canned replies, inside docker run --rm --network none python:3.11-slim python - (no API key or network needed). Observed: two full replies -> gpt-4-score 3.0; one reply {\"correctness\": 3} -> KeyError 'fluency'; a None reply at index 1 -> TypeError 'NoneType' object is not subscriptable; a None reply at index 11 -> no crash, score 3.0 over the judged rows; no reply with JSON -> ZeroDivisionError. This matches all three crash claims. Not counted as part of this defect: unscored rows are left out of the mean, which the PR keeps on purpose (eval_gpt4_summ.py does the same). The PR's added gpt-4-judged / gpt-4-judge_failed fields only record coverage. Scope is task_specific to narrativeqa_130772 in configs/longqa.yaml, the only dataset this script judges. The narrativeqa runs in configs/longqa_short.yaml use the same script. No existing helmet defect has this root cause: the confirmed HELMET candidates in this run (issue-31, pr-39, pr-44) cover RAG passage duplication, the clinic150 dataset id and unseeded demo sampling. Issues #22 and #32 were about the 0-3 score scale. Issue #46 is the matching report by the same author and was still undecided when I wrote this. Resolution: fixing. Fix PR #47 (head 3d217ea1a323a655e65389d7192c30146815c5ad) is open and not merged. Duplicate of issue #46 (helmet__princeton-nlp__helmet__issue-46): this PR states \"Fixes #46\" and targets the same check_metrics block in scripts/eval_gpt4_longqa.py (KeyError, None-print TypeError, ZeroDivisionError, unrecorded judge coverage) for the same narrativeqa_130772 task, and issue #46 was opened earlier.",
+  "reviewed_at": "2026-12-12T16:57:29Z",
+  "checked_urls": [
+    "https://github.com/princeton-nlp/HELMET/pull/47",
+    "https://github.com/princeton-nlp/HELMET/issues/46",
+    "https://github.com/princeton-nlp/HELMET/commit/3d217ea1a323a655e65389d7192c30146815c5ad",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/scripts/eval_gpt4_longqa.py#L63-L105",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/model_utils.py#L119",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/scripts/collect_results.py#L57",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/scripts/collect_results.py#L128",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/configs/longqa.yaml"
+  ]
+}

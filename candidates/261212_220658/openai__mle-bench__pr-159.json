@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/mle-bench/pull/159",
+  "repo": "openai/mle-bench",
+  "source_type": "github_pr",
+  "github_number": 159,
+  "title": "Preserve probability rankings in Jigsaw toxicity grading",
+  "body": "Fixes #157.\n\nThe Jigsaw unintended-bias grader thresholds submitted probabilities at 0.5 before calculating ROC-AUC. This destroys score rankings: perfectly ranked predictions scaled below the cutoff receive 0.5 instead of 1.0.\n\nPreserve continuous prediction scores while retaining the existing thresholding of reference toxicity and identity labels. NaN predictions now reach the metric's validation and are rejected instead of being converted to zero.\n\n## Validation\n\n- `python -m pytest -q tests/unit/test_jigsaw_unintended_bias_grade.py --tb=short`: 6 passed. All six cases failed before the fix.\n- Tests cover perfect and imperfect rankings, positive scaling, shuffled rows, both accepted prediction-column names, direct grading, the public `Grader` and NaN rejection.\n- Scoped Black 22.8.0, isort 5.12.0 and `git diff --check` passed.\n\nTested with Python 3.12.11, pandas 2.2.3, NumPy 1.26.4 and scikit-learn 1.5.2 using synthetic data. The full competition-data suite was not run.\n\n## Release consideration\n\nThis corrects the metric and can change existing scores; those changes have not been measured on competition datasets. The README describes batching scoring corrections for v2; this patch can follow that release plan.\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/mle-bench/pull/159#issuecomment-6725988172",
+      "user": "sylvesterkaczmarek",
+      "author_association": "NONE",
+      "created_at": "2026-11-08T19:23:45Z",
+      "updated_at": "2026-11-08T19:23:45Z",
+      "body": "Thanks for the careful review, @agammann. I reran the six focused Jigsaw grading regressions against exact head `1d3fbff`; all six pass. The score-ranking, scaled-probability and NaN paths are covered without needing competition data. I appreciate you checking the metric semantics. The broader competition-data impact remains a release consideration."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mlebench/competitions/jigsaw-unintended-bias-in-toxicity-classification/grade.py b/mlebench/competitions/jigsaw-unintended-bias-in-toxicity-classification/grade.py\nindex 70e53c93..1df39f00 100644\n--- a/mlebench/competitions/jigsaw-unintended-bias-in-toxicity-classification/grade.py\n+++ b/mlebench/competitions/jigsaw-unintended-bias-in-toxicity-classification/grade.py\n@@ -85,8 +85,7 @@ def prepare_for_metric(\n \n     submission.rename(columns={\"prediction\": \"toxicity\"}, inplace=True)\n \n-    # Convert continuous toxicity scores to binary toxicity labels\n-    submission[\"toxicity\"] = submission[\"toxicity\"].apply(lambda x: 1 if x >= 0.5 else 0)\n+    # Convert reference toxicity scores to binary labels, preserving prediction rankings.\n     answers[\"toxicity\"] = answers[\"toxicity\"].apply(lambda x: 1 if x >= 0.5 else 0)\n \n     # Convert continuous identity columns to binary identity columns\ndiff --git a/tests/unit/test_jigsaw_unintended_bias_grade.py b/tests/unit/test_jigsaw_unintended_bias_grade.py\nnew file mode 100644\nindex 00000000..1c2cb376\n--- /dev/null\n+++ b/tests/unit/test_jigsaw_unintended_bias_grade.py\n@@ -0,0 +1,62 @@\n+from importlib import import_module\n+\n+import pandas as pd\n+import pytest\n+\n+from mlebench.grade_helpers import Grader\n+\n+COMPETITION = \"jigsaw-unintended-bias-in-toxicity-classification\"\n+GRADE_PATH = f\"mlebench.competitions.{COMPETITION}.grade:grade\"\n+grade = import_module(f\"mlebench.competitions.{COMPETITION}.grade\").grade\n+IDENTITY_COLUMNS = [\n+    \"male\",\n+    \"female\",\n+    \"homosexual_gay_or_lesbian\",\n+    \"christian\",\n+    \"jewish\",\n+    \"muslim\",\n+    \"black\",\n+    \"white\",\n+    \"psychiatric_or_mental_illness\",\n+]\n+\n+\n+@pytest.fixture\n+def answers():\n+    # Both target classes occur inside and outside every identity subgroup.\n+    return pd.DataFrame(\n+        {\n+            \"id\": range(8),\n+            \"toxicity\": [0.1, 0.8, 0.3, 0.9, 0.2, 0.7, 0.4, 0.6],\n+            **{column: [0.25] * 4 + [0.75] * 4 for column in IDENTITY_COLUMNS},\n+        }\n+    )\n+\n+\n+@pytest.mark.parametrize(\"prediction_column\", [\"prediction\", \"toxicity\"])\n+@pytest.mark.parametrize(\n+    \"predictions, expected_score\",\n+    [\n+        ([0.1, 0.8, 0.3, 0.9, 0.2, 0.7, 0.4, 0.6], 1.0),\n+        ([0.1, 0.6, 0.8, 0.9, 0.2, 0.3, 0.4, 0.7], 0.75),\n+    ],\n+)\n+def test_auc_preserves_prediction_rankings(answers, prediction_column, predictions, expected_score):\n+    grader = Grader(COMPETITION, GRADE_PATH)\n+    for scale in (1.0, 0.49):\n+        submission = pd.DataFrame(\n+            {\"id\": answers[\"id\"], prediction_column: pd.Series(predictions) * scale}\n+        ).iloc[::-1]\n+\n+        assert grader(submission, answers.copy()) == pytest.approx(expected_score)\n+        assert grade(submission, answers.copy()) == pytest.approx(expected_score)\n+\n+\n+@pytest.mark.parametrize(\"prediction_column\", [\"prediction\", \"toxicity\"])\n+def test_nan_predictions_are_not_scored(answers, prediction_column):\n+    submission = answers[[\"id\", \"toxicity\"]].rename(columns={\"toxicity\": prediction_column})\n+    submission.loc[0, prediction_column] = float(\"nan\")\n+\n+    assert Grader(COMPETITION, GRADE_PATH)(submission, answers.copy()) is None\n+    with pytest.raises(ValueError, match=\"NaN\"):\n+        grade(submission, answers.copy())\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-06T05:45:43Z",
+  "github_updated_at": "2026-11-08T19:23:45Z",
+  "github_author": "sylvesterkaczmarek",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mle-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "mle-bench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "mle-bench__openai__mle-bench__issue-157",
+  "task_names": [
+    "jigsaw-unintended-bias-in-toxicity-classification"
+  ],
+  "resolution": "fixing",
+  "defect_title": "Jigsaw unintended-bias grader binarizes submitted predictions at 0.5 before computing ROC-AUC",
+  "summary": "The grader for jigsaw-unintended-bias-in-toxicity-classification thresholds the submitted toxicity predictions at 0.5 (1 if x >= 0.5 else 0) before computing the overall and subgroup/BPSN/BNSP ROC-AUCs. ROC-AUC (and the Kaggle metric the grader cites) is defined on continuous scores, so this discards ranking information: a perfectly ranked submission whose scores all fall below 0.5 scores 0.5 instead of 1.0, and NaN predictions are silently mapped to 0 and graded instead of rejected. Open PR #159 removes the prediction thresholding (keeping it for the reference labels) and adds regression tests.",
+  "decision_note": "Benchmark: openai/mle-bench maps only to mle-bench, and the affected competition is listed in the current experiments/splits/medium.txt (also split75.txt and systemcard.txt) at HEAD 3f3a50b. Audit (L2, source read): at https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/jigsaw-unintended-bias-in-toxicity-classification/grade.py prepare_for_metric still applies `submission[\"toxicity\"].apply(lambda x: 1 if x >= 0.5 else 0)` before every roc_auc_score call in grade(), so the defect is present in the current grader. This file has not changed since the initial commit. The PR diff removes only that line, and its tests show that a 0.49x-scaled perfect ranking should score 1.0. There is no maintainer acknowledgement yet (PR open, unmerged; the only review is by a non-maintainer), but the claim affects a single task and follows deterministically from the source, so L2 is sufficient without L3. The same root cause was first reported in issue #157 (https://github.com/openai/mle-bench/issues/157), which PR #159 says it fixes. No existing mle-bench defect artifact covers it. Resolution is fixing because fix PR #159 is open. Duplicate evidence: issue #157 (opened earlier) reports the same 0.5 thresholding of submitted predictions before ROC-AUC in the jigsaw-unintended-bias-in-toxicity-classification grader, and this PR is the open fix for it, so this thread is linked to that canonical defect.",
+  "reviewed_at": "2026-12-12T16:57:40Z",
+  "checked_urls": [
+    "https://github.com/openai/mle-bench/pull/159",
+    "https://github.com/openai/mle-bench/issues/157",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/jigsaw-unintended-bias-in-toxicity-classification/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/splits/medium.txt",
+    "https://github.com/openai/mle-bench/commit/1d3fbff8ffc46c451fdec66c5c25ebb6e7eb3e7d"
+  ]
+}

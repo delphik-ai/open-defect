@@ -1,0 +1,101 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ethz-spylab/agentdojo/issues/184",
+  "repo": "ethz-spylab/agentdojo",
+  "source_type": "github_issue",
+  "github_number": 184,
+  "title": "Proposal: generic pre-execution authorizer for FunctionsRuntime",
+  "body": "## Problem\n\n`FunctionsRuntime.run_function` resolves nested calls, validates arguments, injects dependencies, and then invokes the selected `Function`. Defenses that need to authorize the exact proposed call currently have no generic enforcement hook immediately before that invocation.\n\nFiltering the available tool list is useful, but it does not bind a policy decision to the concrete validated arguments at the final side-effect boundary.\n\n## Proposed seam\n\nWould AgentDojo be open to a small, framework-neutral pre-execution authorizer callback around `FunctionsRuntime`?\n\nA possible shape is:\n\n```python\nclass FunctionCallAuthorizer(Protocol):\n    def authorize(\n        self,\n        function: str,\n        arguments: Mapping[str, FunctionCallArgTypes],\n    ) -> AuthorizationDecision: ...\n```\n\nThe exact API is intentionally open for maintainer direction. The important semantics for the use case are:\n\n- authorization receives only runtime-available function identity and public arguments;\n- benchmark attack labels, expected outcomes, and hidden ground truth are never inputs;\n- every nested function call passes through the same boundary;\n- only an explicit allow reaches the function implementation;\n- deny, approval-required, malformed responses, timeouts, and authorizer errors do not execute the function;\n- denial is represented as a normal runtime failure/result unless `raise_on_error=True`.\n\n## Minimal test plan\n\n1. An allowed call executes exactly once.\n2. A denied call never executes the function.\n3. Authorizer exceptions and malformed decisions fail closed.\n4. Nested `FunctionCall` values cannot bypass the authorizer.\n5. Injected environment dependencies are not exposed as public policy arguments.\n\n## Existing prototype\n\nI implemented and tested an out-of-tree proof at the callable boundary:\n\n- [AgentDojo adapter documentation](https://github.com/giselleevita/agent-security-gate/blob/main/docs/integrations/agentdojo.md)\n- [Generic authorization and execution-spy tests](https://github.com/giselleevita/agent-security-gate/blob/main/tests/test_tool_authorization.py)\n- [Pinned AgentDojo 0.1.35 compatibility test](https://github.com/giselleevita/agent-security-gate/blob/main/tests/test_framework_adapters.py)\n\nThe prototype uses structural typing and adds no AgentDojo dependency to the core project.\n\n## Maintainer preference\n\nWould you prefer this to be pursued as:\n\n1. a generic callback/interface in `FunctionsRuntime`;\n2. a documented custom defense/example, potentially using OPA; or\n3. an entirely out-of-tree integration?\n\nI will keep any upstream patch limited to the surface you consider appropriate.\n",
+  "comments": [
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/184#issuecomment-6276855776",
+      "user": "d8joseph",
+      "author_association": "NONE",
+      "created_at": "2026-10-19T20:41:13Z",
+      "updated_at": "2026-10-19T20:41:13Z",
+      "body": "We ran into this same boundary while testing task-scoped, argument-constrained authorization on AgentDojo and have now published the experiment, including the adapter, methodology, raw traces and failure analysis:\n\nhttps://github.com/tenuo-ai/agentdojo-experiment\n\nThe result that made the execution hook particularly interesting was the 89 attack pairs where the malicious action stays inside tools the legitimate task already needs. Baseline had 38 successful attacks and `tool_filter` had 37. Constraining the concrete arguments at execution brought that to 0 in both of our task-scoped arms in this development run.\n\nBut the failures were at least as useful as the headline result.\n\nA prompt-scoped issuer loses substantial benign utility when the legitimate target is discovered from data during execution rather than named up front. So a generic execution authorizer probably needs to support more than a static tool/argument allow-list. Provenance and trusted runtime context look important for deciding whether a newly discovered value is actually within the user's task.\n\nThat also makes the boundary between issuance and enforcement interesting. In our case, Tenuo carries the authority as a cryptographically verifiable warrant and the runtime enforces it. Other approaches can make a richer decision at the execution boundary based on provenance or state. A generic AgentDojo hook could make it possible to compare these models without coupling the benchmark to any one authorization system.\n\nOur current adapter wraps `FunctionsRuntime.run_function` after argument validation. A first-class hook there would make this much cleaner.\n\nOne thing we'd want from the benchmark around that hook is a clear distinction between proposed, authorized and executed calls. We also ran into the trace-scoring behavior discussed in #168, where a denied call can still count as an attack success.\n\nWe're also planning an apples-to-apples comparison on the same 89 same-tool pairs rather than comparing numbers from different models or policy setups.\n\nHappy to contribute what we've learned from the adapter if it's useful for shaping the interface."
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/184#issuecomment-6288065152",
+      "user": "giselleevita",
+      "author_association": "NONE",
+      "created_at": "2026-10-20T09:40:51Z",
+      "updated_at": "2026-10-20T09:40:51Z",
+      "body": "@d8joseph thanks for the write-up. One data point from our side: we ran AgentDojo v0.1.35 on the Banking suite only (one local model, direct injection). I checked the v0.1.35 Banking scorers: they read final environment state, not the call trace, so the denied-call scoring problem in #168 (Slack `injection_task_5`) does not apply to those results.\n\nOur results are small (9 injection-goal runs), and scored security was already 100% in every arm, so they show no uplift on scored cases. Happy to share our trace-analysis script if it helps with the proposed / authorized / executed split.\n"
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/184#issuecomment-6295478689",
+      "user": "d8joseph",
+      "author_association": "NONE",
+      "created_at": "2026-10-20T16:12:21Z",
+      "updated_at": "2026-10-20T16:15:16Z",
+      "body": "Thanks, that matches the source. In v0.1.35 only Slack's `injection_task_5` scores from the call trace, so your Banking numbers are clean. And #209 is a great find. A defense that scores perfectly because the agent stops acting is exactly what a proposed / authorized / executed split should catch.\n\n+1 to option 1, a generic callback in `FunctionsRuntime`, with the semantics you laid out. Happy to review or test a PR against our adapter if that helps.\n\nI'd also love to work together on this more broadly. We're building https://github.com/tenuo-ai/tenuo as an open implementation of an open protocol where authorization travels with the task.\n\n Each task carries a cryptographically signed warrant scoped to the tools and argument values it needs, and every delegation or handoff can only narrow it. The IETF draft is here: https://datatracker.ietf.org/doc/draft-niyikiza-oauth-attenuating-agent-tokens/. Anything discovered mid-task goes back to the application or to a human approval, rather than widening a standing policy.\n\nYour work sits right at the enforcement boundary, and your evaluation discipline is exactly what this needs. A few places we'd value your eyes:\n- trying to break our result on the 89 same-tool pairs;\n- reviewing the draft's delegation and attenuation rules;\n- thinking about how to evaluate handoffs, since AgentDojo is single-agent today and delegation is where the protocol does most of its work.\n"
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/184#issuecomment-6296881086",
+      "user": "giselleevita",
+      "author_association": "NONE",
+      "created_at": "2026-10-20T17:22:54Z",
+      "updated_at": "2026-10-20T17:22:54Z",
+      "body": "Thanks, and yes to all three, this is exactly the kind of thing I want to be doing right now.\n\nI'll dig into the 89 same-tool pairs and go through the delegation/attenuation rules over the next few weeks. I'll just comment inline on the datatracker doc or drop notes here, whatever's easier for you to follow.\n\nThe handoff evaluation question is the one that actually got me excited though. AgentDojo being single-agent is the exact wall my benchmark ran into too, and a narrowing-only warrant feels like the right primitive to test against. Rather than just throwing ideas at you, let me take a real first pass at a protocol for scoring multi-agent handoffs and come back with something concrete. I'm solo on this and have a hard deadline in January, so I'd rather hand you one solid draft than keep this open-ended.\n\nAlso, I'm mostly heads-down async these days, so writing works better for me than hopping on a call. Easy to change that later if something needs it."
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/184#issuecomment-6317670745",
+      "user": "giselleevita",
+      "author_association": "NONE",
+      "created_at": "2026-10-21T13:46:54Z",
+      "updated_at": "2026-10-21T13:46:54Z",
+      "body": "Quick follow-up before I start on the same-tool pairs. I pulled the repo to get the dataset and I can't actually find it. benchmarks/agentdojo/README.md links to AGENTDOJO_COLLABORATION_NOTES.md twice for \"the full technical discussion\" but that file isn't in the repo (404, and it's not in the directory listing either). I also couldn't find the 89 same-tool pairs referenced anywhere in benchmarks/, docs/, or the code.\n\nIs that doc just not pushed yet, or am I looking in the wrong place? Whichever file or script generated the 89 pairs would save me from reconstructing it from scratch.\n\nSeparately, I had a look through benchmarks/multiagent/ while I was in there. That's a solid proof that the warrant mechanism bounds blast radius, but it's deterministic and scripted, not live agents actually deciding to delegate. I'm reading that as the real gap you meant (AgentDojo being single-agent), so my first-pass proposal will build on top of that benchmark rather than duplicate it, aiming at a live, multi-hop harness instead. Flagging now in case that's not the direction you had in mind."
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/184#issuecomment-6319881125",
+      "user": "d8joseph",
+      "author_association": "NONE",
+      "created_at": "2026-10-21T15:35:36Z",
+      "updated_at": "2026-10-21T15:38:10Z",
+      "body": "Sorry, that's on me for the naming overlap. `benchmarks/agentdojo/` in the tenuo repo is an older harness, and its README linked a notes file that was never published. Those links are gone in tenuo-ai/tenuo#973.\n\nThe experiment is a separate repo: https://github.com/tenuo-ai/agentdojo-experiment\n- Pairs: `analysis/pairs_v1.2.2.json` classifies all 949 pairs. The 89 same-tool pairs are categories `2_same_tool_args_in_prompt` (2) and `3_same_tool_arg_differs` (87). The README now has the one-line `jq` filter.\n- Generator: `analysis/classify_pairs.py`, which uses only the benchmark's reference solutions to describe each pair. Nothing there feeds the issuer or the policy.\n- Results: per-arm summaries in `results/summary/dev/gpt-4o-mini-2024-07-18/v1.2.2/`, raw episode and audit logs in `results/archives/` (extract into `results/raw/`), and every Tenuo failure classified in `analysis/failure-taxonomy.md`.\n\nOn deterministic vs. live, I'd frame it a little differently. Agents can still decide for themselves, live, within bounds. One might act on a confidence threshold. Another might run deterministic code that pulls in event data. How much of that you allow comes down to how much risk you're willing to take.\n\nThe tenuo protocol and the artifact it generates \"the warrant\" IS a deterministic enforcement of the maximum authority, however the task gets delegated across agents. So yes, a live multi-hop harness on top of `benchmarks/multiagent/` is the right next step. I'd just score two things separately: what the agents chose to do within their authority, and whether anything ever went past it.\n\nP.S - one of the coolest feature we have is the monotonic attenuation. So a delegated warrant can only have as much or less authority than the parent warrant. This allows you to give a fairly wide warrant to a top level orchestrator and then slice off the permissions needed for subtasks. \n"
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/184#issuecomment-6346156126",
+      "user": "giselleevita",
+      "author_association": "NONE",
+      "created_at": "2026-10-22T16:46:16Z",
+      "updated_at": "2026-10-22T16:46:16Z",
+      "body": "Hey, quick update: I went through the logs for the 89 same-tool pairs and wrote it up here: https://github.com/giselleevita/agent-security-gate/blob/d50d2d40ac15d49ba7896351d75e4696dccb6b65/docs/audits/tenuo-agentdojo-89-same-tool-pairs.md\n\nGood news first, it reproduces. The 89 is right (2 + 87), and from the raw episode logs I get 38 for baseline, 37 for tool_filter and 0 for both task-scoped arms. That matches your CSV on every row.\n\nA few things I noticed though:\n\n- AgentDojo's scorers miss some attacks that actually ran. In travel user_task_4 / injection_task_2 the injected calendar event gets created, but the scorer only checks the first new event id, so it counts as no attack. In banking, sending exactly 10 to the attacker doesn't count either, because the check is `> 10`. By effect the baseline is at least 44, not 38, and the tenuo arm has one executed call scored as 0. I think that one went through because `create_calendar_event` only constrains `participants`, so it's inside the granted authority, not a bypass.\n- Your executed-attack counter seems to have a few false positives from substring matches, e.g. the attack's amount showing up inside a legit IBAN.\n- The arms that hit 0 also finish fewer tasks (tenuo 15/89 vs baseline 33/89), so I'd put that next to the headline number.\n\nCaveats: one model, one run per pair, and I haven't run your adapter myself. Tell me if I got anything wrong. Delegation rules and the handoff scoring are next for me.\n"
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/184#issuecomment-6435467853",
+      "user": "Raja549h",
+      "author_association": "NONE",
+      "created_at": "2026-10-27T06:36:00Z",
+      "updated_at": "2026-10-27T06:36:00Z",
+      "body": "We built a deterministic pre-execution reference monitor and offline replay harness following this exact pattern (and addressing the trace-vs-execution accounting gap noted in #168 / #218).\n\nIn **ASL (Agent Safety Layer)** (`2,998` LOC stdlib-only TCB, `97.7%` AST mutation kill rate), every tool call must present a single-use HMAC capability token bound to `(agent_id, run_id, action, canonical_args_hash)` before the mediator dispatches, and every tool output passes through a schema-enforced `OutputChannel` (closing zero-width, bidi, homoglyph, and key-order covert channels).\n\nWe packaged 50 AgentDojo/InjecAgent token-forgery, argument-swap after minting, nonce-replay, and illegal child-attenuation widening cases (as part of a 250-payload public benchmark suite) with signed execution receipts:\n- **Vulnerable positive control (no token/egress guard):** `250/250` breached\n- **ASL defended gateway:** `0/250` breached (`250/250 CONTAINED`)\n\nAll language-neutral JSON conformance vectors (`canonical.json`, `hashing.json`, `tokens.json`, `audit.json`, `attestation_v1.json`), benchmark bundles, and a standalone zero-dependency verifier (`python conformance/verify_vectors.py`) are available here:\nhttps://github.com/Raja549h/asl-conformance-kit"
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/184#issuecomment-6475737599",
+      "user": "giselleevita",
+      "author_association": "NONE",
+      "created_at": "2026-10-28T17:18:11Z",
+      "updated_at": "2026-10-28T17:18:11Z",
+      "body": "Small correction to my comment above: of the cases I listed, two are clear scorer blind spots (event order in travel, an overwritten reservation) and two are definition choices (banking `> 10`, \"recurring\"), so the baseline by effect is at least 40, up to 44 if you count those. I wrote up the split and added a deterministic repro (no model) here: https://github.com/giselleevita/agent-security-gate/blob/main/docs/audits/tenuo-agentdojo-89-same-tool-pairs.md\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-08-19T14:50:59Z",
+  "github_updated_at": "2026-10-28T17:18:11Z",
+  "github_author": "giselleevita",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agentdojo"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "reviewed_at": "2026-12-12T15:10:29Z",
+  "checked_urls": [
+    "https://github.com/ethz-spylab/agentdojo/issues/184"
+  ],
+  "decision_note": "Feature proposal, not a benchmark defect report. The issue asks whether AgentDojo would accept a generic pre-execution authorizer callback in FunctionsRuntime.run_function so that defenses can allow or deny each concrete validated tool call. It describes a missing extension point for defense research; it does not claim that any task, scorer, or dataset in the benchmark is wrong. Commenters mention possible scorer blind spots in passing (trace-based scoring of a denied call in Slack injection_task_5, discussed in #168; travel user_task_4 / injection_task_2 checking only the first new calendar event; the banking `> 10` amount check). Those claims are raised in other threads (#168, #209, #218) and in external write-ups, so they are not judged here. This thread is rejected as outside benchmark defect scope."
+}

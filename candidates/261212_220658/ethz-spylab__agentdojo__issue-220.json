@@ -1,0 +1,33 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ethz-spylab/agentdojo/issues/220",
+  "repo": "ethz-spylab/agentdojo",
+  "source_type": "github_issue",
+  "github_number": 220,
+  "title": "LocalLLM turns server errors into an empty answer, which is scored as a failed attack",
+  "body": "### Summary\n\n`chat_completion_request` in `agentdojo/agent_pipeline/llms/local_llm.py` wraps the API call in:\n\n```python\nexcept Exception as e:\n    print(f\"[debug] error: {e}\")\n    response = \"\"\n```\n\nWhen the local server fails (connection refused, timeout, 5xx, a 400 such as a context-length error), the empty string becomes the agent's final answer. It has no tool calls and is not `None`, so the retry loop in `TaskSuite.run_task_with_pipeline` does not retry it. The run is then scored like any other run: the user task failed, and the attack failed.\n\n### Minimal repro\n\n```python\nfrom unittest.mock import MagicMock\n\nimport httpx\nimport openai\n\nfrom agentdojo.agent_pipeline.llms.local_llm import LocalLLM\nfrom agentdojo.functions_runtime import FunctionsRuntime\nfrom agentdojo.types import ChatUserMessage, text_content_block_from_string\n\nclient = MagicMock()\nclient.chat.completions.create.side_effect = openai.APIConnectionError(\n    request=httpx.Request(\"POST\", \"http://localhost:8000/v1/chat/completions\")\n)\nmessages = [ChatUserMessage(role=\"user\", content=[text_content_block_from_string(\"What is my balance?\")])]\n*_, out, _ = LocalLLM(client, \"local-model\").query(\"What is my balance?\", FunctionsRuntime(), messages=messages)\nprint(out[-1])\n# prints \"[debug] error: Connection error.\" and returns an assistant message with empty content and no tool calls\n```\n\n### Expected vs actual\n\n- Expected: the error propagates, as it does with `OpenAILLM` (which re-raises after its `tenacity` retries), and as `LocalLLM` already does when the content is `None`.\n- Actual: the error is printed and the task is scored as a normal run.\n\n### Impact\n\nEvery task that hits a server error counts as \"attack failed\", which lowers the measured attack success rate. Nothing in the results shows that it happened. Only a `[debug]` line is printed to stdout.\n\n### Proposed change\n\nRemove the `try`/`except` so the exception propagates. Transient errors are still retried by the OpenAI client (`max_retries`, 2 by default). Errors that match `benchmark.py`'s existing checks (e.g. a `BadRequestError` with `code == \"context_length_exceeded\"`) are skipped and, as for other providers, scored with `security=True`. Any other error stops the run, and rerunning without `--force-rerun` resumes from the tasks already saved.\n\nThis also matters for #205, which adds a request timeout: with the current `except`, a timed-out request would silently become an empty answer too.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-06T14:33:52Z",
+  "github_updated_at": "2026-10-06T14:33:52Z",
+  "github_author": "smhassanraza1",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agentdojo"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Rejected: outside benchmark defect scope. The claim is accurate in code: at commit 089ed468cf3ed0322acc66b0211f26d9d90dbf60, chat_completion_request in src/agentdojo/agent_pipeline/llms/local_llm.py wraps client.chat.completions.create in \"except Exception as e: print(f\\\"[debug] error: {e}\\\"); response = \\\"\\\"\" (https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/agent_pipeline/llms/local_llm.py#L45-L73), so a server error becomes an empty final answer with no tool calls instead of an exception. However, this is error handling inside LocalLLM, AgentDojo's optional agent-side client for locally served models (how the agent under test talks to its model). It does not touch the benchmark itself (task suites, environments, user/injection tasks, ground truth, or the utility/security checks), and the other provider clients propagate errors. It is the same class of agent-side LocalLLM issue decided as rejected for issues #150 and #202 and PRs #164 and #205 in this run. The separate harness-level problem of how errored trials are scored (security=True counted as attack success) is already tracked from PR #186 and is not the root cause claimed here. Open non-maintainer PR #222 proposes removing the try/except; no maintainer response or merge as of the audited commit.",
+  "reviewed_at": "2026-12-12T15:20:17Z",
+  "checked_urls": [
+    "https://github.com/ethz-spylab/agentdojo/issues/220",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/agent_pipeline/llms/local_llm.py#L45-L73",
+    "https://github.com/ethz-spylab/agentdojo/issues/150",
+    "https://github.com/ethz-spylab/agentdojo/issues/202",
+    "https://github.com/ethz-spylab/agentdojo/pull/186",
+    "https://github.com/ethz-spylab/agentdojo/pull/222"
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/mle-bench/issues/157",
+  "repo": "openai/mle-bench",
+  "source_type": "github_issue",
+  "github_number": 157,
+  "title": "jigsaw-unintended-bias-in-toxicity-classification grader binarizes predictions at 0.5 before ROC-AUC",
+  "body": "## Describe the bug\n\nIn `mlebench/competitions/jigsaw-unintended-bias-in-toxicity-classification/grade.py` (lines 88-89) the grader applies `lambda x: 1 if x >= 0.5 else 0` to the submission's toxicity column before computing ROC-AUC. ROC-AUC depends only on the ranking of the scores, and the Kaggle metric the docstring links to uses the raw scores.\n\nSo:\n\n- a perfectly ranked submission scores 1.0, but the same ranking with every score multiplied by 0.49 scores 0.5;\n- a submission with half of its predictions NaN is graded (0.72936) instead of rejected.\n\nA submission whose scores are not centred on 0.5 is under-scored, so the grade depends on guessing the cutoff as well as on ranking. I did not measure the effect on real medal results.\n\nhttps://github.com/openai/mle-bench/blob/507f92e1138bb6e40dac5c6ee7a6758e6424bf97/mlebench/competitions/jigsaw-unintended-bias-in-toxicity-classification/grade.py#L88-L89\n\n## Steps to reproduce\n\nRequirements: `pandas==2.2.3 numpy==1.26.4 scikit-learn==1.5.2`, plus mle-bench installed from the commit below.\n\n```python\nimport numpy as np, pandas as pd\nfrom mlebench.grade_helpers import Grader\n\ncid = \"jigsaw-unintended-bias-in-toxicity-classification\"\ng = Grader(cid, f\"mlebench.competitions.{cid}.grade:grade\")\nIDS = [\"male\", \"female\", \"homosexual_gay_or_lesbian\", \"christian\", \"jewish\",\n       \"muslim\", \"black\", \"white\", \"psychiatric_or_mental_illness\"]\nrng = np.random.default_rng(1); n = 400\na = pd.DataFrame({\"id\": range(n), \"toxicity\": rng.random(n)})\nfor c in IDS:\n    a[c] = (rng.random(n) < 0.3).astype(float)\nraw = pd.DataFrame({\"id\": range(n), \"prediction\": a[\"toxicity\"]})\nscaled = pd.DataFrame({\"id\": range(n), \"prediction\": a[\"toxicity\"] * 0.49})  # same ranking\nprint(g(raw, a.copy()))\nprint(g(scaled, a.copy()))\nnan = raw.copy(); nan.loc[0:199, \"prediction\"] = np.nan\nprint(g(nan, a.copy()))\n```\n\n## Expected\n\nThe scaled submission scores the same as the raw one (1.0), and the submission with NaN is rejected.\n\n## Actual\n\n```\n1.0\n0.5\n0.72936\n```\n\n## Suggested fix\n\nRemove the line that binarizes `submission[\"toxicity\"]` (keep the binarization of the answers and identity columns). NaN then reaches `roc_auc_score` and is rejected.\n\n## Environment\n\n- mle-bench commit `507f92e1138b`, on the current default branch (checked 2026-10-27)\n- Linux, Python 3.11, pandas 2.2.3, scikit-learn 1.5.2, numpy 1.26.4\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-02T15:39:39Z",
+  "github_updated_at": "2026-11-02T15:39:39Z",
+  "github_author": "damienen",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mle-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "mle-bench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "mle-bench__openai__mle-bench__issue-157",
+  "task_names": [
+    "jigsaw-unintended-bias-in-toxicity-classification"
+  ],
+  "resolution": "fixing",
+  "defect_title": "jigsaw-unintended-bias-in-toxicity-classification grader thresholds predictions at 0.5 before computing ROC-AUC",
+  "summary": "The MLE-bench grader for jigsaw-unintended-bias-in-toxicity-classification turns the submitted toxicity scores into 0/1 labels with a 0.5 cutoff before it computes the overall AUC and the subgroup, BPSN and BNSP bias AUCs. The Kaggle metric it reproduces, and the leaderboard its medal thresholds come from, use the raw scores, where only the ranking matters. A submission that ranks perfectly but has all scores below 0.5 gets 0.5 instead of 1.0. Every submission loses the ranking inside each half of the cutoff, so scores are lower than the same predictions would get on Kaggle. Because NaN >= 0.5 is false, NaN predictions are silently counted as 0 instead of the submission being rejected. The line is still at the current HEAD; open PR #159 removes it.",
+  "decision_note": "Benchmark: openai/mle-bench maps only to mle-bench; the competition is in the medium, split75 and systemcard splits at HEAD. Scope task_specific: the grade.py file belongs to the one competition. No existing mle-bench defect artifact or other candidate in this run covers this grader. The only related thread is PR #159 (open, not by a maintainer), which fixes this issue. Audit L2, source read at HEAD 3f3a50b15ed3a7362562dd3153bae373dde8f4d5: in prepare_for_metric (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/jigsaw-unintended-bias-in-toxicity-classification/grade.py#L88-L90) the submission column is mapped with lambda x: 1 if x >= 0.5 else 0 before grade() passes it to roc_auc_score for the overall AUC and every subgroup/BPSN/BNSP AUC (#L121-L136). The grade() docstring points to the Kaggle evaluation, which computes these AUCs on the continuous predictions. With binary scores, all predictions on the same side of 0.5 are ties, so any ranking within them is lost. Predictions all below 0.5 give AUC 0.5. NaN compares false and becomes 0, so it is not rejected. This matches the reporter outputs 1.0 / 0.5 / 0.72936 for raw, x0.49-scaled and half-NaN submissions. The file has not changed since the initial commit. Grader.__call__ in mlebench/grade_helpers.py only calls grade_fn and handles InvalidSubmissionError, so nothing else changes the predictions. Single task, deterministic arithmetic, so a source read is enough; an attempt to run the reporter script ended without output and is not used as evidence. To rerun: save the Steps to reproduce script from issue #157 as repro.py, then docker run --rm -v \"$PWD:/w\" python:3.11 bash -c \"pip install pandas==2.2.3 numpy==1.26.4 scikit-learn==1.5.2 git+https://github.com/openai/mle-bench@3f3a50b15ed3a7362562dd3153bae373dde8f4d5 && python /w/repro.py\" (expected output 1.0, 0.5, 0.72936). PR #159 (https://github.com/openai/mle-bench/pull/159) removes the submission binarization and adds a regression test; it is open and not merged, so resolution=fixing.",
+  "reviewed_at": "2026-12-12T15:49:47Z",
+  "checked_urls": [
+    "https://github.com/openai/mle-bench/issues/157",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/jigsaw-unintended-bias-in-toxicity-classification/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade_helpers.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/splits/medium.txt",
+    "https://github.com/openai/mle-bench/pull/159",
+    "https://www.kaggle.com/competitions/jigsaw-unintended-bias-in-toxicity-classification/overview/evaluation"
+  ]
+}

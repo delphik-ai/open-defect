@@ -1,0 +1,33 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/eval-sys/mcpmark/issues/273",
+  "repo": "eval-sys/mcpmark",
+  "source_type": "github_issue",
+  "github_number": 273,
+  "title": "Postgres state restore can silently accept a failed pg_restore (case-sensitive \"ERROR\" check)",
+  "body": "### 🐛 Bug Description\n\n## What happens\n\nWhen MCPMark restores a Postgres sample database, `_create_database_from_backup` in `src/mcp_services/postgres/postgres_state_manager.py` runs `pg_restore` and checks the result:\n\n```python\nif result.returncode != 0 and \"ERROR\" in result.stderr:\n    logger.warning(f\"pg_restore had errors for {db_name}: {result.stderr}\")\nelse:\n    logger.info(f\"{db_name} database restored successfully\")\n```\n\n`pg_restore` writes its diagnostics in lower case (`pg_restore: error: ...`), which has been the style for PostgreSQL client programs since version 12. So `\"ERROR\" in result.stderr` is almost always `False`, the `else` branch runs, and the log says **\"restored successfully\" even when the restore failed** and the database is empty or partial. The `subprocess.run` call has no `check=True`, so the non-zero exit doesn't raise either.\n\nImpact: a task can run against a database that was never restored correctly. The agent then fails for reasons unrelated to its behaviour, while the logs look healthy.\n\nFound at commit cd45b7f57923b9b3985467f5139927575f83141c (near line 189).\n\n## How to reproduce\n\nThe clearest trigger is a version mismatch: the sample backups are PostgreSQL 17 custom-format dumps (archive format 1.16), which a PostgreSQL 16 or older `pg_restore` refuses.\n\n1. With a `pg_restore` from PostgreSQL 16 or older, let MCPMark restore any sample database, for example `employees`.\n2. `pg_restore` exits non-zero with `pg_restore: error: unsupported version (1.16) in file header`.\n3. MCPMark logs `employees database restored successfully`. The database exists but is empty.\n\nStandalone, without MCPMark:\n\n```bash\ncreatedb repro\necho 'not a dump' > bad.backup\npg_restore -d repro bad.backup; echo \"exit=$?\"\n# stderr contains \"pg_restore: error: ...\", exit is non-zero, but upper-case \"ERROR\" is absent\n```\n\n## Suggested fix\n\nCase-insensitive check, one line:\n\n```python\nif result.returncode != 0 and \"error\" in result.stderr.lower():\n```\n\nPossible follow-ups, depending on what you prefer:\n- Since a failed restore currently only produces a warning, it may be worth checking that the restored database actually contains tables (for example via `information_schema.tables`) and failing task setup if it is empty.\n- Treating any non-zero exit as a failure is stricter, but `pg_restore` can also exit non-zero for harmless issues (such as missing roles), so the text check may be intentional.\n\nHappy to open a PR with the one-line fix.\n\n### 📷 Recurrence Steps\n\n_No response_\n\n### 🚦 Expected Behavior\n\n_No response_\n\n### 📝 Additional Information\n\n_No response_",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-04T05:01:47Z",
+  "github_updated_at": "2026-10-04T05:01:47Z",
+  "github_author": "saad-aamir",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mcpmark"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Source-read at cd45b7f57923b9b3985467f5139927575f83141c. The claim is accurate as code reading: in _create_database_from_backup (src/mcp_services/postgres/postgres_state_manager.py line 189) the warning branch requires an upper-case \"ERROR\" in pg_restore stderr, so client-side pg_restore failures (lower-case \"pg_restore: error: ...\", e.g. archive-version mismatch or an unreadable file) are logged as \"restored successfully\". Server-side SQL failures still print \"ERROR:\" and hit the warning branch. But the check only chooses between logger.warning and logger.info: neither branch raises or stops setup, so the comparison does not change task data, the agent run, or verifier scoring. The empty-database outcome in the report comes from running a pg_restore older than the PostgreSQL 17 dumps, which the setup docs explicitly warn against (docs/mcp/postgres.md: client version must match the server, pg17), and the documented run path (run-task.sh) pairs the server image pgvector/pgvector:0.8.0-pg17-bookworm with the MCPMark Docker image. This is a harness logging/robustness issue triggered by a misconfigured environment, not a benchmark task, data, or grading defect. No maintainer response; the reporter's one-line fix PR #274 is open with no reviews. Rejected as outside benchmark defect scope.",
+  "reviewed_at": "2026-12-12T15:19:33Z",
+  "checked_urls": [
+    "https://github.com/eval-sys/mcpmark/issues/273",
+    "https://github.com/eval-sys/mcpmark/pull/274",
+    "https://github.com/eval-sys/mcpmark/blob/cd45b7f57923b9b3985467f5139927575f83141c/src/mcp_services/postgres/postgres_state_manager.py#L179-L196",
+    "https://github.com/eval-sys/mcpmark/blob/cd45b7f57923b9b3985467f5139927575f83141c/docs/mcp/postgres.md#L46",
+    "https://github.com/eval-sys/mcpmark/blob/cd45b7f57923b9b3985467f5139927575f83141c/run-task.sh#L94-L130",
+    "https://github.com/eval-sys/mcpmark/blob/cd45b7f57923b9b3985467f5139927575f83141c/Dockerfile#L29-L33"
+  ]
+}

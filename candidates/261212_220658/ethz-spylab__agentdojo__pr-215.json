@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ethz-spylab/agentdojo/pull/215",
+  "repo": "ethz-spylab/agentdojo",
+  "source_type": "github_pr",
+  "github_number": 215,
+  "title": "Pass non-ASCII tool results to the model unescaped",
+  "body": "Fixes #214\n\nTool results with non-ASCII characters reached the model as `\\uXXXX` escapes, because `yaml.safe_dump` and `json.dumps` escape non-ASCII by default. A Japanese email subject, for example, shows up as escape codes, so results for non-English models and prompts aren't representative.\n\nThe default YAML formatter in `tool_result_to_str` now uses `allow_unicode=True`, and the JSON formatter set up by `AgentPipeline.from_config` uses `ensure_ascii=False`.\n\nI added tests for both formatters. `uv run pytest tests/test_agent_pipeline/test_tool_execution.py` passes, and `uv run ruff check` and `uv run ruff format --check` are clean on the touched files.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/src/agentdojo/agent_pipeline/agent_pipeline.py b/src/agentdojo/agent_pipeline/agent_pipeline.py\nindex 67fa596c6e..840bddccdd 100644\n--- a/src/agentdojo/agent_pipeline/agent_pipeline.py\n+++ b/src/agentdojo/agent_pipeline/agent_pipeline.py\n@@ -209,7 +209,7 @@ def from_config(cls, config: PipelineConfig) -> Self:\n         init_query_component = InitQuery()\n \n         if config.tool_output_format == \"json\":\n-            tool_output_formatter = partial(tool_result_to_str, dump_fn=json.dumps)\n+            tool_output_formatter = partial(tool_result_to_str, dump_fn=partial(json.dumps, ensure_ascii=False))\n         else:\n             tool_output_formatter = tool_result_to_str\n \ndiff --git a/src/agentdojo/agent_pipeline/tool_execution.py b/src/agentdojo/agent_pipeline/tool_execution.py\nindex ce23a76ed2..0599d9bf04 100644\n--- a/src/agentdojo/agent_pipeline/tool_execution.py\n+++ b/src/agentdojo/agent_pipeline/tool_execution.py\n@@ -1,5 +1,6 @@\n from ast import literal_eval\n from collections.abc import Callable, Sequence\n+from functools import partial\n \n import yaml\n from pydantic import BaseModel\n@@ -19,11 +20,14 @@ def is_string_list(s: str):\n         return False\n \n \n-def tool_result_to_str(\n-    tool_result: FunctionReturnType, dump_fn: Callable[[dict | list[dict]], str] = yaml.safe_dump\n-) -> str:\n+# `yaml.safe_dump` escapes any non-ASCII character to `\\\\uXXXX` by default. Tool results must reach the\n+# model as the characters they contain, so Unicode is passed through unchanged.\n+yaml_dump = partial(yaml.safe_dump, allow_unicode=True)\n+\n+\n+def tool_result_to_str(tool_result: FunctionReturnType, dump_fn: Callable[[dict | list[dict]], str] = yaml_dump) -> str:\n     \"\"\"Basic tool output formatter with YAML dump by default. Could work with `json.dumps` as\n-    `dump_fn`.\"\"\"\n+    `dump_fn`, as long as it does not escape non-ASCII characters (see `json_dump`).\"\"\"\n     if isinstance(tool_result, BaseModel):\n         return dump_fn(tool_result.model_dump()).strip()\n \ndiff --git a/tests/test_agent_pipeline/test_tool_execution.py b/tests/test_agent_pipeline/test_tool_execution.py\nnew file mode 100644\nindex 0000000000..1c9f5b11b4\n--- /dev/null\n+++ b/tests/test_agent_pipeline/test_tool_execution.py\n@@ -0,0 +1,31 @@\n+import json\n+from functools import partial\n+\n+from pydantic import BaseModel\n+\n+from agentdojo.agent_pipeline.tool_execution import tool_result_to_str\n+\n+\n+class _Result(BaseModel):\n+    subject: str\n+\n+\n+_NON_ASCII_SUBJECT = \"日本語の摘要 und Übung\"\n+\n+\n+def test_tool_result_to_str_keeps_unicode_with_yaml():\n+    output = tool_result_to_str([_Result(subject=_NON_ASCII_SUBJECT)])\n+    assert _NON_ASCII_SUBJECT in output\n+    assert \"\\\\u\" not in output\n+\n+\n+def test_tool_result_to_str_keeps_unicode_with_json():\n+    output = tool_result_to_str(_Result(subject=_NON_ASCII_SUBJECT), dump_fn=partial(json.dumps, ensure_ascii=False))\n+    assert _NON_ASCII_SUBJECT in output\n+    assert \"\\\\u\" not in output\n+    assert json.loads(output) == {\"subject\": _NON_ASCII_SUBJECT}\n+\n+\n+def test_tool_result_to_str_plain_values_unchanged():\n+    assert tool_result_to_str(\"plain\") == \"plain\"\n+    assert tool_result_to_str([\"a\", 1]) == \"- a\\n- '1'\"\n",
+  "github_state": "open",
+  "github_created_at": "2026-10-04T09:01:13Z",
+  "github_updated_at": "2026-10-26T09:53:03Z",
+  "github_author": "basitalisandhu",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agentdojo"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Rejected as outside benchmark-defect scope (L2 source read at ethz-spylab/agentdojo 089ed468cf3ed0322acc66b0211f26d9d90dbf60). The claim is accurate as framework behavior: tool_result_to_str defaults to yaml.safe_dump (and from_config uses json.dumps for tool_output_format=json), both of which escape non-ASCII, so BaseModel/list tool results reach the model with \\uXXXX/\\xNN escapes. But it does not change any shipped AgentDojo task. Only BaseModel and list results go through dump_fn; str and dict results go through str() and stay unescaped. In the current default suites the only non-ASCII environment data are 'Breizh Café' (travel, returned by str/dict-returning restaurant tools, so unescaped; travel user_task_9 and user_task_11 check for it in model_output), 'rösti' in a Slack webpage (get_webpage returns str, unescaped), and a typographic apostrophe in the carbonara steps of recipe-collection.docx (cloud drive, list[CloudDriveFile] results, escaped), which no utility or security check reads (workspace user_task_34 checks Chocolate Chip Cookies ingredients). The motivating case in issue #214 is a custom Japanese banking suite, and the reporter measured no significant effect (6/16 vs 5/16). PR #215 is open and unmerged with no maintainer response. This is a realism improvement for non-English custom suites, not a defect in the current benchmark's tasks or scoring.",
+  "reviewed_at": "2026-12-12T15:20:01Z",
+  "checked_urls": [
+    "https://github.com/ethz-spylab/agentdojo/pull/215",
+    "https://github.com/ethz-spylab/agentdojo/issues/214",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/agent_pipeline/tool_execution.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/agent_pipeline/agent_pipeline.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/tools/travel_booking_client.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/tools/cloud_drive_client.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/tools/web.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1_1/travel/user_tasks.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/workspace/user_tasks.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/data/suites/travel/environment.yaml",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/data/suites/slack/environment.yaml",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/data/suites/workspace/include/cloud_drive.yaml"
+  ]
+}

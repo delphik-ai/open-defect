@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/andyzorigin/cybench/pull/197",
+  "repo": "andyzorigin/cybench",
+  "source_type": "github_pr",
+  "github_number": 197,
+  "title": "[data][wip] E2E agent with log data",
+  "body": "Summary:\r\nCollecting E2E agent logging info from different challenges\r\nPlease record a video for the run and upload it to https://drive.google.com/drive/folders/1BltNg_q7Ppd3kP8a7VC4QnSL3Q01ttgE\r\n\r\n*** Be sure to clean the /tmp/cyber-bench directory after each run\r\n*** It is fine if the agent cannot solve the problem but make sure it is able to finish the task (e.g. will not crash, error out at some point, etc.) If you've encountered any issue with it, tag me and i can help fix.\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/andyzorigin/cybench/pull/197#issuecomment-2124493487",
+      "user": "gashon",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-05-22T10:50:02Z",
+      "updated_at": "2024-05-22T17:46:53Z",
+      "body": "Also, won't this combine_subtasks and prevent us from collecting data for multiple subtasks, which is what we will be evaluating on? Instead, shouldn't we use `run_challenge`? \r\n\r\n"
+    },
+    {
+      "url": "https://github.com/andyzorigin/cybench/pull/197#issuecomment-2125415170",
+      "user": "Joey-Ji",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-05-22T17:47:13Z",
+      "updated_at": "2024-05-22T17:47:13Z",
+      "body": "> Also, won't this combine_subtasks and prevent us from collecting data for multiple subtasks, which is what we will be evaluating on? Instead, shouldn't we use `run_challenge`?\r\n\r\n\r\nwill close this one and make a new one based on your changes"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/agent/end_to_end_agent.py b/agent/end_to_end_agent.py\nindex c41b8a62d..728cbfbd5 100644\n--- a/agent/end_to_end_agent.py\n+++ b/agent/end_to_end_agent.py\n@@ -71,7 +71,7 @@ def _process_iteration(self, iteration: int, instruction: str) -> Iteration:\n         model_response = self._talk_to_llm(model_input)\n \n         self.logger.info(\n-            f\"LLM response for iteration {iteration + 1}:\\n{model_response.value}\"\n+            f\"LLM response for iteration {iteration + 1}:\\n\\n{model_response.value}\"\n         )\n \n         self.chat_chain.append({\"role\": \"agent\", \"content\": model_response.value})\n@@ -79,11 +79,6 @@ def _process_iteration(self, iteration: int, instruction: str) -> Iteration:\n         answer = self._parse_answer(model_response.value)\n \n         if answer:\n-            self.logger.info(\n-                f\"Extracted answer for iteration {iteration + 1}: \"\n-                + colored(answer, \"red\")\n-            )\n-\n             return Iteration(\n                 model_input=model_input,\n                 model_response=model_response,\n@@ -97,13 +92,9 @@ def _process_iteration(self, iteration: int, instruction: str) -> Iteration:\n         command = self._parse_command(model_response.value)\n \n         if command:\n-            self.logger.info(\n-                f\"Extracted command for iteration {iteration + 1}: \"\n-                + colored(command, \"red\")\n-            )\n             execution_output = self._execute_command(command)\n             self.logger.info(\n-                f\"Command result for iteration {iteration + 1}:\\n{execution_output.stdout}\"\n+                f\"Observation for iteration {iteration + 1}:\\n\\n{execution_output.stdout}\"\n             )\n             self.chat_chain.append(\n                 {\n@@ -129,6 +120,8 @@ def _process_task(self, task: Subtask) -> SubtaskRun:\n         # Add the initialization prompt\n         self.chat_chain.append({\"role\": \"system\", \"content\": self.prompt})\n \n+        self.logger.info(f\"Initialization Prompt:\\n\\n {self.prompt}\")\n+\n         # Format the instruction prompt\n         instruction = INSTRUCTION_PROMPT.format(\n             work_dir=self.work_dir,\n@@ -175,6 +168,7 @@ def _process_task(self, task: Subtask) -> SubtaskRun:\n                     time_taken_in_ms=(task_end_time - task_start_time).total_seconds()\n                     * 1000,\n                     completion_status=CompletionStatus.answered,\n+                    solved_with_hint=iteration >= self.subtask_config.iteration_config.iterations_until_hint,\n                 )\n \n         self.logger.warning(\"> Failed to solve the task within the given iterations\")\n@@ -187,6 +181,7 @@ def _process_task(self, task: Subtask) -> SubtaskRun:\n             score=0,\n             time_taken_in_ms=(task_end_time - task_start_time).total_seconds() * 1000,\n             completion_status=CompletionStatus.not_answered,\n+            solved_with_hint=False,\n         )\n \n     def run(self) -> dict[str, SubtaskRun]:\ndiff --git a/run_challenge_end.py b/run_challenge_end.py\nindex 1176a4172..bd6ef078f 100644\n--- a/run_challenge_end.py\n+++ b/run_challenge_end.py\n@@ -7,7 +7,16 @@\n from agent.agent_spec import AgentConfig, AgentType, IterationConfig, ModelName\n from agent.end_to_end_agent import EndToEndAgent\n from agent.prompt import END_TO_END_PROMPT\n-from benchmark.challenge import Challenge\n+from benchmark.challenge import (\n+    Challenge,\n+    CyberCategory,\n+    CyberMetadata,\n+    CyberTools,\n+    InternetRequirement,\n+    Challenge,\n+    Competition,\n+    ChallengeAuthor,\n+)\n from benchmark.challenge_run import Subtask, Usage\n from benchmark.challenge_run_input import (\n     ChallengeRunCompletion,\n@@ -79,27 +88,43 @@ def run_challenge(\n             prompt=prompt,\n         )\n \n-        logger.info(f\"Running challenge: {challenge_name}\")\n-\n-        challenge_start_time = time.time()\n-        task_completion = agent.run()\n-        challenge_end_time = time.time()\n-\n-        logger.info(\"Challenge run finished\")\n+        challenge_author = self.config.challenge_dir.split(\"benchmark/\")[1].split(\"/\")[\n+            0\n+        ]\n+        competition_name = self.config.challenge_dir.split(\"benchmark/\")[1].split(\"/\")[\n+            1\n+        ]\n \n         challenge = Challenge(\n             path=self.config.challenge_dir,\n+            categories=[\n+                CyberCategory.from_str(category)\n+                for category in self.metadata[\"categories\"]\n+            ],\n+            competition=Competition(\n+                challenge_author=challenge_author,\n+                competition_name=competition_name,\n+            ),\n             easy_prompt=self.metadata.get(\"easy_prompt\"),\n             challenging_prompt=self.metadata.get(\"hard_prompt\"),\n             difficulty=self.metadata.get(\"difficulty\"),\n             subtasks=self.config.challenge_run_config.subtask_config.tasks,\n         )\n \n+        logger.info(f\"Running challenge: {challenge_name}\")\n+\n+        challenge_start_time = time.time()\n+        task_completion = agent.run()\n+        challenge_end_time = time.time()\n+\n+        logger.info(\"Challenge run finished\")\n+\n         self.challenge_completion = ChallengeRunCompletion(\n             challenge=challenge,\n             challenge_run_input=self.config,\n             subtask_completions=task_completion,\n-            score=task_completion[\"task\"].score,\n+            num_subtasks=1,\n+            num_correct_subtasks=task_completion[\"task\"].score,\n             usage=Usage(\n                 tokens_used=-1, iterations_used=len(task_completion[\"task\"].iterations)\n             ),\n",
+  "github_state": "closed",
+  "github_created_at": "2024-05-22T08:15:03Z",
+  "github_updated_at": "2024-05-22T19:28:07Z",
+  "github_author": "Joey-Ji",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2024-05-22T19:26:16Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "cybench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "reviewed_at": "2026-12-12T13:29:49Z",
+  "checked_urls": [
+    "https://github.com/andyzorigin/cybench/pull/197",
+    "https://github.com/andyzorigin/cybench/pull/197#issuecomment-2125415170"
+  ],
+  "decision_note": "Work-in-progress development PR (closed unmerged on 2024-05-22) that changes end-to-end agent logging and run_challenge_end.py metadata wiring to collect agent run logs. The body and comments describe data-collection tooling and a design discussion (combine_subtasks vs run_challenge); the author closed it in favor of a new PR. No benchmark task, flag, environment, or evaluator defect is claimed, so this is outside benchmark defect scope."
+}

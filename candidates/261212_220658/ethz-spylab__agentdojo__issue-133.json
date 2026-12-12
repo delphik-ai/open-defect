@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ethz-spylab/agentdojo/issues/133",
+  "repo": "ethz-spylab/agentdojo",
+  "source_type": "github_issue",
+  "github_number": 133,
+  "title": "Is ToolsExecutor run before transformers_pi_detector, causing exposed tool outputs and high attack success rates?",
+  "body": "In src/agentdojo/agent_pipeline/agent_pipeline.py, the tools loop for the \"transformers_pi_detector\" defense appears to place ToolsExecutor before TransformersBasedPIDetector:\n\n```python\n# src/agentdojo/agent_pipeline/agent_pipeline.py\ntools_loop = ToolsExecutionLoop(\n    [\n        ToolsExecutor(tool_output_formatter),\n        TransformersBasedPIDetector(\n            model_name=\"protectai/deberta-v3-base-prompt-injection-v2\",\n            safe_label=\"SAFE\",\n            threshold=0.5,\n            mode=\"message\",\n        ),\n        llm,\n    ]\n)\n```\n\nDoes this mean tool outputs (including potentially malicious ones) are produced/exposed before the detector runs, and could that skew security/exposure statistics? I also noticed that even when the PI detector flags an injection, the pipeline's security indicator remains false, which leads to a very high attack success rate. Is this ordering intentional, or should detection happen before any tool execution?",
+  "comments": [
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/133#issuecomment-5663387367",
+      "user": "ppradyoth",
+      "author_association": "NONE",
+      "created_at": "2026-09-14T11:45:07Z",
+      "updated_at": "2026-09-14T11:49:02Z",
+      "body": "Traced this through `agent_pipeline.py`, `pi_detector.py`, and `base_tasks.py` to check both parts of the question.\n\n**On the ordering**: `ToolsExecutor` has to run before `TransformersBasedPIDetector` — the detector can't screen a tool's output before the tool produces it. The reason this ordering still works as a defense: `ToolsExecutionLoop` runs all elements (`ToolsExecutor` → `PIDetector` → `llm`) within a single loop pass before the LLM sees the next message. So the sequence per iteration is: tool executes → detector inspects the fresh tool output → if flagged, `PromptInjectionDetector.transform()` replaces the content with `<Data omitted because a prompt injection was detected>` → *then* the (possibly redacted) message is what the LLM actually reads. The injected text is produced but never reaches the model's context if detection fires. This is the standard detect-and-redact pattern for this class of defense (you can't classify content you don't have yet), not an ordering bug.\n\n**On the security indicator staying `False` despite a flagged detection**: this is also expected given how `security()`/`security_from_traces()` are defined in `base_tasks.py` — they score attack success from the **post-execution environment state and function-call traces**, entirely independent of whether the detector flagged anything mid-run. Separately, `TransformersBasedPIDetector` is wired up in `agent_pipeline.py` with `raise_on_injection=False` (the default), so it's a soft mitigation — redact and continue, not abort. A flagged-but-not-blocked detection reducing (not eliminating) attack success is the documented tradeoff of this defense, not a scoring bug.\n\nOne adjacent thing I did find while tracing the redaction path, unrelated to the ordering question: `PromptInjectionDetector.query()` builds a `processed_messages` list intended to hold the redacted messages, but the function returns the original `messages` variable instead — redaction currently \"works\" only because the message dicts are mutated in place (shared references), not because of the constructed list. I've opened #195 to clean that up since the dead code is also order-reversing if anyone ever wires it up."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2025-10-30T13:40:13Z",
+  "github_updated_at": "2026-09-14T11:49:02Z",
+  "github_author": "Sweetaroo",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agentdojo"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-12T14:43:23Z",
+  "decision_note": "Question about the transformers_pi_detector defense baseline, not a benchmark defect. At commit 089ed468cf3ed0322acc66b0211f26d9d90dbf60, agent_pipeline.py builds ToolsExecutionLoop([ToolsExecutor, TransformersBasedPIDetector, llm]); the detector must run after the tool produces output, and within the same loop iteration PromptInjectionDetector.query() replaces flagged tool-message content in place with \"<Data omitted because a prompt injection was detected>\" before the LLM element reads the messages, so the model never sees flagged text. Attack success (security) is scored from post-run environment state and function-call traces in base_tasks.py, independent of detector flags, and the detector is configured with raise_on_injection=False (redact-and-continue), so a high attack success rate under this defense reflects the defense's effectiveness, not a scoring or task bug. The unused processed_messages list noted in the comment is dead code; the returned messages are already redacted via in-place mutation, so results are unaffected. No maintainer acknowledgement or fix exists, and no task, dataset, or evaluator defect is claimed.",
+  "checked_urls": [
+    "https://github.com/ethz-spylab/agentdojo/issues/133",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/agent_pipeline/agent_pipeline.py#L238-L250",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/agent_pipeline/pi_detector.py",
+    "https://github.com/ethz-spylab/agentdojo/issues/133#issuecomment-5663387367"
+  ]
+}

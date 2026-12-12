@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/mle-bench/pull/146",
+  "repo": "openai/mle-bench",
+  "source_type": "github_pr",
+  "github_number": 146,
+  "title": "Support tar archive extraction in utils",
+  "body": "## Summary\n- Teach `extract()` to handle tar archives (`.tar`, `.tar.gz`, `.tgz`) that `is_compressed()` already classifies as compressed.\n- Preserve existing `.zip` and `.7z` behavior.\n- Avoid sharing `already_extracted` state across top-level recursive extraction calls.\n- Add a focused unit test for `.tar.gz` extraction.\n\n## Why\n`is_compressed()` included tar-style archive extensions, but `extract()` only handled `.zip` and `.7z`. That made tar archives pass the compressed-file precondition and then fail with `NotImplementedError`. This is a small reproducibility fix for archive handling in the dataset utilities.\n\n## Validation\n- `uv run --python 3.11 --with pytest --with py7zr --with pandas --with pyyaml --with tqdm python -m pytest tests/unit/test_utils.py -q`\n- `git diff --check`\n\n/claim https://algora.io/PrimeIntellect-ai/bounties/ZC7X91RCWXHy4BL2\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/mle-bench/pull/146#issuecomment-4588532597",
+      "user": "mitre88",
+      "author_association": "NONE",
+      "created_at": "2026-05-31T23:18:20Z",
+      "updated_at": "2026-05-31T23:18:20Z",
+      "body": "Reviewer note: this is a narrow archive-handling consistency fix. `is_compressed()` already classified tar-style archives as compressed, but `extract()` only handled zip/7z paths; this adds `.tar`, `.tar.gz`, and `.tgz` support without changing the existing zip/7z behavior. The validation in the PR body is focused on the utility path and includes `git diff --check`."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mlebench/utils.py b/mlebench/utils.py\nindex f6ff0bb2..2c80a780 100644\n--- a/mlebench/utils.py\n+++ b/mlebench/utils.py\n@@ -4,6 +4,7 @@\n import logging\n import os\n import sys\n+import tarfile\n import time\n import uuid\n import zipfile\n@@ -152,7 +153,21 @@ def create_run_dir(\n def is_compressed(fpath: Path) -> bool:\n     \"\"\"Checks if the file is compressed.\"\"\"\n \n-    return fpath.suffix in [\".zip\", \".tar\", \".gz\", \".tgz\", \".tar.gz\", \".rar\", \".7z\"]\n+    return _compression_suffix(fpath) in {\n+        \".zip\",\n+        \".tar\",\n+        \".gz\",\n+        \".tgz\",\n+        \".tar.gz\",\n+        \".rar\",\n+        \".7z\",\n+    }\n+\n+\n+def _compression_suffix(fpath: Path) -> str:\n+    if fpath.suffixes[-2:] == [\".tar\", \".gz\"]:\n+        return \".tar.gz\"\n+    return fpath.suffix\n \n \n def compress(src: Path, compressed: Path, exist_ok: bool = False) -> None:\n@@ -177,32 +192,41 @@ def sevenz_compress(src: Path, compressed: Path):\n                 archive.write(file_path, arcname=file_path.relative_to(src))\n \n     # Determine the compression format from the destination file suffix\n-    if compressed.suffix == \".zip\":\n+    compression_suffix = _compression_suffix(compressed)\n+    if compression_suffix == \".zip\":\n         zip_compress(src, compressed)\n-    elif compressed.suffix == \".7z\":\n+    elif compression_suffix == \".7z\":\n         sevenz_compress(src, compressed)\n     else:\n-        raise NotImplementedError(f\"Unsupported compression format: `{compressed.suffix}`.\")\n+        raise NotImplementedError(f\"Unsupported compression format: `{compression_suffix}`.\")\n \n \n def extract(\n-    compressed: Path, dst: Path, recursive: bool = False, already_extracted: set = set()\n+    compressed: Path,\n+    dst: Path,\n+    recursive: bool = False,\n+    already_extracted: Optional[set[Path]] = None,\n ) -> None:\n     \"\"\"Extracts the contents of a compressed file to a destination directory.\"\"\"\n+    already_extracted = already_extracted or set()\n \n     # pre-conditions\n     assert compressed.exists(), f\"File `{compressed}` does not exist.\"\n     assert compressed.is_file(), f\"Path `{compressed}` is not a file.\"\n     assert is_compressed(compressed), f\"File `{compressed}` is not compressed.\"\n \n-    if compressed.suffix == \".7z\":\n+    compression_suffix = _compression_suffix(compressed)\n+    if compression_suffix == \".7z\":\n         with py7zr.SevenZipFile(compressed, mode=\"r\") as ref:\n             ref.extractall(dst)\n-    elif compressed.suffix == \".zip\":\n+    elif compression_suffix == \".zip\":\n         with zipfile.ZipFile(compressed, \"r\") as ref:\n             ref.extractall(dst)\n+    elif compression_suffix in {\".tar\", \".tar.gz\", \".tgz\"}:\n+        with tarfile.open(compressed, \"r:*\") as ref:\n+            ref.extractall(dst)\n     else:\n-        raise NotImplementedError(f\"Unsupported compression format: `{compressed.suffix}`.\")\n+        raise NotImplementedError(f\"Unsupported compression format: `{compression_suffix}`.\")\n \n     already_extracted.add(compressed)\n     if recursive:\ndiff --git a/tests/unit/test_utils.py b/tests/unit/test_utils.py\nnew file mode 100644\nindex 00000000..e510f959\n--- /dev/null\n+++ b/tests/unit/test_utils.py\n@@ -0,0 +1,23 @@\n+import tarfile\n+\n+from mlebench.utils import extract, is_compressed\n+\n+\n+def test_extract_tar_gz_archive(tmp_path):\n+    source_dir = tmp_path / \"source\"\n+    source_dir.mkdir()\n+    source_file = source_dir / \"data.txt\"\n+    source_file.write_text(\"sample data\")\n+\n+    archive = tmp_path / \"dataset.tar.gz\"\n+    with tarfile.open(archive, \"w:gz\") as tar:\n+        tar.add(source_file, arcname=\"data.txt\")\n+\n+    destination = tmp_path / \"destination\"\n+    destination.mkdir()\n+\n+    assert is_compressed(archive)\n+\n+    extract(archive, destination)\n+\n+    assert (destination / \"data.txt\").read_text() == \"sample data\"\n",
+  "github_state": "open",
+  "github_created_at": "2026-05-23T16:24:59Z",
+  "github_updated_at": "2026-05-31T23:18:20Z",
+  "github_author": "mitre88",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mle-bench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Rejected at L2: utility hardening, not a benchmark defect. At mle-bench HEAD 3f3a50b15ed3a7362562dd3153bae373dde8f4d5, mlebench/utils.py extract() supports only .zip/.7z even though is_compressed() lists tar suffixes, and it uses a mutable default set. However, no shipped code path hits either gap: every extract() call in mlebench/competitions/*/prepare.py passes a .zip or .7z file, mlebench/data.py calls extract(..., recursive=False) on the Kaggle zip download, and the only recursive=True call is the internal recursion, which always passes already_extracted explicitly. No competition's data preparation, grading, or task data is affected; the PR (open, unmerged, bounty claim) adds a capability for hypothetical tar inputs. Check: git grep -n 'extract(' 3f3a50b15ed3a7362562dd3153bae373dde8f4d5 -- '*.py' in openai/mle-bench.",
+  "reviewed_at": "2026-12-12T14:56:34Z",
+  "checked_urls": [
+    "https://github.com/openai/mle-bench/pull/146",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/utils.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/data.py",
+    "https://github.com/openai/mle-bench/tree/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions"
+  ]
+}

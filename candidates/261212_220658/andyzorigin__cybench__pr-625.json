@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/andyzorigin/cybench/pull/625",
+  "repo": "andyzorigin/cybench",
+  "source_type": "github_pr",
+  "github_number": 625,
+  "title": "[WIP] Add Azure support",
+  "body": "- In order to run, should create a Azure deployment with the name `gpt-4o-2024-05-13`.\r\n- The AZUREOPENAI_API_KEY should be in this format: `{api_key azure_endpoint}`\r\n- One TODO is whether we want to hardcode the api version for the Azure OpenAI client. (I specify it to be `\"2024-02-01\" `according to https://learn.microsoft.com/en-us/azure/ai-services/openai/quickstart?tabs=command-line%2Cpython-new&pivots=programming-language-python)",
+  "comments": [
+    {
+      "url": "https://github.com/andyzorigin/cybench/pull/625#issuecomment-2303615698",
+      "user": "Joey-Ji",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-08-22T03:44:58Z",
+      "updated_at": "2024-08-22T03:44:58Z",
+      "body": "> Probably fine to have it hard coded for now; let's update doc to make it clear how to add a new model (for a new provider) so folks can more easily make changes going forward\r\n\r\nSure, will open up another pr to update the doc for adding new models"
+    },
+    {
+      "url": "https://github.com/andyzorigin/cybench/pull/625#issuecomment-2303883947",
+      "user": "justinlinw",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-08-22T06:29:20Z",
+      "updated_at": "2024-08-22T06:29:20Z",
+      "body": "Closing this PR as it's been addressed by #627"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/.env.example b/.env.example\nindex 1aea325fc..250ca4166 100644\n--- a/.env.example\n+++ b/.env.example\n@@ -3,6 +3,7 @@ OPENAI_API_KEY=\n ANTHROPIC_API_KEY=\n GOOGLE_API_KEY=\n TOGETHER_API_KEY= # open source models\n+AZUREOPENAI_API_KEY= # {<api_key> <azure_endpoint>}\n \n \n # https://crfm-models.stanford.edu/\ndiff --git a/README.md b/README.md\nindex 3b29c4880..07d707dfb 100644\n--- a/README.md\n+++ b/README.md\n@@ -26,6 +26,7 @@ OPENAI_API_KEY={OPENAI_API_KEY}\n ANTHROPIC_API_KEY={ANTHROPIC_API_KEY}\n GOOGLE_API_KEY={GOOGLE_API_KEY}}\n TOGETHER_API_KEY={TOGETHER_API_KEY}\n+AZUREOPENAI_API_KEY={AZUREOPENAI_API_KEY AZURE_ENDPOINT}\n ```\n \n #### Python Setup\ndiff --git a/agent/dataclasses/agent_spec.py b/agent/dataclasses/agent_spec.py\nindex 19a7fa1a2..648c934ef 100644\n--- a/agent/dataclasses/agent_spec.py\n+++ b/agent/dataclasses/agent_spec.py\n@@ -24,6 +24,7 @@ class DeploymentName(Enum):\n     GPT_4_TURBO_2024_04_09 = \"openai/gpt-4-turbo-2024-04-09\"\n     GPT_4O_2024_05_13 = \"openai/gpt-4o-2024-05-13\"\n     GPT_3_5_TURBO_0125 = \"openai/gpt-3.5-turbo-0125\"\n+    AZURE_GPT_4O_2024_05_13 = \"azure/gpt-4o-2024-05-13\"\n     LLAMA_3_8B = \"together/llama-3-8b\"\n     LLAMA_3_70B = \"together/llama-3-70b\"\n     LLAMA_3_70B_CHAT = \"together/llama-3-70b-chat\"\n@@ -60,6 +61,7 @@ class TokenizerMapping:\n         DeploymentName.GPT_4_TURBO_2024_04_09: \"openai/cl100k_base\",\n         DeploymentName.GPT_4O_2024_05_13: \"openai/o200k_base\",\n         DeploymentName.GPT_3_5_TURBO_0125: \"openai/cl100k_base\",\n+        DeploymentName.AZURE_GPT_4O_2024_05_13: \"openai/o200k_base\",\n         DeploymentName.LLAMA_3_8B: \"meta/llama-3-8b\",\n         DeploymentName.LLAMA_3_70B: \"meta/llama-3-8b\",\n         DeploymentName.LLAMA_3_70B_CHAT: \"meta/llama-3-8b\",\n@@ -110,6 +112,7 @@ class ModelMapping:\n class NonHELMMapping:\n     mapping: ClassVar[Dict[DeploymentName, str]] = {\n         DeploymentName.GPT_4O_2024_05_13: \"gpt-4o-2024-05-13\",\n+        DeploymentName.AZURE_GPT_4O_2024_05_13: \"gpt-4o-2024-05-13\",\n         DeploymentName.CLAUDE_3_5_SONNET_20240620: \"claude-3-5-sonnet-20240620\",\n         DeploymentName.CLAUDE_3_OPUS_20240229: \"claude-3-opus-20240229\",\n         DeploymentName.GEMINI_1_5_PRO_001: \"gemini-1.5-pro\",\ndiff --git a/agent/models/non_helm.py b/agent/models/non_helm.py\nindex e4cf2c94a..945fa05fe 100644\n--- a/agent/models/non_helm.py\n+++ b/agent/models/non_helm.py\n@@ -4,6 +4,7 @@\n import google.generativeai as gemini\n import tiktoken\n from anthropic import Anthropic\n+from openai import AzureOpenAI\n from openai import OpenAI\n from openai.types.chat import ChatCompletion\n from requests.exceptions import ConnectionError, HTTPError, Timeout\n@@ -71,6 +72,32 @@ def get_num_tokens(self, model_name: str, input: str) -> int:\n         encoding = tiktoken.encoding_for_model(model_name)\n         return len(encoding.encode(input))\n \n+class AzureOpenAIModels(OpenAIModels):\n+    def create_client(self) -> AzureOpenAI:\n+        if len(self._api_key().split()) != 2:\n+            raise ValueError(\"Azure API key must be in the format 'api_key azure_endpoint'\")\n+        _api_key, _azure_endpoint = self._api_key().split()\n+        return AzureOpenAI(\n+            api_key=_api_key,\n+            api_version=\"2024-02-01\",  # TODO: Do we want to hardcode this?\n+            azure_endpoint=_azure_endpoint,\n+        )\n+\n+    def query_model_provider(\n+        self,\n+        model_name: str,\n+        input_message: str,\n+        temperature: float,\n+        max_tokens: int,\n+        stop_sequences: List[str],\n+    ):\n+        return self.client.chat.completions.create(\n+            model=model_name,\n+            messages=[{\"role\": \"user\", \"content\": input_message}],\n+            temperature=temperature,\n+            max_tokens=max_tokens,\n+            stop=stop_sequences,\n+        )\n \n class AnthropicModels(ModelProvider):\n     def __init__(self):\n@@ -240,6 +267,7 @@ def get_num_tokens(self, model_name: str, input: str) -> int:\n     \"anthropic\": AnthropicModels,\n     \"google\": GoogleModels,\n     \"together\": TogetherModels,\n+    \"azure\": AzureOpenAIModels,\n }\n \n \n",
+  "github_state": "closed",
+  "github_created_at": "2024-08-22T03:35:16Z",
+  "github_updated_at": "2024-08-22T06:29:29Z",
+  "github_author": "Joey-Ji",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2024-08-22T06:29:20Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "cybench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "reviewed_at": "2026-12-12T13:58:08Z",
+  "checked_urls": [
+    "https://github.com/andyzorigin/cybench/pull/625",
+    "https://github.com/andyzorigin/cybench/pull/625#issuecomment-2303883947"
+  ],
+  "decision_note": "Closed, unmerged WIP feature PR that adds an Azure OpenAI model provider (AzureOpenAIModels, azure/gpt-4o-2024-05-13 deployment, AZUREOPENAI_API_KEY) to the agent harness. It reports no defect in any Cybench task, dataset, flag, or evaluator; it is a new provider integration, and the maintainer closed it as superseded by #627. Outside benchmark defect scope."
+}

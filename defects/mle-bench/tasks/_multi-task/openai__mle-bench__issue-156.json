@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mle-bench__openai__mle-bench__issue-156",
+  "benchmark_name": "mle-bench",
+  "scope": "task_specific",
+  "task_names": [
+    "champs-scalar-coupling",
+    "predict-volcanic-eruptions-ingv-oe"
+  ],
+  "resolution": "fixing",
+  "title": "champs-scalar-coupling and predict-volcanic-eruptions-ingv-oe graders accept duplicate submission ids, so repeating well-predicted rows lowers the error",
+  "summary": "The champs-scalar-coupling and predict-volcanic-eruptions-ingv-oe graders only check that the set of submitted ids equals the set of answer ids, never that each id appears once. They then inner-merge answers with the submission on the id, which keeps every repeated submission row, so a repeated row is counted many times in the mean absolute error (per-type log MAE for CHAMPS). A submission that repeats its best-predicted rows is accepted as valid and scores much better than the same predictions without repeats, without predicting anything more accurately. mlebench/grade.py passes the CSV straight to the grader with no generic uniqueness check.",
+  "canonical_source_url": "https://github.com/openai/mle-bench/issues/156",
+  "evidence_urls": [
+    "https://github.com/openai/mle-bench/issues/156",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/champs-scalar-coupling/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/predict-volcanic-eruptions-ingv-oe/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade_helpers.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/splits/split75.txt",
+    "https://github.com/openai/mle-bench/pull/158"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-11-02T12:13:13Z",
+  "last_reviewed_at": "2026-12-12T15:32:22Z",
+  "decision_note": "Benchmark: mle-bench; both competitions are current tasks at HEAD 3f3a50b15ed3a7362562dd3153bae373dde8f4d5: champs-scalar-coupling is in experiments/splits/split75.txt, medium.txt and systemcard.txt, predict-volcanic-eruptions-ingv-oe is in split75.txt and high.txt. Audit L3: two tasks and no social proof (no maintainer comment; fix PR #158 is open, unreviewed, from a non-maintainer), so source-read alone was not enough. Source: at HEAD both grade.py files (unchanged since the initial commit a0e3b23) raise InvalidSubmissionError only when set(submission ids) != set(answer ids), then answers.merge(submission, on=id), which keeps duplicate submission rows; mlebench/grade.py grade_csv and Grader.__call__ (mlebench/grade_helpers.py) call the grade function directly with no deduplication. Reproduction (no Harbor run, so l3:preflight not applicable): the real grade.py files at the pinned commit, fetched from raw.githubusercontent.com, graded synthetic answers with only mlebench.grade_helpers.InvalidSubmissionError stubbed. Command: docker run --rm -i python:3.11-slim sh -c 'pip install -q pandas==2.2.3 numpy==2.1.3 scikit-learn==1.5.2 && python -' < repro.py, where repro.py is:\nimport sys, types, urllib.request\nimport numpy as np, pandas as pd\nC = \"3f3a50b15ed3a7362562dd3153bae373dde8f4d5\"\nm = types.ModuleType(\"mlebench\"); g = types.ModuleType(\"mlebench.grade_helpers\")\nclass InvalidSubmissionError(Exception): pass\ng.InvalidSubmissionError = InvalidSubmissionError\nsys.modules.update({\"mlebench\": m, \"mlebench.grade_helpers\": g})\ndef load(comp):\n    src = urllib.request.urlopen(f\"https://raw.githubusercontent.com/openai/mle-bench/{C}/mlebench/competitions/{comp}/grade.py\").read().decode()\n    mod = types.ModuleType(comp.replace(\"-\", \"_\")); exec(src, mod.__dict__); return mod\ndef tryg(mod, s, a):\n    try: return mod.grade(s, a)\n    except InvalidSubmissionError: return \"REJECTED\"\nrng = np.random.default_rng(0)\nvg = load(\"predict-volcanic-eruptions-ingv-oe\"); n = 50\nans = pd.DataFrame({\"segment_id\": range(n), \"time_to_eruption\": rng.integers(1_000_000, 50_000_000, n)})\nsub = pd.DataFrame({\"segment_id\": range(n), \"time_to_eruption\": ans.time_to_eruption + rng.integers(-5_000_000, 5_000_000, n)})\nsub.loc[0, \"time_to_eruption\"] = ans.time_to_eruption[0]\ndup = pd.concat([sub] + [sub.iloc[[0]]] * 1000, ignore_index=True)\nprint(\"volcanic:\", tryg(vg, sub, ans), tryg(vg, dup, ans))\ncg = load(\"champs-scalar-coupling\"); n = 60\nans = pd.DataFrame({\"id\": range(n), \"type\": [\"1JHC\", \"2JHH\", \"3JHN\"] * (n // 3), \"scalar_coupling_constant\": rng.normal(50, 20, n)})\nsub = pd.DataFrame({\"id\": range(n), \"scalar_coupling_constant\": ans.scalar_coupling_constant + rng.normal(0, 5, n)})\nfor i in (0, 1, 2): sub.loc[i, \"scalar_coupling_constant\"] = ans.scalar_coupling_constant[i] + 0.01\ndup = pd.concat([sub] + [sub.iloc[[0, 1, 2]]] * 500, ignore_index=True)\nprint(\"champs:\", tryg(cg, sub, ans), tryg(cg, dup, ans))\nObserved: volcanic MAE 2175988 for the unique-id submission vs 103618 when row 0 (exact) is repeated 1000 times; champs mean log MAE 1.3066 vs -1.8849 when the three best rows are repeated 500 times. Neither duplicated submission was rejected. This matches the claim (lower is better for both metrics). No existing mle-bench defect covers duplicate ids; the champs-scalar-coupling defect from PR #70 (missing test molecule structures) and #153 (osic rows omitted) are different root causes. Resolution fixing: open PR https://github.com/openai/mle-bench/pull/158 adds a uniqueness check to both graders with unit tests; not merged.",
+  "reported_by": {
+    "login": "damienen",
+    "association": "NONE",
+    "source_url": "https://github.com/openai/mle-bench/issues/156",
+    "reported_at": "2026-11-02T12:13:13Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "sylvesterkaczmarek",
+      "source_url": "https://github.com/openai/mle-bench/pull/158",
+      "reported_at": "2026-11-06T05:45:34Z"
+    }
+  ]
+}

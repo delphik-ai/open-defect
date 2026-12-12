@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/354",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 354,
+  "title": "Don't report a Plus score from base-only cached results",
+  "body": "When a previous `--base-only` run has written a cache, rerunning the same samples without that flag reports `pass@1: 0.000` for MBPP+ despite no Plus tests running. A full evaluation now rejects caches missing Plus outcomes and points to `--i-just-wanna-run` or `--base-only`. Base-only reporting and complete Plus results (including actual failures) are unchanged; the cache is not modified by this check.\n\nVerification: the evaluator regression reproduced the misleading `0.000` on the base revision. With this patch it stops before reporting it and preserves the cache. Controls cover base-only, Plus passes, and Plus failures. The repository suite passed (12 tests on Python 3.12); `git diff --check` passed. Prepared with AI assistance.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evalplus/evaluate.py b/evalplus/evaluate.py\nindex d4e1b91758..6ee85c767a 100644\n--- a/evalplus/evaluate.py\n+++ b/evalplus/evaluate.py\n@@ -176,6 +176,16 @@ def evaluate(\n             results = json.load(f)\n \n         results = compatible_eval_result(results)\n+        if not base_only and any(\n+            result.get(\"plus_status\") is None\n+            for task_results in results[\"eval\"].values()\n+            for result in task_results\n+        ):\n+            raise ValueError(\n+                f\"Cached results at {result_path} do not include all plus test results. \"\n+                \"Use --i-just-wanna-run to run the full evaluation, or --base-only \"\n+                \"to report only the cached base results.\"\n+            )\n     else:\n         if dataset == \"humaneval\":\n             problems = get_human_eval_plus(\ndiff --git a/tests/test_evaluate_cache.py b/tests/test_evaluate_cache.py\nnew file mode 100644\nindex 0000000000..1c116a7cbc\n--- /dev/null\n+++ b/tests/test_evaluate_cache.py\n@@ -0,0 +1,44 @@\n+import json\n+\n+import pytest\n+\n+from evalplus.evaluate import evaluate\n+\n+\n+def write_cached_results(tmp_path, plus_status):\n+    samples = tmp_path / \"samples.jsonl\"\n+    samples.touch()\n+    cache = tmp_path / \"samples.eval_results.json\"\n+    cache.write_text(\n+        json.dumps(\n+            {\"eval\": {\"Mbpp/2\": [{\"base_status\": \"pass\", \"plus_status\": plus_status}]}}\n+        )\n+    )\n+    return str(samples), cache\n+\n+\n+def test_full_evaluation_rejects_base_only_cache(tmp_path, capsys):\n+    samples, cache = write_cached_results(tmp_path, None)\n+    before = cache.read_bytes()\n+\n+    with pytest.raises(ValueError, match=r\"--i-just-wanna-run\"):\n+        evaluate(\"mbpp\", samples=samples)\n+\n+    assert \"(base + extra tests)\" not in capsys.readouterr().out\n+    assert cache.read_bytes() == before\n+\n+\n+@pytest.mark.parametrize(\n+    (\"base_only\", \"plus_status\", \"contains_plus\"),\n+    [(True, None, False), (False, \"pass\", True), (False, \"fail\", True)],\n+)\n+def test_evaluation_reuses_compatible_cache(\n+    tmp_path, capsys, base_only, plus_status, contains_plus\n+):\n+    samples, _ = write_cached_results(tmp_path, plus_status)\n+\n+    evaluate(\"mbpp\", samples=samples, base_only=base_only)\n+\n+    output = capsys.readouterr().out\n+    assert \"(base tests)\" in output\n+    assert (\"(base + extra tests)\" in output) == contains_plus\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-12T09:32:14Z",
+  "github_updated_at": "2026-12-12T09:32:14Z",
+  "github_author": "KhanCold",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "evalplus",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "evalplus__evalplus__evalplus__pr-354",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "EvalPlus reports a 0.000 Plus score when a full evaluation reuses a base-only results cache",
+  "summary": "When samples were first evaluated with --base-only, the cached eval_results.json stores plus_status=null for every sample. A later evaluation of the same samples without --base-only silently loads that cache instead of running the Plus tests and reports the HumanEval+/MBPP+ (base + extra tests) pass@k as 0.000, a misleading score for tests that never ran.",
+  "decision_note": "L3. Benchmark attribution: the defect is in the shared EvalPlus evaluator (evalplus/evaluate.py), whose cached-result path is dataset-agnostic and serves both HumanEval+ and MBPP+, so it is recorded as a benchmark_level evalplus harness defect like the other EvalPlus evaluator defects. Source read at default-branch commit 26d6d00bb1fd0fa37f39c99d5290da67891d1c5e: when an eval_results.json cache exists and --i-just-wanna-run is not set, evaluate() loads it and skips all checks (evaluate.py L173-178); a --base-only run stores plus_status=None for every sample (L286-309); the pass@k block then computes new_correct only from base_status == plus_status == PASS when base_only is False (L316-327), so a base-only cache reused by a full evaluation counts every sample as failing the Plus tests and prints a '+ (base + extra tests)' pass@1 of 0.000 although no Plus test was run. No social proof (open PR by a non-maintainer, no comments), so L3 was run. Reproduction (python:3.11-slim, network enabled): pip install 'git+https://github.com/evalplus/evalplus@26d6d00bb1fd0fa37f39c99d5290da67891d1c5e'; touch samples.jsonl; write samples.eval_results.json with {\"eval\":{\"Mbpp/2\":[{\"task_id\":\"Mbpp/2\",\"solution\":\"\",\"base_status\":\"pass\",\"plus_status\":null,\"base_fail_tests\":[],\"plus_fail_tests\":[]}]}} (the exact record shape a --base-only run writes); then evalplus.evaluate --dataset mbpp --samples samples.jsonl. Observed: 'Load from previous results', 'mbpp (base tests) pass@1: 1.000', 'mbpp+ (base + extra tests) pass@1: 0.000'; with --base-only the same cache prints only the base score. This matches the claim. Equivalent command: docker run --rm python:3.11-slim bash -c '<the steps above>'. No existing evalplus/mbpp-plus/humaneval-plus artifact covers reusing a base-only cache for a full evaluation, so this is a new canonical defect. Resolution fixing: PR 354 (adds a check that rejects caches missing plus_status unless --base-only, plus a regression test) is open and unmerged.",
+  "reviewed_at": "2026-12-12T15:57:48Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/354",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/evaluate.py",
+    "https://github.com/evalplus/evalplus/commit/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e"
+  ]
+}

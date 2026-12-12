@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mle-bench__openai__mle-bench__issue-160",
+  "benchmark_name": "mle-bench",
+  "scope": "task_specific",
+  "task_names": [
+    "champs-scalar-coupling",
+    "nomad2018-predict-transparent-conductors",
+    "uw-madison-gi-tract-image-segmentation"
+  ],
+  "resolution": "fixing",
+  "title": "champs-scalar-coupling, nomad2018 and uw-madison graders mis-score valid-looking submissions: unfloored log(0) gives -inf, and predictions are paired by row position instead of id",
+  "summary": "Three MLE-bench graders score submissions in ways the competition metric does not allow. champs-scalar-coupling takes the log of each coupling type's raw MAE without the 1e-9 floor stated in its own description, so a submission that predicts one whole type exactly gets log(0) = -inf for the mean, below the documented best score of about -20.7232, and with lower-is-better this beats every leaderboard threshold. nomad2018-predict-transparent-conductors checks only the row count and compares prediction and answer columns by row position rather than by id, so the same predictions in a different row order get a different RMSLE. uw-madison-gi-tract-image-segmentation pairs submission and answer masks by row position (zip) with no length or id check, so a row permutation changes the score and a submission that omits trailing rows is silently truncated and scored only on the rows it gives.",
+  "canonical_source_url": "https://github.com/openai/mle-bench/issues/160",
+  "evidence_urls": [
+    "https://github.com/openai/mle-bench/issues/160",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/champs-scalar-coupling/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/champs-scalar-coupling/description.md",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/nomad2018-predict-transparent-conductors/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/uw-madison-gi-tract-image-segmentation/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/utils.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/metrics.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/splits/split75.txt",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/splits/systemcard.txt",
+    "https://github.com/openai/mle-bench/pull/161",
+    "https://github.com/openai/mle-bench/issues/156"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-11-27T13:11:40Z",
+  "last_reviewed_at": "2026-12-12T16:10:30Z",
+  "decision_note": "Benchmark: mle-bench; all three competitions are current tasks at HEAD 3f3a50b15ed3a7362562dd3153bae373dde8f4d5 (champs-scalar-coupling, nomad2018-predict-transparent-conductors and uw-madison-gi-tract-image-segmentation are all in experiments/splits/split75.txt and systemcard.txt). Audit L3: three tasks and no social proof (author association NONE, no maintainer reply; the only fix is open non-maintainer PR #161, which covers nomad2018 alone), so source-read alone was not enough. Source: the three grade.py files are unchanged since the initial commit a0e3b23. champs log_mae takes np.log of the raw per-type MAE with no 1e-9 floor, although the task's description.md states that floor and a best score of about -20.7232. nomad2018 prepare_for_metric checks only the row count and pairs submission and answer columns by position, ignoring id. uw-madison prepare_for_metric decodes submission RLEs with the answers' heights/widths by position, and grade() zips submission and answer masks (and per-day 3D masks) by position, with no length or id check; mlebench/grade.py grade_csv passes the CSV straight to the grader. Reproduction (no Harbor run, so l3:preflight not applicable): the real grade.py, mlebench/metrics.py and mlebench/competitions/utils.py at the pinned commit, fetched from raw.githubusercontent.com, graded synthetic answers with only mlebench.grade_helpers.InvalidSubmissionError and mlebench.utils.get_logger stubbed. Command: docker run --rm -i python:3.11-slim sh -c 'pip install -q pandas==2.2.3 numpy==2.1.3 scikit-learn==1.5.2 scipy==1.14.1 tqdm && python -' < repro.py, where repro.py is:\nimport sys, types, urllib.request\nimport numpy as np, pandas as pd\nC = \"3f3a50b15ed3a7362562dd3153bae373dde8f4d5\"\ndef src(p): return urllib.request.urlopen(f\"https://raw.githubusercontent.com/openai/mle-bench/{C}/{p}\").read().decode()\nclass InvalidSubmissionError(Exception): pass\nfor n in [\"mlebench\", \"mlebench.competitions\", \"mlebench.grade_helpers\", \"mlebench.utils\"]:\n    sys.modules[n] = types.ModuleType(n)\nsys.modules[\"mlebench.grade_helpers\"].InvalidSubmissionError = InvalidSubmissionError\nimport logging; sys.modules[\"mlebench.utils\"].get_logger = logging.getLogger\ndef mod(name, path):\n    m = types.ModuleType(name); sys.modules[name] = m; exec(src(path), m.__dict__); return m\nmod(\"mlebench.metrics\", \"mlebench/metrics.py\")\nmod(\"mlebench.competitions.utils\", \"mlebench/competitions/utils.py\")\ndef comp(c): return mod(c.replace(\"-\", \"_\"), f\"mlebench/competitions/{c}/grade.py\")\ndef tryg(m, s, a):\n    try: return m.grade(s.copy(), a.copy())\n    except InvalidSubmissionError as e: return f\"REJECTED({e})\"\nrng = np.random.default_rng(0)\n# 1. champs: exact on one coupling type\ncg = comp(\"champs-scalar-coupling\"); n = 60\nans = pd.DataFrame({\"id\": range(n), \"type\": [\"1JHC\", \"2JHH\", \"3JHN\"] * (n // 3), \"scalar_coupling_constant\": rng.normal(50, 20, n)})\nsub = pd.DataFrame({\"id\": range(n), \"scalar_coupling_constant\": ans.scalar_coupling_constant + rng.normal(0, 5, n)})\nm = ans.type == \"1JHC\"; sub.loc[m, \"scalar_coupling_constant\"] = ans.loc[m, \"scalar_coupling_constant\"]\nprint(\"champs noisy-all:\", tryg(cg, pd.DataFrame({\"id\": range(n), \"scalar_coupling_constant\": ans.scalar_coupling_constant + rng.normal(0, 5, n)}), ans))\nprint(\"champs exact-on-1JHC:\", tryg(cg, sub, ans), \"(documented floor -20.7232)\")\n# 2. nomad2018: same predictions, rows shuffled\nng = comp(\"nomad2018-predict-transparent-conductors\"); n = 40\nans = pd.DataFrame({\"id\": range(1, n + 1), \"formation_energy_ev_natom\": rng.uniform(0.0, 0.5, n), \"bandgap_energy_ev\": rng.uniform(0.5, 5.0, n)})\nsub = ans.copy()\nprint(\"nomad perfect in answer order:\", tryg(ng, sub, ans))\nprint(\"nomad same rows shuffled:\", tryg(ng, sub.sample(frac=1, random_state=1).reset_index(drop=True), ans))\n# 3. uw-madison: permutation and truncation\nug = comp(\"uw-madison-gi-tract-image-segmentation\")\ndef rle(start, length): return f\"{start} {length}\"\nrows = []\nfor case in (1, 2):\n    for s in (1, 2):\n        for k, cls in enumerate([\"large_bowel\", \"small_bowel\", \"stomach\"]):\n            rows.append({\"id\": f\"case{case}_day1_slice_000{s}\", \"class\": cls, \"predicted\": rle(1 + 5 * k + case + s, 3 + k), \"image_height\": 8, \"image_width\": 8})\nans = pd.DataFrame(rows)\nsub = ans[[\"id\", \"class\", \"predicted\"]].copy()\nprint(\"uw perfect in answer order:\", tryg(ug, sub, ans))\nprint(\"uw same rows shuffled:\", tryg(ug, sub.sample(frac=1, random_state=2).reset_index(drop=True), ans))\ntrunc = sub.iloc[:6].reset_index(drop=True)  # drops all of case2\nprint(\"uw case2 rows omitted (6 of 12 rows):\", len(trunc), tryg(ug, trunc, ans))\nbad = sub.copy(); bad.loc[6:, \"predicted\"] = \"\"\nprint(\"uw case2 predicted empty (honest, full rows):\", tryg(ug, bad, ans))\nObserved: champs 1.3410 for a noisy submission and -inf (below the documented -20.7232 floor; lower is better) when only the 1JHC type is predicted exactly; nomad2018 0.0 for the perfect submission in answer order and 0.3134 for the same rows shuffled; uw-madison 1.0 for the perfect submission, 0.7339 for the same rows shuffled, 1.0 when every case2 row is omitted (6 of 12 rows, accepted), versus 0.5 for an honest full-length submission with empty case2 masks. All three match the claim. No existing mle-bench defect covers these root causes: #156/#158 (duplicate ids) and PR #70 (missing test molecule structures) are different champs defects, #153 is osic. Resolution found: PR https://github.com/openai/mle-bench/pull/161 (open, unmerged) aligns nomad2018 on id; nothing addresses champs or uw-madison.",
+  "reported_by": {
+    "login": "Anuja-Khatri",
+    "association": "NONE",
+    "source_url": "https://github.com/openai/mle-bench/issues/160",
+    "reported_at": "2026-11-27T13:11:40Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "brownzlee",
+      "source_url": "https://github.com/openai/mle-bench/pull/161",
+      "reported_at": "2026-12-01T00:30:27Z"
+    }
+  ]
+}
