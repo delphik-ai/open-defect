@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Tongyi-MAI/MobileWorld/pull/61",
+  "repo": "tongyi-mai/mobileworld",
+  "source_type": "github_pr",
+  "github_number": 61,
+  "title": "fix(agents): handle a None completion instead of crashing in .strip()",
+  "body": "**Phenomenon.** A reasoning model that exhausts `max_tokens` mid-thought returns `finish_reason=\"length\"` with `message.content=None`. `openai_chat_completions_create` calls `.strip()` on it, which raises `AttributeError`; the generic handler catches it, logs `Error calling OpenAI API: 'NoneType' object has no attribute 'strip'`, and retries. The same request cannot succeed on retry, so this burns the remaining attempts and surfaces as `Agent LLM failed` with an output-parsing error that points away from the cause.\n\n**Cause.** `agents/base.py:115`:\n\n```python\nfinal_content = response.choices[0].message.content.strip()\n```\n\n**Change.** Treat a `None` completion as an empty one: log the `finish_reason` as a warning and return without retrying. `reasoning_content` is still preserved for `kimi-k` models, so a truncated thinking response comes back as `<think>…</think>\\n` rather than crashing. Two tests added under `tests/`; they fail on `main` and pass with the change.\n\nMinimal reproduction (any OpenAI-compatible client, a small `max_tokens` on a reasoning model):\n\n```python\nagent.openai_chat_completions_create(\n    model=\"moonshotai/kimi-k2.5\", messages=[...], max_tokens=64,\n)\n# main: AttributeError inside the retry loop, retried retry_times times, then \"Agent LLM failed\"\n# with this change: one call, a warning with finish_reason=length, empty content returned\n```\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+  "comments": [
+    {
+      "url": "https://github.com/Tongyi-MAI/MobileWorld/pull/61#issuecomment-5773977286",
+      "user": "qykong",
+      "author_association": "MEMBER",
+      "created_at": "2026-09-22T09:12:47Z",
+      "updated_at": "2026-09-22T09:12:47Z",
+      "body": "thank you for the PR, merged"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/mobile_world/agents/base.py b/src/mobile_world/agents/base.py\nindex aa4884a..fd15c01 100644\n--- a/src/mobile_world/agents/base.py\n+++ b/src/mobile_world/agents/base.py\n@@ -112,7 +112,22 @@ def openai_chat_completions_create(\n                 )\n \n                 self._log_openai_usage(response)\n-                final_content = response.choices[0].message.content.strip()\n+                message = response.choices[0].message\n+                content = message.content\n+                if content is None:\n+                    # A reasoning model that exhausts max_tokens mid-thought\n+                    # returns finish_reason=\"length\" with content=None. Calling\n+                    # .strip() on it raised an AttributeError that was caught\n+                    # below, logged as a generic API error, and retried -- but\n+                    # the same request cannot succeed on retry, so this only\n+                    # burned the remaining attempts and hid the real cause.\n+                    finish = getattr(response.choices[0], \"finish_reason\", None)\n+                    logger.warning(\n+                        f\"Model returned no content (finish_reason={finish}); \"\n+                        \"treating as an empty completion\"\n+                    )\n+                    content = \"\"\n+                final_content = content.strip()\n                 # for k2.5, we keep its reasoning_content\n                 if (\n                     \"kimi-k\" in model.lower()\ndiff --git a/tests/test_none_content.py b/tests/test_none_content.py\nnew file mode 100644\nindex 0000000..33e422e\n--- /dev/null\n+++ b/tests/test_none_content.py\n@@ -0,0 +1,41 @@\n+\"\"\"A None completion must not crash, and must not burn the retry budget.\"\"\"\n+\n+from types import SimpleNamespace\n+from unittest.mock import MagicMock\n+\n+from mobile_world.agents.base import BaseAgent\n+\n+\n+class _Agent(BaseAgent):\n+    def __init__(self):\n+        self.openai_client = MagicMock()\n+        self._log_openai_usage = MagicMock()\n+\n+    def predict(self, *a, **k):\n+        raise NotImplementedError\n+\n+\n+def _truncated(reasoning=None):\n+    msg = SimpleNamespace(content=None, reasoning_content=reasoning)\n+    return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason=\"length\")], usage=None)\n+\n+\n+def test_none_content_returns_empty_without_retrying():\n+    agent = _Agent()\n+    agent.openai_client.chat.completions.create.return_value = _truncated()\n+\n+    out = agent.openai_chat_completions_create(model=\"some-model\", messages=[], retry_times=3)\n+\n+    assert out == \"\"\n+    # Previously .strip() raised, was caught as an API error, and retried\n+    # three times for a request that cannot succeed on retry.\n+    assert agent.openai_client.chat.completions.create.call_count == 1\n+\n+\n+def test_none_content_keeps_reasoning_for_kimi():\n+    agent = _Agent()\n+    agent.openai_client.chat.completions.create.return_value = _truncated(reasoning=\"thinking...\")\n+\n+    out = agent.openai_chat_completions_create(model=\"moonshotai/kimi-k2.5\", messages=[])\n+\n+    assert out == \"<think>thinking...</think>\\n\"\n",
+  "github_state": "closed",
+  "github_created_at": "2026-09-12T01:40:00Z",
+  "github_updated_at": "2026-09-22T09:12:53Z",
+  "github_author": "Universeyi",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-09-22T09:12:53Z",
+  "github_merged_at": "2026-09-22T09:12:52Z",
+  "candidate_benchmark_names": [
+    "mobileworld"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Rejected: not a benchmark defect. PR #61 (merged by a maintainer as commit decb801) fixes the shared OpenAI model client used by the baseline agents: openai_chat_completions_create in src/mobile_world/agents/base.py called .strip() on message.content, which is None when a reasoning model hits max_tokens (finish_reason=length); the AttributeError was caught by the generic handler and the request was retried until the retry budget was exhausted. The change and its tests only touch the agent/model-client side. No task definition, environment, dataset, or evaluator/grading logic is changed, and task scoring is unaffected for a correctly functioning agent. This is an agent-implementation robustness issue, outside benchmark defect scope (consistent with other agent-side MobileWorld threads such as #22 and #45).",
+  "reviewed_at": "2026-12-12T17:56:18Z",
+  "checked_urls": [
+    "https://github.com/Tongyi-MAI/MobileWorld/pull/61",
+    "https://github.com/tongyi-mai/mobileworld/commit/decb801c69c9410c9ccb3e699582100327ce129f",
+    "https://github.com/tongyi-mai/mobileworld/blob/decb801c69c9410c9ccb3e699582100327ce129f/src/mobile_world/agents/base.py"
+  ]
+}

@@ -1,0 +1,57 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/issues/17",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_issue",
+  "github_number": 17,
+  "title": "sparse-attn-eval data preparation misses host-side huggingface_hub dependency",
+  "body": "## Summary\n\nData preparation for the `sparse-attn-eval` package fails in the main/data-prepare image because the host-side prepare environment does not install the Python dependencies used by the package's data scripts.\n\n## Failure\n\nWhen preparing data for `mlsys-sparse-attention-inference`, the first missing dependency is `qwen2.5-1.5b-instruct`, which runs:\n\n```text\nvendor/data_scripts/sparse-attn-eval/prepare_pythia.py\n```\n\nThe script fails immediately:\n\n```text\nTraceback (most recent call last):\n  File \"/opt/MLS-Bench/vendor/data_scripts/sparse-attn-eval/prepare_pythia.py\", line 81, in <module>\n    main()\n  File \"/opt/MLS-Bench/vendor/data_scripts/sparse-attn-eval/prepare_pythia.py\", line 46, in main\n    from huggingface_hub import snapshot_download\nModuleNotFoundError: No module named 'huggingface_hub'\n```\n\nThis aborts the whole data preparation flow:\n\n```text\nRuntimeError: Data preparation failed for package 'sparse-attn-eval', script 'vendor/data_scripts/sparse-attn-eval/prepare_pythia.py' (exit 1).\n```\n\n## Root Cause\n\n`vendor/pkg_configs/sparse-attn-eval/config.json` installs the required dependencies in the package runtime image:\n\n```json\n\"pip install --no-cache-dir transformers==4.46.3 accelerate==1.1.1 safetensors==0.4.5 huggingface_hub==0.26.2 sentencepiece protobuf\",\n\"pip install --no-cache-dir datasets==3.1.0\"\n```\n\nHowever, data preparation runs in the host/main data-prepare environment, not inside the package runtime image. The package config currently does not declare `host_data_prepare_requirements`, so the prepare scripts do not have access to `huggingface_hub`.\n\nThe later prepare scripts also require `datasets`:\n\n- `vendor/data_scripts/sparse-attn-eval/prepare_longctx.py`\n- `vendor/data_scripts/sparse-attn-eval/prepare_longbench.py`\n\n## Suggested Fix\n\nAdd host-side data prepare requirements to `vendor/pkg_configs/sparse-attn-eval/config.json`:\n\n```json\n\"host_data_prepare_requirements\": [\n  \"huggingface_hub==0.26.2\",\n  \"datasets==3.1.0\"\n]\n```\n\nPinning the versions to match the package runtime image avoids host/runtime dependency drift.\n\n## Environment\n\n- Task: `mlsys-sparse-attention-inference`\n- Package: `sparse-attn-eval`\n- Data prepare script: `vendor/data_scripts/sparse-attn-eval/prepare_pythia.py`\n- Failure: `ModuleNotFoundError: No module named 'huggingface_hub'`\n",
+  "comments": [
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/17#issuecomment-4629824177",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-06-05T09:01:29Z",
+      "updated_at": "2026-06-05T09:01:29Z",
+      "body": "Thanks @rabhub — fixed in #19, exactly as you suggested: `host_data_prepare_requirements: [huggingface_hub==0.26.2, datasets==3.1.0]`. Good call pinning to the runtime versions — `prepare_longctx.py` also loads the bare-name `wikitext`, which needs hf-hub<1.0 regardless."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-06-05T07:59:37Z",
+  "github_updated_at": "2026-06-05T09:10:20Z",
+  "github_author": "rabhub",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-05T09:10:20Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "mls-bench-lite",
+  "scope": "task_specific",
+  "task_names": [
+    "mlsys-sparse-attention-inference"
+  ],
+  "linked_defect_id": "mls-bench-lite__imbernoulli__mls-bench__issue-17",
+  "defect_title": "sparse-attn-eval package config omits huggingface_hub and datasets from host data-prep requirements, so preparing mlsys-sparse-attention-inference data fails",
+  "resolution": "fixed",
+  "summary": "In the initial public release, vendor/pkg_configs/sparse-attn-eval/config.json installed huggingface_hub and datasets only in the package runtime image and declared no host_data_prepare_requirements. `mlsbench data` runs the prepare scripts on the host with only the declared host requirements, so prepare_pythia.py (imports huggingface_hub) and prepare_longctx.py / prepare_longbench.py (import datasets) failed with ModuleNotFoundError, blocking data preparation for the MLS-Bench-Lite task mlsys-sparse-attention-inference. The owner fixed it in PR #19 by declaring huggingface_hub==0.26.2 and datasets==3.1.0 as host data-prep requirements.",
+  "decision_note": "Benchmark: mls-bench-lite. Package sparse-attn-eval backs the task mlsys-sparse-attention-inference, which is in the 30-task Lite list (README and harbor/run-modal-lite.yaml at HEAD b873944969c53b01e4ee6e843c77767b8c702485). Defect: at the initial release b37a7e71fe62dd1314701a77cc45010fa62380bf the package config had no host_data_prepare_requirements, while vendor/data_scripts/sparse-attn-eval/prepare_pythia.py imports huggingface_hub.snapshot_download and prepare_longctx.py / prepare_longbench.py import datasets.load_dataset; src/mlsbench/cli.py (_ensure_host_data_prepare_requirements) installs only declared host requirements before running prepare scripts, so data prep crashed with ModuleNotFoundError as reported. Social proof: the owner acknowledged the report and fixed it in owner-authored PR #19 (merged 2026-06-05, merge commit d1c2cafc66ba0419e715b937dacee96231b0f161); commit 1a8cfa2da69ea9744b4fcfe54bd956c0a91f4b55 adds host_data_prepare_requirements [huggingface_hub==0.26.2, datasets==3.1.0] to this config, and current HEAD still declares them. This is a loud setup failure on the native mlsbench data path, not a scoring error; the prebuilt Harbor image (bohanlyu2022/mlsbench-harbor-sparse-attn-eval) bundles the data. PR #19 fixed the same class of omission in other per-package configs (#12-#18); those are separate packages and tasks, consistent with the separate confirmed records for issues #13 and #16 in this run. No existing mls-bench-lite artifact has this root cause. L2 source read; resolution fixed.",
+  "reviewed_at": "2026-12-12T17:45:20Z",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/issues/17",
+    "https://github.com/Imbernoulli/MLS-Bench/issues/17#issuecomment-4629824177",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/19",
+    "https://github.com/imbernoulli/mls-bench/commit/1a8cfa2da69ea9744b4fcfe54bd956c0a91f4b55",
+    "https://github.com/imbernoulli/mls-bench/commit/d1c2cafc66ba0419e715b937dacee96231b0f161",
+    "https://github.com/imbernoulli/mls-bench/blob/b37a7e71fe62dd1314701a77cc45010fa62380bf/vendor/pkg_configs/sparse-attn-eval/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b37a7e71fe62dd1314701a77cc45010fa62380bf/vendor/data_scripts/sparse-attn-eval/prepare_pythia.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b37a7e71fe62dd1314701a77cc45010fa62380bf/vendor/data_scripts/sparse-attn-eval/prepare_longctx.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/pkg_configs/sparse-attn-eval/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/src/mlsbench/cli.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-modal-lite.yaml",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-docker/mls-bench__mlsys-sparse-attention-inference/environment/Dockerfile"
+  ]
+}

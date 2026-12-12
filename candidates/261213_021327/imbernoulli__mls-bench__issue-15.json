@@ -1,0 +1,78 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/issues/15",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_issue",
+  "github_number": 15,
+  "title": "Add host data prepare requirements for gptq data scripts",
+  "body": "## Problem\n\n`mlsbench data gptq` can fail during data preparation because the host data-preparation environment does not install the Python packages required by the gptq prepare scripts.\n\nObserved failure:\n\n```text\n[MISSING] mistral-7b-v01\n    Description: Mistral-7B-v0.1 model weights (~14GB)\n    Host path:      /opt/MLS-Bench/vendor/data/mistral-7b-v01\n    Container path: /data/mistral-7b-v01\n    Prepare script: vendor/data_scripts/gptq/prepare_model.py\n\n[MISSING] wikitext2\n    Description: WikiText-2 dataset for calibration and evaluation\n    Host path:      /opt/MLS-Bench/vendor/data/wikitext2\n    Container path: /data/wikitext2\n    Prepare script: vendor/data_scripts/gptq/prepare_wikitext2.py\n[INFO] Running prepare script for 'gptq' (1 missing dep): vendor/data_scripts/gptq/prepare_model.py\nTraceback (most recent call last):\n  File \"/opt/MLS-Bench/vendor/data_scripts/gptq/prepare_model.py\", line 53, in <module>\n    main()\n  File \"/opt/MLS-Bench/vendor/data_scripts/gptq/prepare_model.py\", line 32, in main\n    from huggingface_hub import snapshot_download\nModuleNotFoundError: No module named 'huggingface_hub'\n[ERROR] Prepare script failed for 'gptq' (exit code 1)\n```\n\n## Root Cause\n\n`vendor/data_scripts/gptq/prepare_model.py` imports `huggingface_hub.snapshot_download`, and `vendor/data_scripts/gptq/prepare_wikitext2.py` imports `datasets.load_dataset`.\n\nThe `gptq` package config installs these dependencies in the runtime/package image, but it does not declare them for the host data-preparation environment. As a result, `mlsbench data gptq` can fail before the runtime image is used.\n\n## Proposed Fix\n\nAdd `host_data_prepare_requirements` to `vendor/pkg_configs/gptq/config.json`:\n\n```json\n\"host_data_prepare_requirements\": [\n  \"huggingface_hub\",\n  \"datasets\"\n]\n```\n\n## Verification\n\nAfter updating the config, rerun:\n\n```bash\nmlsbench data gptq\n```\n\nExpected result: `prepare_model.py` can import `huggingface_hub`, download/cache Mistral-7B-v0.1, and then `prepare_wikitext2.py` can import `datasets` to cache WikiText-2.\n",
+  "comments": [
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/15#issuecomment-4629811191",
+      "user": "rabhub",
+      "author_association": "NONE",
+      "created_at": "2026-06-05T08:59:28Z",
+      "updated_at": "2026-06-05T08:59:28Z",
+      "body": "Follow-up: after adding unpinned host-side dependencies, `prepare_model.py` succeeds, but `prepare_wikitext2.py` fails because pip installs the latest HF stack.\n\nObserved install:\n\n```text\nInstalling host data-prepare requirements for 'gptq': huggingface_hub datasets\nSuccessfully installed ... huggingface_hub-1.17.0 ... datasets-4.8.5 ...\n```\n\nThe Mistral weights then download successfully:\n\n```text\nDownloading mistralai/Mistral-7B-v0.1...\nFetching 14 files: 100%|██████████| 14/14 [38:12<00:00, 163.76s/it]\nmistral-7b-v01: done\n```\n\nBut the next data script fails on WikiText-2:\n\n```text\n[INFO] Running prepare script for 'gptq' (1 missing dep): vendor/data_scripts/gptq/prepare_wikitext2.py\nDownloading WikiText-2...\nwikitext2: FAILED - Invalid HF URI 'hf://datasets/wikitext@b08601e04326c79dfdd32d625aee71d232d685c3/.huggingface.yaml'. Repository id must be 'namespace/name', got 'wikitext'.\n```\n\nSuggested fix: pin the host-side data prepare requirements instead of installing latest:\n\n```json\n\"host_data_prepare_requirements\": [\n  \"huggingface_hub==0.26.2\",\n  \"datasets==3.1.0\"\n]\n```\n\nThis matches the compatibility fix used for other packages hitting the same HF URI parsing issue.\n"
+    },
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/15#issuecomment-4629823954",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-06-05T09:01:27Z",
+      "updated_at": "2026-06-05T09:01:27Z",
+      "body": "Thanks @rabhub — fixed in #19. We declared the host deps and, following your #18 finding, pinned `huggingface_hub==0.26.2` + `datasets==3.1.0`: `prepare_wikitext2.py` loads the bare-name `wikitext` dataset, which hf-hub 1.x rejects. Verified the actual script downloads WikiText-2 (train 36718 / test 4358)."
+    },
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/15#issuecomment-4629845122",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-06-05T09:03:29Z",
+      "updated_at": "2026-06-05T09:03:29Z",
+      "body": "@rabhub yes — this exact follow-up is fixed in #19. `gptq` is now pinned to `huggingface_hub==0.26.2` + `datasets==3.1.0`, precisely because `prepare_wikitext2.py` loads the bare-name `wikitext` dataset and hf-hub 1.x rejects bare repo ids (`Repository id must be 'namespace/name'`). We reproduced your exact `Invalid HF URI '...wikitext...'` with the unpinned latest stack (datasets 4.8.5 + hf-hub 1.17.0) and confirmed the pinned versions make `prepare_wikitext2.py` complete (train 36718 / test 4358). The Mistral `snapshot_download` is unaffected and works on 0.26.2. Thanks again for the precise repro."
+    },
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/15#issuecomment-4629918298",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-06-05T09:09:00Z",
+      "updated_at": "2026-06-05T09:09:40Z",
+      "body": "Hi @rabhub — thank you again for your attention and support, and for helping us track down these issues and prompting us to fix them. We really appreciate it.\n\nAs a heads-up that may save you some time: you're also welcome to use our prebuilt SIF / Docker images directly — we've already built them and uploaded them to Hugging Face and Docker Hub, so you can skip building the environment and running the host-side data preparation yourself."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-06-05T03:57:02Z",
+  "github_updated_at": "2026-06-05T09:10:19Z",
+  "github_author": "rabhub",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-05T09:10:19Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "mls-bench-lite",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "mls-bench-lite__imbernoulli__mls-bench__issue-15",
+  "task_names": [
+    "llm-ptq-algorithm"
+  ],
+  "resolution": "fixed",
+  "defect_title": "llm-ptq-algorithm data preparation fails: gptq package lacked pinned host-side huggingface_hub/datasets requirements",
+  "summary": "The gptq package used by llm-ptq-algorithm runs its data prepare scripts (prepare_model.py imports huggingface_hub, prepare_wikitext2.py imports datasets) in a host-side environment, but vendor/pkg_configs/gptq/config.json declared no host_data_prepare_requirements, so `mlsbench data gptq` failed with ModuleNotFoundError before the Mistral-7B weights and WikiText-2 data could be staged. Installing the latest unpinned packages then failed on WikiText-2, because huggingface_hub 1.x rejects the bare dataset id 'wikitext' (Invalid HF URI ... Repository id must be 'namespace/name'). The maintainer fixed it in PR #19 by declaring host_data_prepare_requirements pinned to huggingface_hub==0.26.2 and datasets==3.1.0.",
+  "decision_note": "Benchmark: the gptq package is used only by tasks/llm-ptq-algorithm/config.json, and llm-ptq-algorithm is one of the 30 MLS-Bench-Lite tasks listed in the README, so it maps to mls-bench-lite. Audit L2 with social proof: the repository owner acknowledged the issue, reproduced the follow-up Invalid HF URI failure with datasets 4.8.5 + huggingface_hub 1.17.0, and fixed it in merged PR #19 (commits 1a8cfa2d, which declares host_data_prepare_requirements, and 6dfd516c, which pins huggingface_hub==0.26.2 and datasets==3.1.0 for gptq). Source read: at commit b873944969c53b01e4ee6e843c77767b8c702485 vendor/pkg_configs/gptq/config.json carries the pinned host_data_prepare_requirements, and the Harbor bundle Dockerfile for mls-bench__llm-ptq-algorithm installs the same pinned versions before it runs prepare_model.py and prepare_wikitext2.py, so data staging for this task depends on these requirements. Scope: task_specific to llm-ptq-algorithm. Other host-prep threads (#13, #16, #17, #18) affect different packages and tasks. No existing mls-bench-lite artifact covers this task, so this is a new canonical defect. Resolution: fixed by merged PR #19.",
+  "reviewed_at": "2026-12-12T17:46:00Z",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/issues/15",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/19",
+    "https://github.com/Imbernoulli/MLS-Bench/commit/1a8cfa2da69ea9744b4fcfe54bd956c0a91f4b55",
+    "https://github.com/Imbernoulli/MLS-Bench/commit/6dfd516c450cd61a816ce50909bbceaa26a38617",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/pkg_configs/gptq/config.json",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/data_scripts/gptq/prepare_wikitext2.py",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/llm-ptq-algorithm/config.json",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-daytona/mls-bench__llm-ptq-algorithm/environment/Dockerfile",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/README.md"
+  ]
+}

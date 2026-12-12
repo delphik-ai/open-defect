@@ -1,0 +1,38 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/repoqa/pull/46",
+  "repo": "evalplus/repoqa",
+  "source_type": "github_pr",
+  "github_number": 46,
+  "title": "feat: no padding option",
+  "body": "Option to not add padding for comment removal",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/repoqa/pull/46#issuecomment-2193921888",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-06-27T06:44:50Z",
+      "updated_at": "2024-06-27T06:44:50Z",
+      "body": "Thank you, Tom!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/README.md b/README.md\nindex 670ee15..f6d5c9d 100644\n--- a/README.md\n+++ b/README.md\n@@ -155,7 +155,8 @@ repoqa.search_needle_function --model \"gemini-1.5-pro-latest\" --backend google\n   - `--tensor-parallel-size`: #GPUS for doing tensor parallelism (only for vLLM)\n   - `--languages` (default: None): List of languages to evaluate (None means all)\n   - `--result-dir` (default: \"results\"): Directory to save the model outputs and evaluation results\n-  - `--ignore-comments` (default: False): During evaluation, ignore groundtruth and model comments\n+  - `--clean-ctx-comments` (default: \"none\"): Clean context comments with padding (\"positional_padding\") or no padding (\"no_padding\")\n+  - `--eval-ignore-comments` (default: False): During evaluation, ignore groundtruth and model comments\n   - `--trust-remote-code` (default: False): allow remote code (for HuggingFace transformers and vLLM)\n   - `--attn-implementation` (default: None): Use \"flash_attention_2\" if your HF hits OOM\n - **Output**:\ndiff --git a/repoqa/search_needle_function.py b/repoqa/search_needle_function.py\nindex 1507902..340752b 100644\n--- a/repoqa/search_needle_function.py\n+++ b/repoqa/search_needle_function.py\n@@ -1,9 +1,9 @@\n # SPDX-FileCopyrightText: (c) 2024 EvalPlus Team\n #\n # SPDX-License-Identifier: Apache-2.0\n-\n import json\n import os\n+from enum import Enum\n from typing import List, Tuple\n \n from transformers import AutoTokenizer\n@@ -19,6 +19,7 @@\n     \"typescript\": \"//\",\n     \"rust\": \"//\",\n     \"cpp\": \"//\",\n+    \"go\": \"//\",\n }\n \n # Model context below:\n@@ -29,6 +30,12 @@\n     \" please retrieve and repeat the exact described function from the code context in a code block wrapped by ```:\"\n )\n \n+# Mode to clean context comments\n+class CleanComment(Enum):\n+    NoClean = \"none\"\n+    PositionalPadding = \"positional_padding\"\n+    NoPadding = \"no_padding\"\n+\n \n def _backward_tokenizable_lines(lines, tokenizer, max_tokens):\n     \"\"\"Return the text and tokens from bottom to top\"\"\"\n@@ -134,15 +141,16 @@ def clean_partial_file(language, whole_file, partial_lines, path):\n \n \n def clean_context_comments(\n-    language,\n-    prefix,\n-    needle_code,\n-    suffix,\n+    language: str,\n+    prefix: str,\n+    needle_code: str,\n+    suffix: str,\n     tokenizer,\n-    context_paths,\n-    top_prefix_file,\n-    bot_suffix_file,\n-    position_ratio,\n+    context_paths: str,\n+    top_prefix_file: str,\n+    bot_suffix_file: str,\n+    position_ratio: float,\n+    add_padding: bool,\n ):\n     prefix_orig_size = len(tokenizer.tokenize(prefix))\n     needle_orig_size = len(tokenizer.tokenize(needle_code))\n@@ -201,6 +209,9 @@ def clean_context_comments(\n     else:\n         suffix_cleaned = clean_segment_comments(language, suffix, context_paths)\n \n+    if not add_padding:\n+        return prefix_cleaned, needle_cleaned, suffix_cleaned\n+\n     # Calculate amount of padding to prefix and suffix to maintain position\n     prefix_clean_size = len(tokenizer.tokenize(prefix_cleaned))\n     needle_clean_size = len(tokenizer.tokenize(needle_cleaned))\n@@ -247,7 +258,7 @@ def make_code_context(\n     position_ratio: float,\n     code_context_size: int,\n     language: str,\n-    clean_comments: bool = False,\n+    clean_comments: CleanComment = CleanComment.NoClean,\n ) -> str:\n     \"\"\"\n     Slice the file_content_list such that:\n@@ -323,7 +334,7 @@ def make_code_context(\n \n     # Remove the comments in code_prefix, needle_code, code_suffix and\n     # pad the code_prefix and code_suffix to maintain the position of the needle\n-    if clean_comments:\n+    if clean_comments != CleanComment.NoClean:\n         code_prefix, needle_code, code_suffix = clean_context_comments(\n             language,\n             code_prefix,\n@@ -334,6 +345,7 @@ def make_code_context(\n             top_prefix_file,\n             bot_suffix_file,\n             position_ratio,\n+            clean_comments == CleanComment.PositionalPadding,\n         )\n \n     code_context = code_prefix + needle_code + code_suffix\n@@ -370,7 +382,7 @@ def evaluate_model(\n     caching: bool = True,  # if enabled, will cache the tasks which can be used to resume\n     system_message: str = None,\n     dataset_path: str = None,\n-    clean_ctx_comments: bool = False,\n+    clean_ctx_comments: str = \"none\",\n     eval_ignore_comments: bool = False,  # ignore comments during score computation\n     trust_remote_code: bool = False,\n     attn_implementation=None,\n@@ -405,10 +417,17 @@ def evaluate_model(\n     else:\n         model_outputs = []\n \n+    if clean_ctx_comments == \"positional_padding\":\n+        clean_ctx_comments = CleanComment.PositionalPadding\n+    elif clean_ctx_comments == \"no_padding\":\n+        clean_ctx_comments = CleanComment.NoPadding\n+    else:\n+        clean_ctx_comments = CleanComment.NoClean\n+\n     # resume tasks from cache if any\n     # schema: {\"cache_id\": .., **task}\n     extra = \"\"\n-    if clean_ctx_comments:\n+    if clean_ctx_comments != CleanComment.NoClean:\n         extra += \"_clean_cmt\"\n     cache_file = os.path.join(\n         CACHE_DIR, f\"cache{extra}_ntoken_{code_context_size}_v1.jsonl\"\n@@ -501,7 +520,6 @@ def evaluate_model(\n                             f_out.write(\n                                 json.dumps({\"cache_id\": cache_id, **task}) + \"\\n\"\n                             )\n-\n     # filter finished tasks again (in case a cache is used)\n     tasks = [\n         task\n@@ -575,7 +593,10 @@ def evaluate_model(\n     file_base, _ = os.path.splitext(model_output_path)\n     result_path = file_base + \"-SCORES.json\"\n     output_json = compute_score(\n-        model, dataset, model_outputs, eval_ignore_comments or clean_ctx_comments\n+        model,\n+        dataset,\n+        model_outputs,\n+        eval_ignore_comments or clean_ctx_comments != CleanComment.NoClean,\n     )\n     save_json(output_json, result_path)\n \n",
+  "github_state": "closed",
+  "github_created_at": "2024-06-03T16:10:43Z",
+  "github_updated_at": "2024-06-27T06:44:51Z",
+  "github_author": "JialeTomTian",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2024-06-27T06:44:43Z",
+  "github_merged_at": "2024-06-27T06:44:43Z",
+  "candidate_benchmark_names": [
+    "repoqa"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "reviewed_at": "2026-12-12T17:25:33Z",
+  "checked_urls": [
+    "https://github.com/evalplus/repoqa/pull/46",
+    "https://github.com/evalplus/repoqa/pull/46/files"
+  ],
+  "decision_note": "Feature PR, not a benchmark defect report. It adds a new optional `--clean-ctx-comments` mode (`no_padding`) beside the existing positional-padding comment-cleaning ablation, and registers `//` as the Go comment prefix for that optional path. The default evaluation (`clean_ctx_comments=\"none\"`) and the RepoQA dataset/scoring are unchanged, so no defect in the current benchmark is claimed or fixed."
+}

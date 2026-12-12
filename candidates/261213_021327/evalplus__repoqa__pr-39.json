@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/repoqa/pull/39",
+  "repo": "evalplus/repoqa",
+  "source_type": "github_pr",
+  "github_number": 39,
+  "title": "feat: comment free compute",
+  "body": "Comment free score computation, draft for now.",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/repoqa/pull/39#issuecomment-2094536946",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-05-05T01:31:53Z",
+      "updated_at": "2024-05-05T01:31:53Z",
+      "body": "Would it be better to make this feature an option?"
+    },
+    {
+      "url": "https://github.com/evalplus/repoqa/pull/39#issuecomment-2094545338",
+      "user": "JialeTomTian",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-05-05T01:48:19Z",
+      "updated_at": "2024-05-05T01:48:19Z",
+      "body": "Yeah agreed"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/README.md b/README.md\nindex d10b3c2..af5c62e 100644\n--- a/README.md\n+++ b/README.md\n@@ -113,6 +113,7 @@ repoqa.search_needle_function --model \"gemini-1.5-pro-latest\" --backend google\n >   - `--tensor-parallel-size`: #GPUS for doing tensor parallelism (only for vLLM)\n >   - `--languages` (default: None): List of languages to evaluate (None means all)\n >   - `--result-dir` (default: \"results\"): Directory to save the model outputs and evaluation results\n+>   - `--ignore-comments` (default: False): During evaluation, ignore groundtruth and model comments\n >   - `--trust-remote-code` (default: False): allow remote code (for HuggingFace transformers and vLLM)\n > - **Output**:\n >   - `results/ntoken_{code-context-size}/{model}.jsonl`: Model generated outputs\ndiff --git a/repoqa/compute_score.py b/repoqa/compute_score.py\nindex c6a41e0..a1141d7 100644\n--- a/repoqa/compute_score.py\n+++ b/repoqa/compute_score.py\n@@ -21,7 +21,7 @@\n \n from repoqa.data import get_repoqa_data\n from repoqa.metric import compute_function_similarity\n-from repoqa.utility import FUNCTION_QUERY, progress\n+from repoqa.utility import COMMENT_QUERY, FUNCTION_QUERY, progress\n \n LANGUAGES = list(FUNCTION_QUERY.keys())\n THRESHOLDS = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]\n@@ -61,6 +61,26 @@ def estimator(n: int, c: int, k: int) -> float:\n     )\n \n \n+def remove_comments(source_code: str, lang: str) -> str:\n+    source_bytes = bytes(source_code, \"utf8\")\n+    parser = get_parser(lang)\n+    tree = parser.parse(source_bytes)\n+    root_node = tree.root_node\n+\n+    # Remove comments from source code\n+    capture_list = []\n+    for query_str in COMMENT_QUERY[lang]:\n+        comment_query = get_language(lang).query(query_str)\n+        capture_list += comment_query.captures(root_node)\n+\n+    capture_list.sort(key=lambda cap: cap[0].start_byte, reverse=True)\n+\n+    for node, _ in capture_list:\n+        source_bytes = source_bytes[: node.start_byte] + source_bytes[node.end_byte :]\n+\n+    return source_bytes.decode(\"utf-8\")\n+\n+\n def sanitize_output(model_output: str, lang: str) -> str:\n     search_pattern = r\"^```(?:\\w+)?\\s*\\n(.*?)(?=^```)```\"\n     code_blocks = re.findall(search_pattern, model_output, re.DOTALL | re.MULTILINE)\n@@ -131,7 +151,11 @@ def print_result_table(model_name, pass_results):\n \n \n def needle_evaluator(\n-    model_output: str, ground_truth: str, repo_info: Dict, lang: str\n+    model_output: str,\n+    ground_truth: str,\n+    repo_info: Dict,\n+    lang: str,\n+    ignore_comments: bool,\n ) -> Tuple[Result, str, float]:\n     contents = repo_info[\"content\"]\n     needles = repo_info[\"needles\"]\n@@ -139,6 +163,8 @@ def needle_evaluator(\n     best_target = None\n     best_similarity = 0\n     sanitized_output = sanitize_output(model_output, lang)\n+    if ignore_comments:\n+        sanitized_output = remove_comments(sanitized_output, lang)\n     for needle in needles:\n         current_path = needle[\"path\"]\n         current_name = needle[\"name\"]\n@@ -147,6 +173,8 @@ def needle_evaluator(\n                 needle[\"start_line\"] : needle[\"end_line\"]\n             ]\n         )\n+        if ignore_comments:\n+            current_func = remove_comments(current_func, lang)\n \n         current_similarity = compute_function_similarity(sanitized_output, current_func)\n         if current_similarity > best_similarity:\n@@ -227,7 +255,9 @@ def fetch_hf_context(model_name: str) -> str:\n         return \"N/A\"\n \n \n-def compute_score(model_name: str, dataset: Dict, model_output: List[Dict]) -> Dict:\n+def compute_score(\n+    model_name: str, dataset: Dict, model_output: List[Dict], ignore_comments: bool\n+) -> Dict:\n     evaluation_result = defaultdict(list)\n     with progress(f\"Scoring {model_name}\") as pbar:\n         for result in pbar.track(model_output):\n@@ -239,7 +269,7 @@ def compute_score(model_name: str, dataset: Dict, model_output: List[Dict]) -> D\n \n             model_output = model_outputs[0]\n             verdict, best_target, best_similarity = needle_evaluator(\n-                model_output, ground_truth, repo_info, lang\n+                model_output, ground_truth, repo_info, lang, ignore_comments\n             )\n \n             is_best_similar = False\n@@ -350,7 +380,9 @@ def save_json(output_json, result_path) -> None:\n             json.dump(output_json, f)\n \n \n-def compute_main(model_output_path: str, dataset_path: str = None):\n+def compute_main(\n+    model_output_path: str, ignore_comments: bool = False, dataset_path: str = None\n+):\n     if dataset_path is None:\n         dataset = get_repoqa_data()\n     else:\n@@ -365,7 +397,7 @@ def compute_main(model_output_path: str, dataset_path: str = None):\n     file_base, _ = os.path.splitext(model_output_path)\n     result_path = file_base + \"-SCORES.json\"\n     model_name = get_model_name(model_output_path)\n-    output_json = compute_score(model_name, dataset, model_outputs)\n+    output_json = compute_score(model_name, dataset, model_outputs, ignore_comments)\n     save_json(output_json, result_path)\n \n \ndiff --git a/repoqa/search_needle_function.py b/repoqa/search_needle_function.py\nindex 1ba0678..7bbb809 100644\n--- a/repoqa/search_needle_function.py\n+++ b/repoqa/search_needle_function.py\n@@ -166,6 +166,7 @@ def evaluate_model(\n     caching: bool = True,  # if enabled, will cache the tasks which can be used to resume\n     system_message: str = None,\n     dataset_path: str = None,\n+    ignore_comments: bool = False,\n     trust_remote_code: bool = False,\n ):\n     if backend is None:\n@@ -357,7 +358,7 @@ def evaluate_model(\n \n     file_base, _ = os.path.splitext(model_output_path)\n     result_path = file_base + \"-SCORES.json\"\n-    output_json = compute_score(model, dataset, model_outputs)\n+    output_json = compute_score(model, dataset, model_outputs, ignore_comments)\n     save_json(output_json, result_path)\n \n \n",
+  "github_state": "closed",
+  "github_created_at": "2024-05-05T01:05:32Z",
+  "github_updated_at": "2024-05-19T01:21:43Z",
+  "github_author": "JialeTomTian",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2024-05-19T01:21:42Z",
+  "github_merged_at": "2024-05-19T01:21:42Z",
+  "candidate_benchmark_names": [
+    "repoqa"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "reviewed_at": "2026-12-12T17:25:18Z",
+  "checked_urls": [
+    "https://github.com/evalplus/repoqa/pull/39"
+  ],
+  "decision_note": "Feature PR, not a defect report. It adds an opt-in `--ignore-comments` flag to repoqa/compute_score.py that strips comments from the model output and ground-truth needle before similarity scoring. Per maintainer discussion in the thread (\"make this feature an option\"), the default scoring behavior is unchanged. No claim that the existing evaluator or dataset is wrong, so this is outside benchmark defect scope."
+}

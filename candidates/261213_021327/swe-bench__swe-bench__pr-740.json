@@ -1,0 +1,34 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/pull/740",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_pr",
+  "github_number": 740,
+  "title": "fix(harness): evaluate named task-repo instances outside the default split",
+  "body": "#### Reference Issues/PRs\n\nThe existing [test for named task IDs](https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/tests/test_task_repo.py#L171) captures this behavior for the instance loader. This extends coverage to prediction selection.\n\n#### What does this implement/fix?\n\nWhen repairing a task on an unpublished split, selecting that ID and using gold predictions loads its patch successfully. Evaluation then fails with “Some prediction IDs not found in dataset!” because the validation step reloads only the default split.\n\nFor a task repo with explicit IDs, validate predictions against all tasks in the tree before applying the existing ID filter. This also allows a full predictions file when evaluating a subset. Unknown prediction IDs still fail. Runs without named tasks retain their split restriction, and published dataset loading is unchanged.\n\n#### Any other comments?\n\nI ran `uv run --no-sync pytest -q tests/test_task_repo.py tests/test_gold_patch_source.py tests/test_run_metadata.py tests/test_modal_task_repo.py` on a local checkout. One new test failed before the change and all 24 passed afterward. The fixture uses real task files on disk. No images were built and no remote evaluations were run. Codex assisted with investigation, implementation and tests.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/swebench/harness/run_evaluation.py b/swebench/harness/run_evaluation.py\nindex bf9680f8d..475ec259b 100644\n--- a/swebench/harness/run_evaluation.py\n+++ b/swebench/harness/run_evaluation.py\n@@ -554,8 +554,12 @@ def get_dataset_from_preds(\n     If instance_ids is provided, only return instances with those IDs.\n     If exclude_completed is True, only return instances that have not been run yet.\n     \"\"\"\n-    # load dataset\n-    dataset = load_instances(dataset_name, split, None, task_repo)\n+    # A named task can be in any split. Validate the entire predictions file\n+    # against the repo before narrowing it to the requested IDs below.\n+    if task_repo and instance_ids:\n+        dataset = load_task_repo(task_repo)\n+    else:\n+        dataset = load_instances(dataset_name, split, None, task_repo)\n     dataset_ids = {i[\"instance_id\"] for i in dataset}\n \n     if instance_ids:\ndiff --git a/tests/test_task_repo.py b/tests/test_task_repo.py\nindex 2d2ab52ee..cc7ef1ecb 100644\n--- a/tests/test_task_repo.py\n+++ b/tests/test_task_repo.py\n@@ -189,3 +189,34 @@ def test_an_empty_split_names_what_the_repo_holds(tmp_path):\n \n     with pytest.raises(ValueError, match=\"no tasks in split 'test'.*py_noop\"):\n         load_instances(\"unused\", \"test\", None, str(tmp_path))\n+\n+\n+def test_named_gold_prediction_from_an_unpublished_split(tmp_path, monkeypatch):\n+    from swebench.harness import run_evaluation\n+    from swebench.harness.utils import get_predictions_from_file\n+\n+    monkeypatch.setattr(run_evaluation, \"RUN_EVALUATION_LOG_DIR\", tmp_path / \"logs\")\n+    _config(tmp_path, splits=(\"test\",))\n+    _task(tmp_path, \"a__a-1\", split=\"test\")\n+    _task(tmp_path, \"c__c-3\", split=\"deprecated\")\n+    repo = str(tmp_path)\n+    ids = [\"c__c-3\"]\n+    gold = get_predictions_from_file(\"gold\", \"unused\", \"test\", repo, ids)\n+    predictions = {p[\"instance_id\"]: p for p in gold}\n+\n+    def select(requested):\n+        return run_evaluation.get_dataset_from_preds(\n+            \"unused\", \"test\", requested, predictions, \"run\", False, task_repo=repo\n+        )\n+\n+    assert [i[\"instance_id\"] for i in select(ids)] == ids\n+    # Ordinary runs must still respect the split.\n+    with pytest.raises(ValueError, match=\"c__c-3\"):\n+        select(None)\n+\n+    # A full predictions file may also have valid, unselected tasks.\n+    predictions[\"a__a-1\"] = {**gold[0], \"instance_id\": \"a__a-1\"}\n+    assert [i[\"instance_id\"] for i in select(ids)] == ids\n+    predictions[\"unknown\"] = {**gold[0], \"instance_id\": \"unknown\"}\n+    with pytest.raises(ValueError, match=\"unknown\"):\n+        select(ids)\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-12T16:10:40Z",
+  "github_updated_at": "2026-12-12T16:10:40Z",
+  "github_author": "ls-787",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-12T18:25:34Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/pull/740",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/run_evaluation.py#L515-L577",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/task/repo.py",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/tests/test_task_repo.py#L171"
+  ],
+  "decision_note": "Rejected: outside benchmark defect scope. The PR (open, unmerged) changes get_dataset_from_preds in swebench/harness/run_evaluation.py so that, when a local task repo (--task_repo) is used with explicit instance IDs, predictions are validated against every task in the repo instead of only the requested split. At main 02e7a74 (https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/run_evaluation.py#L542-L577) the validation does call load_instances(dataset_name, split, None, task_repo), which restricts to the default split, so a gold run on a task sitting in an unpublished split (e.g. dev/deprecated) fails with \"Some prediction IDs not found in dataset!\". This only affects the maintainer workflow of repairing/authoring tasks that are not part of any published split; the PR body itself states that published dataset loading is unchanged and runs without named tasks keep their split restriction. No task in the current published SWE-bench / Verified / Multimodal / Multilingual test splits is mis-graded or blocked, so this is harness developer-tooling behavior, not a benchmark defect."
+}

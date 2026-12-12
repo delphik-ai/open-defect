@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/pull/64",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_pr",
+  "github_number": 64,
+  "title": "fix(cv-dbm): sync hardened FID parsers into the adapter branch's tasks/ snapshot",
+  "body": "Companion to #63. The `harbor-adapter` branch tracks its own `tasks/` snapshot (used for the small test renders), and both cv-dbm parsers there were still at the initial-release version whose `re.search(r\"FID(?:\\s*score)?:\\s*([\\d.]+)\")` takes the integer `0` from the ImageNet inception tqdm bar (`FID:   0%|...`) as the FID, zeroing `best_fid_Imagenet`.\n\nSync the hardened parsers (findall + require a decimal + take the last match + evaluator-dict fallback + scientific-notation tolerance) for `cv-dbm-sampler` and `cv-dbm-scheduler`, byte-identical to the `main`/dev versions, so a render sourced from this snapshot can't resurrect the bug.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/cv-dbm-sampler/parser.py b/tasks/cv-dbm-sampler/parser.py\nindex ed30a8a61..10a873dfd 100644\n--- a/tasks/cv-dbm-sampler/parser.py\n+++ b/tasks/cv-dbm-sampler/parser.py\n@@ -10,11 +10,24 @@ class Parser(OutputParser):\n     def parse(self, cmd_label: str, raw_output: str) -> ParseResult:\n         metrics = {}\n         feedback = \"\"\n-        # Match \"FID: <number>\" or \"FID score: <number>\"\n-        fid_match = re.search(r\"FID(?:\\s*score)?:\\s*([\\d.]+)\", raw_output, re.IGNORECASE)\n+        # Extract the FID value. Require a decimal point and take the LAST match:\n+        # when the FID reference statistics are generated on the fly (precomputed\n+        # assets/stats/fid_imagenet_256_val.npz missing), the inception feature\n+        # loop prints a tqdm bar \"FID:   0%|...\", \"FID:   1%|...\" etc. A greedy\n+        # \"[\\d.]+\" matched the integer \"0\" from that progress bar instead of the\n+        # real \"FID: 5.55\" result line, zeroing best_fid_Imagenet. tqdm\n+        # percentages are integers; the real FID is always fractional, so\n+        # \\d+\\.\\d+ skips the bar and matches the result line (an optional\n+        # exponent tolerates scientific notation).\n+        _fid_vals = re.findall(\n+            r\"FID(?:\\s*score)?:\\s*(\\d+\\.\\d+(?:[eE][+-]?\\d+)?)\", raw_output, re.IGNORECASE\n+        )\n         # Also match dict format: {'fid': np.float64(<number>), ...}\n-        if not fid_match:\n-            fid_match = re.search(r\"'fid':\\s*(?:np\\.float64\\()?([\\d.]+)\", raw_output)\n+        if not _fid_vals:\n+            _fid_vals = re.findall(\n+                r\"'fid':\\s*(?:np\\.float64\\()?(\\d+\\.\\d+(?:[eE][+-]?\\d+)?)\", raw_output\n+            )\n+        fid_str = _fid_vals[-1] if _fid_vals else None\n         \n         # NFE budget enforcement: reject if the karras_sample wrapper reports\n         # ACTUAL_NFE > EXPECTED_NFE (agent double-denoised / Heun-corrected\n@@ -36,8 +49,8 @@ def parse(self, cmd_label: str, raw_output: str) -> ParseResult:\n                 f\"result is REJECTED and not recorded.\"\n             )\n             # Do not write metrics — leaderboard row stays empty\n-        elif fid_match:\n-            fid_val = round(float(fid_match.group(1)), 3)\n+        elif fid_str:\n+            fid_val = round(float(fid_str), 3)\n             # Key by env label so both envs' FIDs survive in the leaderboard\n             # (a bare \"fid\" key makes the second env overwrite the first).\n             # Mirror to best_fid_<label> for score_spec compatibility.\ndiff --git a/tasks/cv-dbm-scheduler/parser.py b/tasks/cv-dbm-scheduler/parser.py\nindex d0c14740e..f346b2271 100644\n--- a/tasks/cv-dbm-scheduler/parser.py\n+++ b/tasks/cv-dbm-scheduler/parser.py\n@@ -10,9 +10,22 @@ class Parser(OutputParser):\n     def parse(self, cmd_label: str, raw_output: str) -> ParseResult:\n         metrics = {}\n         feedback = \"\"\n-        fid_match = re.search(r\"FID(?:\\s*score)?:\\s*([\\d.]+)\", raw_output, re.IGNORECASE)\n-        if fid_match:\n-            fid_val = float(fid_match.group(1))\n+        # Require a decimal point and take the LAST match: when FID reference\n+        # statistics are generated on the fly, the inception feature loop prints a\n+        # tqdm bar \"FID:   0%|...\" whose integer \"0\" a greedy \"[\\d.]+\" would match\n+        # instead of the real \"FID: 5.55\" result line (zeroing best_fid). tqdm\n+        # percentages are integers; the real FID is fractional, so \\d+\\.\\d+ skips\n+        # the bar (an optional exponent tolerates scientific notation). Mirrors\n+        # the fix in tasks/cv-dbm-sampler/parser.py.\n+        _fid_vals = re.findall(\n+            r\"FID(?:\\s*score)?:\\s*(\\d+\\.\\d+(?:[eE][+-]?\\d+)?)\", raw_output, re.IGNORECASE\n+        )\n+        if not _fid_vals:\n+            _fid_vals = re.findall(\n+                r\"'fid':\\s*(?:np\\.float64\\()?(\\d+\\.\\d+(?:[eE][+-]?\\d+)?)\", raw_output\n+            )\n+        if _fid_vals:\n+            fid_val = float(_fid_vals[-1])\n             label = cmd_label.replace(\"-\", \"_\")\n             metrics[\"fid\"] = fid_val\n             metrics[\"best_fid\"] = fid_val\n",
+  "github_state": "closed",
+  "github_created_at": "2026-07-16T06:19:11Z",
+  "github_updated_at": "2026-07-16T11:28:11Z",
+  "github_author": "Imbernoulli",
+  "github_author_association": "OWNER",
+  "github_closed_at": "2026-07-16T11:28:07Z",
+  "github_merged_at": "2026-07-16T11:28:07Z",
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "mls-bench-lite",
+  "scope": "task_specific",
+  "task_names": [
+    "cv-dbm-sampler"
+  ],
+  "linked_defect_id": "mls-bench-lite__imbernoulli__mls-bench__pr-10",
+  "resolution": "fixed",
+  "summary": "Follow-up fix for the cv-dbm-sampler FID parser defect. The harbor-adapter branch keeps its own tasks/ snapshot, and its tasks/cv-dbm-sampler/parser.py still used re.search(r\"FID(?:\\s*score)?:\\s*([\\d.]+)\"). That regex matches the integer 0 from the tqdm bar \"FID:   0%|...\" printed while FID reference statistics are generated, so best_fid_Imagenet is recorded as 0. Owner-authored PR #64 (merged 2026-07-16) synced the hardened parser (findall, decimal required, last match, evaluator-dict fallback) into that snapshot so renders from the adapter branch cannot bring the bug back.",
+  "decision_note": "Benchmark: mls-bench-lite. cv-dbm-sampler is in the Lite task list (https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-modal-lite.yaml). cv-dbm-scheduler, the other task this PR touches, is not in the Lite list, so it is not counted. Audit: L2 (source read). Social proof: owner-authored PR, merged into harbor-adapter as commit https://github.com/imbernoulli/mls-bench/commit/23e0c7b76a1f31efdac893c8e4d879d3e5aa5f2d. Before the merge, the adapter-branch parser still had the greedy first-match regex (https://github.com/imbernoulli/mls-bench/blob/c40eef464dec7d2a7f862def4f647237ae49fb32/tasks/cv-dbm-sampler/parser.py, line 14). After the merge it uses re.findall with \\d+\\.\\d+ and takes the last match (https://github.com/imbernoulli/mls-bench/blob/23e0c7b76a1f31efdac893c8e4d879d3e5aa5f2d/tasks/cv-dbm-sampler/parser.py). Same root cause as the canonical cv-dbm-sampler defect from PR #10: the tqdm \"FID:   0%\" bar is parsed as FID 0. This PR is a companion of #63 and only extends the same fix to the adapter snapshot, so it is duplicate evidence of that defect and the defect stays fixed.",
+  "reviewed_at": "2026-12-12T17:50:09Z",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/pull/64",
+    "https://github.com/imbernoulli/mls-bench/commit/23e0c7b76a1f31efdac893c8e4d879d3e5aa5f2d",
+    "https://github.com/imbernoulli/mls-bench/blob/c40eef464dec7d2a7f862def4f647237ae49fb32/tasks/cv-dbm-sampler/parser.py",
+    "https://github.com/imbernoulli/mls-bench/blob/23e0c7b76a1f31efdac893c8e4d879d3e5aa5f2d/tasks/cv-dbm-sampler/parser.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-modal-lite.yaml",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/10",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/63"
+  ]
+}

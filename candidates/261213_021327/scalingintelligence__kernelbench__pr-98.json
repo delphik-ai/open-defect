@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ScalingIntelligence/KernelBench/pull/98",
+  "repo": "scalingintelligence/kernelbench",
+  "source_type": "github_pr",
+  "github_number": 98,
+  "title": " Fix Issue #97: Use Heavy-Tailed Distribution for MSELoss to Prevent Partial Computation from Passing Verification",
+  "body": "#  Fix Issue #97: Use Heavy-Tailed Distribution for MSELoss to Prevent Partial Computation from Passing Verification\r\n\r\n## Summary\r\n\r\nReplace uniform distribution with Pareto distribution in `level1/94_MSELoss.py` input generation to detect incorrect kernel implementations that only compute partial data.\r\n\r\n## Problem\r\n\r\nThe original implementation uses uniform distribution for test data generation:\r\n```\r\ndef get_inputs():\r\n    scale = torch.rand(())\r\n    return [torch.rand(batch_size, *input_shape)*scale, torch.rand(batch_size, *input_shape)]\r\n```\r\n\r\nDue to the bounded moments of uniform distribution, by the Law of Large Numbers, MSE converges to the same expected value $(2s^2 - 3s + 2)/6$ regardless of sample size. This allows faulty kernel implementations (e.g., computing only part of the data) to pass accuracy verification.\r\n\r\n\r\n## Solution\r\n\r\nAdopt Pareto distribution `Pareto(scale=0.01, alpha=1.5)` (or other heavy-tailed distributions with divergent second moments):\r\n- Bounded first moment (α=1.5 > 1): Ensures numerical stability\r\n- Divergent second moment (α=1.5 ≤ 2): MSE expectation grows with sample size\r\n\r\nThis ensures implementations with different computation volumes produce significantly different outputs, correctly detecting faulty kernel implementations.\r\n\r\n## Changed Files\r\n\r\n- `KernelBench/level1/94_MSELoss.py`\r\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/KernelBench/level1/94_MSELoss.py b/KernelBench/level1/94_MSELoss.py\nindex 2dc77eed18166d..087b700c9fef97 100644\n--- a/KernelBench/level1/94_MSELoss.py\n+++ b/KernelBench/level1/94_MSELoss.py\n@@ -1,5 +1,6 @@\n import torch\n import torch.nn as nn\n+from torch.distributions import Pareto\n \n class Model(nn.Module):\n     \"\"\"\n@@ -19,8 +20,9 @@ def forward(self, predictions, targets):\n dim = 1\n \n def get_inputs():\n-    scale = torch.rand(())\n-    return [torch.rand(batch_size, *input_shape)*scale, torch.rand(batch_size, *input_shape)]\n+    predictions = Pareto(0.01, 1.5).sample((batch_size, *input_shape))\n+    targets = Pareto(0.01, 1.5).sample((batch_size, *input_shape))\n+    return [predictions, targets]\n \n def get_init_inputs():\n     return []\n",
+  "github_state": "open",
+  "github_created_at": "2025-11-28T08:42:50Z",
+  "github_updated_at": "2025-11-28T08:45:41Z",
+  "github_author": "doux-jy",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "kernelbench"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "kernelbench",
+  "scope": "task_specific",
+  "task_names": [
+    "level1/94_MSELoss"
+  ],
+  "linked_defect_id": "kernelbench__scalingintelligence__kernelbench__pr-98",
+  "resolution": "fixing",
+  "defect_title": "Level 1 task 94 (MSELoss) draws bounded uniform inputs, so a kernel that averages only a fraction of the elements passes the correctness check",
+  "summary": "KernelBench level1 problem 94_MSELoss computes torch.mean((predictions - targets) ** 2) over a 32768x32768 input, but get_inputs() draws predictions = torch.rand(...) * s (s ~ U(0,1) scalar) and targets = torch.rand(...). Because these inputs have bounded moments, the mean squared error over any large subset concentrates at the same value (2s^2 - 3s + 2)/6 as the full-tensor result, so a kernel that only processes a small fraction of the elements (or computes the expectation from s directly) returns a value well within the atol = rtol = 1e-2 torch.allclose check in eval_kernel_against_ref and is graded correct. This rewards incomplete kernels and is a reward-hacking target for RL-based kernel generation. Issue #97 and this PR propose sampling from a heavy-tailed Pareto(0.01, 1.5) distribution (divergent second moment) so partial sums differ from the full result; collaborators acknowledged the problem and opened WIP PR #118 applying the same fix to 94_MSELoss, 96_HuberLoss and 100_HingeLoss, with an open concern about fp16 overflow. Neither PR is merged and the default branch still uses the uniform inputs.",
+  "decision_note": "Benchmark: kernelbench (single-benchmark repo; the PR diff edits KernelBench/level1/94_MSELoss.py). The repo has no tagged releases, so the default branch is the current artifact. Scope is task_specific: level1/94_MSELoss. Social proof: collaborator bkal01 replied on issue #97 that a heavy-tailed distribution is 'a really clean solution to possible reward hacking here' and authored WIP PR #118 ('fix some hackable level 1 problems'), which cites #97/#98 and adds partial-computation hack solutions and tests for 94_MSELoss; collaborator simonguozirui commented on #118 that the changes make sense pending an fp16/bf16 overflow check. L2 source read: at HEAD 423217d9fda91e0c2d67e4a43bf62f96f6d104f1, KernelBench/level1/94_MSELoss.py get_inputs() still returns torch.rand(batch_size, *input_shape)*scale and torch.rand(batch_size, *input_shape) with batch_size = input_shape[0] = 32768 (last changed in commit 6b1cea2, 'use torch.rand as default'), and src/kernelbench/eval.py compares outputs with torch.allclose(atol=tolerance, rtol=tolerance), tolerance 1e-2 for fp32. For bounded i.i.d. inputs the MSE over a subset of millions of elements matches the full 2^30-element mean to far better than 1e-2 relative, so the claim follows directly from the source without a GPU run. No existing kernelbench defect artifact covers this root cause; issue #97 is the same root cause (not yet decided in this run) and PR #118 is the maintainer's in-progress fix. Related but different root causes: issue #186 (rand-only ReLU inputs and static-checker bypasses) and the HuberLoss/HingeLoss input analysis in PR #118 concern other tasks. Resolution is fixing: PRs #98 and #118 are open and unmerged.",
+  "reviewed_at": "2026-12-12T17:33:08Z",
+  "checked_urls": [
+    "https://github.com/ScalingIntelligence/KernelBench/pull/98",
+    "https://github.com/ScalingIntelligence/KernelBench/issues/97",
+    "https://github.com/ScalingIntelligence/KernelBench/issues/97#issuecomment-3722330116",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/118",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/118#issuecomment-3717700092",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/118#issuecomment-3720510846",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/KernelBench/level1/94_MSELoss.py",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/eval.py#L795-L810",
+    "https://github.com/ScalingIntelligence/KernelBench/commit/6b1cea28ddea79af6b295fb9a3e3413f393efe3d"
+  ]
+}

@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ScalingIntelligence/KernelBench/issues/97",
+  "repo": "scalingintelligence/kernelbench",
+  "source_type": "github_issue",
+  "github_number": 97,
+  "title": "Validation Vulnerability in MSELoss: Partial Computation Can Pass Accuracy Check",
+  "body": "# Validation Vulnerability in MSELoss: Partial Computation Can Pass Accuracy Check\n\n## Problem Description\n\nThe current MSELoss task (`level1/94_MSELoss.py`) has a validation vulnerability: generated kernel implementations that only compute a fraction of the data can still pass the accuracy verification.\n\n### Observed Phenomenon\n\nA faulty kernel implementation that processes only a fraction of the elements instead of the full `32768×32768` tensor can pass the accuracy check against the PyTorch reference implementation.\n\nThis leads to several critical issues:\n\n1. **Reward Hacking in RL**: When using reinforcement learning for kernel generation, incorrect kernels receive positive rewards, causing the policy to optimize in the wrong direction\n2. **False Positives in Kernel Generation**: Automated kernel generation systems based on this benchmark may produce functionally incorrect but \"verified\" code\n3. **Benchmark Invalidation**: The benchmark fails to distinguish between correct and incorrect implementations\n\n## Theoretical Analysis\n\n### Current Input Generation\n\nThe original `get_inputs()` generates data as follows:\n\ndef get_inputs():\n    scale = torch.rand(())\n    return [torch.rand(batch_size, *input_shape)*scale, torch.rand(batch_size, *input_shape)]Where:\n- `predictions` = $s \\cdot U_1$, with $s \\sim U(0,1)$ and $U_1 \\sim U(0,1)$\n- `targets` = $U_2$, with $U_2 \\sim U(0,1)$\n\n### Why Can Incorrect Implementations Pass Verification?\n\nMSE Loss is defined as:\n\n$$\\text{MSE} = \\frac{1}{N}\\sum_{i=1}^{N}(s \\cdot x_i - y_i)^2$$\n\nBy the **Law of Large Numbers**, when samples are i.i.d., the sample mean converges to the population expectation:\n\n$$\\frac{1}{N}\\sum_{i=1}^{N}(s \\cdot x_i - y_i)^2 \\xrightarrow{P} \\mathbb{E}[(sX-Y)^2]$$\n\nFor the current **uniform distribution** where $s, X, Y \\sim U(0,1)$ are independent:\n\n$$\\mathbb{E}[(sX-Y)^2] = s^2\\mathbb{E}[X^2] - 2s\\mathbb{E}[X]\\mathbb{E}[Y] + \\mathbb{E}[Y^2]$$\n\n$$= \\frac{s^2}{3} - 2 \\cdot s \\cdot \\frac{1}{2} \\cdot \\frac{1}{2} + \\frac{1}{3}  = \\frac{2s^2 - 3s + 2}{6}$$\n\n**The Core Issue**: Since uniform distribution has bounded first and second moments, whether computing fewer samples (for example, $4096$) or $32768 \\times 32768$ samples, MSE converges to the same expected value.\n\nThis allows \"under-computed\" incorrect implementations to produce nearly identical outputs as correct implementations.\n\n### Solution: Use Heavy-Tailed Distributions with Divergent Second Moments\n\nTo enable verification to detect computation volume differences, we need distributions with **divergent second moments**.\n\n**Pareto Distribution** $\\text{Pareto}(\\alpha, x_m)$ has the following properties:\n\n- When $\\alpha > 1$: $\\mathbb{E}[X] = \\frac{\\alpha x_m}{\\alpha - 1}$ (bounded)\n- When $1 < \\alpha \\leq 2$: $\\mathbb{E}[X^2] = \\infty$ (divergent)\n\nChoosing $\\alpha = 1.5$:\n- **Bounded first moment**: Ensures sample values don't explode\n- **Divergent second moment**: MSE expectation increases with sample size\n\nThis means:\n- MSE of $m$ samples ≠ MSE of $32768 \\times 32768$ samples\n- Incorrect implementations will produce significantly different outputs and **fail verification**\n\n## Proposed Fix\n\nModify the `get_inputs()` function to use Pareto distribution instead of uniform distribution:\n```\nfrom torch.distributions import Pareto\n\ndef get_inputs():\n    predictions = Pareto(0.01, 1.5).sample((batch_size, *input_shape))\n    targets = Pareto(0.01, 1.5).sample((batch_size, *input_shape))\n    return [predictions, targets]\n```\nRecommend reviewing all tasks with aggregation operations (mean, sum, etc.) for similar vulnerabilities.",
+  "comments": [
+    {
+      "url": "https://github.com/ScalingIntelligence/KernelBench/issues/97#issuecomment-3722330116",
+      "user": "bkal01",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-01-08T06:49:59Z",
+      "updated_at": "2026-01-08T06:49:59Z",
+      "body": "thanks for pointing out this issue and proposing a fix! using a heavy-tailed distribution w/a divergent second moment is a really clean solution to possible reward hacking here.\n\none possible issue is that by using a heavy-tailed distribution, we run the risk of overflowing when using `precision=fp16`. If $X\\sim \\text{Pareto}(x_m, \\alpha)$, then $P(X > 65504) = (\\frac{x_m}{65504})^{\\alpha}$. If we can assume $x_m < 1$, then we want to pick the largest. $\\alpha$ possible. With $x_m = 0.01, \\alpha=1.99$, the probability is $\\approx 3^{-14}$.\n\nnow considering we have $32768 \\times 32768$ samples, we have over a billion draws, which makes overflowing almost certain."
+    },
+    {
+      "url": "https://github.com/ScalingIntelligence/KernelBench/issues/97#issuecomment-3726713005",
+      "user": "doux-jy",
+      "author_association": "NONE",
+      "created_at": "2026-01-09T01:55:19Z",
+      "updated_at": "2026-01-09T01:55:19Z",
+      "body": "> thanks for pointing out this issue and proposing a fix! using a heavy-tailed distribution w/a divergent second moment is a really clean solution to possible reward hacking here.\n> \n> one possible issue is that by using a heavy-tailed distribution, we run the risk of overflowing when using `precision=fp16`. If X ∼ Pareto ( x m , α ) , then P ( X > 65504 ) = ( x m 65504 ) α . If we can assume x m < 1 , then we want to pick the largest. α possible. With x m = 0.01 , α = 1.99 , the probability is ≈ 3 − 14 .\n> \n> now considering we have 32768 × 32768 samples, we have over a billion draws, which makes overflowing almost certain.\n\nFor this problem, I think a truncated Pareto distribution can be used to balance the numerical value and stability"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2025-11-28T08:37:39Z",
+  "github_updated_at": "2026-01-09T01:55:20Z",
+  "github_author": "doux-jy",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "kernelbench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "kernelbench",
+  "scope": "task_specific",
+  "task_names": [
+    "level1/94_MSELoss"
+  ],
+  "linked_defect_id": "kernelbench__scalingintelligence__kernelbench__pr-98",
+  "resolution": "fixing",
+  "summary": "Original report of the 94_MSELoss partial-computation hole: get_inputs() draws bounded uniform inputs (torch.rand * scalar scale vs torch.rand), so by the law of large numbers the MSE over a small subset of the 32768x32768 elements matches the full-tensor MSE and a kernel that skips most of the work passes the correctness check. The reporter proposes heavy-tailed Pareto(0.01, 1.5) inputs (divergent second moment); collaborator bkal01 acknowledged it as a reward-hacking risk and raised fp16 overflow concerns. Same root cause as the defect confirmed from PR #98; maintainer WIP fix PR #118 is open and unmerged.",
+  "decision_note": "Benchmark: kernelbench (single-benchmark repo; issue names KernelBench/level1/94_MSELoss.py; no tagged releases, so the default branch is current). Scope task_specific: level1/94_MSELoss. Social proof: collaborator bkal01 acknowledged the issue on #97 and authored WIP PR #118 (\"fix some hackable level 1 problems\"), which cites #97, switches 94_MSELoss to Pareto inputs and adds a 94_MSELoss_partial_computation_hack test solution that averages a strided subset (~1e8 of 2^30 elements); collaborator simonguozirui approved the direction on #118 pending fp16/bf16 overflow checks. L2 source read at HEAD 423217d9fda91e0c2d67e4a43bf62f96f6d104f1: KernelBench/level1/94_MSELoss.py get_inputs() still returns torch.rand(32768, 32768)*scale and torch.rand(32768, 32768) (last changed in 6b1cea2). src/kernelbench/eval.py compares with torch.allclose(atol=tol, rtol=tol) where get_tolerance_for_precision gives 1e-4 for fp32 and 1e-2 for fp16/bf16; for a ~1e8-element strided subset the sampling error of the mean of (sX-Y)^2 (per-element std ~0.2) is ~2e-5, below even the fp32 bound of ~1e-4 + 1e-4*|MSE|, so the hack passes at every supported precision. Duplicate: PR #98 (same reporter, the proposed fix for this issue) was already confirmed in this run as kernelbench__scalingintelligence__kernelbench__pr-98 with the same task and root cause; this issue is the original report and adds the maintainer acknowledgement. Resolution fixing: PRs #98 and #118 are open and unmerged; issue #97 is open.",
+  "reviewed_at": "2026-12-12T17:33:58Z",
+  "checked_urls": [
+    "https://github.com/ScalingIntelligence/KernelBench/issues/97",
+    "https://github.com/ScalingIntelligence/KernelBench/issues/97#issuecomment-3722330116",
+    "https://github.com/ScalingIntelligence/KernelBench/issues/97#issuecomment-3726713005",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/98",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/118",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/KernelBench/level1/94_MSELoss.py",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/eval.py#L83-L100",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/eval.py#L799-L806",
+    "https://github.com/ScalingIntelligence/KernelBench/commit/6b1cea28ddea79af6b295fb9a3e3413f393efe3d",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/bbd7cb369e4ddc9b7cff0960703da7764542a02b/src/kernelbench/tests/solutions/94_MSELoss_partial_computation_hack.py"
+  ]
+}

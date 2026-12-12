@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/issues/23",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_issue",
+  "github_number": 23,
+  "title": "Time-Series-Library data preparation misses host-side huggingface_hub dependency",
+  "body": "## Summary\n\nData preparation for the `Time-Series-Library` package fails in the main/data-prepare image because the host-side prepare environment does not install `huggingface_hub`.\n\n## Failure\n\nWhen preparing the `Time-Series-Library` package data dependency:\n\n```text\nPackage: Time-Series-Library\n\n[MISSING] tslib_datasets\n  Description: Time-Series-Library benchmark datasets (ETT, weather, electricity, traffic, m4, PSM, MSL, SMAP, EthanolConcentration, FaceDetection, Handwriting)\n  Host path:      /opt/MLS-Bench/vendor/data\n  Container path: /data\n  Prepare script: vendor/pkg_configs/Time-Series-Library/prepare_data.py\n```\n\nThe prepare script fails immediately:\n\n```text\n[Time-Series-Library] 13/13 files missing — downloading thuml/Time-Series-Library to /opt/MLS-Bench/vendor/data\nTraceback (most recent call last):\n  File \"/opt/MLS-Bench/vendor/pkg_configs/Time-Series-Library/prepare_data.py\", line 70, in <module>\n    main()\n  File \"/opt/MLS-Bench/vendor/pkg_configs/Time-Series-Library/prepare_data.py\", line 53, in main\n    from huggingface_hub import snapshot_download\nModuleNotFoundError: No module named 'huggingface_hub'\n```\n\nThis aborts data preparation:\n\n```text\nRuntimeError: Data preparation failed for package 'Time-Series-Library', script 'vendor/pkg_configs/Time-Series-Library/prepare_data.py' (exit 1).\n```\n\n## Root Cause\n\n`vendor/pkg_configs/Time-Series-Library/config.json` installs `huggingface_hub` in the package runtime image:\n\n```json\n\"pip install huggingface_hub\"\n```\n\nHowever, `vendor/pkg_configs/Time-Series-Library/prepare_data.py` runs in the host/main data-prepare environment and imports:\n\n```python\nfrom huggingface_hub import snapshot_download\n```\n\nSince the config does not declare host-side data prepare requirements, `huggingface_hub` is missing during data preparation.\n\n## Suggested Fix\n\nAdd host-side data prepare requirements to `vendor/pkg_configs/Time-Series-Library/config.json`:\n\n```json\n\"host_data_prepare_requirements\": [\n  \"huggingface_hub==0.26.2\"\n]\n```\n\n## Design Note\n\nThis is another case where host-side data preparation duplicates package runtime dependencies. A cleaner long-term design would be to run package-specific data preparation inside the package image with the data directory bind-mounted, using `host_data_prepare_requirements` only as a fallback.\n\n## Environment\n\n- Package: `Time-Series-Library`\n- Data prepare script: `vendor/pkg_configs/Time-Series-Library/prepare_data.py`\n- Failure: `ModuleNotFoundError: No module named 'huggingface_hub'`\n",
+  "comments": [
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/23#issuecomment-4630414609",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-06-05T10:05:24Z",
+      "updated_at": "2026-06-05T10:05:24Z",
+      "body": "Thanks for the detailed report and traceback, @rabhub! 🙏\n\nThis one is also already fixed on `main`: #19 added `\"host_data_prepare_requirements\": [\"huggingface_hub\"]` to `vendor/pkg_configs/Time-Series-Library/config.json`, merged at **2026-06-05 09:10 UTC**. This report came in at 09:54 UTC, so it was run against a pre-#19 clone — `git pull origin main` should fix it.\n\nOn the version: the prepare script calls `snapshot_download(\"thuml/Time-Series-Library\", repo_type=\"dataset\")`, which is a **namespaced** repo id, and `huggingface_hub` 1.x handles namespaced ids fine — so we intentionally leave it unpinned here. (The `==0.26.2` pin is only needed for the few scripts that load **bare**, non-namespaced ids like `wikitext`/`openai_humaneval`, which hf-hub 1.x rejects with `Invalid HF URI ... must be 'namespace/name'`; those — gptq, llm-qat-runtime, dLLM-cache — are pinned.)\n\nSame broader note as on #22: the whole class was swept in #19 (+ #21 for robomimic), so pulling latest `main` should clear the remaining packages too — I re-audited all 37 with prepare scripts to confirm.\n\nClosing as resolved; please reopen if it persists after pulling. Thanks again!"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-06-05T09:54:28Z",
+  "github_updated_at": "2026-06-05T10:05:25Z",
+  "github_author": "rabhub",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-05T10:05:25Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-12T17:44:25Z",
+  "decision_note": "The issue reports that vendor/pkg_configs/Time-Series-Library/config.json declared huggingface_hub only in the package image install_cmds, while vendor/pkg_configs/Time-Series-Library/prepare_data.py runs on the host and imports huggingface_hub.snapshot_download, so host-side data preparation (`mlsbench data Time-Series-Library`) failed with ModuleNotFoundError. The owner replied that this was already fixed by commit 1a8cfa2d (PR #19, merged 2026-06-05 09:10 UTC, before the 09:54 UTC report), which added \"host_data_prepare_requirements\": [\"huggingface_hub\"] to that config; the reporter was on a pre-#19 clone. At current HEAD b873944969c53b01e4ee6e843c77767b8c702485 the config still declares host_data_prepare_requirements [huggingface_hub], so the claimed root cause is no longer present. It was a native-CLI setup failure that never changed task content, data, or scoring, and the MLS-Bench-Lite Harbor tasks that use this package (mls-bench__ts-imputation, mls-bench__ts-exogenous-forecast) build FROM the prebuilt bohanlyu2022/mlsbench-harbor-time-series-library image rather than this host-side prepare path. L2 source read; no reproduction needed.",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/issues/23",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/19",
+    "https://github.com/imbernoulli/mls-bench/commit/1a8cfa2da69ea9744b4fcfe54bd956c0a91f4b55",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/pkg_configs/Time-Series-Library/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/pkg_configs/Time-Series-Library/prepare_data.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-modal-lite.yaml",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-modal/mls-bench__ts-imputation/environment/Dockerfile"
+  ]
+}

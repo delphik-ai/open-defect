@@ -1,0 +1,57 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/issues/18",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_issue",
+  "github_number": 18,
+  "title": "llm-qat-runtime data preparation needs pinned host-side HF dependencies",
+  "body": "## Summary\n\nData preparation for the `llm-qat-runtime` package fails in the main/data-prepare image because the host-side prepare environment does not install/pin the Python dependencies used by the package's data scripts.\n\nThis package needs host-side `huggingface_hub` and `datasets`, but they should be pinned to compatible versions. Installing the latest `huggingface_hub` can trigger a second failure when preparing WikiText-2.\n\n## Failure 1: missing `huggingface_hub`\n\nWhen preparing data for `llm-qat-algorithm`, the first missing dependency is `pythia-1.4b`, which runs:\n\n```text\nvendor/data_scripts/llm-qat-runtime/prepare_pythia.py\n```\n\nThe script fails immediately:\n\n```text\nTraceback (most recent call last):\n  File \"/opt/MLS-Bench/vendor/data_scripts/llm-qat-runtime/prepare_pythia.py\", line 87, in <module>\n    main()\n  File \"/opt/MLS-Bench/vendor/data_scripts/llm-qat-runtime/prepare_pythia.py\", line 52, in main\n    from huggingface_hub import snapshot_download\nModuleNotFoundError: No module named 'huggingface_hub'\n```\n\nThis aborts the whole data preparation flow:\n\n```text\nRuntimeError: Data preparation failed for package 'llm-qat-runtime', script 'vendor/data_scripts/llm-qat-runtime/prepare_pythia.py' (exit 1).\n```\n\n## Failure 2: incompatible latest `huggingface_hub`\n\nAfter adding an unpinned `huggingface_hub` dependency, `prepare_pythia.py` can complete successfully:\n\n```text\npythia-1.4b: done (/opt/MLS-Bench/vendor/data/pythia-1.4b, 5.86 GB)\n```\n\nHowever, the next data script fails while loading WikiText-2:\n\n```text\n[INFO] Running prepare script for 'llm-qat-runtime' (1 missing dep): vendor/data_scripts/llm-qat-runtime/prepare_wikitext2.py\nDownloading WikiText-2 (raw v1)...\nwikitext2: FAILED - Invalid HF URI 'hf://datasets/wikitext@b08601e04326c79dfdd32d625aee71d232d685c3/.huggingface.yaml'. Repository id must be 'namespace/name', got 'wikitext'.\n```\n\nThis appears to be caused by an incompatible `huggingface_hub` version being installed in the host data-prepare environment. The package runtime image already uses an older compatible stack.\n\n## Root Cause\n\n`vendor/pkg_configs/llm-qat-runtime/config.json` installs the required dependencies in the package runtime image:\n\n```json\n\"pip install --no-cache-dir transformers==4.46.3 accelerate safetensors huggingface_hub sentencepiece protobuf\",\n\"pip install --no-cache-dir datasets\"\n```\n\nHowever, data preparation runs in the host/main data-prepare environment, not inside the package runtime image. The package config currently does not declare `host_data_prepare_requirements`, so the prepare scripts do not have access to the required dependency stack.\n\nThe second data script also requires `datasets`:\n\n```text\nvendor/data_scripts/llm-qat-runtime/prepare_wikitext2.py\n```\n\n## Suggested Fix\n\nAdd pinned host-side data prepare requirements to `vendor/pkg_configs/llm-qat-runtime/config.json`:\n\n```json\n\"host_data_prepare_requirements\": [\n  \"huggingface_hub==0.26.2\",\n  \"datasets==3.1.0\"\n]\n```\n\nThese versions match the package runtime's dependency set closely enough to avoid the HF URI parsing failure while still providing:\n\n- `huggingface_hub.snapshot_download` for `prepare_pythia.py`\n- `datasets.load_dataset` for `prepare_wikitext2.py`\n\n## Environment\n\n- Task: `llm-qat-algorithm`\n- Package: `llm-qat-runtime`\n- Data prepare script: `vendor/data_scripts/llm-qat-runtime/prepare_pythia.py`\n- Follow-up data prepare script: `vendor/data_scripts/llm-qat-runtime/prepare_wikitext2.py`\n- Failures:\n  - `ModuleNotFoundError: No module named 'huggingface_hub'`\n  - `Invalid HF URI 'hf://datasets/wikitext@.../.huggingface.yaml'`\n",
+  "comments": [
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/18#issuecomment-4629824312",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-06-05T09:01:30Z",
+      "updated_at": "2026-06-05T09:01:30Z",
+      "body": "Thanks @rabhub — great catch, especially the second (WikiText-2) failure. Fixed in #19 with `huggingface_hub==0.26.2` + `datasets==3.1.0`. Root cause confirmed: hf-hub 1.x rejects bare repo ids like `wikitext` (independent of the datasets version), and datasets 4.x dropped `trust_remote_code`. We reproduced both `Invalid HF URI` failures and verified `prepare_pythia.py` + `prepare_wikitext2.py` complete with the pinned stack."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-06-05T08:14:18Z",
+  "github_updated_at": "2026-06-05T09:10:21Z",
+  "github_author": "rabhub",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-05T09:10:21Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "mls-bench-lite",
+  "scope": "task_specific",
+  "task_names": [
+    "llm-qat-algorithm"
+  ],
+  "linked_defect_id": "mls-bench-lite__imbernoulli__mls-bench__issue-18",
+  "resolution": "fixed",
+  "defect_title": "llm-qat-runtime package config lacks pinned host data-prep requirements, so preparing llm-qat-algorithm data (Pythia-1.4B, WikiText-2) fails",
+  "summary": "The llm-qat-runtime package config declared no host_data_prepare_requirements, but its host-side prep scripts import huggingface_hub (prepare_pythia.py) and datasets (prepare_wikitext2.py). `mlsbench data llm-qat-runtime` failed with ModuleNotFoundError, and with an unpinned huggingface_hub 1.x the bare dataset id `wikitext` is rejected (Invalid HF URI). This blocked the data needed by llm-qat-algorithm. Fixed by pinning huggingface_hub==0.26.2 and datasets==3.1.0 in merged PR #19.",
+  "decision_note": "Benchmark: mls-bench-lite. llm-qat-algorithm is in the MLS-Bench-Lite task list (README, harbor/run-modal-lite.yaml) and its tasks/llm-qat-algorithm/config.json uses package llm-qat-runtime. Defect: in the initial public release (b37a7e71) vendor/pkg_configs/llm-qat-runtime/config.json had no host_data_prepare_requirements, while vendor/data_scripts/llm-qat-runtime/prepare_pythia.py imports huggingface_hub.snapshot_download and prepare_wikitext2.py imports datasets.load_dataset. `mlsbench data` runs prepare scripts on the host with only pyyaml+packaging plus declared host requirements, so prep failed with ModuleNotFoundError; an unpinned huggingface_hub (1.x) then rejects the bare repo id `wikitext` with \"Invalid HF URI\". Social proof: the owner acknowledged and said they reproduced both failures (issue comment), and fixed it in owner-authored PR #19 (merged 2026-06-05, merge commit d1c2cafc): commit 1a8cfa2d adds host_data_prepare_requirements [huggingface_hub, datasets] and commit 6dfd516c (\"Addresses #17, #18\") pins huggingface_hub==0.26.2 + datasets==3.1.0. Current HEAD b8739449 contains the pins. The failure is a loud setup crash in the native mlsbench data path, not a scoring error; the prebuilt Harbor image bundles data. PR #19 fixed the same class of omission in other per-package configs (#12-#17); those are separate packages and tasks, and no existing mls-bench-lite artifact covers llm-qat-runtime. L2 source read; no reproduction needed. Resolution fixed.",
+  "reviewed_at": "2026-12-12T17:45:00Z",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/issues/18",
+    "https://github.com/Imbernoulli/MLS-Bench/issues/18#issuecomment-4629824312",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/19",
+    "https://github.com/imbernoulli/mls-bench/commit/d1c2cafc66ba0419e715b937dacee96231b0f161",
+    "https://github.com/imbernoulli/mls-bench/commit/1a8cfa2da69ea9744b4fcfe54bd956c0a91f4b55",
+    "https://github.com/imbernoulli/mls-bench/commit/6dfd516c450cd61a816ce50909bbceaa26a38617",
+    "https://github.com/imbernoulli/mls-bench/blob/b37a7e71fe62dd1314701a77cc45010fa62380bf/vendor/pkg_configs/llm-qat-runtime/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/pkg_configs/llm-qat-runtime/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/data_scripts/llm-qat-runtime/prepare_pythia.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/data_scripts/llm-qat-runtime/prepare_wikitext2.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/llm-qat-algorithm/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-modal-lite.yaml"
+  ]
+}

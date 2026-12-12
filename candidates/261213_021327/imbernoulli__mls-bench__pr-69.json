@@ -1,0 +1,68 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/pull/69",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_pr",
+  "github_number": 69,
+  "title": "Fix false edit-guard failures for single ranges",
+  "body": "## Why\n\nThe verifier can reject a valid single-range edit when `SequenceMatcher` aligns a repeated boundary line inside the editable replacement and reports the unchanged fixed suffix as deleted.\n\n## What changed\n\n- Treat anchored pristine prefix and suffix equality as a complete proof for a single editable interval.\n- Retain the line-level `SequenceMatcher` backstop for multiple disjoint ranges.\n- Add a regression test with a repeated suffix line.\n\n## Validation\n\n- `uv run --no-project --with pytest python -m pytest harbor_adapter/tests/test_score_task.py -q -k edit_guard` (4 passed)",
+  "comments": [
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/pull/69#issuecomment-5114165866",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-07-29T06:47:47Z",
+      "updated_at": "2026-07-29T06:47:47Z",
+      "body": "/codex review"
+    },
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/pull/69#issuecomment-5114563458",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-07-29T07:35:07Z",
+      "updated_at": "2026-07-29T07:35:07Z",
+      "body": "Thank you — this is a real bug in our verifier and a well-targeted fix. We appreciate you tracking it down and writing the regression test for it.\n\nWe verified the reasoning holds. With a single editable interval, `startswith(prefix)` (`score_task.py:138`), `endswith(suffix)` (`:147`) and the non-overlap check (`:185`) already prove byte-for-byte that `current == prefix + anything + suffix`, so the `SequenceMatcher` pass can only add false positives there. We ran the shipped guard and your patched guard side by side over 17 cases: every attack is still denied (delete/modify a fixed head or tail line, append past the tail, prepend before the head, reorder fixed lines, re-create the tail inside the edit and drop the real one, whitespace-only change to a fixed line, move a fixed line into the body, plus the `end=-1` variants). Exactly one behaviour changes — the false reject you identified. Keeping the backstop for multiple ranges is also the right call; `test_edit_guard_rejects_deleted_fixed_separator_with_duplicate_in_editable` is a case the anchors alone cannot catch.\n\n**Measured impact.** Using each task's real `tests/meta/pristine` file and its real range from `tests/meta/config.json`, over four edit shapes that touch only the editable region: 110 of 140 tasks declare exactly one editable range, and 4 of them reject a legal \"replace the stub with a shorter implementation\" today — `causal-discovery-discrete`, `causal-observational-linear-gaussian`, `mlsys-sparse-attention-inference`, `security-adversarial-attack-sparse-l0`. All four share a shape: the fixed suffix is a `# =====` banner that also appears *inside* the editable region, so an agent that drops the duplicate banner while rewriting the stub lets the matcher align the surviving copy with the editable occurrence. And it is not a warning — `test.sh` turns guard `rc=10` into `reward.txt = 0` and never runs the eval. After your fix: 0 of 4.\n\n**One thing the PR is missing, which is why we opened #72.** The fix lands in `harbor_adapter/src/mls_bench/task-template/tests/score_task.py`, but that file is not what runs. Each rendered task ships its own `harbor/tasks/<task>/tests/score_task.py` — a plain copy, no Jinja substitution, byte-identical to the template across all 140. So as it stands the PR would merge and change nothing for any agent. #72 carries your commit unchanged with authorship preserved, syncs the fixed verifier into all 140 bundles, and adds a test that fails on template/rendered drift so this cannot silently recur. We opened it separately only because the fork does not allow maintainer pushes — happy to close #72 instead if you would rather add the sync here.\n\n**Scope, for the record.** This code path is Harbor-only. Our internal harness enforces editable ranges through a different mechanism, so none of the results in the paper are affected. The internal implementation and the public Harbor copy have diverged in places and this fix simply had not been carried across; we re-checked the leaderboard numbers and they are unaffected.\n\nWhile reviewing we also found a second, independent gap in the same guard — the agent-created-file sweep was scoped to guarded package prefixes, but `package_envs.json` puts `/workspace` itself on `PYTHONPATH` for 10 tasks, so a root-level `sitecustomize.py` survived into the eval. That is fixed in a separate commit in #72, along with `test_allow_create_false_outside_prefix`, which had been red on `main`.\n\nThanks again — good catch."
+    },
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/pull/69#issuecomment-5119924927",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-07-29T15:25:37Z",
+      "updated_at": "2026-07-29T15:25:37Z",
+      "body": "Merged as part of #72 — your commit is in `main` with authorship preserved (`67459c88`, *Fix single-range verifier guard alignment*). Thank you again; the fix is correct and it was shipping a real one-shot failure.\n\nClosing this one only because the fork does not allow maintainer pushes, so the missing piece had to go in a separate PR: the 140 rendered bundles each carry their own byte-identical copy of `tests/score_task.py`, and a template-only change reaches none of them. #72 carried your commit unchanged, synced all 140, and added a test that fails on template/rendered drift so this cannot silently recur.\n\nFor the record, the measured effect of your fix on the shipped tasks: 110 of 140 declare exactly one editable range, and 4 of them rejected a legal \"replace the stub with a shorter implementation\" — `causal-discovery-discrete`, `causal-observational-linear-gaussian`, `mlsys-sparse-attention-inference`, `security-adversarial-attack-sparse-l0` — with `test.sh` turning `rc=10` into `reward.txt = 0` and never running the eval. After your fix, none of them do.\n\nContributions welcome any time."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/harbor_adapter/src/mls_bench/task-template/tests/score_task.py b/harbor_adapter/src/mls_bench/task-template/tests/score_task.py\nindex 97e1aec27..3860b8177 100644\n--- a/harbor_adapter/src/mls_bench/task-template/tests/score_task.py\n+++ b/harbor_adapter/src/mls_bench/task-template/tests/score_task.py\n@@ -190,6 +190,16 @@ def _end_eff(r: EditRange) -> int:\n         chosen[i] = (start, end)\n         prev_end = end\n \n+    # With one editable interval, the anchored pristine prefix and suffix are\n+    # a complete proof that every fixed byte is unchanged.  SequenceMatcher\n+    # can misalign a repeated boundary line (commonly a blank line) with an\n+    # identical line inside a replacement, then falsely report the real fixed\n+    # boundary as deleted.  Multiple disjoint intervals still need the\n+    # line-level backstop below to reject deletion of an intermediate fixed\n+    # segment when the editable text contains a duplicate.\n+    if len(ranges) == 1:\n+        return True, None\n+\n     editable_line_nos = {\n         line_no\n         for r in ranges\ndiff --git a/harbor_adapter/tests/test_score_task.py b/harbor_adapter/tests/test_score_task.py\nindex 906d9f5e7..528fc29ea 100644\n--- a/harbor_adapter/tests/test_score_task.py\n+++ b/harbor_adapter/tests/test_score_task.py\n@@ -140,6 +140,27 @@ def test_edit_guard_rejects_deleted_fixed_separator_with_duplicate_in_editable(t\n     assert \"only the declared editable range\" in reason\n \n \n+def test_edit_guard_allows_single_range_replacement_with_repeated_suffix_line(tmp_path: Path):\n+    \"\"\"SequenceMatcher must not steal a repeated fixed suffix line.\n+\n+    The pristine editable line and fixed suffix are intentionally identical.\n+    Replacing the editable line leaves the suffix byte-for-byte intact, but a\n+    global diff aligns the suffix with the editable occurrence and reports the\n+    actual suffix as deleted.\n+    \"\"\"\n+    score_task = _load_score_task()\n+    pristine = tmp_path / \"pristine.py\"\n+    current = tmp_path / \"current.py\"\n+\n+    pristine.write_text(\"header\\nrepeated\\nrepeated\\n\")\n+    current.write_text(\"header\\nreplacement\\nrepeated\\n\")\n+\n+    ranges = [score_task.EditRange(2, 2)]\n+    ok, reason = score_task._check_editable_only(pristine, current, ranges)\n+\n+    assert ok, reason\n+\n+\n def test_edit_guard_rejects_protected_line_with_open_ended_tail_range(tmp_path: Path):\n     \"\"\"Regression: a disjoint range list whose last range uses end=-1 (to-EOF)\n     must NOT mark the whole file editable for the line-level backstop. Here the\n",
+  "github_state": "closed",
+  "github_created_at": "2026-07-27T02:52:23Z",
+  "github_updated_at": "2026-07-29T15:25:38Z",
+  "github_author": "CodingWithTim",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-07-29T15:25:38Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "mls-bench-lite",
+  "scope": "task_specific",
+  "linked_defect_id": "mls-bench-lite__imbernoulli__mls-bench__pr-72",
+  "task_names": [
+    "causal-discovery-discrete",
+    "mlsys-sparse-attention-inference"
+  ],
+  "resolution": "fixed",
+  "summary": "Original contributor PR for the Harbor single-range edit-guard false reject. In tests/score_task.py, SequenceMatcher can align a repeated fixed boundary line (e.g. a # ===== banner) with its duplicate inside the editable replacement and report the real fixed suffix as deleted, so test.sh writes reward 0 without running the eval. The PR adds an early return for single-range files after the anchored prefix/suffix checks, plus a regression test. It changed only the task template. The owner confirmed the bug and merged the commit through PR #72, which also synced the fix into every rendered bundle. Of the four affected tasks the owner listed, causal-discovery-discrete and mlsys-sparse-attention-inference are in Lite.",
+  "decision_note": "Same root cause as the canonical defect from PR #72; this is the original fix PR that #72 carried. Social proof: the owner (Imbernoulli) confirmed the bug and measured impact in https://github.com/Imbernoulli/MLS-Bench/pull/69#issuecomment-5114563458. The fix commit 67459c88 landed via merged PR #72 (merge 205aa7f7). This PR was closed unmerged only because the fork did not allow maintainer pushes. Of the affected tasks, causal-discovery-discrete and mlsys-sparse-attention-inference are listed in harbor/run-modal-lite.yaml; causal-observational-linear-gaussian and security-adversarial-attack-sparse-l0 are not in Lite. At HEAD b8739449 the len(ranges) == 1 early return is present in both the template and the rendered mlsys-sparse-attention-inference bundle.",
+  "reviewed_at": "2026-12-12T17:52:55Z",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/pull/69",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/72",
+    "https://github.com/Imbernoulli/MLS-Bench/commit/67459c88c3d936c49a3545d87264d8a2593e5a7a",
+    "https://github.com/Imbernoulli/MLS-Bench/commit/205aa7f7c991b88f86c878aa50cb9e9b977f1bb6",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-modal-lite.yaml",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-modal/mls-bench__mlsys-sparse-attention-inference/tests/score_task.py",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor_adapter/src/mls_bench/task-template/tests/score_task.py"
+  ]
+}

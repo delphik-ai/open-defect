@@ -1,0 +1,61 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/repoqa/pull/16",
+  "repo": "evalplus/repoqa",
+  "source_type": "github_pr",
+  "github_number": 16,
+  "title": "feat(rust): dependency analysis",
+  "body": "Implementation for dependency analysis. To do this I used the `cargo-modules` tool [(link)](https://crates.io/crates/cargo-modules). Combined with the tools, I used this guide to get the file for each corresponding namespace [(link)](https://doc.rust-lang.org/book/ch07-02-defining-modules-to-control-scope-and-privacy.html). I have manually check this against quite a few files and the results are accurate. \r\n\r\nBelow is a description of the steps\r\n\r\n1. For each repo, I used `cargo metadata --format-version=1` to find all applicable packages within the entry point. (For certain repos, there is a binary and library package)\r\n2. For each package, I used `cargo-modules` to perform dependency to get a graph for the module dependencies.\r\n3. For each node in the graph, I computed its file location with respect to the entry point\r\n4. I traverse through all edges of the graphs and create dependencies as required\r\n\r\nThis PR completes 2/2 and closes #11 ",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/repoqa/pull/16#issuecomment-2046485623",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-04-10T03:37:58Z",
+      "updated_at": "2024-04-10T03:37:58Z",
+      "body": "Did you use pre-commit to format things?\r\n\r\nYou can check https://github.com/evalplus/repoqa?tab=readme-ov-file#after-clone"
+    },
+    {
+      "url": "https://github.com/evalplus/repoqa/pull/16#issuecomment-2046514130",
+      "user": "JialeTomTian",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-04-10T04:22:48Z",
+      "updated_at": "2024-04-10T04:23:28Z",
+      "body": "Re-installed the precommit following the instructions, force pushed again to re-trigger the pre-commit. I am not sure if anything changed? Is it something wrong on my end?\r\n\r\nOn my commit, it also says all the pre-commit hooks have passed\r\n\r\n\r\n"
+    },
+    {
+      "url": "https://github.com/evalplus/repoqa/pull/16#issuecomment-2046548708",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-04-10T05:09:41Z",
+      "updated_at": "2024-04-10T05:09:41Z",
+      "body": "Try `pre-commit run --all-files` :) \r\n\r\nIf nothing changed it means your previous commits are safe"
+    },
+    {
+      "url": "https://github.com/evalplus/repoqa/pull/16#issuecomment-2046550918",
+      "user": "JialeTomTian",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-04-10T05:12:40Z",
+      "updated_at": "2024-04-10T05:12:40Z",
+      "body": "Yep nothing changed, I think the files are fine."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/curate/dep_analysis/rust.py b/scripts/curate/dep_analysis/rust.py\nnew file mode 100644\nindex 0000000..70fda34\n--- /dev/null\n+++ b/scripts/curate/dep_analysis/rust.py\n@@ -0,0 +1,162 @@\n+# SPDX-FileCopyrightText: (c) 2024 EvalPlus Team\n+#\n+# SPDX-License-Identifier: Apache-2.0\n+import json\n+import os\n+import subprocess\n+from enum import Enum\n+from pathlib import Path\n+from typing import List, Tuple\n+\n+import git\n+import pygraphviz as pgv\n+import tempdir\n+from fire import Fire\n+from pygraphviz import Node\n+from tqdm.auto import tqdm\n+\n+\n+class CrateType(Enum):\n+    LIB = (\"lib\",)\n+    BIN = \"bin\"\n+\n+\n+# Given a namespace, find its location in the file directory\n+def find_path(node: Node, temp_dir: str, entrypoint: str, type: CrateType) -> str:\n+    module_path = node.get_name()\n+    temp_dir = Path(temp_dir)\n+    entrypoint = Path(entrypoint)\n+    paths = module_path.split(\"::\")\n+\n+    current_path = entrypoint\n+    best_path = None\n+\n+    for path in paths[1:]:\n+        current_path = current_path / path\n+        if (temp_dir / current_path / \"mod.rs\").exists():\n+            best_path = current_path / \"mod.rs\"\n+            continue\n+        elif (temp_dir / current_path).with_suffix(\".rs\").exists():\n+            best_path = current_path.with_suffix(\".rs\")\n+        break\n+\n+    if not (best_path):\n+        if type == CrateType.LIB:\n+            return os.path.join(entrypoint, \"lib.rs\")\n+        elif type == CrateType.BIN:\n+            return os.path.join(entrypoint, \"main.rs\")\n+    return str(best_path)\n+\n+\n+# Find all buildable packages within the entrypoint\n+def find_packages(temp_dir: str, entrypoint: str) -> List[Tuple[str, str, CrateType]]:\n+    command_list = f\"cargo metadata -q --no-deps --format-version=1\".split()\n+    output = subprocess.check_output(command_list, cwd=temp_dir)\n+    decoded_output = output.decode(\"utf-8\")\n+\n+    result = json.loads(decoded_output)\n+    packages = result[\"packages\"]\n+    results = []\n+    for package in packages:\n+        for target in package[\"targets\"]:\n+            if not (os.path.join(temp_dir, entrypoint) in target[\"src_path\"]):\n+                continue\n+            if target[\"kind\"][0] == \"lib\":\n+                results.append((target[\"name\"], target[\"src_path\"], CrateType.LIB))\n+            elif target[\"kind\"][0] == \"bin\":\n+                results.append((target[\"name\"], target[\"src_path\"], CrateType.BIN))\n+    return results\n+\n+\n+def is_cargo_modules_available() -> bool:\n+    try:\n+        command_list = [\"cargo-modules\", \"--help\"]\n+        subprocess.run(command_list, capture_output=True)\n+        return True\n+    except (subprocess.CalledProcessError, FileNotFoundError):\n+        return False\n+\n+\n+# dataset_path is the dataset generated by dataset_ensemble_clone.py\n+def main(dataset_path: str):\n+    if not (is_cargo_modules_available()):\n+        print(\"cargo-modules tool not found, exiting...\")\n+        return\n+\n+    with open(dataset_path) as f:\n+        lists = json.load(f)\n+\n+    repos = lists[\"rust\"]\n+    for repo in tqdm(repos):\n+        repo_name = repo[\"repo\"]\n+        commit_sha = repo[\"commit_sha\"]\n+        entrypoint = repo[\"entrypoint_path\"]\n+\n+        print(f\"Visiting https://github.com/{repo_name}/tree/{commit_sha}\")\n+\n+        if repo.get(\"dependency\"):\n+            print(f\"Skipping {repo_name} as it already has dependency field.\")\n+            continue\n+\n+        with tempdir.TempDir() as temp_dir:\n+            gh_repo = git.Repo.clone_from(\n+                f\"https://github.com/{repo_name}.git\",\n+                temp_dir,\n+            )\n+            gh_repo.git.checkout(commit_sha)\n+            packages = find_packages(temp_dir, entrypoint)\n+            mapping = {}\n+            dependency = {}\n+            edges = []\n+            for package_name, src_path, crate_type in packages:\n+                if \"_\" in package_name:\n+                    package_name = \"-\".join(package_name.split(\"_\"))\n+                analysis_param = \"\"\n+\n+                # Run cargo-modules tool\n+                if crate_type == CrateType.BIN:\n+                    analysis_param = f\"--bin {package_name}\"\n+                else:\n+                    analysis_param = f\"--lib\"\n+                command_list = f\"cargo modules dependencies --package {package_name} {analysis_param} --cfg-test --no-sysroot --no-traits --no-types\".split()\n+                entrypoint = os.path.dirname(os.path.relpath(src_path, temp_dir))\n+\n+                # cd `temp_dir`` and capture the output json\n+                output = subprocess.check_output(command_list, cwd=temp_dir)\n+                decoded_output = output.decode(\"utf-8\")\n+\n+                # Parse graph and get mapping\n+                graph = pgv.AGraph(string=decoded_output)\n+                for node in graph.nodes():\n+                    node_name = node.get_name()\n+                    mapping[node_name] = find_path(\n+                        node, temp_dir, entrypoint, crate_type\n+                    )\n+                    if mapping[node_name] in dependency:\n+                        continue\n+                    dependency[mapping[node_name]] = set()\n+\n+                # Save edges for later\n+                for start_node, end_node in graph.edges():\n+                    edges.append((start_node.get_name(), end_node.get_name()))\n+\n+            # Parse every edge for dependencies\n+            for start_name, end_name in edges:\n+                if (\n+                    not (start_name in mapping and end_name in mapping)\n+                    or mapping[start_name] == mapping[end_name]\n+                ):\n+                    continue\n+                dependency[mapping[start_name]].add(mapping[end_name])\n+\n+            for key in dependency:\n+                dependency[key] = list(dependency[key])\n+\n+            repo[\"dependency\"] = dependency\n+\n+    with open(dataset_path, \"w\") as f_out:\n+        json.dump(lists, f_out)\n+\n+\n+if __name__ == \"__main__\":\n+    Fire(main)\ndiff --git a/scripts/curate/requirements.txt b/scripts/curate/requirements.txt\nindex 82c6761..a4cb262 100644\n--- a/scripts/curate/requirements.txt\n+++ b/scripts/curate/requirements.txt\n@@ -6,3 +6,4 @@ GitPython\n pydeps\n tree_sitter\n tree_sitter_languages\n+pygraphviz\n",
+  "github_state": "closed",
+  "github_created_at": "2024-04-10T03:06:53Z",
+  "github_updated_at": "2024-04-11T01:42:55Z",
+  "github_author": "JialeTomTian",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2024-04-11T01:42:55Z",
+  "github_merged_at": "2024-04-11T01:42:55Z",
+  "candidate_benchmark_names": [
+    "repoqa"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "reviewed_at": "2026-12-12T17:24:47Z",
+  "checked_urls": [
+    "https://github.com/evalplus/repoqa/pull/16"
+  ],
+  "decision_note": "Rejected: this is a merged feature PR that adds a new Rust dependency-analysis curation script (scripts/curate/dep_analysis/rust.py, using cargo metadata and cargo-modules) and closes the feature-tracking issue #11. The PR body and comments only describe the new implementation and pre-commit formatting; they do not report a defect in RepoQA tasks, dataset, harness, or evaluator. Not a benchmark defect claim."
+}

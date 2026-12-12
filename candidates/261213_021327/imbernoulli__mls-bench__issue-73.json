@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/issues/73",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_issue",
+  "github_number": 73,
+  "title": "Harbor guard: agent-created files at the workspace root survive into the eval",
+  "body": "Split out of #72, where a first attempt at this was reverted (`18029af7`) for breaking a shipped task.\n\n## The gap\n\n`score_task.py::cmd_guard` does not fail a run for files the agent created — they are treated as scratch, and a hard fail zeroes otherwise-correct work. It deletes them before the eval instead. That sweep is scoped to guarded package prefixes, on the stated assumption that *\"created files elsewhere are harmless\"* and only a file under a package prefix can shadow-import.\n\nThat assumption does not hold. `tests/meta/package_envs.json` puts `/workspace` itself on `PYTHONPATH` for 10 rendered tasks —\n\n`graph-node-classification`, `graph-generation`, `graph-graph-classification`, `mlsys-fused-attention`, `mlsys-moe-load-balance`, `optimization-evolution-strategy`, `ai4bio-protein-inverse-folding`, `ai4sci-vs-contrastive-scoring`, …\n\n— and `_eval_env()` copies that `PYTHONPATH` into every eval subprocess. `PYTHONPATH` precedes `site-packages` on `sys.path`, so on those tasks a file dropped at the workspace root shadows any stdlib or site-packages module for the eval, and `sitecustomize.py` is imported automatically at interpreter startup: arbitrary code inside the process that prints the metrics the parser reads.\n\nConfirmed against the shipped guard. With `allow_create=false`, `/workspace/sitecustomize.py` and `/workspace/numpy.py` both survive into the eval and nothing is recorded; only the file under the package prefix is removed.\n\n## Why the obvious fix is wrong\n\nSimply sweeping every non-manifest file breaks `ai4bio-protein-inverse-folding`. **Absence from `pristine_manifest.json` does not mean the agent created the file** — the manifest is package-scoped. ProteinInvBench maps its CATH/TS datasets to `/workspace/data` through `data_deps`, so the base image bakes them in at a path the manifest never covers, the task has `allow_create=false` and no `guard_exclude`, and all three eval scripts pass `--data-root /workspace/data`. The widened sweep unlinks the dataset before evaluation and fails every submission and oracle run for that task.\n\n## And the sweep is evadable regardless\n\n`_walk_workspace` enumerates only regular files (`p.is_file()`) and drops `_SKIP_SUFFIXES = {\".pyc\", \".pyo\", \".so\", \".o\", \".egg-info\"}`. So a directory symlink named `sitecustomize` pointing at an agent-written package, or a compiled extension module, is never enumerated and therefore never removed — true before and after any widening.\n\n## What a correct fix needs\n\n1. **A verifier-side inventory of pre-existing workspace paths.** `data_deps` container paths are known at render time and can be staged into `tests/meta/` (alongside `guard_exclude`), so the guard can tell image-baked resources from agent output instead of inferring it from the package-scoped manifest.\n2. **An `lstat`-based walk** that does not follow directory symlinks and does not skip import-capable suffixes, so symlinks and extension modules are enumerated and removable.\n3. **Fail closed** when a cleanup unlink fails, rather than recording a breadcrumb and continuing.\n4. **Regression fixtures** for: a legitimate unmanifested `/workspace/data` tree that must survive; a root-level `sitecustomize.py` that must not; a root-level directory symlink; and a skipped-suffix import payload.\n5. Re-sync all 140 rendered `tests/score_task.py` afterwards — a template-only fix ships to nobody (see #72).\n\n`test_allow_create_false_outside_prefix` has been failing on `main` since the sweep replaced the old hard-fail behaviour; it should be rewritten as part of this to assert what actually protects the eval (the file is gone), not the pre-sweep return code.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+  "comments": [
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/73#issuecomment-5118522799",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-07-29T13:38:52Z",
+      "updated_at": "2026-07-29T13:38:52Z",
+      "body": "Closing in favour of removing the sweep rather than hardening it — see #72.\n\nThe premise here was that agent-created files must not survive into the eval. That does not hold up. The eval scripts import the agent's editable file in the very process that prints the metrics the parser reads (`python -u run.py` → `models/Custom.py` → `TEST_METRICS`), so arbitrary in-process code is already granted by design; `sitecustomize.py` at the workspace root adds no capability the agent does not already have. And created files cannot reach the verifier: `/tests` mounts only at verify time, and `test.sh` resets `PATH` and unsets every `PYTHON*` variable before running `score_task.py` with `-I`.\n\nMeanwhile the sweep's cost is real and recurring: it silently deleted helper modules that legitimate agents imported, and it required a hand-maintained `guard_exclude` entry for every image-baked path inside a package dir (`dbim-codebase/assets`, `badge/oml`) because absence from the manifest never meant the agent created the file.\n\nSo #72 removes it. The guard keeps doing what it is actually for — rejecting modification or deletion of fixed files, re-verified — and creating files becomes a non-event.\n\nThe real exposure this issue was circling is separate and larger: an agent can print whatever it likes from inside the eval process and the parser believes it. That needs out-of-process revalidation of metrics, not file policing, and deserves its own issue."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-07-29T07:48:06Z",
+  "github_updated_at": "2026-07-29T13:38:52Z",
+  "github_author": "Imbernoulli",
+  "github_author_association": "OWNER",
+  "github_closed_at": "2026-07-29T13:38:52Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-12T17:51:12Z",
+  "decision_note": "Rejected: the claim (agent-created files at the workspace root, e.g. sitecustomize.py, survive into the eval on tasks that put /workspace on PYTHONPATH) describes intended behaviour, not a benchmark defect. The owner closed the issue explaining that the eval scripts already import the agent-editable file in the same process that prints the parsed metrics, so a root-level sitecustomize.py grants no extra capability, and created files cannot reach the verifier (/tests mounts only at verify time; test.sh resets PATH, unsets PYTHON* and runs score_task.py with -I). PR #72 (merge 205aa7f) then removed the created-file sweep entirely, and the current rendered score_task.py documents that allow_create no longer changes guard behaviour by design. The broader concern the owner mentions (in-process metric output trusted by the parser) is a different root cause and is not established by this thread.",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/issues/73",
+    "https://github.com/Imbernoulli/MLS-Bench/issues/73#issuecomment-5118522799",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/72",
+    "https://github.com/imbernoulli/mls-bench/commit/205aa7f7c991b88f86c878aa50cb9e9b977f1bb6",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-daytona/mls-bench__ai4bio-protein-inverse-folding/tests/score_task.py"
+  ]
+}

@@ -1,0 +1,57 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ScalingIntelligence/KernelBench/pull/92",
+  "repo": "scalingintelligence/kernelbench",
+  "source_type": "github_pr",
+  "github_number": 92,
+  "title": "fixing modal bug",
+  "body": "There was a bug in eval_from_generations that was: \r\n\r\nWhen a bad kernel (e.g. illegal memory access) corrupts the GPU memory state, several subsequent kernels (that would be in that same Modal container) would also be evaluated on that GPU, also rendering them incorrect automatically, regardless if they were right or not. The fix is to launch a new container when the GPU is left in a \"bad\" state. ",
+  "comments": [
+    {
+      "url": "https://github.com/ScalingIntelligence/KernelBench/pull/92#issuecomment-3550346242",
+      "user": "simonguozirui",
+      "author_association": "COLLABORATOR",
+      "created_at": "2025-11-19T02:09:26Z",
+      "updated_at": "2025-11-19T02:09:26Z",
+      "body": "Awesome, thanks the modal team for proposing the fix  (@BenCowen and @luiscape). If there is a stable API in the future please let us now. Concretely, this uses `modal.experimental.stop_fetching_inputs()`, which will tell Modal to stop using the container (if memory state is corrupted). \r\n\r\nWe saw this locally during KernelBench when there is an illegal memory error, and the GPU state is corrupted within the process, so we handled it separately by wrapping each eval around processes. \r\n\r\n"
+    },
+    {
+      "url": "https://github.com/ScalingIntelligence/KernelBench/pull/92#issuecomment-3765500741",
+      "user": "msaroufim",
+      "author_association": "NONE",
+      "created_at": "2026-01-18T17:04:37Z",
+      "updated_at": "2026-01-18T17:04:37Z",
+      "body": "btw what does incorrect mean here\r\n1. does the subsequent kernel crash?\r\n2. does the subsequent kernel run with an incorrect measurement? (too slow or too fast)\r\n\r\nAlso @BenCowen wondering if you could elaborate a bit more on what's going on, just as a user my expectation is that each modal run is stateless but seems like the reality is a bit more subtle"
+    },
+    {
+      "url": "https://github.com/ScalingIntelligence/KernelBench/pull/92#issuecomment-3768167822",
+      "user": "BenCowen",
+      "author_association": "NONE",
+      "created_at": "2026-01-19T12:46:16Z",
+      "updated_at": "2026-01-19T12:46:16Z",
+      "body": "Hey @msaroufim. Each Modal container starts with a clean instance of the image. In that sense, containers are stateless across instances (ignoring shared storage mounts, etc.).\r\n\r\nAt the function call level, our orchestrator will reuse containers for multiple inputs to avoid cold starts (unless `single_use_containers=True`). Function calls _can_ alter the state of the container: the Modal `cls` object makes this more explicit with its [lifecycle hooks](https://modal.com/docs/guide/lifecycle-functions#container-lifecycle-hooks) and `self`, but `function`s work the same way.\r\n\r\n@simonguozirui will have to answer about what exactly happened to the GPU state."
+    }
+  ],
+  "linked_pr_diff": "diff --git a/scripts/eval_from_generations.py b/scripts/eval_from_generations.py\nindex fa6d12e8719146..2e39e3be46f215 100644\n--- a/scripts/eval_from_generations.py\n+++ b/scripts/eval_from_generations.py\n@@ -153,12 +153,9 @@ class WorkArgs:\n # Modal Evaluation Class\n # GPU must be specified here for all instances\n # Retries are configured at the class level to handle GPU attachment failures\n-# scaledown_window=5 kills idle containers after 5 seconds\n-# Combined with 10s sleep between batches, this prevents container reuse and GPU corruption spread\n @app.cls(\n     image=image,\n     gpu=\"A10G\",\n-    scaledown_window=5,  # Kill idle containers after 5 seconds\n     retries=modal.Retries(\n         max_retries=3,\n         backoff_coefficient=2.0,\n@@ -182,11 +179,13 @@ def evaluate_single_sample_modal(\n     ):\n         \"\"\"\n         Evaluate a single sample on Modal GPU with automatic retries for GPU attachment failures\n+        and proper GPU corruption handling via stop_fetching_inputs()\n         \"\"\"\n         from src.eval import eval_kernel_against_ref, get_torch_dtype_from_string\n         from src.utils import set_gpu_arch\n         import torch\n         import time\n+        import modal.experimental\n         \n         max_wait_time = 30\n         start_time = time.time()\n@@ -206,22 +205,39 @@ def evaluate_single_sample_modal(\n             )\n         \n         set_gpu_arch(gpu_arch)\n-        \n-        result = eval_kernel_against_ref(\n-            original_model_src=ref_arch_src,\n-            custom_model_src=kernel_src,\n-            measure_performance=measure_performance,\n-            verbose=verbose,\n-            num_correct_trials=num_correct_trials,\n-            num_perf_trials=num_perf_trials,\n-            build_dir=None,  # Modal doesn't need persistent build dir\n-            device=torch.device(\"cuda:0\"),  # Modal has one GPU per container\n-            backend=backend,\n-            precision=get_torch_dtype_from_string(precision),\n-        )\n \n-        # Cleanup GPU cache before returning\n-        torch.cuda.empty_cache()\n+        gpu_corrupted = False\n+        try:\n+            result = eval_kernel_against_ref(\n+                original_model_src=ref_arch_src,\n+                custom_model_src=kernel_src,\n+                measure_performance=measure_performance,\n+                verbose=verbose,\n+                num_correct_trials=num_correct_trials,\n+                num_perf_trials=num_perf_trials,\n+                build_dir=None,\n+                device=torch.device(\"cuda:0\"),\n+                backend=backend,\n+                precision=get_torch_dtype_from_string(precision),\n+            )\n+        except (torch.cuda.CudaError, torch.AcceleratorError) as e:\n+            # GPU error detected - retire this container to prevent contamination\n+            gpu_corrupted = True\n+            # TODO: Replace with more stable API in the future, thanks modal team for temp workaround.\n+            modal.experimental.stop_fetching_inputs()\n+            result = KernelExecResult(\n+                compiled=False,\n+                correctness=False,\n+                metadata={\n+                    \"gpu_error\": type(e).__name__,\n+                    \"error_message\": str(e)[:500],\n+                },\n+                runtime=-1.0,\n+                runtime_stats={},\n+            )\n+\n+        if not gpu_corrupted:\n+            torch.cuda.empty_cache()\n \n         return result\n \n@@ -235,7 +251,7 @@ def fetch_ref_arch_from_problem_id(\n     \"\"\"\n     if dataset_src == \"huggingface\":\n         curr_problem_row = dataset.filter(\n-            lambda x: x[\"problem_id\"] == problem_id, num_proc=1, desc=None\n+            lambda x: x[\"problem_id\"] == problem_id, num_proc=None, desc=None\n         )\n         ref_arch_src = curr_problem_row[\"code\"][0]\n         problem_name = curr_problem_row[\"name\"][0]\n@@ -471,8 +487,9 @@ def batch_eval_modal(\n                 evaluator_cls = ModalEvaluator.with_options(gpu=config.gpu) if config.gpu != \"A10G\" else ModalEvaluator\n                 \n                 # Spawn all tasks in parallel\n-                # Modal assigns these to available containers (may reuse warm containers from previous batches)\n-                # To prevent GPU corruption spread, we sleep between batches to ensure containers scale down\n+                # Modal assigns these to available containers\n+                # sometimes GPU mem state is corrupted so we will drain this container and find a new one with clean mem state.\n+                # GPU corruption is handled via stop_fetching_inputs() in evaluate_single_sample_modal\n                 futures = []\n                 for item in work_items:\n                     if item is None:\n@@ -529,13 +546,6 @@ def batch_eval_modal(\n                 print(\"-\" * 128)\n                 print(f\"[Modal Batch] Evaluation took {end_time - start_time:.2f} seconds\")\n \n-                # Wait for containers to scale down before next batch\n-                # This prevents container reuse and GPU corruption from spreading between batches\n-                if len(total_work) > 0:  # Only sleep if there are more batches\n-                    scaledown_wait = 10  # Wait 10 seconds (2x the scaledown_window) to ensure containers are killed\n-                    print(f\"[Modal] Waiting {scaledown_wait}s for containers to scale down before next batch...\")\n-                    time.sleep(scaledown_wait)\n-\n                 pbar.update(len(curr_work_batch))\n \n \n",
+  "github_state": "closed",
+  "github_created_at": "2025-11-18T23:35:39Z",
+  "github_updated_at": "2026-01-19T12:46:16Z",
+  "github_author": "pythonomar22",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2025-11-19T02:17:59Z",
+  "github_merged_at": "2025-11-19T02:17:59Z",
+  "candidate_benchmark_names": [
+    "kernelbench"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-12T17:32:20Z",
+  "decision_note": "Collaborator-authored PR #92 fixes a KernelBench evaluator bug in the Modal path of scripts/eval_from_generations.py: Modal reuses warm containers across inputs, so after one generated kernel hit a CUDA error (e.g. illegal memory access) and corrupted the GPU context, later samples routed to the same container were scored incorrect regardless of their real correctness. The earlier workaround (scaledown_window=5 plus a 10 s sleep between batches, from PR #81) did not guarantee a fresh container. The fix catches torch.cuda.CudaError / torch.AcceleratorError around eval_kernel_against_ref, records the sample as failed with gpu_error metadata, and calls modal.experimental.stop_fetching_inputs() so the container is retired; a maintainer (simonguozirui) acknowledged it and it was merged on 2025-11-19 as squash commit 5c88b23. At current default branch 423217d, evaluate_single_sample_modal still has this except block and the stop_fetching_inputs() call, so the claimed root cause (cross-sample GPU-state contamination on reused Modal containers) is no longer present in the current evaluator. The local (non-Modal) path already isolates each eval in a separate spawned process, as the maintainer comment notes. No task or dataset change is involved.",
+  "checked_urls": [
+    "https://github.com/ScalingIntelligence/KernelBench/pull/92",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/92#issuecomment-3550346242",
+    "https://github.com/scalingintelligence/kernelbench/commit/5c88b2319076e8d44b9901914de7b45d220944e9",
+    "https://github.com/scalingintelligence/kernelbench/commit/df143a81631094e3e7966b4c199562c8d6a87c3b",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/scripts/eval_from_generations.py"
+  ]
+}

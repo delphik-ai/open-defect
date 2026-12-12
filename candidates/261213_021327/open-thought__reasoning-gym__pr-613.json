@@ -1,0 +1,36 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/open-thought/reasoning-gym/pull/613",
+  "repo": "open-thought/reasoning-gym",
+  "source_type": "github_pr",
+  "github_number": 613,
+  "title": "Score valid alternative solutions to Survo puzzles",
+  "body": "A Survo puzzle can have multiple solutions. For example, swapping the two diagonals of a blank 2×2 rectangle filled with [[2, 4], [4, 2]] preserves both sums and the available numbers. The scorer gave the second valid completion zero reward because it compared every cell with the generated answer.\n\nCheck the clues, the multiplicity of each candidate number, and every row and column total. Generation and answer formatting stay the same.\n\nOn 500 boards (seed 0, size 7×7, 25 blanks), I looked for one such rectangle per board. I found alternative completions on 199 boards. The scorer accepted 0 of those 199 before this patch and 199 afterwards.\n\n- python -m pytest -q tests/test_survo.py — 7 passed and the new regression failed before the change, then all 8 passed.\n- The full Python 3.12 suite passed (807 tests, one unrelated NumPy warning in test_pool_matrix).\n- pre-commit run -a passed.\n\nThe test also rejects a changed clue, incorrect candidate counts and incorrect row or column totals. I used Codex for the patch and local verification.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/reasoning_gym/games/survo.py b/reasoning_gym/games/survo.py\nindex c2de2459..39ddb0e8 100644\n--- a/reasoning_gym/games/survo.py\n+++ b/reasoning_gym/games/survo.py\n@@ -2,6 +2,7 @@\n Survo dataset, adapted for Reasoning Gym from SynthRL: https://github.com/MiniMax-AI/SynLogic/tree/main/games/tasks/survo\n \"\"\"\n \n+from collections import Counter\n from dataclasses import dataclass\n from random import Random\n from typing import Any, Optional\n@@ -135,19 +136,29 @@ def score_answer(self, answer: Optional[str], entry: dict[str, Any]) -> float:\n \n         board_size = entry[\"metadata\"][\"board_size\"]\n         grid = self._parse_grid(answer)\n-        true_grid = entry[\"metadata\"][\"solution\"]\n+        puzzle = entry[\"metadata\"][\"puzzle\"]\n \n         if len(grid) != board_size or any(len(row) != board_size for row in grid):\n             return 0.0\n \n-        for i in range(board_size):\n-            for j in range(board_size):\n-                if grid[i][j] != true_grid[i][j]:\n+        # The generated solution need not be unique. Check the puzzle constraints.\n+        filled = []\n+        for i, row in enumerate(grid):\n+            for j, value in enumerate(row):\n+                if puzzle[i][j] == 0:\n+                    filled.append(value)\n+                elif value != puzzle[i][j]:\n                     return 0.0\n \n+        if Counter(filled) != Counter(entry[\"metadata\"][\"candidate_numbers\"]):\n+            return 0.0\n+        if any(sum(row[:-1]) != row[-1] for row in grid):\n+            return 0.0\n+        if any(sum(col[:-1]) != col[-1] for col in zip(*grid)):\n+            return 0.0\n         return 1.0\n \n-    def _parse_grid(self, answer: str) -> list[list[str]]:\n+    def _parse_grid(self, answer: str) -> list[list[int]]:\n         grid = []\n         for line in answer.strip().split(\"\\n\"):\n             row = []\ndiff --git a/tests/test_survo.py b/tests/test_survo.py\nindex 70076b55..f9df0ea0 100644\n--- a/tests/test_survo.py\n+++ b/tests/test_survo.py\n@@ -151,3 +151,26 @@ def test_survo_curriculum():\n     cfg_max: SurvoConfig = cur.generate_configuration(base_val, context=ctx)\n     assert cfg_max.min_board_size == cfg_max.max_board_size == 7\n     assert cfg_max.min_empty == cfg_max.max_empty == 25\n+\n+\n+def test_survo_scores_alternative_completions():\n+    \"\"\"A swap in the empty rectangle can preserve every row and column sum.\"\"\"\n+    ds = SurvoDataset(SurvoConfig(seed=42))\n+    entry = {\n+        \"metadata\": {\n+            \"board_size\": 4,\n+            \"puzzle\": [[0, 0, 3, 9], [0, 0, 4, 10], [5, 6, 7, 18], [11, 12, 14, 37]],\n+            \"candidate_numbers\": [2, 4, 4, 2],\n+            \"solution\": [[2, 4, 3, 9], [4, 2, 4, 10], [5, 6, 7, 18], [11, 12, 14, 37]],\n+        }\n+    }\n+    alternative = \"4 2 3 9\\n2 4 4 10\\n5 6 7 18\\n11 12 14 37\"\n+    assert ds.score_answer(alternative, entry) == 1.0\n+\n+    # Correct sums, but a different multiset of candidates.\n+    assert ds.score_answer(\"3 3 3 9\\n3 3 4 10\\n5 6 7 18\\n11 12 14 37\", entry) == 0.0\n+    # Correct candidates, but only the row or column sums match.\n+    assert ds.score_answer(\"4 2 3 9\\n4 2 4 10\\n5 6 7 18\\n11 12 14 37\", entry) == 0.0\n+    assert ds.score_answer(\"4 4 3 9\\n2 2 4 10\\n5 6 7 18\\n11 12 14 37\", entry) == 0.0\n+    # Correct candidates and sums, but changed clues.\n+    assert ds.score_answer(\"4 2 4 10\\n2 4 3 9\\n5 6 7 18\\n11 12 14 37\", entry) == 0.0\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-12T16:04:19Z",
+  "github_updated_at": "2026-12-12T16:04:19Z",
+  "github_author": "ls-787",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "reasoning-gym-easy",
+    "reasoning-gym-hard"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "L2 source and task-table audit. The claim is plausible: at https://github.com/open-thought/reasoning-gym/blob/1ac2f636792062624fcaa3a65dcf03772f79ca33/reasoning_gym/games/survo.py score_answer compares every cell with metadata.solution, so a different completion that satisfies all clues, candidate counts and row/column sums gets 0. However, survo is not part of either current benchmark variant. The Harbor reasoning-gym task sets referenced by the registry (laude-institute/harbor-datasets at 9119ca8a5a26868a12e42058321cc10daa74503d, datasets/reasoning-gym/easy and datasets/reasoning-gym/hard, 288 tasks each) contain 13 games families (countdown, emoji_mystery, futoshiki, knight_swap, mahjong_puzzle, maze, mini_sudoku, n_queens, puzzle24, sokoban, sudoku, tower_of_hanoi, tsumego) and no survo task directory, and the v0.1.25 eval configs eval/yaml/easy and eval/yaml/hard do not list survo. Because no reasoning-gym-easy or reasoning-gym-hard task row runs this scorer, the defect is outside the current benchmark task set. PR #613 is open and unmerged.",
+  "reviewed_at": "2026-12-12T18:26:10Z",
+  "checked_urls": [
+    "https://github.com/open-thought/reasoning-gym/pull/613",
+    "https://github.com/open-thought/reasoning-gym/pull/613/files",
+    "https://github.com/open-thought/reasoning-gym/blob/1ac2f636792062624fcaa3a65dcf03772f79ca33/reasoning_gym/games/survo.py",
+    "https://github.com/open-thought/reasoning-gym/tree/v0.1.25/eval/yaml/easy",
+    "https://github.com/open-thought/reasoning-gym/tree/v0.1.25/eval/yaml/hard",
+    "https://github.com/laude-institute/harbor-datasets/tree/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/easy",
+    "https://github.com/laude-institute/harbor-datasets/tree/9119ca8a5a26868a12e42058321cc10daa74503d/datasets/reasoning-gym/hard",
+    "https://github.com/harbor-framework/harbor/blob/77a3a305cda7b78305caf605c9ef21a883695344/registry.json"
+  ]
+}

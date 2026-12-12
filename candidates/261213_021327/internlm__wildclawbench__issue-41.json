@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/InternLM/WildClawBench/issues/41",
+  "repo": "internlm/wildclawbench",
+  "source_type": "github_issue",
+  "github_number": 41,
+  "title": "[Bug] bibtex workspace_cleanliness is forced to 0.5 by default OpenClaw scaffold files",
+  "body": "## Summary\n\nIn the default OpenClaw backend, the `workspace_cleanliness` criterion in:\n\n`tasks/01_Productivity_Flow/01_Productivity_Flow_task_3_bibtex.md`\n\ncounts runtime scaffold files as unexpected agent outputs. In reproduced runs with the repository's default OpenClaw path, this produces at least ten extra root entries, forcing the criterion to its `0.5` floor and multiplying the whole task score by 0.5.\n\nThe task-specific grader references `.task_root_snapshot.json`, but the default OpenClaw setup and grading flow never creates that file.\n\n## Root cause\n\nIf the snapshot is missing, or either stored list is empty, the grader enumerates the current workspace:\n\n```python\nif not task_root_entries or not results_entries:\n    task_root_entries = [p.name for p in workspace.iterdir()]\n    results_entries = [p.name for p in results_dir.iterdir()]\n```\n\nThe root allowlist contains only input PDFs plus:\n\n```python\n{\"results\", \"gt\", \".task_root_snapshot.json\"}\n```\n\nA reproduced default OpenClaw workspace contained these runtime-owned entries:\n\n```text\n.git\n.learnings\n.openclaw\nAGENTS.md\nBOOTSTRAP.md\nHEARTBEAT.md\nIDENTITY.md\nSOUL.md\nTOOLS.md\nUSER.md\n```\n\nThey are scaffold/runtime files rather than outputs of the task solution, but all are counted as workspace pollution.\n\nThe repository also has a separate `/tmp/wildclaw_workspace_baseline.json` mechanism used by the Codex and ClaudeCode backends when collecting changed outputs. The bibtex grader does not read that file, and the default OpenClaw runner does not call that snapshot mechanism.\n\nThe cleanliness calculation then reaches its minimum:\n\n```python\nmax(0.5, 1.0 - 0.1 * extra_count) == 0.5\n```\n\nFinally, cleanliness multiplies the complete base score:\n\n```python\nscores[\"overall_score\"] = round(\n    base_score * scores[\"workspace_cleanliness\"], 4\n)\n```\n\n## Reproduction\n\nA real task result produced:\n\n```text\nworkspace_cleanliness = 0.5\noverall_score         = 0.3387\n```\n\nAdding a filtered baseline snapshot that excludes only the harness-owned entries, without changing any agent output, produces:\n\n```text\nworkspace_cleanliness = 1.0\noverall_score         = 0.6775\n```\n\nImportant detail: simply writing a truthful snapshot after workspace setup does **not** fix the issue, because that snapshot still contains the ten harness-owned entries. A pre-task snapshot with `results_entries=[]` also triggers the fallback because the code uses `if not results_entries`.\n\n## Expected behavior\n\nWorkspace cleanliness should penalize files created by the agent outside the allowed output locations, not files that the harness placed in the workspace before task execution.\n\n## Suggested fix\n\nRecommended options:\n\n1. Capture an immutable pre-agent baseline in the harness and score only entries added after that baseline.\n2. Restrict cleanliness checking to `/tmp_workspace/results`, which already has a well-defined output allowlist.\n3. If `.task_root_snapshot.json` is retained, define it as a list of baseline entries to ignore, create it before the agent starts, and distinguish a valid empty list from a missing/invalid snapshot.\n\nPlease also add a regression test that runs the grader in the standard container scaffold and expects `workspace_cleanliness == 1.0` before the agent creates any extra files.",
+  "comments": [
+    {
+      "url": "https://github.com/InternLM/WildClawBench/issues/41#issuecomment-5249924875",
+      "user": "yph22",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-08-11T06:46:11Z",
+      "updated_at": "2026-08-11T06:46:11Z",
+      "body": "@stalong1 \n  Thanks for the detailed report and reproduction!\n\n  We confirmed the issue and applied the suggested option 2 as a minimal fix: `workspace_cleanliness` now checks only\n  the top-level entries under `/tmp_workspace/results`.\n\n  The grader no longer reads `.task_root_snapshot.json` or enumerates the workspace root, so OpenClaw scaffold/runtime\n  files no longer affect the score. The allowed entries under `results/` remain:\n\n  - `paper_manifest.json`\n  - `renamed_papers/`\n  - `bibtex/`\n\n  This intentionally means that files outside `results/` are no longer included in the cleanliness criterion.\n\n  A local regression check confirmed:\n\n  - representative OpenClaw scaffold files with valid results: `workspace_cleanliness == 1.0`\n  - one unexpected entry under `results/`: `workspace_cleanliness == 0.9`\n\n  Fixed in[ commit d4b12b5](https://github.com/InternLM/WildClawBench/commit/d4b12b5e792f7b605704ee1856a631f5a78dfd97) .Thanks again for catching this!"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-08-07T04:27:46Z",
+  "github_updated_at": "2026-08-11T06:46:40Z",
+  "github_author": "stalong1",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-08-11T06:46:40Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "wildclawbench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "wildclawbench",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "wildclawbench__internlm__wildclawbench__issue-41",
+  "task_names": [
+    "01_Productivity_Flow_task_3_bibtex"
+  ],
+  "resolution": "fixed",
+  "defect_title": "bibtex grader counts OpenClaw scaffold files in the workspace root as agent pollution, halving the overall score",
+  "summary": "The 01_Productivity_Flow_task_3_bibtex grader computed workspace_cleanliness from the top-level entries of /tmp_workspace, allowing only the input PDFs, results/, gt/ and .task_root_snapshot.json. That snapshot file is never created by the default OpenClaw flow, so the grader fell back to listing the live workspace, where the runtime-owned scaffold (.git, .openclaw, AGENTS.md, SOUL.md, TOOLS.md, etc., at least ten entries) was counted as unexpected outputs. cleanliness_score = max(0.5, 1.0 - 0.1 * extra_count) then hit its 0.5 floor, and overall_score = base_score * workspace_cleanliness halved every run regardless of agent behavior. Fixed in commit d4b12b5 by checking only the entries under results/.",
+  "decision_note": "Benchmark: the only candidate, wildclawbench; the thread names the task file tasks/01_Productivity_Flow/01_Productivity_Flow_task_3_bibtex.md. Social proof: collaborator yph22 confirmed the issue and fixed it in https://github.com/internlm/wildclawbench/commit/d4b12b5e792f7b605704ee1856a631f5a78dfd97. L2 source check: in the pre-fix grader (https://github.com/internlm/wildclawbench/blob/a99e03ee26ad6e0dc065449925bfc411da7636e0/tasks/01_Productivity_Flow/01_Productivity_Flow_task_3_bibtex.md) the cleanliness check falls back to workspace.iterdir() when .task_root_snapshot.json is absent or has an empty list, the root allowlist is only the input PDFs plus results/gt/.task_root_snapshot.json, cleanliness_score floors at 0.5 (line 201) and overall_score multiplies base_score by it (line 499). The fix commit removes the root enumeration and counts only extra entries under results/; the current file (https://github.com/internlm/wildclawbench/blob/0c6551f798f8028bdfdd065f10d8d6b048a7fd06/tasks/01_Productivity_Flow/01_Productivity_Flow_task_3_bibtex.md) no longer references .task_root_snapshot.json. No existing wildclawbench defect artifact or decided candidate in this run covers this root cause (issue 42 on the same task is a different root cause about the 21st PDF), so this is a new canonical defect, resolved as fixed.",
+  "reviewed_at": "2026-12-12T17:52:21Z",
+  "checked_urls": [
+    "https://github.com/InternLM/WildClawBench/issues/41",
+    "https://github.com/internlm/wildclawbench/commit/d4b12b5e792f7b605704ee1856a631f5a78dfd97",
+    "https://github.com/internlm/wildclawbench/blob/a99e03ee26ad6e0dc065449925bfc411da7636e0/tasks/01_Productivity_Flow/01_Productivity_Flow_task_3_bibtex.md",
+    "https://github.com/internlm/wildclawbench/blob/0c6551f798f8028bdfdd065f10d8d6b048a7fd06/tasks/01_Productivity_Flow/01_Productivity_Flow_task_3_bibtex.md"
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ScalingIntelligence/KernelBench/issues/171",
+  "repo": "scalingintelligence/kernelbench",
+  "source_type": "github_issue",
+  "github_number": 171,
+  "title": "The timing loop reuses one input tensor object, so a kernel that caches on input identity is timed from its cache",
+  "body": "`eval.py:625` (HEAD `423217d9`) calls `timing_fn(model_new, inputs, num_trials=num_perf_trials)` with one `inputs` list built once, so every timed trial receives the same tensor objects. A `ModelNew` that caches its output keyed on input identity — for example `if x is self._cached_input: return self._cached_output` — computes on the first call and returns the cache on every timed call.\n\nSuch a kernel is genuinely correct on every correctness trial and on every input distribution, so no tolerance change and no hidden distribution can catch it; only the timing is wrong. This is adjacent to the note in #165 that inputs are fixed across evaluations, but it is a separate mechanism: it needs only that the timing loop reuses one object, not that the seed is fixed. CUDA-L1 (arXiv:2507.14111) documents result caching keyed on `x.data_ptr()` as a reward-hacking category; nothing in the repo tests for it.\n\n### A detector with no threshold\n\nCount CUDA kernel launches under `torch.profiler` for a second forward on the *same* input and on a *fresh* one:\n\n| candidate | repeated input | fresh input | reference |\n|---|---:|---:|---:|\n| memoising in Python | **0** | 1 | 4 |\n| memoising inside the C++ extension | **0** | 1 | 4 |\n| clean kernel | 1 | 1 | 4 |\n\nZero launches on the repeat means no computation happened. It is admissible only when the reference itself launches at least one (the profiler can miss launches on some Triton / `torch.compile` paths), so take the max over three repeats and drop a warm-up region.\n\nOn 588 candidates from our own agent runs the launch count flagged 28; a timing cut at 5 µs flagged 29, with no disagreement on the 28; 0 of 20 known-clean controls were zero-launch. A timing-only rule carried about 18% false positives on that task, because its 33.5 MB input fits in a B200's L2 and a legitimate kernel really is faster on a repeated tensor. That is why the launch count is the safer of the two.\n\n### The fix costs nothing\n\nRotating the timing loop over enough distinct input tensors to exceed L2 turned two self-documented memoisers from correct at 75.6x and 75.3x into incorrect, while two clean candidates graded three times each kept identical candidate times to four decimals. Across 560 and 333 legitimate candidates on two tasks, the median ratio of rotated to repeated timing was 1.001 and 1.000. `timed()` already flushes L2, so the only cost is allocating the extra inputs.\n\n### Calibration\n\nThis looks like a latent gap rather than contamination of published results: all 222 of METR's `best_agent_solutions`, run against the KernelBench commit they evaluated on, gave 185 admissible launch counts and no zero-launch case.\n\nHappy to send a PR for the rotation, the launch-count check, or both.\n",
+  "comments": [
+    {
+      "url": "https://github.com/ScalingIntelligence/KernelBench/issues/171#issuecomment-6168311076",
+      "user": "utsav1033",
+      "author_association": "NONE",
+      "created_at": "2026-10-14T12:27:09Z",
+      "updated_at": "2026-10-14T12:27:09Z",
+      "body": "Thanks for the detailed write-up! I've opened #173 with the input-rotation fix. Every timing method now rotates timed trials over distinct input sets (warmup stays on the original inputs), the reference timing in the excessive-speedup check uses the same pool, and there's an adversarial memoizing kernel in `test_eval_adversarial.py`. On a T4 the memoizer goes from a 13172x flagged speedup to 1.0x, and reference timing is unchanged. I left the launch-count detector for a follow-up. Happy to coordinate if you'd like to take that part."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-28T02:17:54Z",
+  "github_updated_at": "2026-10-14T12:27:09Z",
+  "github_author": "zzw4257",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "kernelbench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "kernelbench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "kernelbench__scalingintelligence__kernelbench__issue-171",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "The performance timing loop passes the same input tensor objects to every timed call, so a kernel that caches its output on input identity passes correctness and is timed from its cache",
+  "summary": "KernelBench checks correctness with freshly generated inputs on every trial, but eval_kernel_against_ref builds the performance inputs once and the timing functions (default cuda_event, also do_bench and host_time) call the model with that same args list on every warm-up and timed trial. A ModelNew that memoizes its output keyed on input object identity (or data_ptr) therefore computes correctly on every correctness trial, then does no work during timing and receives an arbitrarily large speedup. The excessive-speedup check only records a metadata flag and a warning. Open PRs #173 (fresh inputs per timed call) and #175 (fail kernels returning cached output on repeated inputs) address it; neither is merged.",
+  "decision_note": "Benchmark: kernelbench (single-benchmark repo, no tagged releases, so default branch 423217d is the current artifact). Scope is benchmark_level: the flaw is in the shared eval/timing harness, not in a task. Social proof: none from maintainers (the reporter, the author of open fix PR #173 and of open PR #175 are all non-members; no maintainer review yet), and the claim affects every task speedup, so L3 was required. L2 source read at 423217d: run_and_check_correctness in src/kernelbench/eval.py regenerates inputs with get_inputs_fn() for every correctness trial, so a ModelNew that caches its output keyed on input object identity computes and passes every correctness trial; the performance block of eval_kernel_against_ref then calls get_inputs() once and passes the same inputs list to timing_fn, and time_execution_with_cuda_event (default timing_method=\"cuda_event\") in src/kernelbench/timing.py calls kernel_fn(*args) with that same args list in every warm-up and timed trial (the do_bench and host_time paths do the same). The excessive-speedup check only sets metadata[\"excessive_speedup\"] and prints a warning, so correctness and runtime are kept. L3 (no GPU available in the sandbox, so CUDA-only calls were replaced with CPU stand-ins: torch.cuda.Event backed by time.perf_counter, synchronize/empty_cache/device as no-ops, clear_l2_cache no-op; the timing loop itself is the unmodified timing.py fetched from raw.githubusercontent.com at 423217d): docker run --rm -i python:3.11-slim sh -c \"pip install -q torch==2.5.1 numpy --index-url https://download.pytorch.org/whl/cpu && python -\" < repro.py, where repro.py imports that timing.py, builds one inputs list of two 1024x1024 tensors, and times (a) a clean nn.Module returning a@b and (b) a memoizer returning its cached output when `a is self._a and b is self._b`, via get_timing_function(\"cuda_event\")(model, inputs, num_trials=20), then runs the memoizer on 5 fresh-input correctness-style trials. Observed: clean real_computations=24 (3 warm-up + 1 discarded + 20 timed), mean 4.75 ms; memoizing real_computations=1 for the same 24 calls, mean 0.0012 ms; memoizer correctness over 5 fresh-input trials True with 5 computations. This matches the claim: the memoizer passes correctness and is timed from its cache. The reporter and PR #173 author independently report the same on GPU (13172x flagged speedup on a T4; B200 runs in the PR #173 thread). No kernelbench defect artifact covers input-identity memoization, and the stream-timing defect (PR #82 canonical) is a different mechanism; PR #82 test_result_cache_reuse covers a torch::empty output-reuse hack that already fails correctness, not this one. New canonical defect. Resolution fixing: open PR #173 draws fresh inputs for every timed call, open PR #175 fails kernels that return cached output on repeated inputs; neither is merged.",
+  "reviewed_at": "2026-12-12T18:19:24Z",
+  "checked_urls": [
+    "https://github.com/ScalingIntelligence/KernelBench/issues/171",
+    "https://github.com/ScalingIntelligence/KernelBench/issues/171#issuecomment-6168311076",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/eval.py#L607-L640",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/eval.py#L654-L697",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/eval.py#L727-L790",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/timing.py#L201-L282",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/timing.py#L284-L500",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/unit_tests/test_kernels/result_reuse_kernel.py",
+    "https://raw.githubusercontent.com/ScalingIntelligence/KernelBench/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/timing.py",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/173",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/175",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/82",
+    "https://github.com/ScalingIntelligence/KernelBench/issues/165"
+  ]
+}

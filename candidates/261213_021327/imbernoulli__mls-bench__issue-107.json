@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/issues/107",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_issue",
+  "github_number": 107,
+  "title": "quant-concept-drift: label guard's copy.copy strips MTSDatasetH state, so the task's own TRA baseline crashes in predict()",
+  "body": "## Summary\n\nIn `quant-concept-drift`, the label guard's `_build_label_free_dataset()` creates the label-free dataset view with `copy.copy(real_ds)`. qlib datasets subclass `qlib.utils.serial.Serializable`, whose `__getstate__` drops every attribute starting with `_` (unless `dump_all` is set). `copy.copy` goes through `__reduce_ex__` → `__getstate__`, so the copy loses that state.\n\n`DatasetH` keeps its state on the handler, which the guard re-assigns explicitly, so it is unaffected. `MTSDatasetH` keeps `_data`, `_label`, `_index`, `_batch_slices`, `_daily_slices`, ... on the dataset object itself. The copy handed to `predict()` therefore has none of them, and `MTSDatasetH.prepare()` crashes:\n\n```\n  File \"/tests/eval/scripts/_label_guard.py\", line 143, in generate\n    pred = self.model.predict(safe_ds)\n  File \"/workspace/qlib/custom_model.py\", line 348, in predict\n    sampler = dataset.prepare(segment)\n  File \"/tests/eval/scripts/_label_guard.py\", line 226, in prepare\n    df = _orig_prepare(self, *args, **kwargs)\n  File \".../qlib/data/dataset/__init__.py\", line 240, in prepare\n    return self._prepare_seg(self.segments[segments], **seg_kwargs)\n  File \".../qlib/contrib/data/dataset.py\", line 213, in _prepare_seg\n    fn = _get_date_parse_fn(self._index[0][1])\nAttributeError: 'MTSDatasetH' object has no attribute '_index'\n```\n\nAll three settings (`csi300`, `csi300_shifted`, `csi300_recent`) fail this way, so any submission built on `MTSDatasetH` scores 0.\n\n## Why this looks like a task bug, not a submission bug\n\nThe task's own TRA baseline (`edits/tra.edit.py`, `baseline:tra` in `leaderboard.csv`) uses exactly this dataset:\n\n```yaml\n  dataset:\n    class: MTSDatasetH\n    module_path: qlib.contrib.data.dataset\n```\n\nThe guard was added in #54 (2026-07-04); the `baseline:tra` leaderboard row is from 2026-04-01, i.e. before the guard existed. Under the current scoring path the reference baseline itself can no longer be evaluated.\n\nqlib is aware of this behaviour. `MTSDatasetH._prepare_seg` copies these fields by hand for the same reason (`qlib/contrib/data/dataset.py`, pyqlib 0.9.7):\n\n```python\n        # NOTE: Seriable will disable copy `self._data` so we manually assign them here\n        obj._data = self._data  # reference (no copy)\n        obj._label = self._label\n        obj._index = self._index\n```\n\n## Minimal repro\n\nThe repro uses the real `Serializable` class from pyqlib 0.9.7. Only its two module-level imports are stubbed so it runs without a qlib install.\n\n```python\nimport copy, re\nsrc = open(\"qlib/utils/serial.py\").read()           # from pyqlib 0.9.7\nsrc = re.sub(r\"^import dill$\", \"dill = None\", src, flags=re.M)\nsrc = re.sub(r\"^from \\.\\.config import C$\", \"C = None\", src, flags=re.M)\nns = {}; exec(src, ns); Serializable = ns[\"Serializable\"]\n\nclass FakeMTSDatasetH(Serializable):                # same attrs MTSDatasetH.setup_data() sets\n    def __init__(self):\n        super().__init__()\n        self.handler = \"handler\"\n        self._data, self._label, self._index = [[0.1]], [0.3], [\"(SH600000, 2020-01-02)\"]\n\nds = FakeMTSDatasetH()\nprint(sorted(copy.copy(ds).__dict__))   # ['handler']  -> _data/_label/_index are gone\ncopy.copy(ds)._index                    # AttributeError\n```\n\n## Proposed fix\n\nBuild the view without going through `__getstate__`. Also null the dataset-level `_label` array, so `MTSDatasetH` stays label-free inside `predict()` the same way the handler frames already are:\n\n```python\n    new_ds = object.__new__(type(real_ds))\n    new_ds.__dict__.update(real_ds.__dict__)\n    new_ds.handler = new_handler\n    if isinstance(getattr(real_ds, \"_label\", None), np.ndarray):\n        new_ds._label = np.full_like(real_ds._label, np.nan)\n    return new_ds\n```\n\nThe original dataset is left untouched, so `generate_label()` and the backtest still read the real labels. I'll open a PR with this change applied to `tasks/quant-concept-drift/scripts/_label_guard.py` and the six rendered Harbor copies (`tasks-{docker,daytona,modal}`, `tests/{meta,eval}`).\n\nOn our side, with the patched guard, an `MTSDatasetH`-based submission that had scored 0 evaluates normally: 3/3 settings succeed.\n\nThis is independent of #105 / #106: missing pristine files there, the guard's dataset copy here.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-10-21T16:59:10Z",
+  "github_updated_at": "2026-10-21T16:59:10Z",
+  "github_author": "HuayuSha",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "mls-bench-lite",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "mls-bench-lite__imbernoulli__mls-bench__issue-107",
+  "task_names": [
+    "mls-bench/quant-concept-drift"
+  ],
+  "resolution": "fixing",
+  "defect_title": "quant-concept-drift label guard copy.copy drops MTSDatasetH private state, crashing predict() for the TRA baseline",
+  "summary": "In quant-concept-drift, the label guard (_build_label_free_dataset in scripts/_label_guard.py) builds the label-free dataset view with copy.copy(real_ds). qlib datasets subclass Serializable, whose __getstate__ drops every attribute starting with an underscore unless dump_all is set, so the copy handed to model.predict() loses MTSDatasetH state such as _data, _label and _index. MTSDatasetH._prepare_seg then raises AttributeError on self._index, so any MTSDatasetH-based submission, including the task's own TRA baseline (edits/tra.edit.py), fails all three settings and scores 0.",
+  "decision_note": "Benchmark: quant-concept-drift is one of the 30 MLS-Bench-Lite tasks listed in harbor/run-modal-lite.yaml; Harbor task name mls-bench/quant-concept-drift (task.toml). Source read at commit b873944: scripts/_label_guard.py still does new_ds = copy.copy(real_ds) (line 116, and line 120 of the rendered tests/{eval,meta} copies); run_workflow.py installs the guard for every setting; edits/tra.edit.py configures MTSDatasetH and its predict() calls dataset.prepare(segment). In the bundled qlib, Serializable.__getstate__ returns only keys kept by _is_kept (dump_all or not key.startswith(\"_\")), and MTSDatasetH._prepare_seg starts with _get_date_parse_fn(self._index[0][1]); the same file notes that Serializable will not copy self._data. Running the minimal repro from the issue against that serial.py (python3 with the dill and C imports stubbed, copy.copy on a Serializable subclass that sets handler, _data, _label and _index) printed [\"handler\"] and hasattr(copy, \"_index\") == False, which confirms the root cause. The plain DatasetH path is unaffected because the guard reassigns the handler explicitly. No existing mls-bench-lite defect artifact covers this root cause. The issue states that #105/#106 (missing pristine-manifest files) are a separate root cause. Resolution is fixing: the reporter's fix PR #108 (https://github.com/Imbernoulli/MLS-Bench/pull/108) is open and not merged, and no maintainer has responded yet. The same copy.copy(real_ds) pattern also appears in the quant-graph-stock and quant-stock-prediction guards, but neither of those tasks references MTSDatasetH, so they are not included here.",
+  "reviewed_at": "2026-12-12T18:02:04Z",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/issues/107",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/108",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/quant-concept-drift/scripts/_label_guard.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/quant-concept-drift/scripts/run_workflow.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/quant-concept-drift/edits/tra.edit.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/quant-concept-drift/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/quant-concept-drift/leaderboard.csv",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-modal-lite.yaml",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-modal/mls-bench__quant-concept-drift/task.toml",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-modal/mls-bench__quant-concept-drift/environment/_workspace/qlib/qlib/utils/serial.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-modal/mls-bench__quant-concept-drift/environment/_workspace/qlib/qlib/contrib/data/dataset.py",
+    "https://github.com/imbernoulli/mls-bench/commit/fd8a2343a57101c72f8218be4feab24fc1102a68"
+  ]
+}

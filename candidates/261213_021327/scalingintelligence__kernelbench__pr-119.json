@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ScalingIntelligence/KernelBench/pull/119",
+  "repo": "scalingintelligence/kernelbench",
+  "source_type": "github_pr",
+  "github_number": 119,
+  "title": "fix: include prompt resources in wheel",
+  "body": "Fixes #117 \r\n\r\n## Changes\r\n1. include package data (prompts.toml and python eg files)\r\n2. Swap prompts toml and gpu spec strings for `Taversables` using `importlib.resources`.\r\n\r\nI believe this is the most minimal change to get things working as `_abs_path` is load bearing here. Might be more clear if the `src/kernelbench/*` prefix was removed from paths in `prompts.toml`. \r\n\r\n## Verification\r\nInstallation locally in `inspect_evals` with:\r\n```bash\r\nuv pip install ../KernelBench --reinstall --no-deps\r\n```\r\nEval runs ✅ \r\n\r\n## Notes\r\n\r\nI'm not too familiar with python package management so I used GPT + Opus to critique here. The changes are my own. Helpful to note that both suggested more changes to how the examples files are used with `_abs_path` but that change felt like a next iteration. Happy for critique / thoughts.\r\n\r\ncc: @AffectionateCurry ",
+  "comments": [
+    {
+      "url": "https://github.com/ScalingIntelligence/KernelBench/pull/119#issuecomment-3721858764",
+      "user": "simonguozirui",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-01-08T04:46:06Z",
+      "updated_at": "2026-01-08T04:46:06Z",
+      "body": "Thanks for taking a stab at it! We updated this in #105 (similar to your fix but with some more organization), hopefully that addresses the issue!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/pyproject.toml b/pyproject.toml\nindex 85a690c53fe7eb..52b147cab45939 100644\n--- a/pyproject.toml\n+++ b/pyproject.toml\n@@ -51,4 +51,13 @@ dev = [\n \n [tool.setuptools.packages.find]\n where = [\"src\"]\n-include = [\"kernelbench*\"]\n\\ No newline at end of file\n+include = [\"kernelbench*\"]\n+\n+[tool.setuptools]\n+include-package-data = true\n+\n+[tool.setuptools.package-data]\n+kernelbench = [\n+  \"prompts/*.toml\",\n+  \"prompts/**/*.py\",\n+]\n\\ No newline at end of file\ndiff --git a/src/kernelbench/prompt_constructor_toml.py b/src/kernelbench/prompt_constructor_toml.py\nindex 7b8b1bdf5966df..c278123e408f05 100644\n--- a/src/kernelbench/prompt_constructor_toml.py\n+++ b/src/kernelbench/prompt_constructor_toml.py\n@@ -1,5 +1,7 @@\n # src/prompt_constructor_toml.py | toml based prompt constructor\n+import importlib.resources\n import os\n+from pathlib import Path\n import runpy\n import tomli  \n from dataclasses import dataclass\n@@ -15,10 +17,12 @@\n \"\"\"\n \n REPO_TOP_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), \"../..\"))\n-PROMPTS_TOML = os.path.join(REPO_TOP_PATH, \"src/kernelbench/prompts/prompts.toml\")\n+PROMPTS_DIR = importlib.resources.files(\"kernelbench\") / \"prompts\"\n+assert PROMPTS_DIR.is_dir(), f\"Prompts directory not found at {PROMPTS_DIR}\"\n \n-assert os.path.exists(PROMPTS_TOML), f\"Prompts.toml not found at {PROMPTS_TOML}\" \n-GPU_SPECS_PY = \"src/kernelbench/prompts/hardware/gpu_specs.py\"\n+\n+GPU_SPECS_PY = PROMPTS_DIR / \"hardware\" / \"gpu_specs.py\"\n+assert GPU_SPECS_PY.is_file(), f\"GPU specs file not found at {GPU_SPECS_PY}\"\n HARDWARE_COMPONENT_KEYS = [\n     \"hardware_header\",\n     \"hardware_specs\",\n@@ -50,7 +54,7 @@ class PromptConfig:\n     data: Dict[str, Any]  # The raw parsed TOML data as nested dictionaries\n \n     @classmethod\n-    def from_toml(cls, path: str) -> \"PromptConfig\":\n+    def from_toml(cls, path: str | Path) -> \"PromptConfig\":\n         \"\"\"\n         Load and parse a TOML configuration file.\n         \n@@ -134,11 +138,11 @@ def _gpu_context_from_gpu_specs(py_path: str, gpu_name: str) -> Dict[str, str]:\n \n def render_prompt_by_option(\n     *,\n-    prompts_toml: str,\n+    prompts_toml: Path,\n     backend: str,\n     option: str,\n     context: Dict[str, str],\n-    gpu_specs_py: Optional[str] = None,\n+    gpu_specs_py: Optional[Path] = None,\n     gpu_name: Optional[str] = None,\n     precision: Optional[str] = None,\n     include_hardware: bool = False,\n@@ -292,11 +296,11 @@ def render_example_entry(input_code: str, output_code: str, example_label: str)\n     \n     # Load GPU details if requested\n     if option_data.get(\"requires_gpu\") or include_hardware:\n-        if not (gpu_specs_py and gpu_name):\n+        if not (gpu_specs_py and gpu_name and gpu_specs_py.is_file()):\n             raise ValueError(\n                 f\"Hardware info requested for option '{option}'; provide gpu_specs_py and gpu_name\"\n             )\n-        context = {**context, **_gpu_context_from_gpu_specs(_abs_path(gpu_specs_py), gpu_name)}\n+        context = {**context, **_gpu_context_from_gpu_specs(gpu_specs_py, gpu_name)}\n     \n     # Builds the prompt from the components in the toml file. \n     prompt_parts = []\n@@ -347,7 +351,7 @@ def get_prompt_for_backend(\n         gpu_name: GPU identifier used when include_hardware is True (e.g., \"A100\")\n     \"\"\"\n     return render_prompt_by_option(\n-        prompts_toml=PROMPTS_TOML,\n+        prompts_toml=PROMPTS_DIR / \"prompts.toml\",\n         backend=backend.lower(),\n         option=option.lower(),\n         context={\"ref_arch_src\": ref_arch_src},\n@@ -367,7 +371,7 @@ def get_custom_prompt(\n     precision: Optional[str] = None,\n     include_hardware: bool = False,\n     gpu_name: Optional[str] = None,\n-    prompts_toml: str = PROMPTS_TOML,\n+    prompts_toml: Path = PROMPTS_DIR / \"prompts.toml\",\n ) -> str:\n     \"\"\"\n     Render a prompt defined under [custom_prompts.<custom_key>] in prompts.toml.\n",
+  "github_state": "closed",
+  "github_created_at": "2026-01-07T07:46:04Z",
+  "github_updated_at": "2026-01-08T05:08:30Z",
+  "github_author": "jiito",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-01-08T05:08:30Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "kernelbench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-12T17:34:22Z",
+  "decision_note": "Unmerged community PR for issue #117: when KernelBench is pip-installed as a wheel dependency (e.g. wrapped by inspect_evals), prompts.toml and the prompt example/GPU-spec files were not shipped as package data, so the TOML prompt constructor failed to locate them. This is a library packaging/distribution problem for downstream consumers; it does not change any KernelBench problem, reference implementation, correctness check, or timing/scoring logic, and it fails loudly at prompt construction rather than mis-grading runs, so it is outside benchmark defect scope. The maintainer closed the PR saying the same fix landed in #105 (merged 2026-01-08, commit 2f65279); current main declares [tool.setuptools.package-data] kernelbench = [\"prompts/**/*\"] in pyproject.toml and resolves PROMPTS_TOML/GPU_SPECS_PY via get_package_resource_path in src/kernelbench/prompt_constructor_toml.py.",
+  "checked_urls": [
+    "https://github.com/ScalingIntelligence/KernelBench/pull/119",
+    "https://github.com/ScalingIntelligence/KernelBench/issues/117",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/105",
+    "https://github.com/ScalingIntelligence/KernelBench/commit/2f65279",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/pyproject.toml",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/prompt_constructor_toml.py"
+  ]
+}

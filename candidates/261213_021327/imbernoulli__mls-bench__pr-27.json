@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/pull/27",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_pr",
+  "github_number": 27,
+  "title": "fix(cv-vae-loss): stop vqgan GAN NaN at large scale (compute WGAN-GP with disc BatchNorm in eval mode)",
+  "body": "## What\nThe `vqgan` baseline on **cv-vae-loss** stochastically NaNs partway through large-scale\ntraining — `best_rfid_large` becomes `NaN` around step ~5k–6k on some runs, while other\nruns with identical code/seed finish fine.\n\n## Root cause\nThe discriminator update's WGAN gradient penalty does a `create_graph=True` second-order\nbackward through the discriminator's **BatchNorm** layers in **train** mode. BatchNorm's\nbatch-statistic coupling makes that double-backward numerically ill-conditioned; it\nintermittently overflows to non-finite gradients, which poison the discriminator and\npropagate NaN for the rest of training. It is nondeterministic (atomic ops in the BN\nbackward), so the same code sometimes finishes and sometimes NaNs.\n\n## Fix\nCompute the gradient penalty with the discriminator's BatchNorm in **eval** mode (running\nstats), so the discriminator is a per-sample function and the second-order backward is\nwell-defined and finite. The main hinge / discriminator forward stay in train mode, so the\nadversarial dynamics are unchanged. One-block change in `tasks/cv-vae-loss/edits/custom_template.py` (+16/-5).\n\n## Verification\n`train_large`, seed 42, 8×A800: stable end-to-end, **`best_rfid_large = 3.52`** (PSNR 37.02,\nSSIM 0.9912), no NaN.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/cv-vae-loss/edits/custom_template.py b/tasks/cv-vae-loss/edits/custom_template.py\nindex 048ee0b18..448396d27 100644\n--- a/tasks/cv-vae-loss/edits/custom_template.py\n+++ b/tasks/cv-vae-loss/edits/custom_template.py\n@@ -417,16 +417,20 @@ def lr_lambda(step):\n         # 2) Discriminator update — every step after disc_start (FP32, no AMP)\n         if has_disc and disc_factor > 0:\n             criterion.disc_opt.zero_grad()\n-            x_real = x.float().detach().requires_grad_(True)\n-            logits_real = criterion.disc(x_real)\n+            logits_real = criterion.disc(x.float())\n             logits_fake_d = criterion.disc(recon.float().detach())\n             d_loss = (F.relu(1 + logits_fake_d) + F.relu(1 - logits_real)).mean()\n-            # Gradient penalty (diffusers-style)\n+            _disc_was_training = criterion.disc.training\n+            criterion.disc.eval()\n+            x_real = x.float().detach().requires_grad_(True)\n+            logits_real_gp = criterion.disc(x_real)\n             gp_grads = torch.autograd.grad(\n-                outputs=logits_real, inputs=x_real,\n-                grad_outputs=torch.ones_like(logits_real),\n+                outputs=logits_real_gp, inputs=x_real,\n+                grad_outputs=torch.ones_like(logits_real_gp),\n                 create_graph=True, retain_graph=True, only_inputs=True,\n             )[0]\n+            if _disc_was_training:\n+                criterion.disc.train()\n             gp = 10.0 * ((gp_grads.reshape(gp_grads.shape[0], -1).norm(2, dim=1) - 1) ** 2).mean()\n             d_loss = d_loss + gp\n             d_loss.backward()\n",
+  "github_state": "closed",
+  "github_created_at": "2026-06-08T08:45:56Z",
+  "github_updated_at": "2026-06-08T09:47:01Z",
+  "github_author": "yyc1215lll-creator",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-06-08T09:47:01Z",
+  "github_merged_at": "2026-06-08T09:47:01Z",
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "mls-bench-lite",
+  "scope": "task_specific",
+  "task_names": [
+    "cv-vae-loss"
+  ],
+  "linked_defect_id": "mls-bench-lite__imbernoulli__mls-bench__pr-26",
+  "resolution": "fixed",
+  "summary": "The fixed (non-editable) training loop of cv-vae-loss computed the discriminator WGAN-GP with a create_graph=True double backward through the discriminator while its BatchNorm layers were in train mode. That second-order backward intermittently overflowed to non-finite gradients, poisoning the discriminator, so runs with the same code and seed sometimes ended with best_rfid_large = NaN around step 5k-6k. This hit the vqgan reference baseline and any agent loss that enables the discriminator. PR #27 computes the penalty with the discriminator in eval mode, and the owner propagated the fix into the Harbor bundle.",
+  "decision_note": "Benchmark: MLS-Bench-Lite (Imbernoulli/MLS-Bench). cv-vae-loss is one of the 30 Lite tasks listed in README.md and harbor/run-daytona-lite.yaml (mls-bench__cv-vae-loss). Audit: L2 (source read). Social proof: PR #27 was merged on 2026-06-08 as merge commit 73bf9b9a5071f3dd890a75c8d241ac47968f2b4d (fix commit 4ddcff271cc8f2342364425a8b5c79d3ba11ade3), and the repo owner Imbernoulli then committed 15d18a58158162683f0458c21a69f3a320912ee3 (\"harbor(cv-vae-loss): propagate WGAN-GP eval-BN NaN fix (PR #27) into bundle\"). Root cause: before the merge (first parent 384ef835605e68f2d5aa8c9b19082347ff7ed88a), tasks/cv-vae-loss/edits/custom_template.py line ~420 and the Harbor copies (environment/_scaffold/diffusers-main/custom_train.py, tests/meta/edits/custom_template.py, tests/meta/pristine) set x_real = x.float().detach().requires_grad_(True), ran criterion.disc(x_real) in train mode and took torch.autograd.grad(..., create_graph=True) for a 10x WGAN gradient penalty. The discriminator update is in the fixed training loop; the task instruction says only lines 32-76 (the loss function) are editable, so agents cannot avoid it. Per the PR, the double backward through train-mode BatchNorm is ill-conditioned and nondeterministic, and best_rfid_large (train_large, a hidden scored command in config.json) became NaN around step 5k-6k on some runs of the vqgan baseline with identical code and seed. A NaN large-scale score makes the scored rFID of any discriminator-based submission depend on luck. The PR author reports a stable rerun after the fix (train_large, seed 42, 8xA800, best_rfid_large 3.52); the published vqgan leaderboard row is 3.38. I did not rerun this stochastic 8-GPU training (not L3); the attribution and fix rest on the merged diff and the follow-up commit by the owner. Fix: the penalty is now computed on a second disc forward with criterion.disc.eval() and train mode restored afterwards; current HEAD b873944969c53b01e4ee6e843c77767b8c702485 has it in tasks/cv-vae-loss and harbor/tasks-{daytona,docker,modal}/mls-bench__cv-vae-loss, so resolution is fixed. Inspect with: git clone https://github.com/Imbernoulli/MLS-Bench && git -C MLS-Bench diff 384ef835605e68f2d5aa8c9b19082347ff7ed88a 73bf9b9a5071f3dd890a75c8d241ac47968f2b4d -- tasks/cv-vae-loss/edits/custom_template.py. PR #26 has the same title and diff by the same author but was closed unmerged minutes before #27; it is duplicate evidence of this root cause. No mls-bench-lite defect artifact exists and no candidate in this run has confirmed this root cause (PR #11 touched cv-vae-loss only for lr/weight_decay description alignment), so this is a new canonical defect. Duplicate of mls-bench-lite__imbernoulli__mls-bench__pr-26: PR #26 (created earlier) carries the same commit 4ddcff271cc8f2342364425a8b5c79d3ba11ade3 for the same train-mode BatchNorm WGAN-GP NaN in the cv-vae-loss fixed training loop, and this PR #27 is its merged resubmission, so it is fix evidence for that defect.",
+  "reviewed_at": "2026-12-12T21:53:42Z",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/pull/27",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/26",
+    "https://github.com/imbernoulli/mls-bench/commit/73bf9b9a5071f3dd890a75c8d241ac47968f2b4d",
+    "https://github.com/imbernoulli/mls-bench/commit/4ddcff271cc8f2342364425a8b5c79d3ba11ade3",
+    "https://github.com/imbernoulli/mls-bench/commit/15d18a58158162683f0458c21a69f3a320912ee3",
+    "https://github.com/imbernoulli/mls-bench/blob/384ef835605e68f2d5aa8c9b19082347ff7ed88a/tasks/cv-vae-loss/edits/custom_template.py",
+    "https://github.com/imbernoulli/mls-bench/blob/384ef835605e68f2d5aa8c9b19082347ff7ed88a/harbor/tasks/mls-bench__cv-vae-loss/environment/_scaffold/diffusers-main/custom_train.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/cv-vae-loss/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/cv-vae-loss/leaderboard.csv",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-daytona/mls-bench__cv-vae-loss/instruction.md",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-daytona/mls-bench__cv-vae-loss/environment/_scaffold/diffusers-main/custom_train.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-daytona-lite.yaml",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/README.md"
+  ]
+}

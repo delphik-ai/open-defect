@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ScalingIntelligence/KernelBench/issues/57",
+  "repo": "scalingintelligence/kernelbench",
+  "source_type": "github_issue",
+  "github_number": 57,
+  "title": "Clarify KernelBench’s Benchmarking Scope: Inline CUDA Kernels vs. Forward Kernels Using PyTorch",
+  "body": "I’m trying to understand the intended purpose of KernelBench and find some ambiguity in the paper:\n\n- **Inline CUDA kernels**: Designed to evaluate LLM-generated, from‑scratch CUDA kernels that **do not reuse** PyTorch primitives (e.g., as in [AI CUDA Engineer](https://pub.sakana.ai/ai-cuda-engineer/leaderboard) workflow).\n\n- **Forward kernels**: Designed to evaluate LLM-generated wrappers or glue code that **do call** into existing PyTorch implementations (e.g., as in [CUDA-L1](https://deep-reinforce.com/cuda_l1) workflow).\n\nThe paper does not clearly state which of these two scenarios KernelBench is meant to measure. As a result, it’s unclear whether submissions are expected to:\n\n1. Write fully self‑contained CUDA kernels with no PyTorch calls, or\n2. Write high‑level `forward()` functions that simply delegate to PyTorch’s optimized backend.\n\n# Questions\n\n1. What exactly does KernelBench measure?\n    - Inline/custom CUDA kernels only?\n    - Forward wrappers calling PyTorch?\n    - Both, with separate tracks?\n\n2. What are the benchmarking requirements?\n    - Are PyTorch calls disallowed in the “inline CUDA” track?\n    - If PyTorch calls are allowed, what level of originality is expected?\n\nPlease update the README and/or paper to explicitly define the two benchmarking modes (if both are intended), including:\n- Allowed APIs and library calls for each track.\n- Example submissions for each mode.\n\n**If only one mode is intended, please clarify in both the paper and the repository documentation.**",
+  "comments": [
+    {
+      "url": "https://github.com/ScalingIntelligence/KernelBench/issues/57#issuecomment-3765758982",
+      "user": "simonguozirui",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-01-18T21:19:54Z",
+      "updated_at": "2026-01-18T21:19:54Z",
+      "body": "Hi @yuxuan-z19, for the original KernelBench release and [paper](https://arxiv.org/abs/2502.10517), we clearly define the format to be PyTorch `Model` --> PyTorch `ModelNew` with **inline** cuda kernels, in Section 3.1. \nSee the examples in `prompts` of pairs of (`Model`, `ModelNew`) for concrete fomrat specification that we provide model during evaluation. That is different from both the AI CUDA engineer and the CUDA-L1 format you linked here, where they write the forward function in torch or CUDA. Although the community is free to use the KernelBench tasks for their own evaluation format and settings, as long as they state it clearly. \n\nWe explicitly ensure that outputed program must contain custom cuda (or other DSL) kernels. In the original paper, we let the model decide which PyTorch ops to replace with custom kernels as it sees fit. In some settings, it might be better to strictly enforce all computation ops must be written in the target kernel language (no torch computatioal allowed), especially for settings like RL (like in [Kevin](https://arxiv.org/abs/2507.11948)). We recently released a tool #110 that you can use to check programs do contain kernel code and flag reward hacking behavior.\n\nWe will make that clear in the WIP benchmarking guide on the repo. "
+    },
+    {
+      "url": "https://github.com/ScalingIntelligence/KernelBench/issues/57#issuecomment-3768110752",
+      "user": "yuxuan-z19",
+      "author_association": "NONE",
+      "created_at": "2026-01-19T12:31:42Z",
+      "updated_at": "2026-01-19T12:33:41Z",
+      "body": "###  Point 1: Definition of “CUDA kernel”\n\n> “we clearly define the format to be PyTorch Model --> PyTorch ModelNew with inline cuda kernels, in Section 3.1.”\n\nThe way you define “CUDA kernel” in the paper is extremely vague. To us PERF folks, a CUDA kernel means either **pure handwritten CUDA C++ without any 3rd-party libraries** or a **DSL-based implementation** (e.g., CuGraph-optimized PyTorch operators). Your ICML paper does not clarify whether the benchmark tests LLMs on generating **a single operator**, or more generally, **a piece of CUDA code**. Without this, it’s impossible to interpret the results: are we measuring true CUDA code generation capability, or just PyTorch operator optimization?\n\n### Point 2: Benchmark rules and levels\n\n> “Although the community is free to use the KernelBench tasks for their own evaluation format and settings, as long as they state it clearly.”\n\nIf that’s the case, **_why did KernelBench simultaneously fail in past ICLR 2026 reviews_**?\n\n- [KernelBench is not a reliable benchmark. Many of its shapes are too small, and the choice of pytorch eager as a baseline means you're mostly profiling against overhead.](https://openreview.net/forum?id=c339hUw3cy&noteId=vLDg4fdqS2)\n- [KernelBench, as a benchmark, is quite flawed, because many of its tasks use shapes that are too small, exacerbating the overheads induced by not using torch.compile as the baseline.](https://openreview.net/forum?id=f4GtuI2blh&noteId=OwqbUWVENl)\n- etc.\n\nThe rules are ambiguous, and your “levels” are inconsistent. For example:\n- Level1 97: [FlashAttention BF16](https://github.com/ScalingIntelligence/KernelBench/blob/main/KernelBench/level1/97_ScaledDotProductAttention.py)\n- Level3 50: [ReLU+Self-Attention](https://github.com/ScalingIntelligence/KernelBench/blob/main/KernelBench/level3/50_ReLUSelfAttention.py)\n\nA FlashAttention kernel is orders of magnitude more complex than ReLU + Self-Attention, yet the level assignment contradicts the stated goal of measuring LLM’s kernel-writing ability. This shows the benchmark **doesn’t actually test operator-level correctness**, nor does it consider input shapes, tensor initialization, or runtime coverage, as a [real compiler benchmark](https://github.com/meta-pytorch/tritonbench) does.\n\n### Point 3: Kernel checker\n\n> We explicitly ensure that outputed program must contain custom cuda (or other DSL) kernels ... tool https://github.com/ScalingIntelligence/KernelBench/pull/110 ... check programs do contain kernel code and flag reward hacking behavior.\n\nA regex-based checker is laughably insufficient. One can trivially write a Torch C++ “handwritten” kernel that passes your regex while **never generating actual low-level CUDA code**. You do not forbid ATen or other high-level libraries, so the tool does **not enforce kernel-level correctness at all.** A proper professional check would involve `torch.profiler` or similar tooling to extract compiled CUDA kernels and cross-verify them against a whitelist, only that would give meaningful guarantees.\n\n### Bottom line\n\nKernelBench’s design shows fundamental misunderstanding of both CUDA kernels and LLM benchmark methodology. As it stands, it measures neither LLM kernel-writing capability nor end-to-end CUDA performance in a meaningful way. The current version cannot claim to be a rigorous benchmark.\n\n**If ICLR couldn’t endorse it as a valid agent benchmark, why should ICML, ACL, or NeurIPS? Accepted or not, KernelBench is an unreliable foundation for any follow-up work.**\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2025-07-22T04:23:27Z",
+  "github_updated_at": "2026-01-19T12:33:41Z",
+  "github_author": "yuxuan-z19",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-01-18T21:19:54Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "kernelbench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "reviewed_at": "2026-12-12T17:29:53Z",
+  "checked_urls": [
+    "https://github.com/ScalingIntelligence/KernelBench/issues/57",
+    "https://github.com/ScalingIntelligence/KernelBench/issues/57#issuecomment-3765758982",
+    "https://github.com/ScalingIntelligence/KernelBench/issues/57#issuecomment-3768110752"
+  ],
+  "decision_note": "Issue is a documentation/scope question (whether submissions must be from-scratch inline CUDA kernels or may call PyTorch ops), not a report of a concrete benchmark defect. A collaborator answered that the format is PyTorch Model -> ModelNew with inline custom kernels (paper Section 3.1, examples under prompts/) and closed the issue. The reporter follow-up is a methodological critique (small input shapes, eager PyTorch baseline, difficulty ordering of levels such as level1/97 vs level3/50, regex-based kernel checker in PR #110) without a specific task whose reference, inputs, or grader is wrong. Benchmark design disagreement and documentation requests are outside benchmark defect scope."
+}

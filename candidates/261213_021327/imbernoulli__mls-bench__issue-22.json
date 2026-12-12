@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/issues/22",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_issue",
+  "github_number": 22,
+  "title": "security-membership-inference-defense data preparation misses host-side torchvision dependency",
+  "body": "## Summary\n\nData preparation for `security-membership-inference-defense` fails because its package `pytorch-vision` runs the host-side prepare script in the main/data-prepare environment, where `torchvision` is not installed.\n\nThe package runtime image already installs `torchvision==0.20.1`, but data preparation happens before/aside from the package runtime environment, so runtime dependencies are not available to the prepare script.\n\n## Failure\n\nThe task `security-membership-inference-defense` uses the `pytorch-vision` package for its evaluation commands:\n\n```json\n\"package\": \"pytorch-vision\"\n```\n\nWhen preparing the package data dependency:\n\n```text\nPackage: pytorch-vision\n\n[MISSING] pytorch-vision-data\n  Description: CIFAR-10, CIFAR-100, and FashionMNIST datasets for pytorch-vision tasks\n  Host path:      /opt/MLS-Bench/vendor/data/pytorch-vision\n  Container path: /data\n  Prepare script: vendor/data_scripts/pytorch-vision/prepare_data.py\n```\n\nThe prepare script fails immediately:\n\n```text\nTraceback (most recent call last):\n  File \"/opt/MLS-Bench/vendor/data_scripts/pytorch-vision/prepare_data.py\", line 37, in <module>\n    main()\n  File \"/opt/MLS-Bench/vendor/data_scripts/pytorch-vision/prepare_data.py\", line 15, in main\n    import torchvision\nModuleNotFoundError: No module named 'torchvision'\n```\n\nThis aborts data preparation:\n\n```text\nRuntimeError: Data preparation failed for package 'pytorch-vision', script 'vendor/data_scripts/pytorch-vision/prepare_data.py' (exit 1).\n```\n\n## Root Cause\n\n`vendor/pkg_configs/pytorch-vision/config.json` installs `torchvision==0.20.1` in the package runtime image:\n\n```json\n\"pip install torchvision==0.20.1\"\n```\n\nHowever, `vendor/data_scripts/pytorch-vision/prepare_data.py` runs in the host/main data-prepare environment and imports `torchvision`:\n\n```python\nimport torchvision\n```\n\nSince the config does not declare host-side data prepare requirements, `torchvision` is missing during data preparation.\n\n## Suggested Fix\n\nAdd host-side data prepare requirements to `vendor/pkg_configs/pytorch-vision/config.json`:\n\n```json\n\"host_data_prepare_requirements\": [\n  \"torch==2.5.1\",\n  \"torchvision==0.20.1\"\n]\n```\n\n`torchvision` depends on `torch`, so both should be declared explicitly. The versions match the package base/runtime stack (`pytorch/pytorch:2.5.1-cuda12.1-cudnn9-devel` and `torchvision==0.20.1`).\n\n## Longer-Term Design Note\n\nThis is another example where host-side data preparation duplicates package runtime dependencies. A cleaner design would be to run package-specific data preparation inside the package image with the data directory bind-mounted, using `host_data_prepare_requirements` only as a fallback.\n\n## Environment\n\n- Task: `security-membership-inference-defense`\n- Package: `pytorch-vision`\n- Data prepare script: `vendor/data_scripts/pytorch-vision/prepare_data.py`\n- Failure: `ModuleNotFoundError: No module named 'torchvision'`\n",
+  "comments": [
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/22#issuecomment-4630414361",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-06-05T10:05:22Z",
+      "updated_at": "2026-06-05T10:05:22Z",
+      "body": "Thanks again for the careful report and the exact traceback, @rabhub — really appreciate it. 🙏\n\nThis is already fixed on `main`: #19 added the host-side requirement to `vendor/pkg_configs/pytorch-vision/config.json` (`\"host_data_prepare_requirements\": [\"torchvision==0.20.1\"]`) and merged at **2026-06-05 09:10 UTC** — about 27 min before this report came in (09:37 UTC), so it was almost certainly run against a clone from just before #19 landed. A `git pull origin main` should clear it.\n\nOn your suggestion to also declare `torch` explicitly: `pip install torchvision==0.20.1` already pulls `torch==2.5.1` transitively (the wheel hard-pins it — verified), so the import works on the host with just the torchvision entry. It's a good call for clarity, though, so I've also listed `torch==2.5.1` explicitly in #24.\n\nOne broader note that should save you some round-trips: the same root cause was swept across **every** package with a host-side prepare script in #19 (and #21 for robomimic), so after pulling latest `main` you shouldn't hit this on the other packages either — I re-audited all 37 of them to confirm each declares its host requirements.\n\nClosing as resolved; please reopen if it persists after pulling. Thanks again for helping us tighten this up!"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-06-05T09:37:36Z",
+  "github_updated_at": "2026-06-05T10:05:23Z",
+  "github_author": "rabhub",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-05T10:05:23Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-12T17:44:19Z",
+  "decision_note": "The issue reports that host-side data preparation for the pytorch-vision package (used by security-membership-inference-defense) failed with ModuleNotFoundError: torchvision, because vendor/data_scripts/pytorch-vision/prepare_data.py imports torchvision on the host while vendor/pkg_configs/pytorch-vision/config.json declared no host_data_prepare_requirements. The owner replied that this was already fixed by PR #19 (commit 1a8cfa2d, adding host_data_prepare_requirements [torchvision==0.20.1]) merged shortly before the report, and added torch==2.5.1 explicitly in PR #24 (commit af321908). At current HEAD b873944969c53b01e4ee6e843c77767b8c702485 the config declares host_data_prepare_requirements [torch==2.5.1, torchvision==0.20.1], matching the only third-party import in prepare_data.py, so the claimed root cause is no longer present. This was a native-CLI setup crash before any run; it never changed task content, data, or scoring. The MLS-Bench-Lite Harbor task mls-bench__security-membership-inference-defense (listed in harbor/run-modal-lite.yaml) builds FROM the prebuilt bohanlyu2022/mlsbench-harbor-pytorch-vision base image that already contains the data, so it does not use this host-side prepare path. Same root cause class as issue #12, which was likewise judged not_present. L2 source read; no reproduction needed.",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/issues/22",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/19",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/24",
+    "https://github.com/imbernoulli/mls-bench/commit/1a8cfa2da69ea9744b4fcfe54bd956c0a91f4b55",
+    "https://github.com/imbernoulli/mls-bench/commit/af321908e52440d9843f019b161fc80179779763",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/pkg_configs/pytorch-vision/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/data_scripts/pytorch-vision/prepare_data.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-modal-lite.yaml",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-modal/mls-bench__security-membership-inference-defense/environment/Dockerfile"
+  ]
+}

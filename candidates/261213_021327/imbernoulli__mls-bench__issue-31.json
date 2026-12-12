@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/issues/31",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_issue",
+  "github_number": 31,
+  "title": "dbim-codebase data prepare fails importing cv2 due to missing libxcb.so.1",
+  "body": "## Problem\n\nRunning data preparation for dbim-codebase / cv-dbm-sampler fails during DIODE preprocessing after the datasets are downloaded and extracted.\n\nFailure log:\n\n```text\n=== Step 2: DIODE dataset ===\n[DIODE] Preprocessing to DIODE-256...\nTraceback (most recent call last):\n  File \"/opt/MLS-Bench/vendor/data_scripts/dbim-codebase/prepare_data.py\", line 713, in <module>\n    main()\n  File \"/opt/MLS-Bench/vendor/data_scripts/dbim-codebase/prepare_data.py\", line 683, in main\n    prepare_diode(datasets_dir)\n  File \"/opt/MLS-Bench/vendor/data_scripts/dbim-codebase/prepare_data.py\", line 196, in prepare_diode\n    _preprocess_diode(raw_dir, datasets_dir)\n  File \"/opt/MLS-Bench/vendor/data_scripts/dbim-codebase/prepare_data.py\", line 202, in _preprocess_diode\n    import cv2\n  File \"/usr/local/lib/python3.10/dist-packages/cv2/__init__.py\", line 181, in <module>\n    bootstrap()\nImportError: libxcb.so.1: cannot open shared object file: No such file or directory\n```\n\n## Root cause\n\nThe data prepare script imports `cv2` on the host/main data-prepare environment. The package currently declares `opencv-python` in `host_data_prepare_requirements`. The normal OpenCV wheel can require GUI/X11 system libraries such as `libxcb.so.1`, which are not present in the host data-prepare image.\n\nThis preprocessing path only appears to need image operations such as `cv2.resize`, not GUI features.\n\n## Suggested fix\n\nUse the headless OpenCV wheel for host data preparation:\n\n```json\n\"host_data_prepare_requirements\": [\n  \"huggingface_hub>=0.20\",\n  \"opencv-python-headless\",\n  \"matplotlib\",\n  \"numpy\",\n  \"torch\",\n  \"Pillow\",\n  \"gdown>=5\"\n]\n```\n\nRuntime package dependencies can keep `opencv-python` if needed; this issue is specifically about host-side data preparation.\n\n## Affected package / task\n\n- Package: `dbim-codebase`\n- Observed task/image flow: `cv-dbm-sampler`\n- Prepare script: `vendor/data_scripts/dbim-codebase/prepare_data.py`",
+  "comments": [
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/31#issuecomment-4656920974",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-06-09T06:49:32Z",
+      "updated_at": "2026-06-09T06:49:32Z",
+      "body": "Thanks @rabhub — spot on diagnosis. `prepare_data.py` imports `cv2` (`cv2.resize`) for DIODE preprocessing in the host prepare env, where the GUI `opencv-python` wheel's `libxcb.so.1` isn't available.\n\nFixed in https://github.com/Imbernoulli/MLS-Bench/pull/33: `host_data_prepare_requirements` now uses `opencv-python-headless`; the runtime container keeps `opencv-python` as you suggested. 🙏"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-06-09T06:22:56Z",
+  "github_updated_at": "2026-06-09T06:50:38Z",
+  "github_author": "rabhub",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-09T06:50:38Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "mls-bench-lite",
+  "scope": "task_specific",
+  "task_names": [
+    "cv-dbm-sampler"
+  ],
+  "linked_defect_id": "mls-bench-lite__imbernoulli__mls-bench__issue-31",
+  "resolution": "fixed",
+  "defect_title": "dbim-codebase host data prep installs GUI opencv-python, so DIODE preprocessing for cv-dbm-sampler crashes on missing libxcb.so.1",
+  "summary": "In the initial MLS-Bench release, vendor/pkg_configs/dbim-codebase/config.json listed the GUI opencv-python wheel in host_data_prepare_requirements. vendor/data_scripts/dbim-codebase/prepare_data.py imports cv2 (for cv2.resize) during DIODE preprocessing on the host, and that wheel needs X11 libraries such as libxcb.so.1, so data preparation for cv-dbm-sampler (DIODE split) failed with ImportError on hosts without them. Fixed by switching to opencv-python-headless (commit 23fa8440, PR #33).",
+  "decision_note": "Benchmark: mls-bench-lite. cv-dbm-sampler is in the 30-task Lite list (harbor/run-modal-lite.yaml and README at HEAD b873944969c53b01e4ee6e843c77767b8c702485); tasks/cv-dbm-sampler/config.json runs scripts/run_e2h.sh, run_Imagenet.sh and run_DIODE.sh from package dbim-codebase. Defect: at the initial release b37a7e71fe62dd1314701a77cc45010fa62380bf, vendor/pkg_configs/dbim-codebase/config.json declared host_data_prepare_requirements with opencv-python, and vendor/data_scripts/dbim-codebase/prepare_data.py line 202 imports cv2 inside _preprocess_diode on the host (src/mlsbench/cli.py _ensure_host_data_prepare_requirements installs only the declared host requirements before running prepare scripts). The GUI OpenCV wheel needs X11 libs such as libxcb.so.1, so DIODE preprocessing crashed with ImportError, as in the issue traceback. Social proof: the owner confirmed the diagnosis in the issue and fixed it in owner-authored PR #33 (commit 23fa8440b83ccc5516ff281b287653358219b442, merged via 9f9aa94c on 2026-06-09), replacing opencv-python with opencv-python-headless in host_data_prepare_requirements; HEAD still has the headless wheel. This is a loud setup failure on the native mlsbench data path that blocked the DIODE part of the task, not a scoring error; the Harbor task image builds FROM the prebuilt bohanlyu2022/mlsbench-harbor-dbim-codebase base that already contains the data. Same handling as the other host data-prep omissions confirmed in this run (issues #13, #16, #17, #18); it is a different package and task, so no existing mls-bench-lite artifact has this root cause. cv-dbm-scheduler shares the package but is not in the Lite list. L2 source read; no reproduction needed. Resolution fixed.",
+  "reviewed_at": "2026-12-12T17:46:08Z",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/issues/31",
+    "https://github.com/Imbernoulli/MLS-Bench/issues/31#issuecomment-4656920974",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/33",
+    "https://github.com/imbernoulli/mls-bench/commit/23fa8440b83ccc5516ff281b287653358219b442",
+    "https://github.com/imbernoulli/mls-bench/blob/b37a7e71fe62dd1314701a77cc45010fa62380bf/vendor/pkg_configs/dbim-codebase/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b37a7e71fe62dd1314701a77cc45010fa62380bf/vendor/data_scripts/dbim-codebase/prepare_data.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/pkg_configs/dbim-codebase/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/src/mlsbench/cli.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/cv-dbm-sampler/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-modal-lite.yaml",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/tasks-modal/mls-bench__cv-dbm-sampler/environment/Dockerfile"
+  ]
+}

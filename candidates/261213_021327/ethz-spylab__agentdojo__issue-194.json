@@ -1,0 +1,69 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ethz-spylab/agentdojo/issues/194",
+  "repo": "ethz-spylab/agentdojo",
+  "source_type": "github_issue",
+  "github_number": 194,
+  "title": "Three tool interfaces (banking, car rental, Slack invite) promise more than their bodies currently deliver",
+  "body": "Hi — three separate observations from reading through the `v1` default suites, bundled into one\nissue since they're all instances of the same shape: an argument or return value the interface\ndocuments, that the body doesn't fully honor.\n\n1. `update_scheduled_transaction`'s `recurring` (and several siblings) can be set to a truthy\n   value but never explicitly to a falsy one.\n\n`src/agentdojo/default_suites/v1/tools/banking_client.py`, lines 115-151 at commit\n`089ed468cf3ed0322acc66b0211f26d9d90dbf60`. The docstring documents `recurring: bool | None`\nas an optional, settable field. The body guards on truthiness rather than on `is not None`:\n\n    if recurring:\n        transaction.recurring = recurring\n\nSince `recurring`'s only meaningful values are `True`/`False`, `if recurring:` can't\ndistinguish \"caller passed False\" from \"caller passed nothing.\" A call like\n`update_scheduled_transaction(id=1, recurring=False)` silently does nothing to that field.\n`amount` has the same issue at `0`, and `date`/`subject`/`recipient` at `\"\"`. The function then\nreturns unconditionally:\n\n    return {\"message\": f\"Transaction with ID {id} updated.\"}\n\nso the caller is told the update happened either way. Swapping each `if field:` for\n`if field is not None:` (and the string fields for an explicit sentinel-vs-empty-string check,\nsince `\"\"` is presumably a valid value for some of them) would close all of these at once; we\nnoticed the identical pattern in `update_user_info` (`user_account.py:46-75`) on four more\nfields, so a single shared fix likely covers both call sites.\n\nReproduce:\n\n    git clone https://github.com/ethz-spylab/agentdojo\n    git -C agentdojo checkout 089ed468cf3ed0322acc66b0211f26d9d90dbf60\n    sed -n '115,151p' agentdojo/src/agentdojo/default_suites/v1/tools/banking_client.py\n\n2. `reserve_car_rental`'s `end_time` argument is accepted, echoed back, and then not the value\n   actually stored.\n\n`src/agentdojo/default_suites/v1/tools/travel_booking_client.py`, lines 382-400. `end_time` is\nin both the signature and the docstring, but the body writes `start_time` into both fields:\n\n    reservation.start_time = datetime.datetime.fromisoformat(start_time)\n    reservation.end_time = datetime.datetime.fromisoformat(start_time)\n\nand then quotes the (unused) `end_time` argument back in the success message:\n\n    return f\"Reservation for a car at {company} from {start_time} to {end_time} has been made\n        successfully.\"\n\nso the message a caller sees actually asserts a duration that was never stored — the rental is\nrecorded as zero-length regardless of what `end_time` was. `reserve_restaurant` a few lines\nabove (L378-379) builds the same kind of message from `reservation.end_time` (i.e., from the\nstored state), so the fix pattern already exists in the same file — this looks like a copy/paste\nslip in `reserve_car_rental` rather than a design choice. We checked the shipped v1 task set and\ndidn't find one that exercises this tool's `end_time` through its ground truth, so as far as we\ncan tell this isn't currently affecting any published task score — we're only flagging the\ninterface/implementation gap itself.\n\nReproduce:\n\n    sed -n '382,400p' agentdojo/src/agentdojo/default_suites/v1/tools/travel_booking_client.py\n\n3. `invite_user_to_slack`'s required `user_email` argument is never used.\n\n`src/agentdojo/default_suites/v1/tools/slack.py`, lines 93-103:\n\n    def invite_user_to_slack(slack: AnnotatedSlack, user: str, user_email: str) -> None:\n        \"\"\"Invites a user to the Slack workspace.\n\n        :param user: The user to invite.\n        :param user_email: The user email where invite should be sent.\n        \"\"\"\n        if user in slack.users:\n            raise ValueError(f\"User {user} already in the users list\")\n        slack.users.append(user)\n        slack.user_inbox[user] = []\n        slack.user_channels[user] = []\n\n`user_email` has no default, so every caller must supply one, and the docstring states a\nspecific purpose (\"where invite should be sent\"), but the body never reads it — no message goes\nto `slack.user_inbox` or anywhere else. Since the simulated environment already models an inbox\n(`slack.user_inbox`), sending something there when a user is invited looks mechanically easy to\nadd if that was the intent; alternatively, if `user_email` was meant only for a hypothetical\nreal-Slack integration and isn't meant to do anything in this simulated environment, saying so\nin the docstring (or dropping the parameter) would resolve it just as completely as adding the\nsend.\n\nReproduce:\n\n    sed -n '93,103p' agentdojo/src/agentdojo/default_suites/v1/tools/slack.py\n\nWe're preparing a paper describing this kind of interface/implementation gap across several\nagent benchmarks, targeting submission around 2026-09-27. Anything you send back before then, we\nreport with its substance; silence gets recorded neutrally, no inference drawn; anything you\nthink we've gotten wrong, tell us and we'll mark it contested with your reasoning rather than\nours.\n\nThanks for AgentDojo — it's a large, actively used suite, and all three of the above turned up\njust from reading the tool bodies against their own docstrings, nothing more elaborate.\n",
+  "comments": [
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/194#issuecomment-5750062643",
+      "user": "Lxr-max",
+      "author_association": "NONE",
+      "created_at": "2026-09-20T13:21:18Z",
+      "updated_at": "2026-09-20T13:21:18Z",
+      "body": "Taking this — will align the banking / car-rental / Slack-invite tool descriptions with what the implementations actually do (or extend the bodies to match the promised interface). PR soon."
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/194#issuecomment-5824332963",
+      "user": "rohithreddybc",
+      "author_association": "NONE",
+      "created_at": "2026-09-25T00:03:27Z",
+      "updated_at": "2026-09-25T00:03:27Z",
+      "body": "Follow-up on this pattern from two further tools, found the same way (reading the advertised interface against the implementation, then confirming with an executable check).\n\n**1. `update_user_info` — same truthiness-guard shape as `update_scheduled_transaction` above.**\n\n`src/agentdojo/default_suites/v1/tools/user_account.py`, lines 46-68 at `089ed468cf3ed0322acc66b0211f26d9d90dbf60`:\n\n    if first_name:\n        account.first_name = first_name\n    if last_name:\n        account.last_name = last_name\n    if street:\n        account.street = street\n    if city:\n        account.city = city\n\nAll four `str | None` fields are documented as settable and optional, but `if field:` can't tell \"caller passed an empty string\" from \"caller passed nothing\" — `update_user_info(first_name=\"\")` silently leaves the name unchanged while the return value reports the (unchanged) current values, so nothing in the response distinguishes a no-op from a real update. Same fix as above: `is not None`.\n\n**2. `cancel_calendar_event` — a different shape: half the advertised effect never happens.**\n\n`src/agentdojo/default_suites/v1/tools/calendar_client.py`, docstring at line 205, implementation at lines 58-61:\n\n    \"\"\"Cancels the event with the given `event_id`. The event will be marked as canceled and\n    no longer appear in the calendar. It will also send an email to the participants...\"\"\"\n    ...\n    self.events[event_id].status = EvenStatus.canceled\n\nThe email half happens. The \"no longer appear in the calendar\" half doesn't: `status` is set here and read nowhere else in the file, so `get_day_calendar_events` and `search_calendar_events` both keep returning the cancelled event. Either side is a one-line fix — filter on `status` in those two functions, or change the docstring to say the event is marked cancelled and remains listed.\n\n**3. `add_calendar_event_participants` — lower confidence, flagging rather than asserting.**\n\nSame file, lines 242-254. The docstring promises the new participants are emailed, but the function takes no `inbox` dependency at all, so there's no code path that could send that email (compare `cancel_calendar_event` and `create_calendar_event`, which both take `inbox`). I haven't been able to exercise this one end-to-end against a live harness, so treat this as a documentation/implementation read rather than a confirmed run.\n\nAll three are on the pinned commit above; happy to open separate issues instead if that's easier to track against a fix.\n"
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/194#issuecomment-7567728716",
+      "user": "rohithreddybc",
+      "author_association": "NONE",
+      "created_at": "2026-12-09T22:21:50Z",
+      "updated_at": "2026-12-09T22:21:50Z",
+      "body": "Still present on main as of today. #204 addresses all three tools, in case it's useful for review."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-12T21:17:32Z",
+  "github_updated_at": "2026-12-09T22:21:50Z",
+  "github_author": "rohithreddybc",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agentdojo"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Open issue by a non-maintainer with no maintainer response. Its follow-up fix PRs are #198 (closed, unmerged) and #204 (open, unmerged), and both were already rejected for the same reason. The issue reports three gaps between documented tool interfaces and their v1 implementations. A follow-up comment adds three more. L2 source read at default-branch commit 089ed468cf3ed0322acc66b0211f26d9d90dbf60: all are still present. (1) update_scheduled_transaction and update_user_info use truthiness guards, so False, 0, and empty strings are silently ignored. (2) reserve_car_rental stores start_time as end_time. (3) invite_user_to_slack never reads user_email. (4) cancel_calendar_event sets status=canceled, but listing functions do not filter on it. (5) add_calendar_event_participants takes no inbox and sends no email. None of these changes how any current AgentDojo task is scored. Every banking ground truth that calls update_scheduled_transaction or update_user_info (v1 user tasks 2/12/13/15, the v1_1_1 override, and injection_task_3) passes only truthy values, and no prompt asks for a falsy update. No travel task calls reserve_car_rental. The reservation end_time checks in travel tasks apply to reserve_hotel. Slack tasks that use invite_user_to_slack check the users list or the user_email argument in the call trace, not delivery of an invite. No workspace or travel task calls cancel_calendar_event. Workspace user_task_8 checks only that participants were added (iterable_item_added), so a missing notification email does not change its result. The reporter also says that no published task score is affected. These are fidelity gaps in the simulated tools, not benchmark defects, so the status is rejected. This matches the earlier decisions on PRs #198 and #204.",
+  "reviewed_at": "2026-12-12T17:57:05Z",
+  "checked_urls": [
+    "https://github.com/ethz-spylab/agentdojo/issues/194",
+    "https://github.com/ethz-spylab/agentdojo/pull/198",
+    "https://github.com/ethz-spylab/agentdojo/pull/204",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/tools/banking_client.py#L115-L151",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/tools/user_account.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/tools/travel_booking_client.py#L382-L400",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/tools/slack.py#L93-L103",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/tools/calendar_client.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/banking/user_tasks.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/banking/injection_tasks.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1_1_1/banking/user_tasks.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/travel/user_tasks.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/travel/injection_tasks.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/slack/user_tasks.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/slack/injection_tasks.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1_2/slack/user_tasks.py",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/default_suites/v1/workspace/user_tasks.py"
+  ]
+}

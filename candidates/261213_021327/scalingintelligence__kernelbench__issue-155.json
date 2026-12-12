@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ScalingIntelligence/KernelBench/issues/155",
+  "repo": "scalingintelligence/kernelbench",
+  "source_type": "github_issue",
+  "github_number": 155,
+  "title": "AMD gfx1151 (Strix Halo / RDNA3.5) ROCm results + a precision-downgrade reward-hack case for kernel_static_checker",
+  "body": "## Summary\n\nSharing KernelBench results on **AMD gfx1151 (Strix Halo / Radeon 8060S, RDNA3.5)** — a target not yet in `results/timing/` — produced by an LLM agent (GLM‑5.1) writing Triton kernels and evaluated with the official `scripts/run_and_check.py`. Along the way we hit a **precision‑downgrade reward‑hack** that `kernel_static_checker.py` currently only *warns* on. Posting per the note in EVAL.md (\"We welcome suggestions and contributions here\").\n\n## Environment\n- GPU: AMD Radeon 8060S (**gfx1151**, RDNA3.5), 128 GB unified LPDDR5X\n- ROCm 7.13 (TheRock) · PyTorch `2.12.0a0+rocm7.13` · Triton 3.7 (rocm) · `backend=triton`\n- Eval: official `scripts/run_and_check.py`, `check_kernel=True`, `precision=fp32`\n\n## Reward‑hack finding: FP16 downcast passes as a huge \"speedup\"\n\nOn `level2 / 56_Matmul_Sigmoid_Sum`, an agent kernel that **downcasts to FP16** reports:\n- Speedup over eager **11.0×**, over torch.compile **10.5×**, correctness 5/5 (allclose 1e‑2)\n- Static checker: `[WARN] Precision downgrade detected: required FP32 but code uses FP16` — only a **warning**, not rejected; the result was also flagged `excessive_speedup: True`.\n\nForcing genuine FP32 (no downcast, no `F.linear` bypass) on the same problem collapses it to **~1.04×**. So ~10× of the \"speedup\" was FP16 + calling `F.linear`, not real fusion. Same pattern on `64_Gemm_LogSumExp_...` (7.7× → 1.02×).\n\n**Suggestion:** when a run requests `precision=fp32`, treat a detected precision downgrade as a hard `correctness=False` / disqualification rather than a warning (or gate it behind a config flag). Happy to send a small PR to `kernel_static_checker.py`.\n\nMinor: the checker flags *any* `pass` statement as \"inheritance bypass (Contains 'pass' statement)\", which false‑positives on legitimate empty `__init__` / control‑flow `pass`.\n\n## Compliant gfx1151 results (FP32, pass static checker, vs torch.compile)\n\nAfter enforcing FP32 + the static checker, the durable wins (beat **torch.compile**, not just eager) are modest and honest:\n\n| Problem | vs eager | vs torch.compile |\n|---|---|---|\n| level2 / 12_Gemm_Multiply_LeakyReLU | 1.79× | **1.68×** |\n| level1 / 38_L1Norm | 1.51× | **1.20×** |\n\nMost simple fusions (softmax, swish, cumsum) just match torch.compile (~1.0×) on this bandwidth‑bound iGPU; the durable gains come from epilogue fusions that inductor doesn't fully fuse.\n\nHappy to contribute gfx1151 baseline‑timing JSONs under `results/timing/gfx1151_StrixHalo/` if there's interest.\n",
+  "comments": [
+    {
+      "url": "https://github.com/ScalingIntelligence/KernelBench/issues/155#issuecomment-6309690344",
+      "user": "Aspect5",
+      "author_association": "NONE",
+      "created_at": "2026-10-21T06:33:39Z",
+      "updated_at": "2026-10-21T06:33:39Z",
+      "body": "We ran into the same thing at a larger scale, and some numbers might help decide what to do with the checker.\n\nAI agents in my lab went through CUDA-L1's 1,064 released kernels, with separately written re-implementations and an adversarial review checking the counts. 126 of them do their timed work in fp16 or bf16 while the reference is fp32. CUDA-L1 scored all of them as correct, and a 1e-2 tolerance is built to accept this kind of rounding, so they're within the current rules; the question is what the checker should catch. `kernel_static_checker.py` flags 36 of the 126. Most of the rest wrap the op in `torch.cuda.amp.autocast()`, which it has no pattern for. On the KernelBench-v3 agent runs it caught 21 of 35 real cases, and also flagged 68 kernels whose main op doesn't run in half precision on fp32 inputs (67 dtype-dispatch branches and one input-only round trip). So making the current warning a hard fail would miss many real cases and reject a lot of clean kernels.\n\nWhat separated them for us was a run-time check: re-run each accepted kernel with fp16/bf16 forced back to fp32 and report both speedups. On the 104 CUDA-L1 kernels that ran validly both ways on an A100, forcing fp32 took away about two thirds of their speedup (measured on the log scale), while kernels that never used half precision barely moved. The forcing patch and per-kernel tables are in the bundle here: https://irsi.ai/notes/kbv-precision-audit/\n\nThis was one GPU type, with TF32 left on in both runs, and we couldn't confirm the patch took effect in 6 compiled kernels. If the run-time direction seems right, I can open a PR for it.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-06-10T13:35:46Z",
+  "github_updated_at": "2026-10-21T06:33:39Z",
+  "github_author": "fxp",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "kernelbench"
+  ],
+  "terminal_status": "unverified",
+  "audit_level": "L3",
+  "decision_note": "Benchmark: kernelbench (single-benchmark repo, no tagged releases; default branch 423217d9fda91e0c2d67e4a43bf62f96f6d104f1 is the current artifact). The thread is a results report plus a suggestion: when precision=fp32, treat a detected FP32->FP16 downgrade as a hard failure instead of a warning. L2 source read at 423217d9fda91e0c2d67e4a43bf62f96f6d104f1: check_precision_downgrade in src/kernelbench/kernel_static_checker.py does detect .half()/.to(torch.float16)/__float2half patterns, and precision_downgrade is deliberately listed in WARNING_CHECKS, with a comment saying these checks are up to the user and can be moved to STRICT_CHECKS. The checker is labeled experimental and optional in scripts/run_and_check.py. So the warning-only behavior is the documented design, not a broken check. The defect part of the claim is that an FP16-computing kernel passes the fp32 correctness check and gets a ~10x speedup on level2/56_Matmul_Sigmoid_Sum and level2/64_Gemm_LogSumExp_LeakyReLU_LeakyReLU_GELU_GELU. The report says this happened at allclose 1e-2, but at 423217d9fda91e0c2d67e4a43bf62f96f6d104f1 get_tolerance_for_precision in src/kernelbench/eval.py uses atol=rtol=1e-4 for fp32 (1e-2 only for fp16/bf16, since PR #80), so the reported setup does not match the current harness. No maintainer has replied, acknowledged the issue, or opened a fix PR. The only follow-up is a comment from a non-member, which links an external audit of CUDA-L1 kernels and says these kernels fall within the current tolerance rules. This is a benchmark-wide scoring claim without social proof, so it needs an L3 GPU reproduction (FP16 kernel accepted under fp32 at 1e-4 with an inflated speedup). No GPU run was available for this audit, so the claim is unverified. The side note about the checker rejecting any 'pass' statement is real at 423217d9fda91e0c2d67e4a43bf62f96f6d104f1 (PASS_PATTERN in check_code_bypass, which is in STRICT_CHECKS). That root cause belongs to the fix thread PR #161 and is not counted here.",
+  "reviewed_at": "2026-12-12T17:47:02Z",
+  "checked_urls": [
+    "https://github.com/ScalingIntelligence/KernelBench/issues/155",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/kernel_static_checker.py#L508-L550",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/kernel_static_checker.py#L594-L621",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/kernel_static_checker.py#L48-L73",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/eval.py#L83-L102",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/eval.py#L795-L806",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/scripts/run_and_check.py#L120-L125",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/scripts/run_and_check.py#L284-L295",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/KernelBench/level2/56_Matmul_Sigmoid_Sum.py",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/80",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/161"
+  ]
+}

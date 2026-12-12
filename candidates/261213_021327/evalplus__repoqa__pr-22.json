@@ -1,0 +1,61 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/repoqa/pull/22",
+  "repo": "evalplus/repoqa",
+  "source_type": "github_pr",
+  "github_number": 22,
+  "title": "feat: removing natural language function names and comments",
+  "body": "Tested it out with a Python file.\r\nMy current solution for dealing with empty comment lines (like \"#\" and \"//\") is to sort by length so that these appear last and don't affect the removal of longer comments. \r\nMoved tree-sitter queries to utility, since the comment queries were being used in both function_analysis and obfuscate_nl.",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/repoqa/pull/22#issuecomment-2059576650",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-04-16T17:20:54Z",
+      "updated_at": "2024-04-16T17:20:54Z",
+      "body": "I like this proposal. @JialeTomTian can you help Vijay to do more tests on the PR? Thanks!"
+    },
+    {
+      "url": "https://github.com/evalplus/repoqa/pull/22#issuecomment-2063201600",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-04-18T07:26:21Z",
+      "updated_at": "2024-04-18T07:26:21Z",
+      "body": "Not sure if we want to rename function names, cuz that might easily lead to broken code if we did not handle the dependencies well. "
+    },
+    {
+      "url": "https://github.com/evalplus/repoqa/pull/22#issuecomment-2065006838",
+      "user": "ganler",
+      "author_association": "MEMBER",
+      "created_at": "2024-04-18T19:13:32Z",
+      "updated_at": "2024-04-18T19:13:32Z",
+      "body": "@vdaita For this PR, can you assume the input is the base `repoqa` dataset? and what you can do is remove the comment in the \"content\" field and update the metadata for \"functions\" as well as \"needles\". :D"
+    },
+    {
+      "url": "https://github.com/evalplus/repoqa/pull/22#issuecomment-2080400073",
+      "user": "vdaita",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-04-27T07:31:28Z",
+      "updated_at": "2024-04-27T07:31:28Z",
+      "body": "@JialeTomTian This replaces the comments with empty bytes and saves it. The assert statements makes sure that the number of bytes are the same size, so the same line numbers and bytes should correspond. Does this work?\r\n"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/repoqa/search_needle_function.py b/repoqa/search_needle_function.py\nindex 7bbb809..b006357 100644\n--- a/repoqa/search_needle_function.py\n+++ b/repoqa/search_needle_function.py\n@@ -29,6 +29,10 @@\n     \" please retrieve and repeat the exact described function from the code context in a code block wrapped by ```:\"\n )\n \n+# Count number of tokens ignoring null byte (used for obfuscate-nl)\n+def count_tokens(tokens: List[str]) -> int:\n+    return len([x for x in tokens if x != \"<0x00>\"])\n+\n \n def _backward_tokenizable_lines(lines, tokenizer, max_tokens):\n     \"\"\"Return the text and tokens from bottom to top\"\"\"\n@@ -36,7 +40,7 @@ def _backward_tokenizable_lines(lines, tokenizer, max_tokens):\n     ntokens = 0\n     is_break = False\n     for line in reversed(lines):\n-        new_ntokens = len(tokenizer.tokenize(line + \"\\n\"))\n+        new_ntokens = count_tokens(tokenizer.tokenize(line + \"\\n\"))\n         if ntokens + new_ntokens > max_tokens:\n             is_break = True\n             break\n@@ -51,7 +55,7 @@ def _forward_tokenizable_lines(lines, tokenizer, max_tokens):\n     ntokens = 0\n     is_break = False\n     for line in lines:\n-        new_ntokens = len(tokenizer.tokenize(line + \"\\n\"))\n+        new_ntokens = count_tokens(tokenizer.tokenize(line + \"\\n\"))\n         if ntokens + new_ntokens > max_tokens:\n             is_break = True\n             break\n@@ -59,7 +63,7 @@ def _forward_tokenizable_lines(lines, tokenizer, max_tokens):\n         ntokens += new_ntokens\n     if is_break:\n         text = text + \"...\\n\"\n-        ntokens += len(tokenizer.tokenize(\"...\\n\"))\n+        ntokens += count_tokens(tokenizer.tokenize(\"...\\n\"))\n     return text, ntokens, is_break\n \n \n@@ -87,7 +91,7 @@ def make_code_context(\n     ][0]\n \n     needle_code = needle_file_content[needle[\"start_byte\"] : needle[\"end_byte\"]]\n-    ntoken_needle = len(tokenizer.tokenize(needle_code))\n+    ntoken_needle = count_tokens(tokenizer.tokenize(needle_code))\n \n     prefix_size = int(code_context_size * position_ratio - ntoken_needle / 2)\n     suffix_size = code_context_size - ntoken_needle - prefix_size\n@@ -133,7 +137,13 @@ def make_code_context(\n         suffix_size -= ntokens\n         index += 1\n \n+    # Remove all null characters from all three portions (obfuscate-nl)\n+    code_prefix = code_prefix.replace(\"\\0\", \"\")\n+    needle_code = needle_code.replace(\"\\0\", \"\")\n+    code_suffix = code_suffix.replace(\"\\0\", \"\")\n+\n     code_context = code_prefix + needle_code + code_suffix\n+\n     needle_token_start = len(tokenizer.tokenize(code_prefix))\n     needle_token_end = needle_token_start + len(tokenizer.tokenize(needle_code))\n     code_context_ntokens = needle_token_end + len(tokenizer.tokenize(code_suffix))\ndiff --git a/repoqa/utility.py b/repoqa/utility.py\nindex f0ecf11..862306d 100644\n--- a/repoqa/utility.py\n+++ b/repoqa/utility.py\n@@ -31,6 +31,29 @@\n     \"go\": [\"(comment) @comment\"],\n }\n \n+FUNCTION_NAME_QUERY = {\n+    \"python\": \"\"\"\n+        ((function_definition\n+          name: (identifier) @function_name))\n+    \"\"\",\n+    \"java\": \"\"\"\n+        (method_declaration\n+          name: (identifier) @method_name)\n+    \"\"\",\n+    \"typescript\": \"\"\"\n+        (function_declaration\n+          name: (identifier) @function_name)\n+    \"\"\",\n+    \"rust\": \"\"\"\n+        (function_item\n+          name: (identifier) @function_name)\n+    \"\"\",\n+    \"cpp\": \"\"\"\n+        (function_definition\n+          name: (identifier) @function_name)\n+    \"\"\",\n+}\n+\n \n def topological_sort(graph):\n     # Stack to store the topological order\ndiff --git a/scripts/curate/dataset_ensemble_clone.py b/scripts/curate/dataset_ensemble_clone.py\nindex bd8c6d2..8baae71 100644\n--- a/scripts/curate/dataset_ensemble_clone.py\n+++ b/scripts/curate/dataset_ensemble_clone.py\n@@ -58,7 +58,6 @@ def main(\n                 for path, abspath in files_to_include:\n                     with open(abspath, \"r\") as f:\n                         repo[\"content\"][path] = f.read()\n-\n     with open(target_path, \"w\") as f_out:\n         json.dump(lists, f_out)\n \ndiff --git a/scripts/curate/obfuscate_nl.py b/scripts/curate/obfuscate_nl.py\nnew file mode 100644\nindex 0000000..8ac793d\n--- /dev/null\n+++ b/scripts/curate/obfuscate_nl.py\n@@ -0,0 +1,96 @@\n+# SPDX-FileCopyrightText: (c) 2024 EvalPlus Team\n+#\n+# SPDX-License-Identifier: Apache-2.0\n+\n+# Run with ```python scripts/curate/obfuscate_nl.py repoqa-2024-04-20.json```\n+# Will save to repoqa-2024-04-20-obfuscated.json\n+\n+import json\n+import os\n+import re\n+\n+from fire import Fire\n+from tqdm import tqdm\n+from tree_sitter_languages import get_language, get_parser\n+\n+from repoqa.utility import COMMENT_QUERY, FUNCTION_NAME_QUERY\n+\n+\n+def remove_comments(code, language):\n+    query_texts = COMMENT_QUERY[language]\n+    parser = get_parser(language)\n+    code_bytes = bytes(code, \"utf8\")\n+    tree = parser.parse(code_bytes)\n+    comment_chunks = []\n+    for query_text in query_texts:\n+        comment_query = get_language(language).query(query_text)\n+        for node, _ in comment_query.captures(tree.root_node):\n+            comment_chunks.append(node.text.decode(\"utf-8\"))\n+    comment_chunks.sort(key=len, reverse=True)\n+    for chunk in comment_chunks:\n+        chunk_lines = chunk.splitlines()\n+        chunk_lines_len = [len(bytes(line, \"utf-8\")) for line in chunk_lines]\n+        chunk_lines_empty = [\n+            (bytes(\"\", \"utf-8\").ljust(llen, b\"\\0\")).decode(\"utf-8\")\n+            for llen in chunk_lines_len\n+        ]\n+        chunk_empty = \"\\0\".join(chunk_lines_empty)\n+        chunk_empty = chunk_empty[:-1] + \"\\n\"\n+        code = code.replace(chunk, chunk_empty)\n+    return code\n+\n+\n+def rename_functions(code, language, starting_index=0):\n+    func_name_query = get_language(language).query(FUNCTION_NAME_QUERY[language])\n+    parser = get_parser(language)\n+    print(f\"Running rename_functions: {code}, {language}\")\n+    code_bytes = bytes(code, \"utf8\")\n+    tree = parser.parse(code_bytes)\n+    function_names = set()\n+    for capture in func_name_query.captures(tree.root_node):\n+        node, _ = capture\n+        function_names.add(node.text.decode(\"utf-8\"))\n+    function_map = {}\n+    current_index = starting_index\n+    for name in function_names:\n+        function_map[name] = f\"function_{starting_index}\"\n+        code = code.replace(name, function_map[name])\n+        current_index += 1\n+    return code, function_map\n+\n+\n+def main(ds_filepath: str):\n+    dataset_file = open(ds_filepath, \"r\")\n+    dataset = dataset_file.read()\n+    dataset = json.loads(dataset)\n+    dataset_file.close()\n+\n+    for lang in dataset.keys():\n+        print(f\"🔥 Processing language: {lang}\")\n+        for repo_idx in tqdm(range(len(dataset[lang]))):\n+            for filepath in dataset[lang][repo_idx][\"content\"].keys():\n+                prev_byte_len = len(\n+                    bytes(dataset[lang][repo_idx][\"content\"][filepath], \"utf-8\")\n+                )\n+                dataset[lang][repo_idx][\"content\"][filepath] = remove_comments(\n+                    dataset[lang][repo_idx][\"content\"][filepath], lang\n+                )\n+                new_byte_len = len(\n+                    bytes(dataset[lang][repo_idx][\"content\"][filepath], \"utf-8\")\n+                )\n+                assert prev_byte_len == new_byte_len\n+\n+    dataset_dir = \"/\".join(ds_filepath.split(\"/\")[:-1])\n+    ds_filepath = ds_filepath.split(\"/\")[-1]\n+    ds_fname = \".\".join(ds_filepath.split(\".\")[:-1])\n+    ds_ext = ds_filepath.split(\".\")[-1]\n+\n+    obfs_ds_file = open(\n+        os.path.join(dataset_dir, f\"{ds_fname}-obfuscated.{ds_ext}\"), \"w+\"\n+    )\n+    obfs_ds_file.write(json.dumps(dataset))\n+    obfs_ds_file.close()\n+\n+\n+if __name__ == \"__main__\":\n+    Fire(main)\n",
+  "github_state": "closed",
+  "github_created_at": "2024-04-16T15:27:53Z",
+  "github_updated_at": "2024-05-19T06:39:56Z",
+  "github_author": "vdaita",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2024-05-19T06:39:51Z",
+  "github_merged_at": "2024-05-19T06:39:51Z",
+  "candidate_benchmark_names": [
+    "repoqa"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "decision_note": "Feature PR, not a defect report. It adds an optional curation script (scripts/curate/obfuscate_nl.py) that strips comments and function names from RepoQA code context, plus null-byte-aware token counting in search_needle_function.py to support that obfuscated variant. The thread and maintainer comments (https://github.com/evalplus/repoqa/pull/22#issuecomment-2059576650, #issuecomment-2065006838) treat it as a new evaluation mode proposal; no incorrect task, answer, or evaluator behavior in the RepoQA benchmark is claimed or fixed.",
+  "reviewed_at": "2026-12-12T17:24:55Z",
+  "checked_urls": [
+    "https://github.com/evalplus/repoqa/pull/22"
+  ]
+}

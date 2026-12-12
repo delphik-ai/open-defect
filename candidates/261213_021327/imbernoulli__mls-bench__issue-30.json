@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/issues/30",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_issue",
+  "github_number": 30,
+  "title": "robomimic-bc-loss fails offline because CLIP cache is not prepared",
+  "body": "## Problem\n\n`robomimic-bc-loss` fails before training in offline/AP runs. `robomimic.utils.lang_utils` imports `CLIPTextModelWithProjection.from_pretrained(\"openai/clip-vit-large-patch14\")` at module import time, but the robomimic package data preparation only prepares the hdf5 datasets, not the Hugging Face CLIP cache.\n\n## Symptom\n\nAll tests fail during `python -m robomimic.scripts.train` before `custom_bc_loss.py` is used. The error is `LocalEntryNotFoundError` / `OSError` saying the runtime could not connect to `https://huggingface.co` and could not find `openai/clip-vit-large-patch14` in the local cache.\n\nRepresentative stack:\n\n```text\nFile \"/workspace/robomimic/robomimic/utils/lang_utils.py\", line 6, in <module>\n  lang_emb_model = CLIPTextModelWithProjection.from_pretrained(\n...\nhuggingface_hub.utils._errors.LocalEntryNotFoundError: ... cannot find the requested files in the local cache\nOSError: We couldn't connect to 'https://huggingface.co' ... openai/clip-vit-large-patch14 ... config.json\n```\n\n## Current behavior\n\n`vendor/pkg_configs/robomimic/config.json` declares data deps for the robomimic datasets only:\n\n- `transport-ph`\n- `tool_hang-ph`\n- `can-ph`\n- `square-ph`\n\n`host_data_prepare_requirements` installs `huggingface_hub` for host prepare scripts, but no prepare script currently downloads the runtime CLIP model/tokenizer cache. As a result, offline agent runs can fail at import time even though all robomimic datasets are marked ready.\n\n## Expected behavior\n\nOffline runs should have real CLIP embeddings available. The package should either prepare and mount the model cache from the host, or bake the cache into the package image.\n\n## Suggested fix\n\nFor the fixed package-image case, add a `robomimic-clip-cache` data dependency that:\n\n1. Prepares `{data_root}/robomimic_clip_cache` on the host.\n2. Downloads `openai/clip-vit-large-patch14` during data preparation.\n3. Mounts that cache into the runtime container, for example at `/data/huggingface`.\n4. Sets runtime env vars such as `HF_HOME`, `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, `TRANSFORMERS_CACHE`, `HF_HUB_OFFLINE=1`, and `TRANSFORMERS_OFFLINE=1`.\n5. Uses a `.ready` marker so partially-created cache directories are not treated as complete.\n\nUseful runtime logs to confirm the fix would be:\n\n```text\n[MISSING] robomimic-clip-cache\nPrepare script: vendor/pkg_configs/robomimic/prepare_clip_cache.py\nDownloading openai/clip-vit-large-patch14 ...\nrobomimic CLIP cache ready ...\n```\n\nOn later runs:\n\n```text\n[READY] robomimic-clip-cache\nAll data deps handled by vendor/pkg_configs/robomimic/prepare_clip_cache.py for 'robomimic' already exist; skipping\n```\n",
+  "comments": [
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/30#issuecomment-4656671557",
+      "user": "rabhub",
+      "author_association": "NONE",
+      "created_at": "2026-06-09T06:12:30Z",
+      "updated_at": "2026-06-09T06:12:30Z",
+      "body": "Additional implementation detail found while validating the host-cache fix:\n\n`prepare_data_for_package` verifies `ready_files` through `_data_dep_exists()`, which calls `_path_has_content()`. For regular files, `_path_has_content()` requires `path.stat().st_size > 0`, not just existence.\n\nSo the prepare script should write a non-empty marker instead of using `Path.touch()`:\n\n```python\nready.write_text(\"openai/clip-vit-large-patch14\\n\", encoding=\"utf-8\")\n```\n\nOtherwise the model download can complete successfully, but the post-prepare verification still fails with:\n\n```text\nFetching 13 files: 100%|██████████| 13/13 [...]\nrobomimic CLIP cache ready at /opt/MLS-Bench/vendor/data/robomimic_clip_cache\nRuntimeError: Prepare script 'vendor/pkg_configs/robomimic/prepare_clip_cache.py' for package 'robomimic' completed, but required data is still missing: robomimic-clip-cache at /opt/MLS-Bench/vendor/data/robomimic_clip_cache\n```\n\nSuggested wording update for the fix: use a non-empty `.ready` marker so partially-created cache directories are not treated as complete and the framework's `ready_files` check passes.\n"
+    },
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/30#issuecomment-4656758460",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-06-09T06:27:24Z",
+      "updated_at": "2026-06-09T06:27:24Z",
+      "body": "Thanks so much @rabhub — this is a really careful, well-documented report (and the follow-up note on `_path_has_content` requiring `st_size > 0` for regular files is a great catch). We genuinely appreciate the investigation.\n\nGood news: **this was actually fixed back on 2026-05-24**, ahead of this report. The published harbor base image `bohanlyu2022/mlsbench-harbor-robomimic` bakes the `openai/clip-vit-large-patch14` snapshot at `/data/huggingface/clip` and sets `HF_HOME`, and the upstream `lang_utils.py` import path works fully offline. Verified just now against the published image:\n\n```\n$ docker run --rm -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \\\n    bohanlyu2022/mlsbench-harbor-robomimic:latest \\\n    bash -lc 'cd /workspace/robomimic && python -c \"import robomimic.utils.lang_utils\"'\nLANG_UTILS_OK CLIPTextModelWithProjection\n```\n\nSo anyone pulling the current image is unaffected. What was missing was that the **public source tree + harbor render had drifted behind the image** — i.e. a rebuild *from source* would have produced a broken image, which is likely what you hit. I've just opened #32 to sync them.\n\nOn your `st_size`/`.ready`-marker point: it's exactly right for a marker-file design (`Path.touch()` creates a 0-byte file → `_path_has_content` returns `False` for it). Our shipped fix sidesteps it by not using a marker at all — the data dep points at the **populated cache directory** (`{data_root}/robomimic/hf_cache_clip`), and `_data_dep_exists` with no `ready_files` falls through to `_path_has_content(host_path)`, which for a directory only needs `any(path.iterdir())`. A populated snapshot dir passes; a partially-created one with no files would not.\n\nFix / sync: #32 (commit `ba17f6d`). Thanks again for flagging it. 🙏"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-06-09T05:54:50Z",
+  "github_updated_at": "2026-06-09T06:49:34Z",
+  "github_author": "rabhub",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-09T06:49:34Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-12T17:45:43Z",
+  "decision_note": "The issue reports that the MLS-Bench-Lite task robomimic-bc-loss fails before training on offline runs because robomimic.utils.lang_utils loads openai/clip-vit-large-patch14 at import time, while vendor/pkg_configs/robomimic/config.json declared only the four robomimic hdf5 datasets and no CLIP cache data dep. The owner replied that the published Harbor base image bohanlyu2022/mlsbench-harbor-robomimic already bakes the CLIP snapshot at /data/huggingface/clip with HF_HOME set (fixed 2026-05-24, before this report), and showed `docker run --rm -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 bohanlyu2022/mlsbench-harbor-robomimic:latest bash -lc \"cd /workspace/robomimic && python -c \\\"import robomimic.utils.lang_utils\\\"\"` succeeding; only the public source tree had drifted behind the image. The owner synced the source in owner-authored PR #32 (fix commit ba17f6dfc4bd43f46380f0b74d75179b7a2c7877, merge 4449a443, 2026-06-09), which adds a clip-vit-large-patch14 data dep (vendor/data_scripts/robomimic/prepare_clip.py, mounted at /data/huggingface/clip), sets HF_HOME=/data/huggingface, and passes the cache dir to the tokenizer load. At current HEAD b873944969c53b01e4ee6e843c77767b8c702485 vendor/pkg_configs/robomimic/config.json still declares this data dep and HF_HOME, so the claimed root cause is no longer present. It was a from-source/offline setup failure that crashed before any run and did not change task content, data or scoring. Same disposition as #20 and PR #21 (robomimic host-prep) in this run. L2 source read; no reproduction needed.",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/issues/30",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/32",
+    "https://github.com/imbernoulli/mls-bench/commit/ba17f6dfc4bd43f46380f0b74d75179b7a2c7877",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/pkg_configs/robomimic/config.json",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-modal-lite.yaml"
+  ]
+}

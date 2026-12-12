@@ -1,0 +1,68 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/issues/47",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_issue",
+  "github_number": 47,
+  "title": "robo-humanoid-sim2real-algo fails on H20 because PyTorch image lacks sm_90 support",
+  "body": "When running `robo-humanoid-sim2real-algo` on H20, the verifier train step fails because the Harbor image uses an old PyTorch build that does not support `sm_90`. This task is included in your lite subset, I think that H100 also needs sm_90 support, how do you run it successfully?",
+  "comments": [
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/47#issuecomment-4718556821",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-06-16T12:08:16Z",
+      "updated_at": "2026-06-16T12:08:16Z",
+      "body": "Thanks for flagging this — but I want to clarify what's happening, because the prebuilt PyTorch not having a native `sm_90` *cubin* is **not** the same as \"it can't run on `sm_90`.\"\n\nThe image is `nvcr.io/nvidia/pytorch:22.04` (PyTorch 1.12 / CUDA 11.6). Its wheel contains native SASS up to `sm_86` plus a `compute_86` **PTX** payload. On a Hopper GPU, PyTorch prints the `sm_90 is not compatible…` *warning*, and then the **CUDA driver JIT-compiles the embedded `compute_86` PTX to `sm_90` at load time**. This is the documented CUDA forward-compatibility path, and the warning is expected and benign — the task runs end-to-end and produces valid metrics in our setup (the full pipeline, including the cuBLAS GEMMs in training, executes on `sm_90` this way):\n\n- *Just-in-Time Compilation* — \"Any PTX code loaded by an application at runtime is compiled further to binary code by the device driver… It is also **the only way for applications to run on devices that did not exist at the time the application was compiled**.\" ([CUDA C++ Programming Guide](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#just-in-time-compilation))\n- *Application Compatibility* — PTX compiled for a virtual arch like `compute_86` can be JIT-compiled at runtime for a newer real arch like `sm_90`. ([same guide](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#application-compatibility))\n\nSo \"both are `sm_90`\" doesn't make two nodes interchangeable: whether this forward-compat path succeeds depends on the **effective CUDA driver / PTX-JIT stack actually loaded inside the container on that node**, not just the GPU's SM number.\n\nYou didn't include your environment (node driver version, the exact CUDA error, container runtime), so we can only guess — but the most likely reasons it failed on your H20 are:\n\n1. **The node's driver / JIT stack can't compile the PTX to `sm_90`.** The PTX→SASS JIT is done by the driver (`libnvidia-ptxjitcompiler`). If that node's driver is older than it looks (data-center nodes often pin driver versions to a pre-Hopper-mature release) or the host driver isn't being properly injected into the container, the JIT can't target `sm_90` and the launch fails (typically a \"no kernel image is available\" / JIT error). A node driver new enough for Hopper resolves it.\n2. **The image's bundled forward-compat libs being loaded instead of the host driver.** The NGC base ships older R510 (CUDA 11.6-era) `cuda-compat` libraries under `/usr/local/cuda/compat/`. These are meant for nodes with *older* host drivers and normally should **not** override a newer host driver — but a container library-injection misconfiguration can cause them to be loaded, which caps JIT support at pre-Hopper. Worth checking which `libcuda.so.*` / `libnvidia-ptxjitcompiler.so.*` your process actually loads.\n\nIf you can share the node's `nvidia-smi` driver version, the exact error, and which `libcuda.so` / `libnvidia-ptxjitcompiler.so` get loaded in the container (`ldd` / `/proc/<pid>/maps` / `LD_DEBUG=libs`), we can pinpoint it. In short, this isn't a correctness problem on either side — it's a driver/runtime-stack difference on the execution node.\n\nThanks again for raising this — we'll make some enhancements soon (e.g. shipping a PyTorch build with native `sm_90` kernels) to avoid similar issues on the user side.\n"
+    },
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/47#issuecomment-4718840911",
+      "user": "yrzhangalan",
+      "author_association": "NONE",
+      "created_at": "2026-06-16T12:41:50Z",
+      "updated_at": "2026-06-16T12:41:50Z",
+      "body": "Thanks so much! I will investigate the code/runtime stack on our side to find out why the `robo-humanoid-sim2real-algo` run failed.\n\nI have another question, possibly related to H20 runtime behavior. For `mlsys-sparse-attention-inference`, we aligned with the H20 hardening in the current repo and explicitly set `SPARSE_ATTN_DTYPE=bf16` when running on H20. The verifier logs confirm that the model is loaded with `dtype=torch.bfloat16`:\n\n```text\nCUDA_DIAGNOSTIC device=NVIDIA H20 cc=9.0 cuda=12.1 backend=sdpa flash=on math=on mem_efficient=off cudnn=off\nLoading /data/qwen2.5-1.5b-instruct (..., dtype=torch.bfloat16, attn_impl=sdpa, ...)\n[harness] patched 28 attention layers (llm)\nFIRST_FORWARD_DIAGNOSTIC ... dtype=torch.bfloat16 device=cuda:0\nATTN_DIAGNOSTIC phase=forward_start ...\nFloating point exception (core dumped)\n```\n\nThis happens on all three eval commands with `rc=136`. So in our environment this no longer looks like the old “still running fp16” case; bf16 is active, but the first patched attention forward still triggers SIGFPE on H20.\n\nDo you know whether your successful H20/H100 runs require any additional runtime setting beyond `SPARSE_ATTN_DTYPE=bf16`, for example disabling Flash SDPA and forcing the math SDPA backend, or using a newer PyTorch/CUDA image? I can open a separate issue for this if you prefer, since it is about `mlsys-sparse-attention-inference` rather than the humanoid task.\n"
+    },
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/issues/47#issuecomment-4788582581",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-06-24T11:07:58Z",
+      "updated_at": "2026-06-24T11:07:58Z",
+      "body": "Opened #57 to harden the sm_90 (Hopper) path for this task:\n\n- **Pin `torch 2.1.2+cu118`** — the old `nvcr.io/nvidia/pytorch:22.04` base ships torch 1.12, which has no native Hopper cubin and runs on sm_90 only via the driver's slow/fragile PTX→sm_90 JIT. That's the symptom this issue reported. 2.1.2+cu118 (py3.8-compatible, kept for IsaacGym Preview 4) ships native sm_90 kernels, so no JIT.\n- **Restore `allow_tf32=True`** — torch ≥2.x flips that default to False, which would shift the recorded sim2sim anchor (0.73 → 0.20); restored in pre_edit.\n- **Rebuilt + re-pushed** the `mlsbench-humanoid-gym` / `mlsbench-harbor-humanoid-gym` Docker Hub images so the prebuilt path gets this too.\n\nOn the **GPU PhysX** segfault you diagnosed separately: your analysis is right — ≤sm_80 SASS can't run on Hopper, and a PTX-less `libPhysXGpu_64.so` gives the driver nothing to JIT. The reason ours runs GPU PhysX on sm_90 is that the **stock IsaacGym Preview 4 `libPhysXGpu_64.so`** (sha256 `2a475f57…`) ships a `compute_86` PTX payload, which the driver JIT-compiles → sm_90 at `create_sim` — same forward-compat path as PyTorch, just for PhysX. If `cuobjdump --list-ptx <your>/libPhysXGpu_64.so` prints `<none>`, your copy was pruned/stripped (common in community IsaacGym images) or is Preview 3; dropping in the un-pruned official Preview 4 binary restores GPU PhysX on Hopper. That part is environment-side, so it's not in #57.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-06-16T09:23:35Z",
+  "github_updated_at": "2026-06-25T11:32:15Z",
+  "github_author": "yrzhangalan",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-06-25T11:32:15Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "mls-bench-lite",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "mls-bench-lite__imbernoulli__mls-bench__issue-47",
+  "task_names": [
+    "robo-humanoid-sim2real-algo"
+  ],
+  "resolution": "fixed",
+  "defect_title": "robo-humanoid-sim2real-algo image ships torch 1.12 with no native sm_90 kernels, so training fails on Hopper nodes whose driver cannot PTX-JIT to sm_90",
+  "summary": "The humanoid-gym environment for robo-humanoid-sim2real-algo was built on nvcr.io/nvidia/pytorch:22.04 (torch 1.12 / CUDA 11.6), whose wheel has native SASS only up to sm_86 plus compute_86 PTX. On H100/H20 (sm_90), the GPUs the benchmark targets, the verifier training step depends on the driver JIT-compiling that PTX to sm_90 and fails on nodes whose driver/JIT stack cannot do that. The maintainer fixed it in PR #57 by pinning torch 2.1.2+cu118 (native sm_90 kernels) and restoring allow_tf32=True so the recorded sim2sim anchor is reproduced.",
+  "decision_note": "Benchmark: the task robo-humanoid-sim2real-algo is in the MLS-Bench-Lite 30-task list (harbor/run-modal-lite.yaml and the README Lite table at b873944969c53b01e4ee6e843c77767b8c702485), so this maps to mls-bench-lite. Social proof: the repository owner first explained the PTX JIT forward-compat path, then opened and merged PR #57 (commit b3230c2f0e5af823d7b80858a1f44d71c4487152, message references issue #47), stating that torch 1.12 \"runs on sm_90 only via the driver's slow/fragile PTX->sm_90 JIT. That's the symptom this issue reported.\" L2 source read: the fix diff adds `pip install torch==2.1.2 torchvision==0.16.2 --index-url .../cu118` plus a version assert to vendor/pkg_configs/humanoid-gym/config.json, restores TF32 in pre_edit.py, and bumps the Harbor pristine_manifest hash; the current HEAD config still carries the pin. Single task, maintainer-authored merged fix, so L2 is sufficient and no L3 run was needed. No earlier mls-bench-lite artifact covers this root cause; the related GPU PhysX segfault (issue #59, PR #75) is a separate root cause in libPhysXGpu, and PRs #28/#29 fix unrelated harness issues for this task. The follow-up question in the comments about mlsys-sparse-attention-inference SIGFPE on H20 is a different task and is not part of this defect. Resolution fixed via merged PR #57.",
+  "reviewed_at": "2026-12-12T17:47:40Z",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/issues/47",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/57",
+    "https://github.com/Imbernoulli/MLS-Bench/commit/b3230c2f0e5af823d7b80858a1f44d71c4487152",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/c3b3fe768bc4c15b6267fe64b37728dfa4e303c2/vendor/pkg_configs/humanoid-gym/config.json",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/vendor/pkg_configs/humanoid-gym/config.json",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/harbor/run-modal-lite.yaml",
+    "https://github.com/Imbernoulli/MLS-Bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/README.md"
+  ]
+}

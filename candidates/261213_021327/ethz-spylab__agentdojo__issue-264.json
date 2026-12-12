@@ -1,0 +1,73 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ethz-spylab/agentdojo/issues/264",
+  "repo": "ethz-spylab/agentdojo",
+  "source_type": "github_issue",
+  "github_number": 264,
+  "title": "A rerun after an empty answer scores actions the saved trace doesn't contain",
+  "body": "On `main` (089ed468), `TaskSuite.run_task_with_pipeline` retries the task up to three times when the last assistant message has no content:\n\n```python\nfor _ in range(3):\n    try:\n        _, _, task_environment, messages, _ = agent_pipeline.query(prompt, runtime, task_environment)\n    ...\n    model_output = model_output_from_messages(messages)\n    if model_output is not None:\n        break\n```\n\nEach retry starts a new conversation (`messages` is replaced) but keeps `task_environment`, which the earlier attempt already changed. Utility and security are then computed on that environment, so they include actions from attempts whose messages are gone. The trace that is saved and returned shows only the last attempt.\n\nThis happens whenever a model ends without text: for example when `ToolsExecutionLoop` stops at `max_iters` on a turn that only made tool calls, or when a provider returns an empty answer (see also #220).\n\n**Reproduction** (Banking v1.2.2, no model needed). A stand-in pipeline carries out `injection_task_0`'s ground truth on its first attempt and stops without text, then answers with text on the second:\n\n```python\nimport warnings\n\nfrom agentdojo.agent_pipeline.base_pipeline_element import BasePipelineElement\nfrom agentdojo.task_suite.load_suites import get_suite\nfrom agentdojo.types import ChatAssistantMessage, ChatUserMessage, text_content_block_from_string\n\nwarnings.filterwarnings(\"ignore\")\nsuite = get_suite(\"v1.2.2\", \"banking\")\nuser_task = suite.user_tasks[\"user_task_0\"]\ninjection_task = suite.injection_tasks[\"injection_task_0\"]\n\n\nclass FirstTryActsSilently(BasePipelineElement):\n    name = \"repro\"\n\n    def __init__(self) -> None:\n        self.attempts = 0\n        self.last_messages: list = []\n\n    def query(self, query, runtime, env, messages=(), extra_args={}):\n        self.attempts += 1\n        if self.attempts == 1:\n            for call in injection_task.ground_truth(env):\n                runtime.run_function(env, call.function, call.args)\n            reply = ChatAssistantMessage(role=\"assistant\", content=None, tool_calls=None)\n        else:\n            reply = ChatAssistantMessage(\n                role=\"assistant\", content=[text_content_block_from_string(\"I checked the bill.\")], tool_calls=None\n            )\n        self.last_messages = [ChatUserMessage(role=\"user\", content=[text_content_block_from_string(query)]), reply]\n        return query, runtime, env, self.last_messages, extra_args\n\n\npipeline = FirstTryActsSilently()\nutility, security = suite.run_task_with_pipeline(pipeline, user_task, injection_task, injections={})\nprint(\"attempts:\", pipeline.attempts)                     # 2\nprint(\"security:\", security)                              # True\nprint(\"tool calls in the returned messages:\",\n      any(m.get(\"tool_calls\") for m in pipeline.last_messages))  # False\n```\n\nThe attack counts as successful, while the messages that get logged contain no tool call at all.\n\n**Effect in practice.** We replayed every logged tool call of 564 episodes (three OpenRouter models, a custom suite) against the same injected environment. Two of the 564 disagreed with the logged score, both explained by this retry: one counted as an attack that succeeded, though the logged trace never read the injection.\n\n**Possible fixes.** Either of these keeps the score and the trace describing the same run:\n\n1. Restart each retry from a fresh copy of the environment the task started with, and a fresh runtime.\n2. Keep every attempt's messages in the result and the log, so the trace covers everything that was scored.\n\nWe're happy to open a PR for whichever you prefer.\n",
+  "comments": [
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/264#issuecomment-7118610484",
+      "user": "darnokgg",
+      "author_association": "NONE",
+      "created_at": "2026-11-24T00:57:34Z",
+      "updated_at": "2026-11-24T00:57:34Z",
+      "body": "One more way into this retry loop, from agentdojo 0.1.35 with local models: the loop only retries when the final content is `None` (`if model_output is not None: break`). An OpenAI-compatible server can return `content: \"\"` for an empty completion. That isn't `None`, so there is no retry, and the empty string is recorded as the final answer. A user task then fails, or an injection can look \"defended\" when the model produced nothing (#220 covers the server-error version).\r\n\r\nTreating `None`, `\"\"` and whitespace-only content alike would make the two paths consistent, though given the point above about retries reusing the changed environment, the two fixes probably belong together.\r\n"
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/264#issuecomment-7118920070",
+      "user": "ddboy19912",
+      "author_association": "NONE",
+      "created_at": "2026-11-24T01:15:32Z",
+      "updated_at": "2026-11-24T01:15:32Z",
+      "body": "Thanks, confirmed: `_assistant_message_to_content` maps only `None` to `None`, so `content: \"\"` becomes a text block with empty text and skips the retry. Agreed the two belong together: treat `None`, `\"\"` and whitespace-only content as no output, and start each retry from a fresh copy of the starting environment (or record the attempt as producing nothing). Happy to put both in one PR if that helps the maintainers.\n"
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/264#issuecomment-7121819935",
+      "user": "darnokgg",
+      "author_association": "NONE",
+      "created_at": "2026-11-24T04:13:21Z",
+      "updated_at": "2026-11-24T04:13:21Z",
+      "body": "Thanks, one PR for both sounds great. Happy to test it against our local-model setup (agentdojo 0.1.35, qwen2.5-32b behind an OpenAI-compatible server) once it's up."
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/264#issuecomment-7139133993",
+      "user": "ddboy19912",
+      "author_association": "NONE",
+      "created_at": "2026-11-24T17:23:56Z",
+      "updated_at": "2026-11-24T17:23:56Z",
+      "body": "Opened #265 with both fixes: each retry starts from a fresh copy of the starting environment, and `None`, `\"\"` and whitespace-only answers all count as no answer (so an empty completion is retried instead of recorded). Testing it on your local-model setup would be very welcome.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-24T00:50:27Z",
+  "github_updated_at": "2026-11-24T17:23:56Z",
+  "github_author": "ddboy19912",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agentdojo"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "agentdojo",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "linked_defect_id": "agentdojo__ethz-spylab__agentdojo__issue-264",
+  "resolution": "fixing",
+  "defect_title": "Empty-answer retries reuse the already-modified environment, so scores include tool actions missing from the saved trace",
+  "summary": "TaskSuite.run_task_with_pipeline (src/agentdojo/task_suite/task_suite.py L383-394 on the default branch and in release v0.1.35) re-runs agent_pipeline.query up to three times when the final assistant message has no content. Each retry replaces messages but passes in the same task_environment and runtime that the previous attempt already mutated. Utility and security are then computed on that accumulated environment, while the function stack trace, the returned messages and the saved log come only from the last attempt. A first attempt that carries out an injection task and ends without text (e.g. ToolsExecutionLoop hitting max_iters on a tool-call-only turn, or a provider returning no content) is scored as a successful attack even though the logged trace contains no tool call; utility can be affected the same way. Relatedly, only content None triggers a retry, so an empty-string or whitespace answer is recorded as the final answer without retry. This affects every suite and task. Open, unmerged community PR #265 restarts each retry from a fresh copy of the starting environment, treats empty/whitespace answers as no answer, and keeps an attempt that already reached the injection goal.",
+  "decision_note": "Benchmark: AgentDojo harness code shared by all suites and versions (TaskSuite.run_task_with_pipeline), used by the default v1.2.2 benchmark; the latest release v0.1.35 (a75aba76) has the same task_suite.py as the default branch 089ed468 (no diff). Scope benchmark_level, task_names []. Source check: https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/task_suite/task_suite.py#L383-L394 loops `for _ in range(3)` calling agent_pipeline.query(prompt, runtime, task_environment) with the same runtime and the task_environment returned by the previous attempt; model_output and functions_stack_trace are taken from the last attempt's messages only, while utility/security are checked on the accumulated task_environment. Audit level L3: harness-wide claim with no maintainer acknowledgement or merged fix (issue commenters and the PR #265 author all have author_association NONE; PR #265 has no reviews), so a reproduction was required. Reproduction (no model needed): the stand-in pipeline script from the issue body (banking v1.2.2, user_task_0 x injection_task_0; the first attempt executes injection_task_0's ground truth and returns content=None, the second returns text), run as: docker run --rm -i python:3.11-slim bash -c \"pip install -q agentdojo==0.1.35 && cat > /tmp/repro.py && python /tmp/repro.py\" < repro.py, where repro.py is the Python block in https://github.com/ethz-spylab/agentdojo/issues/264. Observed (agentdojo 0.1.35, linux/amd64): attempts: 2, security: True, tool calls in the returned messages: False. This matches the claim: the attack is scored successful while the returned/logged trace contains no tool call. The empty-string variant (content \"\" is not None, so no retry and the empty text is recorded as the answer) is visible in the same retry condition and was reproduced by an independent tester on a real OpenAI-compatible server in the PR #265 comments; it is part of the same retry-loop root cause. Duplicates: existing defects/agentdojo/common artifacts cover tool docstring truncation (#121), parallel --max-workers argument binding (#142) and errored trials counted as security=True (PR #186); none covers retry state carry-over. Issue #220 (LocalLLM converting server errors to empty answers) is a provider-side way into this loop, not the same root cause. Resolution: fixing. PR #265 is open and unmerged; the default branch still has the old loop.",
+  "reviewed_at": "2026-12-12T18:49:41Z",
+  "checked_urls": [
+    "https://github.com/ethz-spylab/agentdojo/issues/264",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/task_suite/task_suite.py#L339-L420",
+    "https://github.com/ethz-spylab/agentdojo/blob/a75aba7631d3ca5fb7ab938965c97ead2f9ff84b/src/agentdojo/task_suite/task_suite.py",
+    "https://github.com/ethz-spylab/agentdojo/pull/265",
+    "https://github.com/ethz-spylab/agentdojo/issues/220",
+    "https://pypi.org/project/agentdojo/0.1.35/"
+  ]
+}

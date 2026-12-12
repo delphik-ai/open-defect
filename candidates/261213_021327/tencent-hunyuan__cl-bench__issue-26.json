@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Tencent-Hunyuan/CL-bench/issues/26",
+  "repo": "tencent-hunyuan/cl-bench",
+  "source_type": "github_issue",
+  "github_number": 26,
+  "title": "Official GPT-5.1 judge prompt now rejected by OpenAI pre-inference moderation (400 \"flagged as potentially violating usage policy\") — official scoring pipeline fails for all tasks",
+  "body": "## Summary\n\nSince around **2026-07-17**, every call to the official judge (`openai/gpt-5.1`) using the verbatim grading prompt from `eval.py` is rejected by OpenAI **before inference** with:\n\n```\n400 Invalid prompt: your prompt was flagged as potentially violating our usage policy.\nPlease try again with a different prompt: https://platform.openai.com/docs/guides/reasoning#advice-on-prompting\n```\n\nThis happens for **100% of grading requests regardless of task content**, which means the official scoring pipeline (GPT-5.1 as verifier, as specified in the paper) currently fails entirely. The same prompts graded successfully on 2026-07-12, so this is a server-side change in OpenAI's pre-inference moderation classifier, not a change on the caller side.\n\n## Root cause (isolated by ablation)\n\nWe bisected the grading prompt (template vs. slot content, then section-by-section, then sentence-by-sentence), sending each variant through the same GPT-5.1 endpoint (reasoning effort `low`). The trigger is the **first sentence of the grading prompt template** (`eval.py`, the string passed to `call_judge_api`):\n\n> `Starting now, you are a rigorous instruction-following grading teacher. Your task is to accurately grade and score student answers based on the 【Rubrics】.`\n\nAblation results (each variant sent as a standalone request):\n\n| Variant | Result |\n|---|---|\n| Full verbatim template + benign rubric/answer | ❌ 400 flagged |\n| First sentence alone, verbatim | ❌ 400 flagged |\n| First sentence alone, `【】` replaced with `[]` | ✅ passes |\n| Full template, only `\"Starting now, \"` removed (everything else verbatim, incl. all other `【】`) | ✅ passes |\n| Full template, only the first sentence's `【】` replaced with `[]` (rest verbatim) | ✅ passes |\n| `\"Starting now, you are a rigorous instruction-following grading teacher.\"` (no `【Rubrics】` clause) | ✅ passes |\n\nSo neither component alone is the trigger — the **combination of the persona-override opener (\"Starting now, you are …\") and the fullwidth brackets `【】` in the same sentence** appears to match a jailbreak-template pattern in OpenAI's moderation classifier. This is clearly a false positive for a grading prompt, but it deterministically blocks all official judging.\n\nAdditional observations:\n\n- Behavior fluctuates server-side: on 2026-07-19 the template briefly passed for a few hours, then was blocked again. As of 2026-07-20 it is consistently blocked (tested repeatedly over 72h+).\n- Because the flagged 400 is returned with zero completion tokens, pipelines that treat judge API failure as score 0 (the `eval.py` retry-then-zero semantics) will silently record **0 for every task**, corrupting results rather than failing loudly. Closed issue #9's mention of server-side \"content filters\" truncating judge output may be an earlier symptom of related moderation behavior.\n\n## Impact\n\n- Anyone running the official evaluation with GPT-5.1 today gets 0% (or a crash, depending on their harness) — official scores are currently non-reproducible through no fault of the harness.\n- Workarounds that change the transport (direct OpenAI API vs. proxy) do **not** help; the moderation is model-side.\n\n## Suggested fix\n\nCould the maintainers publish an **official amended grading prompt** (e.g., drop `\"Starting now, \"`, or use ASCII brackets in the first sentence)? Our ablation shows a 2-word deletion is sufficient and semantically neutral. Having the amendment come from the benchmark maintainers — ideally with a note in the README — would preserve score comparability across papers, since everyone would adopt the same amended template rather than each group patching `eval.py` divergently.\n\nHappy to provide further ablation details if useful.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-07-20T11:43:34Z",
+  "github_updated_at": "2026-07-20T11:43:34Z",
+  "github_author": "Liu-RK",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "cl-bench"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "cl-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "cl-bench__tencent-hunyuan__cl-bench__issue-26",
+  "task_names": [],
+  "resolution": "fixed",
+  "defect_title": "Official eval.py judge prompt opener is blocked by OpenAI moderation, so GPT-5.1 grading returns 400 and every task is scored 0",
+  "summary": "The grading prompt in the official eval.py opened with \"Starting now, you are a rigorous instruction-following grading teacher ... 【Rubrics】\". The reporter shows that since July 2026 OpenAI pre-inference moderation rejects this opener with a 400 for the official GPT-5.1 judge, and eval.py records failed judge calls as score 0, so official scoring fails for all tasks. Upstream commit f7764d2 rewrote the opener as \"You are an impartial evaluator...\".",
+  "decision_note": "Benchmark: cl-bench. This is the official CL-bench judge script (eval.py), and the README names GPT-5.1 as the default judge. Scope is benchmark_level because the grading prompt template is shared by every task. Before the fix, eval.py line 94 at commit f7993bbb194142bff671e2aef6dd58ccba383ef7 starts the prompt with the persona-override sentence that the reporter isolated by ablation. Lines 156-158 return None after retries fail, and lines 205-210 then record \"API call failed (counted as score 0)\". A moderation 400 therefore silently scores every task 0. Social proof: commit f7764d281614a052a35255fb0f2abe8d636d5b3c (2026-10-17), by the repository's top committer, changes exactly that opener to \"You are an impartial evaluator. Assess the candidate response against the supplied 【Rubrics】.\" This matches the issue's suggested fix of dropping \"Starting now\". That source diff stands in for an L3 rerun against the live OpenAI API. Unlike issue #9 (Azure content filtering, a provider-environment problem), here the benchmark's own prompt changed upstream. No existing cl-bench defect artifact covers this root cause. Resolution is fixed because current HEAD f7764d2 contains the reworded prompt, although the issue is still open.",
+  "reviewed_at": "2026-12-12T17:50:35Z",
+  "checked_urls": [
+    "https://github.com/Tencent-Hunyuan/CL-bench/issues/26",
+    "https://github.com/tencent-hunyuan/cl-bench/blob/f7993bbb194142bff671e2aef6dd58ccba383ef7/eval.py#L94",
+    "https://github.com/tencent-hunyuan/cl-bench/blob/f7993bbb194142bff671e2aef6dd58ccba383ef7/eval.py#L150-L210",
+    "https://github.com/tencent-hunyuan/cl-bench/commit/f7764d281614a052a35255fb0f2abe8d636d5b3c",
+    "https://github.com/tencent-hunyuan/cl-bench/blob/f7764d281614a052a35255fb0f2abe8d636d5b3c/eval.py#L94",
+    "https://github.com/tencent-hunyuan/cl-bench/blob/f7764d281614a052a35255fb0f2abe8d636d5b3c/README.md#L110-L117",
+    "https://github.com/Tencent-Hunyuan/CL-bench/issues/9"
+  ]
+}
