@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/777",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 777,
+  "title": "fix(calc): check clustered column chart direction",
+  "body": "Fixes #776\n\n### Problem\n\nCalc's Chart Wizard can save a horizontal bar chart with the same weekly Sales and COGS series and title as the clustered column chart requested by `12382c62`. In `desktop_env/evaluators/metrics/utils.py`, `load_charts` reads the chart type from its XLSX tag. Both orientations use `barChart`, and the task only compared type and title alongside the series data, so the horizontal chart scored 1.\n\n### Fix\n\nAdd `direction` to the task's existing `chart_props`, as used by `347ef137`. Read `barDir` with a default so chart types without that property, such as a line chart, receive a score of 0 for this task instead of raising.\n\n### Verification\n\n- On the task's own reference workbook: the reference scores 1 before and after; the same workbook with only `<c:barDir val=\"col\"/>` changed to `\"bar\"` scores 1 on main and 0 with the fix; the untouched start file scores 0 on both.\n- `python -m pytest -q tests/test_12382c62_chart_direction.py` produced **1 failed, 2 passed** on main and **3 passed** with the fix. The reference fixture matches the task gold's Sheet2 clustered column chart. The moved column chart passes, and the horizontal and line charts score 0.\n- The existing spreadsheet metric test files that load `table.py`/`utils.py`, each run in its own pytest process, gave the same counts before and after the change (157 passed, 2 skipped across 11 files; the skips need a native LibreOffice).\n- LibreOffice Calc writes `barDir=\"col\"` to XLSX for 2D Column, Stacked and Percent Stacked charts and `barDir=\"bar\"` for Bar charts; these keep and lose their score respectively. 3D Column writes `bar3DChart`, which the `type` rule already rejected.\n- CI does not run the new test file.\n\nRejected: A separate direction option would duplicate the existing chart property list.\n\nAI disclosure: found and written by GPT-6.2 Sol (Codex) and reviewed by Claude Opus 5.5 (Claude Code).\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/desktop_env/evaluators/metrics/utils.py b/desktop_env/evaluators/metrics/utils.py\nindex 6651c6526..0dca0d026 100644\n--- a/desktop_env/evaluators/metrics/utils.py\n+++ b/desktop_env/evaluators/metrics/utils.py\n@@ -165,7 +165,7 @@ def load_charts(xlsx_file: Workbook, sheet_name: str, **options) -> Dict[str, An\n         if \"type\" in chart_props:\n             info[\"type\"] = ch.tagname\n         if \"direction\" in chart_props:\n-            info[\"direction\"] = ch.barDir\n+            info[\"direction\"] = getattr(ch, \"barDir\", None)\n \n         if \"xtitle\" in chart_props:\n             try:\ndiff --git a/evaluation_examples/examples/libreoffice_calc/12382c62-0cd1-4bf2-bdc8-1d20bf9b2371.json b/evaluation_examples/examples/libreoffice_calc/12382c62-0cd1-4bf2-bdc8-1d20bf9b2371.json\nindex 9f1ccb884..2dfdbfda0 100644\n--- a/evaluation_examples/examples/libreoffice_calc/12382c62-0cd1-4bf2-bdc8-1d20bf9b2371.json\n+++ b/evaluation_examples/examples/libreoffice_calc/12382c62-0cd1-4bf2-bdc8-1d20bf9b2371.json\n@@ -77,7 +77,8 @@\n           \"sheet_idx1\": \"ENSheet2\",\n           \"chart_props\": [\n             \"type\",\n-            \"title\"\n+            \"title\",\n+            \"direction\"\n           ]\n         },\n         {\ndiff --git a/tests/test_12382c62_chart_direction.py b/tests/test_12382c62_chart_direction.py\nnew file mode 100644\nindex 000000000..54587a022\n--- /dev/null\n+++ b/tests/test_12382c62_chart_direction.py\n@@ -0,0 +1,76 @@\n+\"\"\"Exercise the weekly-sales task's chart rule on saved XLSX files.\"\"\"\n+\n+import json\n+from pathlib import Path\n+import sys\n+import types\n+\n+from openpyxl import Workbook\n+from openpyxl.chart import BarChart, LineChart, Reference\n+import pytest\n+\n+ROOT = Path(__file__).resolve().parents[1]\n+TASK = ROOT / (\n+    \"evaluation_examples/examples/libreoffice_calc/\"\n+    \"12382c62-0cd1-4bf2-bdc8-1d20bf9b2371.json\"\n+)\n+\n+# Load the spreadsheet metrics without importing unrelated evaluator modules.\n+package = \"desktop_env.evaluators.metrics\"\n+if package not in sys.modules:\n+    metrics = types.ModuleType(package)\n+    metrics.__path__ = [str(ROOT / \"desktop_env/evaluators/metrics\")]\n+    sys.modules[package] = metrics\n+\n+from desktop_env.evaluators.metrics.table import compare_table\n+\n+\n+def save_workbook(path, chart, anchor=\"A1\"):\n+    book = Workbook()\n+    source = book.active\n+    source.title = \"Sheet1\"\n+    source.append([\"Week\", \"Sales\", \"COGS\"])\n+    source.append([\"Week 1\", 1200, 800])\n+    source.append([\"Week 2\", 1600, 950])\n+    chart.title = \"Sales & COGS\"\n+    chart.add_data(Reference(source, min_col=2, max_col=3, min_row=1, max_row=3),\n+                   titles_from_data=True)\n+    chart.set_categories(Reference(source, min_col=1, min_row=2, max_row=3))\n+    book.create_sheet(\"Sheet2\").add_chart(chart, anchor)\n+    book.save(path)\n+    book.close()\n+\n+\n+@pytest.fixture\n+def weekly_sales_score(tmp_path):\n+    evaluator = json.loads(TASK.read_text())[\"evaluator\"]\n+    assert evaluator[\"func\"] == \"compare_table\"\n+    gold = tmp_path / \"reference.xlsx\"\n+    save_workbook(gold, BarChart(barDir=\"col\", grouping=\"clustered\"))\n+\n+    def score(result):\n+        return compare_table(result, gold, **evaluator[\"options\"])\n+\n+    return gold, score\n+\n+\n+def test_clustered_column_chart_passes(tmp_path, weekly_sales_score):\n+    gold, score = weekly_sales_score\n+    assert score(gold) == 1.0\n+    moved = tmp_path / \"moved_chart.xlsx\"\n+    save_workbook(moved, BarChart(barDir=\"col\", grouping=\"clustered\"), anchor=\"D5\")\n+    assert score(moved) == 1.0\n+\n+\n+def test_clustered_horizontal_bar_chart_fails(tmp_path, weekly_sales_score):\n+    _, score = weekly_sales_score\n+    result = tmp_path / \"horizontal_chart.xlsx\"\n+    save_workbook(result, BarChart(barDir=\"bar\", grouping=\"clustered\"))\n+    assert score(result) == 0.0\n+\n+\n+def test_line_chart_fails(tmp_path, weekly_sales_score):\n+    _, score = weekly_sales_score\n+    result = tmp_path / \"line_chart.xlsx\"\n+    save_workbook(result, LineChart())\n+    assert score(result) == 0.0\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-12T23:41:19Z",
+  "github_updated_at": "2026-12-12T23:41:19Z",
+  "github_author": "xinxuxin",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-776",
+  "task_names": [
+    "12382c62-0cd1-4bf2-bdc8-1d20bf9b2371"
+  ],
+  "resolution": "fixing",
+  "summary": "OSWorld-Verified's Weekly Sales evaluator can give full credit to a horizontal bar chart with the expected title and series because its chart rule omits orientation. PR #777 adds a direction check and regression coverage.",
+  "decision_note": "The desktop-env 1.0.3 source manifest includes the Weekly Sales task. Its release and main configurations ask for a clustered column chart and compare chart type and title using series references. Both orientations use the barChart tag, and the evaluator reads barDir only when the rule selects direction. Open PR #777 explicitly fixes issue #776 and changes that same task rule to compare direction. Its regression test checks a clustered column chart, a horizontal bar chart, and a line chart. The PR reports that changing only barDir from col to bar in the official reference workbook scores 1 on main and 0 with the patch, while the unchanged reference scores 1 on both. PR #765 addresses rich-text title extraction, a separate cause.",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/777",
+    "https://github.com/xlang-ai/OSWorld/issues/776",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/README.md#L36",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L85",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/libreoffice_calc/12382c62-0cd1-4bf2-bdc8-1d20bf9b2371.json",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/evaluation_examples/examples/libreoffice_calc/12382c62-0cd1-4bf2-bdc8-1d20bf9b2371.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/utils.py#L125-L185",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/table.py#L645-L664",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/desktop_env/evaluators/metrics/utils.py#L125-L185",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/desktop_env/evaluators/metrics/table.py#L645-L664",
+    "https://github.com/xlang-ai/OSWorld/commit/ba684fe11c8112125a38b0fd5d7a7862e8d66f6a",
+    "https://github.com/xlang-ai/OSWorld/blob/ba684fe11c8112125a38b0fd5d7a7862e8d66f6a/tests/test_12382c62_chart_direction.py",
+    "https://github.com/xlang-ai/OSWorld/pull/765",
+    "https://github.com/xlang-ai/OSWorld/commit/7013100699751ae6a30eb24b604f9718bef9ab21"
+  ],
+  "reviewed_at": "2026-12-13T00:25:13Z"
+}
