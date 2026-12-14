@@ -3,7 +3,7 @@
 An open record of defects in the benchmarks frontier labs report. It is public infrastructure that shows whether those benchmarks are actually maintained: what was reported, what is real, and what got fixed.
 
 - Browse: [posttrain.dev/benchmarks](https://posttrain.dev/benchmarks)
-- How it works: [posttrain.dev/open-defect](https://posttrain.dev/open-defect)
+- About: [posttrain.dev/open-defect](https://posttrain.dev/open-defect)
 
 ## What it tracks
 
