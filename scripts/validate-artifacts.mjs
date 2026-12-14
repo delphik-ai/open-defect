@@ -19,10 +19,11 @@ const scopes = new Set(['task_specific', 'benchmark_level', 'out_of_scope'])
 const defectScopes = new Set(['task_specific', 'benchmark_level'])
 const resolutions = new Set(['found', 'fixing', 'fixed'])
 const auditLevels = new Set(['L1', 'L2', 'L3'])
-const sourceTypes = new Set(['github_issue', 'github_pr'])
+const sourceTypes = new Set(['github_issue', 'github_pr', 'github_commit'])
 const runIdPattern = /^\d{6}_\d{6}$/
-const sourceKeyPattern = /^[a-z0-9._-]+__[a-z0-9._-]+__(issue|pr)-\d+$/
-const defectKeyPattern = /^[a-z0-9._-]+__[a-z0-9._-]+__(issue|pr)-\d+(?:__[a-z0-9][a-z0-9-]*)?$/
+// A commit source may be judged in parts (one per task it changed): <key>__<part>, with source_part.
+const sourceKeyPattern = /^[a-z0-9._-]+__[a-z0-9._-]+__(?:(issue|pr)-\d+|commit-[0-9a-f]{12}(?:__[a-z0-9][a-z0-9-]*)?)$/
+const defectKeyPattern = /^[a-z0-9._-]+__[a-z0-9._-]+__(?:(issue|pr)-\d+|commit-[0-9a-f]{12})(?:__[a-z0-9][a-z0-9-]*)?$/
 
 const errors = []
 const ids = new Map()
@@ -68,8 +69,8 @@ function requireArray(file, obj, field) {
 
 function requireUrl(file, obj, field) {
   requireString(file, obj, field)
-  if (typeof obj[field] === 'string' && !/^https:\/\/github\.com\/[^/]+\/[^/]+\/(issues|pull)\/\d+/.test(obj[field])) {
-    errors.push(`${rel(file)}: "${field}" must be a GitHub issue or PR URL`)
+  if (typeof obj[field] === 'string' && !/^https:\/\/github\.com\/[^/]+\/[^/]+\/((issues|pull)\/\d+|commit\/[0-9a-f]{40}$)/.test(obj[field])) {
+    errors.push(`${rel(file)}: "${field}" must be a GitHub issue, PR or commit URL`)
   }
 }
 
@@ -235,21 +236,25 @@ function validateCandidate(file) {
     errors.push(`${rel(file)}: candidate path must be candidates/<YYMMDD_HHMMSS>/<source_key>.json`)
   }
   if (!sourceKeyPattern.test(candidateFilename)) {
-    errors.push(`${rel(file)}: candidate filename must be <owner>__<repo>__<issue|pr>-<number>.json`)
+    errors.push(`${rel(file)}: candidate filename must be <owner>__<repo>__<issue|pr>-<number>.json or <owner>__<repo>__commit-<sha12>[__<part>].json`)
   }
-  if (parsedSource && candidateFilename !== parsedSource.key) {
-    errors.push(`${rel(file)}: candidate filename must be derived from source_url`)
+  const partKey = parsedSource && item.source_part !== undefined ? `${parsedSource.key}__${item.source_part}` : parsedSource?.key
+  if (parsedSource && candidateFilename !== partKey) {
+    errors.push(`${rel(file)}: candidate filename must be derived from source_url (and source_part)`)
+  }
+  if (item.source_part !== undefined && (parsedSource?.sourceKind !== 'commit' || !/^[a-z0-9][a-z0-9-]*$/.test(item.source_part))) {
+    errors.push(`${rel(file)}: source_part is for commit sources only, in lowercase kebab case`)
   }
   if (parsedSource && item.source_type !== parsedSource.sourceType) {
     errors.push(`${rel(file)}: source_type must match source_url`)
   }
   if (parsedSource && item.github_number !== parsedSource.number) {
-    errors.push(`${rel(file)}: github_number must match source_url`)
+    errors.push(`${rel(file)}: github_number must match source_url (null for a commit)`)
   }
   if (!sourceTypes.has(item.source_type)) {
-    errors.push(`${rel(file)}: source_type must be github_issue or github_pr`)
+    errors.push(`${rel(file)}: source_type must be github_issue, github_pr or github_commit`)
   }
-  if (!Number.isInteger(item.github_number)) {
+  if (parsedSource?.sourceKind !== 'commit' && !Number.isInteger(item.github_number)) {
     errors.push(`${rel(file)}: github_number must be an integer`)
   }
   requireIsoDate(file, item, 'github_created_at')

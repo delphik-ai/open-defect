@@ -1,4 +1,20 @@
+// A source is a GitHub issue or pull request, or a commit (a fix that came without a thread: a squash
+// release commit, a direct push; 12-14). A commit's key uses the first 12 hex digits of its sha.
 export function parseGithubSourceUrl(url) {
+  const commit = String(url || '').match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/commit\/([0-9a-f]{40})$/)
+  if (commit) {
+    const [, owner, repo, sha] = commit
+    return {
+      owner: owner.toLowerCase(),
+      repo: repo.toLowerCase(),
+      sourceKind: 'commit',
+      sourceType: 'github_commit',
+      number: null,
+      sha,
+      key: `${owner.toLowerCase()}__${repo.toLowerCase()}__commit-${sha.slice(0, 12)}`,
+      repoKey: `${owner.toLowerCase()}/${repo.toLowerCase()}`,
+    }
+  }
   const match = String(url || '').match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/(issues|pull)\/(\d+)/)
   if (!match) return null
   const [, owner, repo, kind, number] = match
@@ -17,7 +33,7 @@ export function parseGithubSourceUrl(url) {
 
 export function requireGithubSourceUrl(url) {
   const parsed = parseGithubSourceUrl(url)
-  if (!parsed) throw new Error(`Invalid GitHub issue/PR URL: ${url}`)
+  if (!parsed) throw new Error(`Invalid GitHub issue, PR or commit URL: ${url}`)
   return parsed
 }
 
