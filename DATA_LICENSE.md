@@ -17,6 +17,7 @@ Attribution: "Open Defect by Delphik", with a link to https://github.com/delphik
 Not licensed by Delphik. These stay under the terms their authors and repositories apply, and under GitHub's Terms of Service:
 
 - In `candidates/`: `title`, `body`, `comments` and `linked_pr_diff`, which are copied from upstream issues and pull requests.
+- In `defects/`: the `text` of each `fix_touched_lines` entry, which is copied from the upstream repository.
 - Any upstream text quoted inside a field written by Delphik.
 
 ## Code

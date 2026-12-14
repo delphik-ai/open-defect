@@ -131,6 +131,24 @@ function validateDefect(file) {
     }
   }
 
+  // Fix fields (fixed defects; filled mechanically by the sync's fix_fields.py).
+  const sha = /^[0-9a-f]{40}$/
+  if ('fix' in item && item.fix !== null) {
+    const fix = item.fix
+    if (typeof fix !== 'object' || typeof fix.repo !== 'string' || !/^[^/\s]+\/[^/\s]+$/.test(fix.repo) ||
+        !(fix.pr === null || Number.isInteger(fix.pr)) || !(fix.merge_commit === null || sha.test(fix.merge_commit))) {
+      errors.push(`${rel(file)}: fix must be {repo: "owner/name", pr: integer or null, merge_commit: 40-hex sha or null}`)
+    }
+  }
+  if ('fixed_in' in item && !(item.fixed_in === null || typeof item.fixed_in === 'string')) {
+    errors.push(`${rel(file)}: fixed_in must be a tag name or null`)
+  }
+  if ('fix_touched_lines' in item) {
+    const ok = Array.isArray(item.fix_touched_lines) && item.fix_touched_lines.every((l) => l && typeof l === 'object' &&
+      sha.test(l.commit) && typeof l.path === 'string' && Number.isInteger(l.line) && l.line > 0 && typeof l.text === 'string')
+    if (!ok) errors.push(`${rel(file)}: fix_touched_lines must be [{commit: 40-hex sha, path, line: positive integer, text}]`)
+  }
+
   if (item.scope === 'task_specific' && (!Array.isArray(item.task_names) || item.task_names.length === 0)) {
     errors.push(`${rel(file)}: task_specific defects require non-empty task_names`)
   }

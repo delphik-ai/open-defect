@@ -101,6 +101,7 @@ sql/          tables the site reads
 - `reported_by`: the author of the canonical thread. This is who gets credit.
 - `corroborated_by`: authors of the other linked threads (duplicates, fix PRs). Shown, not counted.
 - Some records also have `defect_type_main` and `defect_type_sub`, and imported records have `migration`.
+- Fixed records also have `fix` (`repo`, `pr`, `merge_commit` of the merged fix; `null` when the fix evidence is not a pull request or commit), `fixed_in` (the first tag of that repository that contains the fix, or `null`) and `fix_touched_lines` (lines of the commit before the fix that the fix removed or changed, with `commit`, `path`, `line`, `text`). These are filled mechanically from the fix's diff: what the fix touched, not a judgment that each line is the defect.
 
 ## Credit
 

@@ -18,7 +18,7 @@ If one GitHub repo contains multiple benchmark seeds/splits/versions/variants, f
 - For the Spider2 repo, distinguish Spider2-DBT from Spider2-Snow/Snowflake.
 - If a GitHub repo is shared by multiple benchmark variants, count only the current variant. Example: Spider2-Snow/Snowflake credential issues from `xlang-ai/spider2` are not `spider2-dbt` defects.
 - If the thread is outside the current benchmark seed/split/version, set terminal_status=out_of_scope.
-- For a benchmark without imported Harbor tasks (DB `is_stub`, no task count on the list), the current variant is its latest public release. A thread about an older release counts only if the defect remains in the latest release.
+- For a benchmark without imported Harbor tasks (DB `is_stub`, no task count on the list), the current variant is its release line: its public releases up to the latest one. A thread about an older release of that line counts if the defect shipped in a public release; if a merged fix or commit has removed it since, it is confirmed with resolution fixed.
 - If variant attribution cannot be proven, the candidate cannot end as confirmed or duplicate_evidence. Read more source/task evidence; if still unresolved, end as unverified or out_of_scope.
 
 ### 4.2 Choose the required audit_level first.
@@ -52,7 +52,9 @@ This step must be completed before writing the candidate JSON in step 5.
 After the audit, set exactly one terminal_status.
 - confirmed: no existing canonical with the same root cause, current benchmark defect, and required L1/L2/L3 audit passed.
 - duplicate_evidence: existing canonical defect has the same root cause, and this thread is duplicate/fix/follow-up evidence.
-- not_present: plausible or historical defect claim, but the audited current benchmark artifact no longer contains the claimed root cause.
+- not_present: the claimed root cause never shipped in a public release of the current variant (caught in review before the task was released, for example in the pull request that adds the task), or the claim does not hold for any released version.
+
+A defect that shipped in a public release of the current variant and was later removed by a merged fix or commit is a defect: confirmed (or duplicate_evidence) with resolution fixed, not not_present. Examples: a Terminal-Bench 3/4 task defect in 4.0 that 4.1 fixed; a TB2 defect in 2.0 that 2.1 fixed.
 - unverified: looks like a defect claim, but Delphik cannot verify it after the required audit.
 - out_of_scope: may be a real bug, but belongs to another benchmark seed/split/version.
 - rejected: outside benchmark defect scope.
@@ -169,7 +171,7 @@ At the end of a run, `terminal_status` must be exactly one of these.
 |---|---|
 | `confirmed` | new canonical defect |
 | `duplicate_evidence` | evidence URL for an existing canonical defect |
-| `not_present` | historical/plausible defect, but root cause is absent from the current artifact |
+| `not_present` | root cause never shipped in a public release of the current variant (a defect that shipped and was fixed later is `confirmed`, resolution `fixed`) |
 | `unverified` | not verified after the required audit |
 | `out_of_scope` | belongs to another benchmark seed/split/version |
 | `rejected` | outside benchmark defect scope |
