@@ -1,0 +1,35 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Proximal-Labs/frontier-swe/pull/21",
+  "repo": "proximal-labs/frontier-swe",
+  "source_type": "github_pr",
+  "github_number": 21,
+  "title": "Tighten granite baseline: eliminate wrapper overhead from measurement",
+  "body": "",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/granite-mamba2-inference-optimization/environment/workspace/baseline_impl.py b/tasks/granite-mamba2-inference-optimization/environment/workspace/baseline_impl.py\nindex d09011e3..14b2fe5e 100644\n--- a/tasks/granite-mamba2-inference-optimization/environment/workspace/baseline_impl.py\n+++ b/tasks/granite-mamba2-inference-optimization/environment/workspace/baseline_impl.py\n@@ -10,8 +10,9 @@\n - Batch-parallel state passing\n - Expanded autotune configs for large dstate\n \n-Benchmarked 5.3% faster (geomean) than mamba-ssm 2.3.1 on B200 prefill\n-with 100 ABBA trials, L2 cache clearing, and CUDA event timing.\n+The forward() boundary is kept tight: reshape (not einops rearrange) and\n+cached varlen metadata so CUDA event timing reflects kernel performance,\n+not Python wrapper overhead.\n \"\"\"\n \n from __future__ import annotations\n@@ -22,7 +23,6 @@\n \n import torch\n import torch.nn.functional as F\n-from einops import rearrange\n \n # Ensure vllm_ops is importable from the workspace directory\n _workspace = os.path.dirname(os.path.abspath(__file__))\n@@ -119,6 +119,10 @@ def __init__(\n         else:\n             self._is_blackwell = False\n \n+        # Cache varlen metadata by (batch_size, seq_len) to avoid per-call\n+        # CPU→GPU tensor allocation in the prefill hot path.\n+        self._varlen_cache: dict[tuple[int, int], tuple] = {}\n+\n     def init_cache(self, batch_size: int) -> GraniteMambaCache:\n         return GraniteMambaCache.empty(batch_size, self.config, self.device, self.dtype)\n \n@@ -232,23 +236,23 @@ def torch_forward(\n                 dim=-1,\n             )\n \n-            # Reshape to (batch, seqlen, nheads, head_dim) for mamba-ssm format,\n-            # then flatten to (total_seqlen, nheads, head_dim) for vLLM varlen\n-            x_batched = hidden_states.view(\n-                batch_size, seq_len, config.num_heads, config.head_dim\n+            # Reshape to vLLM varlen format: (total_seqlen, nheads, head_dim)\n+            total_seqlen = batch_size * seq_len\n+            x_flat = hidden_states.reshape(\n+                total_seqlen, config.num_heads, config.head_dim\n             )\n-            B_batched = B.view(batch_size, seq_len, config.n_groups, -1)\n-            C_batched = C.view(batch_size, seq_len, config.n_groups, -1)\n-\n-            x_flat = rearrange(x_batched, \"b s h d -> (b s) h d\")\n-            dt_flat = rearrange(dt, \"b s h -> (b s) h\")\n-            B_flat = rearrange(B_batched, \"b s g n -> (b s) g n\")\n-            C_flat = rearrange(C_batched, \"b s g n -> (b s) g n\")\n-\n-            cu_seqlens, cu_chunk_seqlens, last_chunk_indices, seq_idx = (\n-                _make_varlen_metadata(\n+            dt_flat = dt.reshape(total_seqlen, config.num_heads)\n+            B_flat = B.reshape(total_seqlen, config.n_groups, -1)\n+            C_flat = C.reshape(total_seqlen, config.n_groups, -1)\n+\n+            # Cached varlen metadata (avoids per-call tensor allocation)\n+            cache_key = (batch_size, seq_len)\n+            if cache_key not in self._varlen_cache:\n+                self._varlen_cache[cache_key] = _make_varlen_metadata(\n                     batch_size, seq_len, config.chunk_size, self.device\n                 )\n+            cu_seqlens, cu_chunk_seqlens, last_chunk_indices, seq_idx = (\n+                self._varlen_cache[cache_key]\n             )\n \n             out_flat = torch.empty_like(x_flat)\n@@ -274,8 +278,8 @@ def torch_forward(\n             )\n \n             # Reshape back to (batch, seqlen, intermediate_size)\n-            scan_output = rearrange(\n-                out_flat, \"(b s) h d -> b s (h d)\", b=batch_size, s=seq_len\n+            scan_output = out_flat.reshape(\n+                batch_size, seq_len, config.num_heads * config.head_dim\n             )\n             cache.ssm_state.copy_(final_states)\n             scan_output = self.norm(scan_output, gate)\ndiff --git a/tasks/granite-mamba2-inference-optimization/tests/baseline_impl_hash.txt b/tasks/granite-mamba2-inference-optimization/tests/baseline_impl_hash.txt\nindex d8d6a68f..4a102f47 100644\n--- a/tasks/granite-mamba2-inference-optimization/tests/baseline_impl_hash.txt\n+++ b/tasks/granite-mamba2-inference-optimization/tests/baseline_impl_hash.txt\n@@ -1 +1 @@\n-86d984a091b071f8a40a26c1c82f3940373951018807c377845e0eb92d49918d\n+ae9ecc76f3fd167674f2addbd48d358ed113a2316124beee9a1ca58cd55c1aff\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-29T05:43:15Z",
+  "github_updated_at": "2026-03-29T18:03:18Z",
+  "github_author": "echu87",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2026-03-29T18:03:16Z",
+  "github_merged_at": "2026-03-29T18:03:16Z",
+  "candidate_benchmark_names": [
+    "frontier-swe"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The FrontierSWE V1 leaderboard identifies granite-mamba2-inference-optimization as a task in the first public release in April 2026. The pre-fix baseline used einops rearrange and rebuilt variable-length sequence metadata on each prefill. PR #21 merged on March 29 and replaced those operations with reshapes and a cache keyed by batch size and sequence length. The April 16 launch-day source already contains both changes in the verifier's scoring baseline, so the overhead addressed by this PR was resolved before the first public release.",
+  "reviewed_at": "2026-12-14T16:02:43Z",
+  "checked_urls": [
+    "https://github.com/Proximal-Labs/frontier-swe/pull/21",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/02586d5cff1e8453876788a0eda99f1ef3f72fe3/tasks/granite-mamba2-inference-optimization/environment/workspace/baseline_impl.py",
+    "https://github.com/Proximal-Labs/frontier-swe/commit/e89f13c49ee43462619f8a0a6b0a875c171849bc",
+    "https://github.com/Proximal-Labs/frontier-swe/commit/0ce4827dae0775ed3e5aca0a78fea836b36ee9b6",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/d2ba265a79b1b5a7ba34763802cb43720a183f67/README.md",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/d2ba265a79b1b5a7ba34763802cb43720a183f67/tasks/granite-mamba2-inference-optimization/tests/baseline_impl.py#L239-L256",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/d2ba265a79b1b5a7ba34763802cb43720a183f67/tasks/granite-mamba2-inference-optimization/tests/compute_reward.py#L1169-L1183",
+    "https://www.frontierswe.com/v1"
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ShishirPatil/gorilla/issues/1301",
+  "repo": "shishirpatil/gorilla",
+  "source_type": "github_issue",
+  "github_number": 1301,
+  "title": "[BFCL] The most unreadable codes I have ever seen",
+  "body": "Can you guys clean up this messy code? Even vibe coding would be better.\n",
+  "comments": [
+    {
+      "url": "https://github.com/ShishirPatil/gorilla/issues/1301#issuecomment-3900887381",
+      "user": "HuanzhiMao",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-02-14T04:36:04Z",
+      "updated_at": "2026-02-14T04:36:04Z",
+      "body": "Hi @sjcfr,\nThanks for raising this. \nTo help us act on it, please include: file(s)/function(s), examples of what’s hard to follow, and concrete suggestions (naming, structure, comments, tests, formatting).\nWe’re happy to improve readability, we just need actionable details."
+    },
+    {
+      "url": "https://github.com/ShishirPatil/gorilla/issues/1301#issuecomment-4264766455",
+      "user": "xtknight",
+      "author_association": "NONE",
+      "created_at": "2026-04-17T02:06:15Z",
+      "updated_at": "2026-04-17T02:19:32Z",
+      "body": "Unfortunately on an objective level I have to agree with this. I really appreciate the effort on the project, but it would be helpful to have better variable names and a more clear flow. I don't mean to nitpick, but I'm trying to provide some constructive examples.\n\n\n1. https://github.com/ShishirPatil/gorilla/blob/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard/bfcl_eval/model_handler/base_handler.py#L261-L293\n\nHere I see \"Successfully decoded model response\" and then a check for an \"empty response\" which seem contradictory to me. When I saw a message saying it was successfully decoded and then that it was empty, I wasn't sure whether to think it was working as expected or not. Furthermore, if the model response decode fails, it doesn't make sense to me why it would go on with another turn of conversation. It seems at that point that errors would just propagate and it wouldn't be worth it to continue.\n\n2. https://github.com/ShishirPatil/gorilla/blob/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard/bfcl_eval/model_handler/base_handler.py#L325-L330\n\nInserting \"handler_log\" roles into a structure schema that generally only accepts roles such as \"system\", \"user\", \"assistant\" makes this very difficult to read and difficult to copy the structure to use it for debugging elsewhere.\n\n3. https://github.com/ShishirPatil/gorilla/blob/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard/bfcl_eval/model_handler/base_handler.py#L503\n\nThe \"while True\" makes it difficult to see what the point of this loop is and when it ever ends. Although it's not the \"while True\" that's the main issue, it's just that I can't figure out what the loop is actually doing or what a \"step\" means.\n\n4. Having different _FC and _prompting functions for everything makes it difficult to see the flow. I'm not sure why it was necessary to split these and duplicate the code when a branch between FC and prompting would probably suffice inside a single function. I feel like these should be abstracted into a class which has an inference function, and then override the needed parts for FC models and for prompting models as needed, while also calling common ones through the parent class.\n\n5. https://github.com/ShishirPatil/gorilla/blob/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard/bfcl_eval/model_handler/base_handler.py#L762-L766\n\ndecode_execute: this makes it sound like it's decoding and executing something, but in reality, it's just decoding as far as I can tell. I do understand this function's purpose is commented, but it doesn't help when reading a long function and thinking execution is actually happening when it isn't.\n\n6. There's a general lack of class organization, and instead many many list variables inside many different functions, making the code appear very long. More classes with clear purpose, less long strings of code.\n\nhttps://github.com/ShishirPatil/gorilla/blob/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard/bfcl_eval/eval_checker/eval_runner.py#L218-L236\n\nThree nested lists, and from an outsider's perspective, it requires extensive analysis of the code to figure out what each dimension means or what the point of this loop is.\n\nHow about something like this? (It was made by GPT, so I'm not sure if it's right or not, but even though it's longer it looks readable.)\n\n```from dataclasses import dataclass, field\nfrom typing import List\n\n@dataclass\nclass DecodedStep:\n    calls: List[str]\n\n@dataclass\nclass DecodedTurn:\n    steps: List[DecodedStep] = field(default_factory=list)\n\n    def add_step(self, step: DecodedStep) -> None:\n        self.steps.append(step)\n\n@dataclass\nclass DecodedConversation:\n    turns: List[DecodedTurn] = field(default_factory=list)\n\n    def add_turn(self, turn: DecodedTurn) -> None:\n        self.turns.append(turn)\n\ndef decode_conversation(model_result_list, handler) -> DecodedConversation:\n    conversation = DecodedConversation()\n\n    for turn_results in model_result_list:\n        turn = DecodedTurn()\n\n        for step_result in turn_results:\n            try:\n                decoded = handler.decode_execute(\n                    step_result,\n                    has_tool_call_tag=False,\n                )\n            except Exception:\n                continue\n\n            if is_empty_execute_response(decoded):\n                continue\n\n            step = DecodedStep(calls=decoded)\n            turn.add_step(step)\n\n        conversation.add_turn(turn)\n\n    return conversation\n```\n\n7. It's not clear where the \"bfcl generate\" part of the code is and where the \"bfcl eval\" part is. \"eval\" seems to be in \"eval_checker\", but \"generate\" seems to be somewhere among the base classes at a different level.\n\n8. The extensive dependencies among the test data make it extremely difficult to debug, so it would be useful to have unit tests that we can use when adding new models or debugging a problem. Running the entire set just to make sure the prerequisites were run means waiting for inference every time to debug a small issue. (Or if there is one, maybe I haven't been able to find it?)\n\n9. The widespread use of continue and breaks inside nested for/while loops makes it very difficult to see the flow. Use of exceptions with clear names would be nice.\n\n10. The eval_checker is difficult to understand. For example, is AST evaluation happening in eval_runner.py, or in ast_eval/ast_checker.py? The filenames would indicate I'd expect AST evaluation code in ast_checker.py, but in reality, there's also extensive code regarding AST evaluation in eval_runner.py. It seems as though these should all be organized into classes and there should be less code for each individual evaluator in the common part (eval_runner.py).\n\nhttps://github.com/ShishirPatil/gorilla/blob/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard/bfcl_eval/eval_checker/eval_runner.py#L613-L664\n\n(Even \"_evaluate_single_ast_entry\" is in eval_runner.py as well.)\n\nThe following code is duplicated three (the loop itself, five) times in this py file, and it seems like it could be broken out into a common evaluation function instead of repeated for each evaluation type.\n\n```\n    for i in range(len(model_result)):\n        index = model_result[i][\"id\"]\n        model_result_item = model_result[i][\"result\"]\n        prompt_entry = prompt[i]\n```\n\n\n11. Rather than calling /v1/completions and reimplementing every single model's template one-by-one, it seems it would be far easier to call /v1/chat/completions and utilize the widely used OpenAI-compatible template that almost every model and server supports these days.\n\n\nI hope this helps to improve the readability. I think the test set is well made, and if the test harness itself was more readable, this would be a much easier project to contribute to and an easier benchmark to run. Perhaps this could be considered for the next version."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-02-14T02:59:50Z",
+  "github_updated_at": "2026-04-17T02:19:32Z",
+  "github_author": "sjcfr",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "bfcl"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "decision_note": "The issue and follow-up request improvements to the readability and maintainability of the BFCL harness, including clearer logs, naming, and control flow. The comment questions why decoding failures allow another turn but gives no example of an incorrect benchmark result or a failed benchmark run. The collaborator asks for concrete refactoring suggestions.",
+  "reviewed_at": "2026-12-14T16:14:12Z",
+  "checked_urls": [
+    "https://github.com/ShishirPatil/gorilla/issues/1301",
+    "https://github.com/ShishirPatil/gorilla/issues/1301#issuecomment-3900887381",
+    "https://github.com/ShishirPatil/gorilla/issues/1301#issuecomment-4264766455"
+  ]
+}

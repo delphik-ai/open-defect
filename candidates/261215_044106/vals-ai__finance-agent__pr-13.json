@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/vals-ai/finance-agent/pull/13",
+  "repo": "vals-ai/finance-agent",
+  "source_type": "github_pr",
+  "github_number": 13,
+  "title": "fix: update shortener",
+  "body": "",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/agent.py b/agent.py\nindex 883850f..91bd443 100644\n--- a/agent.py\n+++ b/agent.py\n@@ -4,23 +4,24 @@\n import traceback\n import uuid\n from abc import ABC\n-from datetime import datetime\n from collections import defaultdict\n+from datetime import datetime\n \n from model_library.base import (\n     LLM,\n-    ToolCall,\n-    ToolResult,\n-    QueryResult,\n     InputItem,\n+    QueryResult,\n+    RawResponse,\n     TextInput,\n+    ToolCall,\n+    ToolResult,\n )\n from model_library.exceptions import MaxContextWindowExceededError\n \n from .logger import get_logger\n-from .tools import Tool\n from .prompt import INSTRUCTIONS_PROMPT\n-from .utils import _merge_statistics, TOKEN_KEYS, COST_KEYS\n+from .tools import Tool\n+from .utils import COST_KEYS, TOKEN_KEYS, _merge_statistics\n \n agent_logger = get_logger(__name__)\n \n@@ -186,11 +187,11 @@ async def _process_tool_calls(\n \n     def _shorten_message_history(self):\n         \"\"\"\n-        When the max context of the agent is exceeded, we remove some of the earliest messages to \n+        When the max context of the agent is exceeded, we remove some of the earliest messages to\n         free up space.\n-        \n-        We always leave the first input, and from there, remove begin removing model responses \n-        and associated tool results. \n+\n+        We always leave the first input, and from there, remove begin removing model responses\n+        and associated tool results.\n \n         NOTE: This function is very rarely called, most models are able to complete the task within the context window.\n         \"\"\"\n@@ -203,17 +204,17 @@ def _shorten_message_history(self):\n         # Remove all response items from the first model call - certain models\n         # return multiple list items per call\n         removed_count = 0\n-        while len(self.messages) > 1 and not isinstance(self.messages[1], InputItem):\n+        while len(self.messages) > 1 and isinstance(self.messages[1], RawResponse):\n             self.messages.pop(1)\n             removed_count += 1\n \n         agent_logger.info(f\"Removed {removed_count} model response item(s)\")\n \n         # Remove all input items. 99% of the time, this will just be ToolResults\n-        # from the previous batch of inputs, but we need to remove all input items, \n+        # from the previous batch of inputs, but we need to remove all input items,\n         # otherwise we may get stuck.\n         input_item_count = 0\n-        while len(self.messages) > 1 and isinstance(self.messages[1], InputItem):\n+        while len(self.messages) > 1 and not isinstance(self.messages[1], RawResponse):\n             self.messages.pop(1)\n             input_item_count += 1\n \ndiff --git a/requirements.txt b/requirements.txt\nindex 58c0c13..e06b355 100644\n--- a/requirements.txt\n+++ b/requirements.txt\n@@ -1,5 +1,5 @@\n # Model library \n-model-library>=0.1.6\n+model-library>=0.1.7\n \n # Web tools\n requests==2.32.3\n@@ -11,4 +11,4 @@ sec-api==1.0.29\n # Other\n backoff==2.2.1\n aiohttp==3.11.18\n-python-dotenv==1.2.1\n\\ No newline at end of file\n+python-dotenv==1.2.1\n",
+  "github_state": "closed",
+  "github_created_at": "2026-01-09T00:18:50Z",
+  "github_updated_at": "2026-01-30T07:35:04Z",
+  "github_author": "OrestesK",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-01-12T20:21:09Z",
+  "github_merged_at": "2026-01-12T20:21:09Z",
+  "candidate_benchmark_names": [
+    "financeagent"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "financeagent",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "linked_defect_id": "financeagent__vals-ai__finance-agent__pr-13",
+  "resolution": "fixed",
+  "defect_title": "Reference agent crashes or wipes its whole history when recovering from a context-window overflow",
+  "summary": "PR #11 (5fc9db8) rewrote the reference agent's MaxContextWindowExceededError recovery in agent.py as _shorten_message_history, which separated model responses from inputs with isinstance(msg, InputItem). With the pinned model-library>=0.1.6, InputItem is a typing union containing dict[str, Any] and RawResponse = Any, so the isinstance check raises TypeError on the first model-response item. The error is raised inside the except handler, so it escapes Agent.run and the question run aborts instead of continuing. On model-library 0.1.7, where RawResponse is a class inside InputItem, the same check removes no responses and then deletes every message after the prompt. Merged PR #13 (5df895c) fixed it by checking isinstance(msg, RawResponse) and requiring model-library>=0.1.7.",
+  "decision_note": "Benchmark: vals-ai/finance-agent is the official Finance Agent Benchmark harness, and the only candidate is financeagent. The repo has no GitHub releases, so the default branch is the published line. Scope is benchmark_level: this is the shared reference agent loop that every question runs through, not a single task. Social proof: the fix is a merged upstream PR (#13, merged 2026-01-12), so L2 is enough. Source read: at 5fc9db8 (PR #11, merged 2026-01-06), agent.py calls _shorten_message_history() inside `except MaxContextWindowExceededError`. Its first loop is `while ... not isinstance(self.messages[1], InputItem)`, and requirements.txt pins model-library>=0.1.6. In model-library 0.1.6 (PyPI wheel, model_library/base/input.py), `RawResponse = Any` and `InputItem = TextInput | FileInput | ToolResult | dict[str, Any] | RawResponse`. self.messages = response.history puts provider response objects at messages[1]. They match none of the leading classes, so isinstance reaches dict[str, Any] and raises `TypeError: isinstance() argument 2 cannot be a parameterized generic`. I checked this union behaviour with `python3 -c` on an equivalent union. Because the TypeError is raised inside an except clause, the sibling `except Exception` does not catch it, and Agent.run aborts on any context overflow. In model-library 0.1.7, RawResponse is a BaseModel and a member of InputItem. The first loop then removes nothing and the second removes everything after the prompt. PR #13 (5df895c) switched both loops to RawResponse checks and bumped model-library to >=0.1.7. The defect was on main from 2026-01-06 to 2026-01-12, so resolution is fixed. Different root cause from the existing financeagent common defect (pr-47, str.format braces in retrieve_information). PR #11 was rejected in this run as a refactor; this thread is the fix for the crash that refactor introduced, so it is the canonical record.",
+  "checked_urls": [
+    "https://github.com/vals-ai/finance-agent/pull/13",
+    "https://github.com/vals-ai/finance-agent/commit/5df895ca81d9cff8e4c257b9096f8f23512fe343",
+    "https://github.com/vals-ai/finance-agent/commit/5fc9db8dee4d407028b61c1f58eb0b4353b735f7",
+    "https://github.com/vals-ai/finance-agent/blob/5fc9db8dee4d407028b61c1f58eb0b4353b735f7/agent.py",
+    "https://github.com/vals-ai/finance-agent/blob/5fc9db8dee4d407028b61c1f58eb0b4353b735f7/requirements.txt",
+    "https://pypi.org/project/model-library/0.1.6/",
+    "https://pypi.org/project/model-library/0.1.7/",
+    "https://github.com/vals-ai/finance-agent/pull/47"
+  ],
+  "reviewed_at": "2026-12-14T19:53:23Z"
+}

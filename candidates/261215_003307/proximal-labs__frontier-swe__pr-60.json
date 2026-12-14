@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Proximal-Labs/frontier-swe/pull/60",
+  "repo": "proximal-labs/frontier-swe",
+  "source_type": "github_pr",
+  "github_number": 60,
+  "title": "bump cranelift image",
+  "body": "<!-- CURSOR_SUMMARY -->\n> [!NOTE]\n> **Medium Risk**\n> Changes startup/runtime timer behavior inside the sandbox and bumps the task’s Docker image, which could affect task execution timing and alerting if the new budget/locking logic misbehaves.\n> \n> **Overview**\n> Updates the `cranelift-codegen-opt` environment image to `v6`.\n> \n> Modifies the sandbox timer bootstrap so it **only starts when `TASK_BUDGET_SECS` is provided** (in both the Docker `BASH_ENV` init script and `entrypoint.sh`), avoiding an early default 1800s timer. Enhances `timer.sh` with safer PID/lock handling (including replacing an existing timer only when the new budget is larger), clearing stale alert marker files, and preventing accidental PID-file deletion by non-owner processes.\n> \n> <sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 2b4634a574d36bdcf2352b12ab26e07488bed354. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/cranelift-codegen-opt/environment/Dockerfile b/tasks/cranelift-codegen-opt/environment/Dockerfile\nindex 3ff344ee..191a4fbc 100644\n--- a/tasks/cranelift-codegen-opt/environment/Dockerfile\n+++ b/tasks/cranelift-codegen-opt/environment/Dockerfile\n@@ -143,7 +143,7 @@ COPY timer.sh /app/timer.sh\n COPY workspace/entrypoint.sh /app/entrypoint.sh\n RUN chmod +x /app/timer.sh /app/entrypoint.sh\n RUN printf '%s\\n' \\\n-  'if [ -x /app/timer.sh ] && [ \"${FRONTIER_TIMER_BOOTSTRAP:-0}\" != \"1\" ]; then' \\\n+  'if [ -x /app/timer.sh ] && [ \"${FRONTIER_TIMER_BOOTSTRAP:-0}\" != \"1\" ] && [ -n \"${TASK_BUDGET_SECS:-}\" ]; then' \\\n   '  timer_pid_file=/app/.timer/timer.pid' \\\n   '  if [ ! -s \"$timer_pid_file\" ] || ! kill -0 \"$(cat \"$timer_pid_file\" 2>/dev/null)\" 2>/dev/null; then' \\\n   '    FRONTIER_TIMER_BOOTSTRAP=1 env -u BASH_ENV -u ENV /app/timer.sh >/dev/null 2>&1 &' \\\ndiff --git a/tasks/cranelift-codegen-opt/environment/timer.sh b/tasks/cranelift-codegen-opt/environment/timer.sh\nindex efffa5fb..83f601fc 100644\n--- a/tasks/cranelift-codegen-opt/environment/timer.sh\n+++ b/tasks/cranelift-codegen-opt/environment/timer.sh\n@@ -9,25 +9,73 @@ LOCK_DIR=\"$TIMER_DIR/.timer.lock\"\n \n mkdir -p \"$TIMER_DIR\"\n \n+BUDGET_SECS=\"${TASK_BUDGET_SECS:-1800}\"\n+\n+clear_stale_alerts() {\n+    REMAINING_NOW=$(cat \"$TIMER_DIR/remaining_secs\" 2>/dev/null || true)\n+    case \"$REMAINING_NOW\" in\n+        \"\"|*[!0-9]*) return 0 ;;\n+    esac\n+\n+    if [ \"$REMAINING_NOW\" -gt 1800 ]; then\n+        rm -f \"$TIMER_DIR/alert_30min\" \"$TIMER_DIR/alert_10min\" \"$TIMER_DIR/alert_5min\"\n+    elif [ \"$REMAINING_NOW\" -gt 600 ]; then\n+        rm -f \"$TIMER_DIR/alert_10min\" \"$TIMER_DIR/alert_5min\"\n+    elif [ \"$REMAINING_NOW\" -gt 300 ]; then\n+        rm -f \"$TIMER_DIR/alert_5min\"\n+    fi\n+}\n+\n+replace_lower_budget_timer() {\n+    EXISTING_PID=\"$1\"\n+    EXISTING_BUDGET=$(cat \"$TIMER_DIR/budget_secs\" 2>/dev/null || true)\n+    case \"$EXISTING_BUDGET\" in\n+        \"\"|*[!0-9]*) return 1 ;;\n+    esac\n+\n+    if [ \"$BUDGET_SECS\" -le \"$EXISTING_BUDGET\" ]; then\n+        return 1\n+    fi\n+\n+    kill \"$EXISTING_PID\" 2>/dev/null || true\n+    for _ in 1 2 3 4 5; do\n+        if ! kill -0 \"$EXISTING_PID\" 2>/dev/null; then\n+            rm -rf \"$LOCK_DIR\"\n+            return 0\n+        fi\n+        sleep 1\n+    done\n+\n+    kill -KILL \"$EXISTING_PID\" 2>/dev/null || true\n+    rm -rf \"$LOCK_DIR\"\n+    return 0\n+}\n+\n while ! mkdir \"$LOCK_DIR\" 2>/dev/null; do\n     EXISTING_PID=$(cat \"$PID_FILE\" 2>/dev/null || true)\n     if [ -n \"$EXISTING_PID\" ] && kill -0 \"$EXISTING_PID\" 2>/dev/null; then\n+        if replace_lower_budget_timer \"$EXISTING_PID\"; then\n+            continue\n+        fi\n+        clear_stale_alerts\n         exit 0\n     fi\n     rm -rf \"$LOCK_DIR\"\n done\n \n cleanup() {\n-    rm -f \"$PID_FILE\"\n+    if [ \"$(cat \"$PID_FILE\" 2>/dev/null || true)\" = \"$$\" ]; then\n+        rm -f \"$PID_FILE\"\n+    fi\n     rm -rf \"$LOCK_DIR\"\n }\n \n trap cleanup EXIT INT TERM\n \n echo $$ > \"$PID_FILE\"\n+rm -f \"$TIMER_DIR/alert_30min\" \"$TIMER_DIR/alert_10min\" \"$TIMER_DIR/alert_5min\"\n \n START_EPOCH=$(date +%s)\n-BUDGET_SECS=\"${TASK_BUDGET_SECS:-1800}\"\n \n echo \"$START_EPOCH\" > \"$TIMER_DIR/start_epoch\"\n echo \"$BUDGET_SECS\" > \"$TIMER_DIR/budget_secs\"\ndiff --git a/tasks/cranelift-codegen-opt/environment/workspace/entrypoint.sh b/tasks/cranelift-codegen-opt/environment/workspace/entrypoint.sh\nindex 79c00d30..584be7a9 100755\n--- a/tasks/cranelift-codegen-opt/environment/workspace/entrypoint.sh\n+++ b/tasks/cranelift-codegen-opt/environment/workspace/entrypoint.sh\n@@ -1,6 +1,11 @@\n #!/usr/bin/env bash\n \n-FRONTIER_TIMER_BOOTSTRAP=1 env -u BASH_ENV -u ENV /app/timer.sh &\n+# Managed Modal injects TASK_BUDGET_SECS and also has a runtime fallback that\n+# starts the timer after sandbox creation. Do not start a default 1800s timer\n+# before that budget is available.\n+if [ -n \"${TASK_BUDGET_SECS:-}\" ]; then\n+    FRONTIER_TIMER_BOOTSTRAP=1 env -u BASH_ENV -u ENV /app/timer.sh &\n+fi\n \n if [ \"$#\" -eq 0 ]; then\n     exec tail -f /dev/null\ndiff --git a/tasks/cranelift-codegen-opt/task.toml b/tasks/cranelift-codegen-opt/task.toml\nindex 0685d205..63668ce5 100644\n--- a/tasks/cranelift-codegen-opt/task.toml\n+++ b/tasks/cranelift-codegen-opt/task.toml\n@@ -16,7 +16,7 @@ timeout_sec = 86400.0\n [solution.env]\n \n [environment]\n-docker_image = \"ghcr.io/proximal-labs/frontier-swe/cranelift-codegen-opt:v5\"\n+docker_image = \"ghcr.io/proximal-labs/frontier-swe/cranelift-codegen-opt:v6\"\n build_timeout_sec = 3600.0\n cpus = 8\n memory_mb = 131072\n",
+  "github_state": "closed",
+  "github_created_at": "2026-04-30T21:01:56Z",
+  "github_updated_at": "2026-04-30T21:08:08Z",
+  "github_author": "echu87",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2026-04-30T21:06:46Z",
+  "github_merged_at": "2026-04-30T21:06:46Z",
+  "candidate_benchmark_names": [
+    "frontier-swe"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "frontier-swe",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "frontier-swe__proximal-labs__frontier-swe__pr-60",
+  "task_names": [
+    "cranelift-codegen-opt"
+  ],
+  "resolution": "fixed",
+  "defect_title": "Cranelift Codegen Optimization can report only 30 minutes before the task budget is set",
+  "summary": "The FrontierSWE V1 Cranelift task could start its agent-facing countdown before TASK_BUDGET_SECS was set, causing the timer to display the 30-minute fallback for a task configured with a 20-hour agent budget. PR #60 fixed the startup paths in image v6.",
+  "decision_note": "The public FrontierSWE V1 task configuration selects image v1 and declares a 72,000-second agent budget. Its Dockerfile installs a Bash startup hook that starts timer.sh without requiring TASK_BUDGET_SECS. When the variable is unset, the timer records 1,800 seconds and exposes that countdown through the files documented in the task instructions. Image v5 retained the same fallback and added an entrypoint that also started the timer unconditionally. The April 30 merge of PR #60 selects image v6, requires a nonempty budget in both startup paths, and lets the timer replace a running lower-budget instance. The final-run snapshot retains image v6. The observed code path affects the countdown reported to the agent.",
+  "reviewed_at": "2026-12-14T16:05:07Z",
+  "checked_urls": [
+    "https://www.frontierswe.com/v1/cranelift-codegen-opt",
+    "https://github.com/Proximal-Labs/frontier-swe/pull/60",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/65e4ccb527d6e06cbcd662564aac9d9dc935a450/tasks/cranelift-codegen-opt/task.toml",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/65e4ccb527d6e06cbcd662564aac9d9dc935a450/tasks/cranelift-codegen-opt/environment/Dockerfile#L139-L152",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/65e4ccb527d6e06cbcd662564aac9d9dc935a450/tasks/cranelift-codegen-opt/environment/timer.sh",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/65e4ccb527d6e06cbcd662564aac9d9dc935a450/tasks/cranelift-codegen-opt/instruction.md#L91-L100",
+    "https://github.com/Proximal-Labs/frontier-swe/commit/633635a91871402dab1d2df6677bf3a032d5f686",
+    "https://github.com/Proximal-Labs/frontier-swe/commit/cfc21ce5fa24a61fe7fc61fe866ce5b9f8283345",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/8ba3afe785a0f99a78d1017127b97eef60e63b3b/tasks/cranelift-codegen-opt/task.toml"
+  ]
+}

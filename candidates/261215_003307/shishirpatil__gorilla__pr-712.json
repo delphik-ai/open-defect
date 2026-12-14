@@ -1,0 +1,35 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ShishirPatil/gorilla/pull/712",
+  "repo": "shishirpatil/gorilla",
+  "source_type": "github_pr",
+  "github_number": 712,
+  "title": "[BFCL] Support Dynamic max_tokens for Locally-Hosted Models",
+  "body": "This is an optimization that can sometimes improve the performance of models with low context windows. \r\n\r\nAccording to OpenAI's spec, the `max_tokens` for the completions endpoint is the maximum number of tokens that can be generated. It does not include the input token count. For example, if a model has a context length of 4096, our input message takes 1000 tokens and you set the `max_tokens` to 4096, then that would error because the total number of tokens (1000 in input and 4096 requesed for output) exceeds the model's context window length. So what we want to do is that, before call the completions endpoint, use the model's tokenizer to figure out how many tokens the input message `formatted_prompt` has used, subtract that amount from the model's maximum context length and supply that value for the `max_token` argument so that we can try to avoid getting the maximum length exceeded error. In short, we want to allow the model to generate as many as possible till the limit of its context length. \r\n\r\nPS, even for the multi turn long context category, in a single turn, the maximum token used by the ground truth function call is much much less than 4096 (calculated using tiktoken). So this should be a safe threshold.\r\n\r\n> max: 1299\r\nmin: 24\r\naverage: 125.96",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/berkeley-function-call-leaderboard/bfcl/model_handler/oss_model/base_oss_handler.py b/berkeley-function-call-leaderboard/bfcl/model_handler/oss_model/base_oss_handler.py\nindex 64a4efe63af5..d46e0afc9ca4 100644\n--- a/berkeley-function-call-leaderboard/bfcl/model_handler/oss_model/base_oss_handler.py\n+++ b/berkeley-function-call-leaderboard/bfcl/model_handler/oss_model/base_oss_handler.py\n@@ -53,6 +53,22 @@ def batch_inference(\n         \"\"\"\n         Batch inference for OSS models.\n         \"\"\"\n+        from transformers import AutoConfig, AutoTokenizer\n+\n+        self.tokenizer = AutoTokenizer.from_pretrained(self.model_name_huggingface)\n+\n+        config = AutoConfig.from_pretrained(self.model_name_huggingface)\n+        if hasattr(config, \"max_position_embeddings\"):\n+            self.max_context_length = config.max_position_embeddings\n+        elif self.tokenizer.model_max_length is not None:\n+            self.max_context_length = self.tokenizer.model_max_length\n+        else:\n+            if not hasattr(self, \"max_context_length\"):\n+                raise ValueError(\n+                    \"Model does not have a max_position_embeddings attribute or tokenizer.model_max_length attribute. Please set the max_context_length attribute in the corresponding model handler.\"\n+                )\n+        print(f\"Max context length: {self.max_context_length}\")\n+\n         if backend == \"vllm\":\n             process = subprocess.Popen(\n                 [\n@@ -238,20 +254,30 @@ def _query_prompting(self, inference_data: dict):\n         formatted_prompt: str = self._format_prompt(message, function)\n         inference_data[\"inference_input_log\"] = {\"formatted_prompt\": formatted_prompt}\n \n+        # Tokenize the formatted prompt to get token count\n+        input_token_count = len(self.tokenizer.tokenize(formatted_prompt))\n+\n+        # Determine the number of tokens to request. Cap it at 4096 if the model has a larger limit.\n+        if self.max_context_length < input_token_count + 2:\n+            # If the prompt is already at the max length, just request 1000 token, we will get an error anyway\n+            leftover_tokens_count = 1000\n+        else:\n+            leftover_tokens_count = min(4096, self.max_context_length - input_token_count - 2)\n+\n         if hasattr(self, \"stop_token_ids\"):\n             api_response = self.client.completions.create(\n                 model=self.model_name_huggingface,\n                 temperature=self.temperature,\n                 prompt=formatted_prompt,\n-                stop_token_ids=self.stop_token_ids,\n-                max_tokens=4096,  # TODO: Is there a better way to handle this?\n+                max_tokens=leftover_tokens_count,\n+                extra_body={\"stop_token_ids\": self.stop_token_ids},\n             )\n         else:\n             api_response = self.client.completions.create(\n                 model=self.model_name_huggingface,\n                 temperature=self.temperature,\n                 prompt=formatted_prompt,\n-                max_tokens=4096,\n+                max_tokens=leftover_tokens_count,\n             )\n \n         return api_response\n",
+  "github_state": "closed",
+  "github_created_at": "2024-10-19T07:27:40Z",
+  "github_updated_at": "2024-11-09T10:01:38Z",
+  "github_author": "HuanzhiMao",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2024-11-08T08:50:29Z",
+  "github_merged_at": "2024-11-08T08:50:29Z",
+  "candidate_benchmark_names": [
+    "bfcl"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "The public BFCL V3 release requested 4,096 completion tokens in addition to the formatted prompt, which could exceed a locally hosted model's context window. Merged PR #712 bases the completion budget on the space remaining after prompt tokenization, and Gorilla release v1.2 contains the change. The tracked Harbor BFCL tasks are derived from BFCL V4. Harbor agents write responses to /app/result.json for an AST-based task verifier. The upstream V3 local completions handler is outside that execution path.",
+  "reviewed_at": "2026-12-14T16:31:52Z",
+  "checked_urls": [
+    "https://github.com/ShishirPatil/gorilla/pull/712",
+    "https://github.com/shishirpatil/gorilla/pull/644",
+    "https://github.com/shishirpatil/gorilla/blob/70b6a4a2144597b1f99d1f4d3185d35d7ee532a4/berkeley-function-call-leaderboard/bfcl/model_handler/oss_model/base_oss_handler.py#L141-L163",
+    "https://github.com/shishirpatil/gorilla/commit/4a68e5dbc672c0f65e2ae8c8376b2430cdc76841",
+    "https://github.com/shishirpatil/gorilla/releases/tag/v1.2",
+    "https://github.com/shishirpatil/gorilla/blob/79b1c6088d01982b5691518171ba98f9ff9d2639/berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/base_oss_handler.py#L283-L320",
+    "https://github.com/harbor-framework/harbor-datasets/blob/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/bfcl/README.md",
+    "https://github.com/harbor-framework/harbor-datasets/blob/37db108843a49bb31a592e37a75e2c40dc3f9749/datasets/bfcl/bfcl-simple-python-0/tests/test.sh"
+  ]
+}

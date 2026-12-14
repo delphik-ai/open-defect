@@ -1,0 +1,35 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Proximal-Labs/frontier-swe/pull/10",
+  "repo": "proximal-labs/frontier-swe",
+  "source_type": "github_pr",
+  "github_number": 10,
+  "title": "Fix Modal exec hang on orphaned child processes",
+  "body": "",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/harbor_ext/modal_managed.py b/harbor_ext/modal_managed.py\nindex 70546b66..fa55adb2 100644\n--- a/harbor_ext/modal_managed.py\n+++ b/harbor_ext/modal_managed.py\n@@ -203,6 +203,12 @@ async def download_file(self, source_path: str, target_path: Path | str):\n     async def download_dir(self, source_dir: str, target_dir: Path | str):\n         await super().download_dir(source_dir=source_dir, target_dir=target_dir)\n \n+    # Extra grace period added to the read timeout beyond the exec timeout.\n+    # If the process finishes at the deadline, Modal may need a few seconds to\n+    # flush and close the stream.  If it doesn't close within this grace\n+    # period the read is assumed hung and we bail out.\n+    _READ_GRACE_SEC = 120\n+\n     async def exec(\n         self,\n         command: str,\n@@ -225,10 +231,38 @@ async def exec(\n             timeout=timeout_sec,\n         )\n \n+        # Compute a read deadline: exec timeout + grace.  When no exec\n+        # timeout is given (long-running agent commands where Harbor enforces\n+        # the deadline via asyncio.wait_for at the trial level), fall back to\n+        # the sandbox timeout so we don't prematurely kill the read but still\n+        # have a finite upper bound that prevents infinite hangs.\n+        if timeout_sec:\n+            read_timeout = timeout_sec + self._READ_GRACE_SEC\n+        elif self._sandbox_timeout:\n+            read_timeout = self._sandbox_timeout + self._READ_GRACE_SEC\n+        else:\n+            read_timeout = 43200 + self._READ_GRACE_SEC  # 12h fallback\n+\n         try:\n-            stdout = await process.stdout.read.aio()\n-            stderr = await process.stderr.read.aio()\n-            return_code = await process.wait.aio()\n+            stdout = await asyncio.wait_for(\n+                process.stdout.read.aio(), timeout=read_timeout\n+            )\n+            stderr = await asyncio.wait_for(\n+                process.stderr.read.aio(), timeout=self._READ_GRACE_SEC\n+            )\n+            return_code = await asyncio.wait_for(\n+                process.wait.aio(), timeout=self._READ_GRACE_SEC\n+            )\n+        except asyncio.TimeoutError:\n+            self.logger.warning(\n+                \"Modal exec read timed out after %ds for command %r; \"\n+                \"terminating process group in %s\",\n+                read_timeout,\n+                command[:120],\n+                pid_file,\n+            )\n+            await kill_process_group(self._sandbox, pid_file)\n+            return ExecResult(stdout=\"\", stderr=\"(read timed out)\", return_code=-1)\n         except asyncio.CancelledError:\n             self.logger.warning(\n                 \"Cancelling Modal exec; terminating process group recorded in %s\",\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-23T18:37:06Z",
+  "github_updated_at": "2026-03-23T18:47:06Z",
+  "github_author": "echu87",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2026-03-23T18:47:03Z",
+  "github_merged_at": "2026-03-23T18:47:03Z",
+  "candidate_benchmark_names": [
+    "frontier-swe"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The FrontierSWE v1 shared Harbor Modal runner originally awaited stdout, stderr, and process completion without client-side deadlines. The upstream fix explains that an orphaned agent subprocess could leave stdout open. PR #10 merged on March 23, 2026 and bounded those waits. The April 16 source snapshot that added the public leaderboard and blog to the README already contains the fix, as does the later pinned v1 snapshot. The public FrontierSWE v1 release therefore already bounded the affected waits.",
+  "reviewed_at": "2026-12-14T16:02:35Z",
+  "checked_urls": [
+    "https://github.com/Proximal-Labs/frontier-swe/pull/10",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/13938e855fc99e983cd4d434e62010ae0acfc4df/harbor_ext/modal_managed.py#L206-L252",
+    "https://github.com/Proximal-Labs/frontier-swe/commit/5714d5d7bee99d906bec9b70d5494568a5e18d81",
+    "https://github.com/Proximal-Labs/frontier-swe/commit/9f37a7dc2f426a795dc56a6b0c0d587e2c7f7ccb",
+    "https://github.com/Proximal-Labs/frontier-swe/pull/50",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/65e4ccb527d6e06cbcd662564aac9d9dc935a450/README.md",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/65e4ccb527d6e06cbcd662564aac9d9dc935a450/harbor_ext/modal_managed.py#L909-L939",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/8ba3afe785a0f99a78d1017127b97eef60e63b3b/harbor_ext/modal_managed.py#L981-L997"
+  ]
+}

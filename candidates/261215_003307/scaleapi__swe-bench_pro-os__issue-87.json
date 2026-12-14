@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/scaleapi/SWE-bench_Pro-os/issues/87",
+  "repo": "scaleapi/swe-bench_pro-os",
+  "source_type": "github_issue",
+  "github_number": 87,
+  "title": "Missing registry.py breaks file editing tools in Scale's SWE-agent fork",
+  "body": "### Issue                                                                                                                          \nThe file `tools/registry/lib/registry.py` appears to be deleted in commit 402a7b8, causing the `str_replace_editor` tool to fail with: ModuleNotFoundError: No module named 'registry'\n                                                                                                                                   \n### Impact      \n- **Primary editing tool is broken** - Every `str_replace_editor` call fails immediately \n- **Massive retry overhead** - Agents waste time retrying\n- **Degraded patch quality** - Agents fall back to unreliable bash commands (`sed`, `echo`)\n- **Wrong outputs** - Some models create test files instead of fixing source code                               \n                                                                                                                                   \nWhile agents don't completely fail (they use bash fallbacks), editing quality is significantly degraded.\n\n#### Sample Run\nTotal occurrences in this run: 1558\nModel: gpt-5-mini\nInstance: instance_ansible__ansible-0ea40e09d1b35bcb69ff4d9cecf3d0defa4b36e8-v30a923fb5c164d6cd18280c02422f75e611e8fb2\nSample Error From .traj:\n```\n\"text\": \"OBSERVATION:\\nTraceback (most recent call last):\\r\\n  File \\\"/root/tools/edit_anthropic/bin/str_replace_editor\\\", line 18, in <module>\\r\\n    from registry import registry as REGISTRY\\r\\nModuleNotFoundError: No module named 'registry'\"\n```\n\n### Root Cause                                                                                                                  \nThe `registry` module is a simple key-value store used by multiple tools:\n- tools/edit_anthropic/bin/str_replace_editor (line 18)\n- tools/diff_state/bin/_state_diff_state (line 9)\n- tools/review_on_submit/bin/submit (line 10)\n- tools/review_on_submit_m/bin/submit (line 10)\n- tools/registry/bin/_read_env (line 5)\n- tools/registry/bin/_write_env (line 5)                                             \n                                                                                                                                   \nThis file exists in upstream SWE-agent but was deleted during Scale's customizations. The commit message doesn't mention this      \ndeletion, suggesting it was accidental.                                                                                            \n\n### Evidence\nUpstream has the file:\n```$ git ls-tree -r 8089c8b tools/registry/lib/``` -> 100644 blob registry.py  \n\nScale fork deleted it:\n```$ git show 402a7b8 | grep registry.py``` -> tools/registry/lib/registry.py  # Deleted in Scale's modifications\n                                                                                                                                   \n### Fix         \nRestore the file from the parent commit:\n```bash                                                                                                                            \ngit show 402a7b8^:tools/registry/lib/registry.py > tools/registry/lib/registry.py\n```",
+  "comments": [
+    {
+      "url": "https://github.com/scaleapi/SWE-bench_Pro-os/issues/87#issuecomment-4481338927",
+      "user": "LeoXinhaoLee",
+      "author_association": "NONE",
+      "created_at": "2026-05-18T19:38:06Z",
+      "updated_at": "2026-05-18T19:38:06Z",
+      "body": "Hi, I'm wondering is there any update on this? Or is the official leaderboard results attained without this edit tool on purpose? @jeff-da "
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-03-26T22:34:03Z",
+  "github_updated_at": "2026-05-18T19:38:06Z",
+  "github_author": "aksakalmustafa",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebenchpro"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "swebenchpro",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swebenchpro__scaleapi__swe-bench_pro-os__issue-87",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "Missing registry module prevents the SWE-bench Pro V1 SWE-agent editor from starting",
+  "summary": "The documented SWE-bench Pro V1 SWE-agent scaffold enables str_replace_editor, but its pinned tool bundle omits the registry module imported at startup. Editor invocations fail with ModuleNotFoundError before processing any command.",
+  "decision_note": "The public benchmark listing identifies swebenchpro as the 731-task V1 split. The V1 reproduction guide uses the SWE-agent submodule, and merged PR #50 pins it to 402a7b8fdac8193f3f255bb53859ba274234f596. Its example wrapper loads config/tool_use.yaml, which enables the registry and Anthropic editor bundles. The registry installer adds the bundle's lib directory to PYTHONPATH, but the pinned commit deletes registry.py and retains the editor's unconditional import. The current benchmark tree still uses that pin, and the fork's branch tip still omits the module. No upstream fix was found. The Ansible instance in the report is an example of a shared tool failure. The audit ran the editor directly without loading a task or running a model. The standalone container started successfully, and Harbor preflight did not apply to this direct tool check. With the documented registry installer sourced, the pinned editor failed at line 18 with ModuleNotFoundError: No module named 'registry', matching the reported traceback. Restoring only registry.py from the parent commit made the same command print usage and exit successfully. This establishes the tool startup failure. Leaderboard scores and retry counts were outside the reproduction. Reproduction command:\n\ndocker run --rm python:3.12-bookworm bash -euc 'commit=402a7b8fdac8193f3f255bb53859ba274234f596\nparent=8ea180bc9cf3577960160281e4d31864f0d63920\nmkdir -p /testbed\ncd /testbed\ncurl -fsSL \"https://codeload.github.com/scaleapi/SWE-agent/tar.gz/$commit\" | tar -xz --strip-components=1\nexport PYTHONPATH=\nexport SWE_AGENT_ENV_FILE=\"$PWD/registry-state.json\"\nsource tools/registry/install.sh\nif python tools/edit_anthropic/bin/str_replace_editor --help >editor.log 2>&1; then\n  cat editor.log\n  exit 1\nfi\ncat editor.log\ngrep -Fx \"ModuleNotFoundError: No module named '\\''registry'\\''\" editor.log\nmkdir -p tools/registry/lib\ncurl -fsSL \"https://raw.githubusercontent.com/scaleapi/SWE-agent/$parent/tools/registry/lib/registry.py\" >tools/registry/lib/registry.py\npython tools/edit_anthropic/bin/str_replace_editor --help'",
+  "reviewed_at": "2026-12-14T16:09:02Z",
+  "checked_urls": [
+    "https://github.com/scaleapi/SWE-bench_Pro-os/issues/87",
+    "https://posttrain.dev/api/benchmarks",
+    "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/README.md#L40-L60",
+    "https://github.com/scaleapi/SWE-bench_Pro-os/blob/66f92766bba642462d4bbe5479e83f91f9211862/README.md#L182-L189",
+    "https://github.com/scaleapi/SWE-bench_Pro-os/pull/50",
+    "https://github.com/scaleapi/SWE-bench_Pro-os/commit/67575970cf58adce85e6defc4c4279630ebc5a5c",
+    "https://github.com/scaleapi/SWE-agent/commit/402a7b8fdac8193f3f255bb53859ba274234f596",
+    "https://github.com/scaleapi/SWE-agent/blob/402a7b8fdac8193f3f255bb53859ba274234f596/sweagent_wrapper_configs/example_config.yaml#L1-L8",
+    "https://github.com/scaleapi/SWE-agent/blob/402a7b8fdac8193f3f255bb53859ba274234f596/config/tool_use.yaml#L36-L43",
+    "https://github.com/scaleapi/SWE-agent/blob/402a7b8fdac8193f3f255bb53859ba274234f596/tools/registry/install.sh#L1-L6",
+    "https://github.com/scaleapi/SWE-agent/blob/402a7b8fdac8193f3f255bb53859ba274234f596/tools/edit_anthropic/bin/str_replace_editor#L9-L21",
+    "https://github.com/scaleapi/SWE-agent/blob/8ea180bc9cf3577960160281e4d31864f0d63920/tools/registry/lib/registry.py",
+    "https://github.com/scaleapi/SWE-agent/commit/1ac158175178c9c40ed903fb59cc7aa3c87c75ae"
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/rdi-berkeley/agents-last-exam/commit/c184aba8cd37dfb32a022794163639bdc025447a",
+  "repo": "rdi-berkeley/agents-last-exam",
+  "source_type": "github_commit",
+  "source_part": "shared",
+  "github_number": null,
+  "title": "fix(orchestration): measure unit duration as execution window, not enqueue→done (shared files)",
+  "body": "Direct commit c184aba8cd37 (no pull request): changes to files outside the tasks, 1 files.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/ale_run/orchestration/lifecycle.py b/ale_run/orchestration/lifecycle.py\nindex a333a75..5441e90 100644\n--- a/ale_run/orchestration/lifecycle.py\n+++ b/ale_run/orchestration/lifecycle.py\n@@ -196,6 +196,13 @@ async def run_one_unit(\n     eval_status = \"not_executed\"\n     eval_duration_s: float | None = None\n     eval_error: dict[str, Any] | None = None\n+    # Execution window timestamps. ``started`` (above) is the ENQUEUE time, so\n+    # it includes the concurrency-semaphore wait. For the reported per-unit\n+    # duration we want the actual work window: from when the sem is acquired\n+    # (real start) up to when evaluation begins — excluding queue wait and the\n+    # eval phase (eval has its own ``eval_duration_s``).\n+    exec_started: float | None = None\n+    exec_ended: float | None = None\n \n     try:\n         # Single-knob concurrency: holding sem for the whole unit caps both\n@@ -203,6 +210,8 @@ async def run_one_unit(\n         if sem is not None:\n             writer.emit_event(\"provision_wait\")\n             await sem.acquire()\n+        # Real execution starts here (after the queue wait for a slot).\n+        exec_started = time.monotonic()\n         try:\n             task_path = Path(\"tasks\") / unit.task_path\n             task_meta = TaskLoader(str(task_path)).load(unit.variant_index)\n@@ -418,6 +427,8 @@ async def run_one_unit(\n             #     `debug/eval/result.json` raw dump has no destination here.\n             env.set_phase(\"evaluation\")\n             eval_start = time.monotonic()\n+            # End of the execution window (everything up to, but excluding, eval).\n+            exec_ended = eval_start\n             try:\n                 eval_out = await asyncio.wait_for(\n                     task_driver.evaluate(), timeout=_EVAL_TIMEOUT_S,\n@@ -558,7 +569,14 @@ async def run_one_unit(\n             except Exception as e:\n                 logger.debug(\"ALEEnv.close_async failed: %s\", e)\n \n-    total_s = round(time.monotonic() - started, 2)\n+    # Reported duration = actual execution window (sem-acquired → eval start),\n+    # excluding the concurrency-queue wait and the eval phase. Fall back\n+    # gracefully for paths that fail before exec start or before eval.\n+    _exec_start = exec_started if exec_started is not None else started\n+    _exec_end = exec_ended if exec_ended is not None else time.monotonic()\n+    total_s = round(_exec_end - _exec_start, 2)\n+    # Diagnostics: how long this unit waited in the concurrency queue.\n+    queue_wait_s = round(_exec_start - started, 2)\n \n     # ---- Finalize the three terminal files + the run_completed event ----\n     writer.write_eval_result(\n@@ -589,6 +607,7 @@ async def run_one_unit(\n         status=status,\n         score=score,\n         total_duration_s=total_s,\n+        queue_wait_s=queue_wait_s,\n     )\n     writer.close()\n \n",
+  "github_state": "committed",
+  "github_created_at": "2026-06-21T18:50:32Z",
+  "github_updated_at": "2026-06-21T18:50:32Z",
+  "github_author": null,
+  "github_author_association": null,
+  "github_closed_at": null,
+  "github_merged_at": "2026-06-21T18:50:32Z",
+  "candidate_benchmark_names": [
+    "agents-last-exam"
+  ],
+  "defect_key_suffix": "__shared",
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-14T20:19:40Z",
+  "checked_urls": [
+    "https://github.com/rdi-berkeley/agents-last-exam/commit/c184aba8cd37dfb32a022794163639bdc025447a",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/c184aba8cd37dfb32a022794163639bdc025447a/ale_run/orchestration/lifecycle.py"
+  ],
+  "decision_note": "L2 diff/source read. The commit changes only ale_run/orchestration/lifecycle.py: the reported per-unit total_duration_s (written to the eval result and run_completed event) used to be measured from enqueue time, so it included the concurrency-semaphore wait and the eval phase; it is now measured from semaphore acquisition to eval start, and a new queue_wait_s diagnostic is added. In the parent revision total_duration_s is only a reported telemetry field (lifecycle.py lines ~567-600 of c184aba8cd37^); it is not used for timeouts, scoring, or pass/fail. Agent wall budgets and eval timeouts are unchanged. This is a change to how a diagnostic metric is measured, not a defect affecting benchmark task validity or scores, so it is outside benchmark defect scope."
+}

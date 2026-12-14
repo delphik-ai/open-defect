@@ -1,0 +1,323 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "bfcl__shishirpatil__gorilla__issue-774",
+  "benchmark_name": "bfcl",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "BFCL's local vLLM server can fail to rebind its port on consecutive generation runs",
+  "summary": "BFCL v1.2 reused the same local inference port across sequential generation runs and pinned vLLM 0.6.3, which bound its socket without SO_REUSEADDR. A second run could fail with EADDRINUSE even after the first server exited. BFCL PR #972 upgraded to vLLM 0.6.5, whose bind path enables SO_REUSEADDR.",
+  "canonical_source_url": "https://github.com/ShishirPatil/gorilla/issues/774",
+  "evidence_urls": [
+    "https://github.com/ShishirPatil/gorilla/issues/774",
+    "https://github.com/ShishirPatil/gorilla/issues/774#issuecomment-2492567928",
+    "https://github.com/user-attachments/assets/cb93bb9f-a4b6-4be9-99d5-889d5835577a",
+    "https://github.com/user-attachments/assets/3c68226c-f541-4f03-8c52-ec8a9268314e",
+    "https://github.com/shishirpatil/gorilla/releases/tag/v1.2",
+    "https://github.com/shishirpatil/gorilla/blob/79b1c6088d01982b5691518171ba98f9ff9d2639/berkeley-function-call-leaderboard/pyproject.toml#L50",
+    "https://github.com/shishirpatil/gorilla/blob/79b1c6088d01982b5691518171ba98f9ff9d2639/berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/base_oss_handler.py",
+    "https://github.com/vllm-project/vllm/blob/fd47e57f4b0d5f7920903490bce13bc9e49d8dba/vllm/entrypoints/openai/api_server.py#L540-L544",
+    "https://github.com/vllm-project/vllm/blob/2d1b9baa8f57fc59912c7bcd07fd630fb9d72c9d/vllm/entrypoints/openai/api_server.py#L638-L647",
+    "https://github.com/shishirpatil/gorilla/commit/4d05b53fce8a2055957311817f6c7f9143acdc11"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2024-11-21T09:28:01Z",
+  "last_reviewed_at": "2026-12-14T16:18:08Z",
+  "decision_note": "The issue's traceback shows Errno 98 at vLLM's socket bind on the next BFCL generation run. The reporter observed that adding a delay avoided it. The released BFCL v1.2 local inference handler launches vLLM on the same configured port across runs and already waits for the server process to exit. The release pins vLLM 0.6.3, whose startup socket does not enable SO_REUSEADDR. Merged BFCL PR #972 upgrades to vLLM 0.6.5, whose startup socket enables that option. No matching canonical defect was found.\n\nThe Linux container started successfully. This is a shared server startup defect with no dataset task sampling. The reproduction isolates the bind operation from both pinned vLLM versions and closes an accepted TCP connection before immediately rebinding the same port. The 0.6.3 bind failed with [Errno 98] Address already in use, matching the issue, and the 0.6.5 bind succeeded. The container's /proc/net/tcp did not expose a state for either closed listener, so the test establishes the bind failure and fix without directly observing TIME_WAIT or running full model inference.\n\nExact reproduction command:\ndocker run --rm -i --network none --platform linux/amd64 python:3.11-slim python - <<'PY'\nimport errno\nimport socket\n\nfor label, reuse in [(\"vLLM 0.6.3\", False), (\"vLLM 0.6.5\", True)]:\n    def bind(port):\n        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n        try:\n            if reuse:\n                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n            sock.bind((\"\", port))\n        except OSError:\n            sock.close()\n            raise\n        return sock\n\n    with bind(0) as listener:\n        listener.listen()\n        port = listener.getsockname()[1]\n        with socket.create_connection((\"127.0.0.1\", port)) as client:\n            conn, _ = listener.accept()\n            with conn:\n                conn.sendall(b\"HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\n\\r\\n\")\n                conn.shutdown(socket.SHUT_WR)\n                while client.recv(4096):\n                    pass\n            client.shutdown(socket.SHUT_WR)\n\n    with open(\"/proc/net/tcp\") as sockets:\n        states = [row.split()[3] for row in list(sockets)[1:] if row.split()[1].endswith(f\":{port:04X}\")]\n    print(f\"{label}: kernel TCP states for closed listener: {states}\")\n    try:\n        with bind(port):\n            print(f\"{label}: immediate rebind succeeded\")\n    except OSError as error:\n        assert not reuse and error.errno == errno.EADDRINUSE, error\n        print(f\"{label}: immediate rebind failed: {error}\")\n    else:\n        assert reuse\nPY",
+  "reported_by": {
+    "login": "YifanHao",
+    "association": "NONE",
+    "source_url": "https://github.com/ShishirPatil/gorilla/issues/774",
+    "reported_at": "2024-11-21T09:28:01Z"
+  },
+  "fix": {
+    "repo": "shishirpatil/gorilla",
+    "pr": null,
+    "merge_commit": "4d05b53fce8a2055957311817f6c7f9143acdc11"
+  },
+  "fixed_in": "v1.3",
+  "fix_touched_lines": [
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/SUPPORTED_MODELS.md",
+      "line": 113,
+      "text": "| xLAM-1b-fc-r                                   | Function Calling | Self-hosted 💻 | Salesforce/xLAM-1b-fc-r                                     |"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/SUPPORTED_MODELS.md",
+      "line": 114,
+      "text": "| xLAM-7b-fc-r                                   | Function Calling | Self-hosted 💻 | Salesforce/xLAM-7b-fc-r                                     |"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/SUPPORTED_MODELS.md",
+      "line": 115,
+      "text": "| xLAM-7b-r                                      | Function Calling | Self-hosted 💻 | Salesforce/xLAM-7b-r                                        |"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/SUPPORTED_MODELS.md",
+      "line": 116,
+      "text": "| xLAM-8x22b-r                                   | Function Calling | Self-hosted 💻 | Salesforce/xLAM-8x22b-r                                     |"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/SUPPORTED_MODELS.md",
+      "line": 117,
+      "text": "| xLAM-8x7b-r                                    | Function Calling | Self-hosted 💻 | Salesforce/xLAM-8x7b-r                                      |"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 627,
+      "text": "    \"Salesforce/xLAM-1b-fc-r\": ["
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 628,
+      "text": "        \"xLAM-1b-fc-r (FC)\","
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 629,
+      "text": "        \"https://huggingface.co/Salesforce/xLAM-1b-fc-r\","
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 633,
+      "text": "    \"Salesforce/xLAM-7b-fc-r\": ["
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 634,
+      "text": "        \"xLAM-7b-fc-r (FC)\","
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 635,
+      "text": "        \"https://huggingface.co/Salesforce/xLAM-7b-fc-r\","
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 639,
+      "text": "    \"Salesforce/xLAM-7b-r\": ["
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 640,
+      "text": "        \"xLAM-7b-r (FC)\","
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 641,
+      "text": "        \"https://huggingface.co/Salesforce/xLAM-7b-r\","
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 645,
+      "text": "    \"Salesforce/xLAM-8x7b-r\": ["
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 646,
+      "text": "        \"xLAM-8x7b-r (FC)\","
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 647,
+      "text": "        \"https://huggingface.co/Salesforce/xLAM-8x7b-r\","
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 651,
+      "text": "    \"Salesforce/xLAM-8x22b-r\": ["
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 652,
+      "text": "        \"xLAM-8x22b-r (FC)\","
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/constants/model_metadata.py",
+      "line": 653,
+      "text": "        \"https://huggingface.co/Salesforce/xLAM-8x22b-r\","
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/handler_map.py",
+      "line": 38,
+      "text": "from bfcl.model_handler.local_inference.salesforce import SalesforceHandler"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/handler_map.py",
+      "line": 123,
+      "text": "    \"Salesforce/xLAM-1b-fc-r\": SalesforceHandler,"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/handler_map.py",
+      "line": 124,
+      "text": "    \"Salesforce/xLAM-7b-fc-r\": SalesforceHandler,"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/handler_map.py",
+      "line": 125,
+      "text": "    \"Salesforce/xLAM-7b-r\": SalesforceHandler,"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/handler_map.py",
+      "line": 126,
+      "text": "    \"Salesforce/xLAM-8x22b-r\": SalesforceHandler,"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/handler_map.py",
+      "line": 127,
+      "text": "    \"Salesforce/xLAM-8x7b-r\": SalesforceHandler,"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 1,
+      "text": "import json"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 2,
+      "text": "import time"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 3,
+      "text": ""
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 4,
+      "text": "from bfcl.model_handler.model_style import ModelStyle"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 5,
+      "text": "from bfcl.model_handler.local_inference.base_oss_handler import OSSHandler"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 6,
+      "text": "from bfcl.constants.eval_config import VLLM_PORT"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 7,
+      "text": "from openai import OpenAI"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 8,
+      "text": "from overrides import override"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 9,
+      "text": ""
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 10,
+      "text": ""
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 11,
+      "text": "class SalesforceHandler(OSSHandler):"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 12,
+      "text": "    def __init__(self, model_name, temperature) -> None:"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 13,
+      "text": "        super().__init__(model_name, temperature)"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 14,
+      "text": "        self.model_style = ModelStyle.OSSMODEL"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 15,
+      "text": ""
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 16,
+      "text": "        config = xLAMConfig(base_url=f\"http://localhost:{VLLM_PORT}/v1/\", model=self.model_name)"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 17,
+      "text": "        self.client = xLAMChatCompletion.from_config(config)"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 18,
+      "text": ""
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 19,
+      "text": "    @override"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/salesforce.py",
+      "line": 20,
+      "text": "    def decode_ast(self, result, language=\"Python\"):"
+    },
+    {
+      "commit": "11cb4fe2449008ccf6d7bb9f500b0ef8c0d32317",
+      "path": "berkeley-function-call-leaderboard/pyproject.toml",
+      "line": 50,
+      "text": "oss_eval_vllm = [\"vllm==0.6.3\"]"
+    }
+  ]
+}

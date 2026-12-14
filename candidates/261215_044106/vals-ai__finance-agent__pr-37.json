@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/vals-ai/finance-agent/pull/37",
+  "repo": "vals-ai/finance-agent",
+  "source_type": "github_pr",
+  "github_number": 37,
+  "title": "Add semaphore to key rotator",
+  "body": "limit concurrent api requests with semaphore. configurable with env var",
+  "comments": [
+    {
+      "url": "https://github.com/vals-ai/finance-agent/pull/37#issuecomment-4050557552",
+      "user": "assert-app[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-03-12T22:16:28Z",
+      "updated_at": "2026-03-12T22:17:15Z",
+      "body": "**[Review on Assert →](https://app.assert.dev/review/github/vals-ai/finance-agent/37)**\n\n- [Import Dependencies](https://app.assert.dev/review/github/vals-ai/finance-agent/37?cluster=concurrency-control%3Adependencies)\n- [Configuration](https://app.assert.dev/review/github/vals-ai/finance-agent/37?cluster=concurrency-control%3Aconfiguration)\n- [Core Implementation](https://app.assert.dev/review/github/vals-ai/finance-agent/37?cluster=concurrency-control%3Acore-implementation)\n  - [Update Class Documentation](https://app.assert.dev/review/github/vals-ai/finance-agent/37?cluster=concurrency-control%3Acore-implementation%3Aclass-docstring)\n  - [Initialize Semaphore](https://app.assert.dev/review/github/vals-ai/finance-agent/37?cluster=concurrency-control%3Acore-implementation%3Ainit-semaphore)\n  - [Update from_env Factory](https://app.assert.dev/review/github/vals-ai/finance-agent/37?cluster=concurrency-control%3Acore-implementation%3Afrom-env-update)\n  - [Replace next_key with acquire](https://app.assert.dev/review/github/vals-ai/finance-agent/37?cluster=concurrency-control%3Acore-implementation%3Aacquire-method)\n- [API Parameter Propagation](https://app.assert.dev/review/github/vals-ai/finance-agent/37?cluster=concurrency-control%3Aapi-propagation)\n- [Migrate Usage to Async Pattern](https://app.assert.dev/review/github/vals-ai/finance-agent/37?cluster=concurrency-control%3Ausage-migration)"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/finance_agent/key_rotator.py b/finance_agent/key_rotator.py\nindex b080275..895db10 100644\n--- a/finance_agent/key_rotator.py\n+++ b/finance_agent/key_rotator.py\n@@ -1,28 +1,38 @@\n+import asyncio\n import itertools\n import os\n+from collections.abc import AsyncIterator\n+from contextlib import asynccontextmanager\n+\n+\n+DEFAULT_MAX_CONCURRENT = int(os.getenv(\"KEY_ROTATOR_MAX_CONCURRENT\", \"50\"))\n \n \n class KeyRotator:\n-    \"\"\"Round-robin API key rotator for distributing requests across multiple keys.\"\"\"\n+    \"\"\"Round-robin API key rotator with concurrency control.\"\"\"\n \n-    def __init__(self, keys: list[str]) -> None:\n+    def __init__(self, keys: list[str], max_concurrent: int = DEFAULT_MAX_CONCURRENT) -> None:\n         if not keys:\n             raise ValueError(\"At least one key must be provided\")\n         self._keys = keys\n         self._cycle = itertools.cycle(keys)\n+        self._semaphore = asyncio.Semaphore(max_concurrent)\n \n     @classmethod\n-    def from_env(cls, env_var: str) -> \"KeyRotator\":\n+    def from_env(cls, env_var: str, max_concurrent: int = DEFAULT_MAX_CONCURRENT) -> \"KeyRotator\":\n         raw = os.getenv(env_var)\n         if not raw:\n             raise ValueError(f\"{env_var} is not set\")\n         keys = [k.strip() for k in raw.split(\";\") if k.strip()]\n         if not keys:\n             raise ValueError(f\"{env_var} is empty after parsing\")\n-        return cls(keys)\n+        return cls(keys, max_concurrent)\n \n-    def next_key(self) -> str:\n-        return next(self._cycle)\n+    @asynccontextmanager\n+    async def acquire(self) -> AsyncIterator[str]:\n+        \"\"\"Acquire a semaphore slot and yield the next key. Holds the slot until the caller's async block exits.\"\"\"\n+        async with self._semaphore:\n+            yield next(self._cycle)\n \n     @property\n     def key_count(self) -> int:\n@@ -32,8 +42,8 @@ def key_count(self) -> int:\n _rotators: dict[str, KeyRotator] = {}\n \n \n-def get_rotator(env_var: str) -> KeyRotator:\n+def get_rotator(env_var: str, max_concurrent: int = DEFAULT_MAX_CONCURRENT) -> KeyRotator:\n     \"\"\"Returns a shared KeyRotator per env var name, creating on first access.\"\"\"\n     if env_var not in _rotators:\n-        _rotators[env_var] = KeyRotator.from_env(env_var)\n+        _rotators[env_var] = KeyRotator.from_env(env_var, max_concurrent)\n     return _rotators[env_var]\ndiff --git a/finance_agent/tools.py b/finance_agent/tools.py\nindex 4b95927..33737b2 100644\n--- a/finance_agent/tools.py\n+++ b/finance_agent/tools.py\n@@ -239,15 +239,16 @@ async def _execute_search(\n         if ciks:\n             payload[\"ciks\"] = ciks\n \n-        headers = {\n-            \"Content-Type\": \"application/json\",\n-            \"Authorization\": self._key_rotator.next_key(),\n-        }\n-\n-        async with aiohttp.ClientSession() as session:\n-            async with session.post(self.sec_api_url, json=payload, headers=headers) as response:\n-                response.raise_for_status()\n-                result = await response.json()\n+        async with self._key_rotator.acquire() as key:\n+            headers = {\n+                \"Content-Type\": \"application/json\",\n+                \"Authorization\": key,\n+            }\n+\n+            async with aiohttp.ClientSession() as session:\n+                async with session.post(self.sec_api_url, json=payload, headers=headers) as response:\n+                    response.raise_for_status()\n+                    result = await response.json()\n \n         results = result.get(\"filings\", [])\n         results = results[: int(top_n_results)]\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-12T22:16:25Z",
+  "github_updated_at": "2026-04-01T03:29:51Z",
+  "github_author": "Chen-Oliver",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-03-12T22:24:03Z",
+  "github_merged_at": "2026-03-12T22:24:03Z",
+  "candidate_benchmark_names": [
+    "financeagent"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "reviewed_at": "2026-12-14T19:54:23Z",
+  "checked_urls": [
+    "https://github.com/vals-ai/finance-agent/pull/37"
+  ],
+  "decision_note": "Merged PR #37 adds an asyncio semaphore (KEY_ROTATOR_MAX_CONCURRENT, default 50) to the SEC search API key rotator to cap concurrent requests. This is an infrastructure/throughput enhancement to the agent tooling. It reports no wrong answer, broken task, or scoring error in the Finance Agent benchmark questions, data, or grader, so it is outside benchmark defect scope."
+}

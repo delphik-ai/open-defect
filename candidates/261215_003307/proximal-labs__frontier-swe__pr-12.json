@@ -1,0 +1,34 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Proximal-Labs/frontier-swe/pull/12",
+  "repo": "proximal-labs/frontier-swe",
+  "source_type": "github_pr",
+  "github_number": 12,
+  "title": "Patch Trial._execute_agent so timeout_sec gives agent full budget",
+  "body": "",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/harbor_ext/timeout.py b/harbor_ext/timeout.py\nindex 0e706581..20ec51cf 100644\n--- a/harbor_ext/timeout.py\n+++ b/harbor_ext/timeout.py\n@@ -4,8 +4,14 @@\n lines 110-146) so that the custom Modal environment and agent shims can\n access the same computed values without Harbor passing them explicitly.\n \n-Once Harbor upstream exposes TrialTimeBudget to environments, this\n-module becomes unnecessary.\n+Also patches Trial._execute_agent to add a grace period on top of the\n+agent timeout so that the exec timeout (== agent timeout) fires before\n+Harbor's asyncio.wait_for.  This lets task.toml ``timeout_sec`` mean\n+exactly \"how long the agent gets to work.\"\n+\n+Once Harbor upstream exposes TrialTimeBudget to environments and adds\n+a native grace period, both the budget replication and the monkey-patch\n+become unnecessary.\n \"\"\"\n \n from __future__ import annotations\n@@ -15,12 +21,14 @@\n from pathlib import Path\n \n from harbor.models.trial.config import TrialConfig\n+from harbor.trial.trial import Trial\n \n \n-# Exec timeout fires this many seconds before Harbor's trial-level\n-# asyncio.wait_for(), giving the process time to be killed cleanly and\n-# streams to flush before the CancelledError path triggers.\n-SOFT_MARGIN_SEC: int = 120\n+# Grace period added to Harbor's asyncio.wait_for *on top of* the agent\n+# timeout.  The exec timeout == agent_timeout so the agent gets exactly\n+# what task.toml says.  The grace gives the exec time to read final\n+# output and return before Harbor cancels the coroutine.\n+AGENT_GRACE_SEC: int = 30\n \n # Sandbox lives this many seconds beyond the sum of agent + verifier\n # timeouts to accommodate environment setup, agent setup, log download,\n@@ -28,13 +36,36 @@\n SANDBOX_BUFFER_SEC: int = 1800\n \n \n+# ---------------------------------------------------------------------------\n+# Monkey-patch Trial._execute_agent to add the grace period.\n+# ---------------------------------------------------------------------------\n+_orig_execute_agent = Trial._execute_agent\n+\n+\n+async def _execute_agent_with_grace(self: Trial) -> None:\n+    \"\"\"Wrapper that inflates the agent timeout by AGENT_GRACE_SEC.\n+\n+    This ensures the Modal exec timeout (== agent_timeout) fires first,\n+    giving the process time to be killed and streams to flush before\n+    Harbor's outer asyncio.wait_for cancels the coroutine.\n+    \"\"\"\n+    self._agent_timeout_sec += AGENT_GRACE_SEC\n+    try:\n+        await _orig_execute_agent(self)\n+    finally:\n+        self._agent_timeout_sec -= AGENT_GRACE_SEC\n+\n+\n+Trial._execute_agent = _execute_agent_with_grace  # type: ignore[assignment]\n+\n+\n @dataclass(frozen=True)\n class TimeoutBudget:\n     \"\"\"All timeout values derived from a single source of truth.\"\"\"\n \n     agent_timeout_sec: int\n     verifier_timeout_sec: int\n-    exec_timeout_sec: int  # agent_timeout_sec - SOFT_MARGIN_SEC\n+    exec_timeout_sec: int  # == agent_timeout_sec (agent gets full time)\n     sandbox_timeout_sec: int  # agent + verifier + SANDBOX_BUFFER_SEC\n     timer_budget_sec: int  # same as agent_timeout_sec (exported to sandbox env)\n \n@@ -91,7 +122,7 @@ def compute_timeout_budget(\n     verifier_timeout = int(float(base_verifier) * float(verifier_multiplier))\n \n     # -- Derived timeouts --\n-    exec_timeout = max(agent_timeout - SOFT_MARGIN_SEC, 60)\n+    exec_timeout = agent_timeout  # agent gets exactly what task.toml says\n     sandbox_timeout = agent_timeout + verifier_timeout + SANDBOX_BUFFER_SEC\n \n     return TimeoutBudget(\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-24T00:35:13Z",
+  "github_updated_at": "2026-03-24T04:37:39Z",
+  "github_author": "echu87",
+  "github_author_association": "COLLABORATOR",
+  "github_closed_at": "2026-03-24T04:37:37Z",
+  "github_merged_at": "2026-03-24T04:37:37Z",
+  "candidate_benchmark_names": [
+    "frontier-swe"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "The pre-release FrontierSWE Modal harness subtracted 120 seconds from the computed agent budget, with a 60-second floor, and passed the shorter deadline to the agent command. PR #12 restored the full exec budget on March 24, 2026. PR #13 then removed the separate exec deadline and left Harbor to enforce the configured agent deadline. The April launch revision still uses that behavior, and the official v1 leaderboard dates the first public FrontierSWE release to April 2026.",
+  "reviewed_at": "2026-12-14T16:02:25Z",
+  "checked_urls": [
+    "https://github.com/Proximal-Labs/frontier-swe/pull/12",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/69d09c68749bfad40b9327ff41f70cc6ab398962/harbor_ext/timeout.py#L93-L103",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/69d09c68749bfad40b9327ff41f70cc6ab398962/harbor_ext/preinstalled_base.py#L54-L78",
+    "https://github.com/Proximal-Labs/frontier-swe/commit/236c8d2fa758ef7c0c63eadb54b121c12e337c44",
+    "https://github.com/Proximal-Labs/frontier-swe/commit/65566f1139f8ea207eaac5e57dc9d10544c54fc3",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/ab90fcc5c8e8dacbbbadce08ff7699d603950121/harbor_ext/preinstalled_base.py#L9-L19",
+    "https://www.frontierswe.com/v1"
+  ]
+}

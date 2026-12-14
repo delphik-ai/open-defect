@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ShishirPatil/gorilla/pull/1098",
+  "repo": "shishirpatil/gorilla",
+  "source_type": "github_pr",
+  "github_number": 1098,
+  "title": "[BFCL] Reintroduce latency stats for local models, update cost calculation",
+  "body": "Resolves #1035 \r\n\r\n  - Re-introduce latency statistics for locally hosted models\r\n  - Update cost calculation to cover the entire dataset batch, instead of the average cost per 1k function calls\r\n  - For local-hosted models, we compute total cost by summing all latencies and multiplying by the hourly GPU price.",
+  "comments": [
+    {
+      "url": "https://github.com/ShishirPatil/gorilla/pull/1098#issuecomment-3047904916",
+      "user": "ShishirPatil",
+      "author_association": "OWNER",
+      "created_at": "2025-07-08T08:33:55Z",
+      "updated_at": "2025-07-08T08:33:55Z",
+      "body": "Thank you @Gnav3852 !"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/berkeley-function-call-leaderboard/CHANGELOG.md b/berkeley-function-call-leaderboard/CHANGELOG.md\nindex db2be642db4b..ea221c83febe 100644\n--- a/berkeley-function-call-leaderboard/CHANGELOG.md\n+++ b/berkeley-function-call-leaderboard/CHANGELOG.md\n@@ -2,6 +2,9 @@\n \n All notable changes to the Berkeley Function Calling Leaderboard will be documented in this file.\n \n+- [Jul 8, 2025] [#1098](https://github.com/ShishirPatil/gorilla/pull/1098):\n+  - Re-introduce latency statistics for locally hosted models\n+  - Update cost calculation to cover the entire dataset batch, instead of the average cost per 1k function calls\n - [Jul 6, 2025] [#1100](https://github.com/ShishirPatil/gorilla/pull/1100): Add the following new models to the leaderboard:\n   - `gemini-2.5-pro-FC`\n   - `gemini-2.5-pro`\ndiff --git a/berkeley-function-call-leaderboard/bfcl_eval/constants/column_headers.py b/berkeley-function-call-leaderboard/bfcl_eval/constants/column_headers.py\nindex 4bc6a9f0cee9..79d1fd0a4bd7 100644\n--- a/berkeley-function-call-leaderboard/bfcl_eval/constants/column_headers.py\n+++ b/berkeley-function-call-leaderboard/bfcl_eval/constants/column_headers.py\n@@ -43,7 +43,7 @@\n     \"Overall Acc\",\n     \"Model\",\n     \"Model Link\",\n-    \"Cost ($ Per 1k Function Calls)\",\n+    \"Total Cost ($)\",\n     \"Latency Mean (s)\",\n     \"Latency Standard Deviation (s)\",\n     \"Latency 95th Percentile (s)\",\ndiff --git a/berkeley-function-call-leaderboard/bfcl_eval/constants/eval_config.py b/berkeley-function-call-leaderboard/bfcl_eval/constants/eval_config.py\nindex 741e9c196b00..04b769c682ea 100644\n--- a/berkeley-function-call-leaderboard/bfcl_eval/constants/eval_config.py\n+++ b/berkeley-function-call-leaderboard/bfcl_eval/constants/eval_config.py\n@@ -3,6 +3,10 @@\n \n VLLM_PORT = 1053\n \n+# Price got from Lambda Cloud, 23.92 per hour for 8x H100, on-demand pay as you go total price\n+# Reference: https://lambda.ai/pricing\n+H100_X8_PRICE_PER_HOUR = 23.92\n+\n # Directory of the installed package\n PACKAGE_ROOT = Path(__file__).resolve().parents[1]\n \ndiff --git a/berkeley-function-call-leaderboard/bfcl_eval/eval_checker/eval_runner_helper.py b/berkeley-function-call-leaderboard/bfcl_eval/eval_checker/eval_runner_helper.py\nindex fe422855e091..1de6462be8be 100644\n--- a/berkeley-function-call-leaderboard/bfcl_eval/eval_checker/eval_runner_helper.py\n+++ b/berkeley-function-call-leaderboard/bfcl_eval/eval_checker/eval_runner_helper.py\n@@ -112,24 +112,28 @@ def get_cost_latency_info(model_name, cost_data, latency_data):\n     cost, mean_latency, std_latency, percentile_95_latency = \"N/A\", \"N/A\", \"N/A\", \"N/A\"\n     model_config = MODEL_CONFIG_MAPPING[model_name]\n \n-    if model_config.input_price is None or model_config.output_price is None:\n-        # Open source models should not have a cost or latency\n-        return \"N/A\", \"N/A\", \"N/A\", \"N/A\"\n-\n-    if (\n-        model_config.input_price is not None\n-        and len(cost_data[\"input_data\"]) > 0\n-        and len(cost_data[\"output_data\"]) > 0\n-    ):\n-\n-        mean_input_token = statistics.mean(cost_data[\"input_data\"])\n-        mean_output_token = statistics.mean(cost_data[\"output_data\"])\n-        cost = (\n-            mean_input_token * model_config.input_price\n-            + mean_output_token * model_config.output_price\n-        ) / 1000\n+    # For API models, we use the input and output token counts to calculate the cost\n+    if model_config.input_price is not None and model_config.output_price is not None:\n+        if len(cost_data[\"input_data\"]) > 0 and len(cost_data[\"output_data\"]) > 0:\n+            total_input_tokens = sum(cost_data[\"input_data\"])\n+            total_output_tokens = sum(cost_data[\"output_data\"])\n+            # price is in USD per million tokens\n+            cost = (\n+                total_input_tokens * model_config.input_price / 1000000\n+                + total_output_tokens * model_config.output_price / 1000000\n+            )\n+            cost = round(cost, 2)\n+\n+    # For local-hosted models, we calculate the total GPU cost by summing all latencies and multiplying by the hourly GPU price.\n+    elif len(latency_data[\"data\"]) > 0:\n+        total_latency_seconds = sum(latency_data[\"data\"])\n+        total_latency_hours = total_latency_seconds / 3600\n+\n+        # Divide by 100 since we are doing 100x parallel inference; this is an approximation to the GPU up-time.\n+        cost = total_latency_hours * H100_X8_PRICE_PER_HOUR / 100\n         cost = round(cost, 2)\n \n+    # Calculate latency statistics for ALL models (both API and local)\n     if len(latency_data[\"data\"]) != 0:\n         mean_latency = statistics.mean(latency_data[\"data\"])\n         std_latency = statistics.stdev(latency_data[\"data\"])\n@@ -208,7 +212,9 @@ def generate_leaderboard_csv(\n         python_simple_ast_non_live = get_category_score(value, \"simple\")\n         python_multiple_ast_non_live = get_category_score(value, \"multiple\")\n         python_parallel_ast_non_live = get_category_score(value, \"parallel\")\n-        python_parallel_multiple_ast_non_live = get_category_score(value, \"parallel_multiple\")\n+        python_parallel_multiple_ast_non_live = get_category_score(\n+            value, \"parallel_multiple\"\n+        )\n         java_simple_ast_non_live = get_category_score(value, \"java\")\n         javascript_simple_ast_non_live = get_category_score(value, \"javascript\")\n         irrelevance_non_live = get_category_score(value, \"irrelevance\")\n@@ -264,7 +270,9 @@ def generate_leaderboard_csv(\n         python_simple_ast_live = get_category_score(value, \"live_simple\")\n         python_multiple_ast_live = get_category_score(value, \"live_multiple\")\n         python_parallel_ast_live = get_category_score(value, \"live_parallel\")\n-        python_parallel_multiple_ast_live = get_category_score(value, \"live_parallel_multiple\")\n+        python_parallel_multiple_ast_live = get_category_score(\n+            value, \"live_parallel_multiple\"\n+        )\n         irrelevance_live = get_category_score(value, \"live_irrelevance\")\n         relevance_live = get_category_score(value, \"live_relevance\")\n         summary_ast_live = calculate_weighted_accuracy(\n",
+  "github_state": "closed",
+  "github_created_at": "2025-07-06T04:40:24Z",
+  "github_updated_at": "2025-07-08T08:33:55Z",
+  "github_author": "Gnav3852",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2025-07-08T07:33:45Z",
+  "github_merged_at": "2025-07-08T07:33:45Z",
+  "candidate_benchmark_names": [
+    "bfcl"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "bfcl",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "bfcl__shishirpatil__gorilla__issue-1035",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "Merged PR #1098 restored mean, standard deviation, and 95th-percentile latency reporting for locally hosted models on the BFCL leaderboard.",
+  "decision_note": "The shared BFCL leaderboard generator returned N/A for all three latency statistics whenever either token price was unset. The June 2025 leaderboard update in PR #1053 used that code and published N/A in all three latency columns for Llama-3.1-8B-Instruct (Prompt), which previously showed numeric values. PR #1098 closes issue #1035 and removes the early return so that latency statistics are computed from recorded samples independently of token pricing. The fix is present in the BFCL V3 release tagged v1.3.",
+  "reviewed_at": "2026-12-14T16:21:40Z",
+  "checked_urls": [
+    "https://github.com/shishirpatil/gorilla/pull/1098",
+    "https://github.com/shishirpatil/gorilla/issues/1035",
+    "https://github.com/shishirpatil/gorilla/commit/58f9634269e437a744a0eac9211dd81bcc810d41",
+    "https://github.com/shishirpatil/gorilla/pull/1053",
+    "https://github.com/shishirpatil/gorilla/blob/1bb65c95e6dd49286eb427b308e6c91001e98ae9/berkeley-function-call-leaderboard/bfcl_eval/eval_checker/eval_runner_helper.py#L105-L135",
+    "https://github.com/shishirpatil/gorilla/blob/4147457a642f1538d5a50fd90fb3b7ec29621011/data_overall.csv#L86",
+    "https://github.com/shishirpatil/gorilla/blob/a53acce60a5e4064ef4b3ca5b1c30826fe719065/data_overall.csv#L84",
+    "https://github.com/shishirpatil/gorilla/commit/65a1c9449a1b87e6431aff3321c7cd5841c8b303",
+    "https://github.com/shishirpatil/gorilla/releases/tag/v1.3",
+    "https://github.com/shishirpatil/gorilla/blob/ea13468e4423454d0c213704fb87cf7cb3990433/berkeley-function-call-leaderboard/bfcl_eval/eval_checker/eval_runner_helper.py#L111-L145"
+  ]
+}

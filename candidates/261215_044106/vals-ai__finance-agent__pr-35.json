@@ -1,0 +1,38 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/vals-ai/finance-agent/pull/35",
+  "repo": "vals-ai/finance-agent",
+  "source_type": "github_pr",
+  "github_number": 35,
+  "title": "Rotate through SEC api keys",
+  "body": "https://github.com/vals-ai/benchmarks/issues/1353\r\nsupport multiple SEC API keys, should reduce the number of rate limit errors.",
+  "comments": [
+    {
+      "url": "https://github.com/vals-ai/finance-agent/pull/35#issuecomment-4042898926",
+      "user": "assert-app[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-03-11T23:34:18Z",
+      "updated_at": "2026-03-11T23:36:05Z",
+      "body": "**[Review on Assert →](https://app.assert.dev/review/github/vals-ai/finance-agent/35)**\n\n- [Key Rotation Infrastructure](https://app.assert.dev/review/github/vals-ai/finance-agent/35?cluster=key-rotation-infrastructure)\n  - [KeyRotator Class](https://app.assert.dev/review/github/vals-ai/finance-agent/35?cluster=key-rotation-infrastructure%3Acore-class)\n  - [Shared Rotator Factory](https://app.assert.dev/review/github/vals-ai/finance-agent/35?cluster=key-rotation-infrastructure%3Afactory-pattern)\n  - [Public API Export](https://app.assert.dev/review/github/vals-ai/finance-agent/35?cluster=key-rotation-infrastructure%3Apublic-api)\n- [EDGAR Search Integration](https://app.assert.dev/review/github/vals-ai/finance-agent/35?cluster=edgar-integration)\n  - [Constructor Refactoring](https://app.assert.dev/review/github/vals-ai/finance-agent/35?cluster=edgar-integration%3Aconstructor)\n  - [Request Authorization](https://app.assert.dev/review/github/vals-ai/finance-agent/35?cluster=edgar-integration%3Arequest-handling)\n- [Documentation Updates](https://app.assert.dev/review/github/vals-ai/finance-agent/35?cluster=documentation)"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/README.md b/README.md\nindex 163d266..82e5789 100644\n--- a/README.md\n+++ b/README.md\n@@ -43,7 +43,7 @@ ETC_API_KEY=<etc_api_key>\n \n # Tool API Keys\n TAVILY_API_KEY=<tavily_api_key>\n-SEC_EDGAR_API_KEY=<sec_api_key>\n+SEC_EDGAR_API_KEY=<sec_api_key>  # supports semicolon-separated keys for round-robin rotation, e.g. key1;key2;key3\n ```\n \n You can create a Tavily API key [here](https://tavily.com/), and an SEC API key [here](https://sec-api.io/).\ndiff --git a/finance_agent/__init__.py b/finance_agent/__init__.py\nindex ca49bd7..54b4a48 100644\n--- a/finance_agent/__init__.py\n+++ b/finance_agent/__init__.py\n@@ -1,5 +1,6 @@\n from .exceptions import retry_http_errors\n from .get_agent import Parameters, get_agent\n+from .key_rotator import KeyRotator\n from .prompt import INSTRUCTIONS_PROMPT\n from .tools import (\n     VALID_TOOLS,\n@@ -13,6 +14,7 @@\n __all__ = [\n     \"EDGARSearch\",\n     \"INSTRUCTIONS_PROMPT\",\n+    \"KeyRotator\",\n     \"VALID_TOOLS\",\n     \"Parameters\",\n     \"ParseHtmlPage\",\ndiff --git a/finance_agent/key_rotator.py b/finance_agent/key_rotator.py\nnew file mode 100644\nindex 0000000..b080275\n--- /dev/null\n+++ b/finance_agent/key_rotator.py\n@@ -0,0 +1,39 @@\n+import itertools\n+import os\n+\n+\n+class KeyRotator:\n+    \"\"\"Round-robin API key rotator for distributing requests across multiple keys.\"\"\"\n+\n+    def __init__(self, keys: list[str]) -> None:\n+        if not keys:\n+            raise ValueError(\"At least one key must be provided\")\n+        self._keys = keys\n+        self._cycle = itertools.cycle(keys)\n+\n+    @classmethod\n+    def from_env(cls, env_var: str) -> \"KeyRotator\":\n+        raw = os.getenv(env_var)\n+        if not raw:\n+            raise ValueError(f\"{env_var} is not set\")\n+        keys = [k.strip() for k in raw.split(\";\") if k.strip()]\n+        if not keys:\n+            raise ValueError(f\"{env_var} is empty after parsing\")\n+        return cls(keys)\n+\n+    def next_key(self) -> str:\n+        return next(self._cycle)\n+\n+    @property\n+    def key_count(self) -> int:\n+        return len(self._keys)\n+\n+\n+_rotators: dict[str, KeyRotator] = {}\n+\n+\n+def get_rotator(env_var: str) -> KeyRotator:\n+    \"\"\"Returns a shared KeyRotator per env var name, creating on first access.\"\"\"\n+    if env_var not in _rotators:\n+        _rotators[env_var] = KeyRotator.from_env(env_var)\n+    return _rotators[env_var]\ndiff --git a/finance_agent/tools.py b/finance_agent/tools.py\nindex 6bb4fc9..4b95927 100644\n--- a/finance_agent/tools.py\n+++ b/finance_agent/tools.py\n@@ -11,6 +11,7 @@\n from tavily import AsyncTavilyClient\n \n from .exceptions import retry_http_errors\n+from .key_rotator import KeyRotator, get_rotator\n \n MAX_END_DATE = \"2025-04-07\"\n VALID_TOOLS = [\"web_search\", \"retrieve_information\", \"parse_html_page\", \"edgar_search\"]\n@@ -175,12 +176,17 @@ class EDGARSearch(Tool):\n     }\n     required = [\"search_query\"]\n \n-    def __init__(self, sec_api_key: str | None = None):\n-        if sec_api_key is None:\n-            sec_api_key = os.getenv(\"SEC_EDGAR_API_KEY\")\n-        if not sec_api_key:\n-            raise ValueError(\"SEC_EDGAR_API_KEY is not set\")\n-        self.sec_api_key: str = sec_api_key\n+    def __init__(\n+        self,\n+        sec_api_key: str | None = None,\n+        key_rotator: KeyRotator | None = None,\n+    ):\n+        if key_rotator is not None:\n+            self._key_rotator = key_rotator\n+        elif sec_api_key:\n+            self._key_rotator = KeyRotator([sec_api_key])\n+        else:\n+            self._key_rotator = get_rotator(\"SEC_EDGAR_API_KEY\")\n         self.sec_api_url: str = \"https://api.sec-api.io/full-text-search\"\n \n     @retry_http_errors(429, 503)\n@@ -235,7 +241,7 @@ async def _execute_search(\n \n         headers = {\n             \"Content-Type\": \"application/json\",\n-            \"Authorization\": self.sec_api_key,\n+            \"Authorization\": self._key_rotator.next_key(),\n         }\n \n         async with aiohttp.ClientSession() as session:\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-11T23:34:15Z",
+  "github_updated_at": "2026-03-11T23:55:00Z",
+  "github_author": "Chen-Oliver",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-03-11T23:52:59Z",
+  "github_merged_at": "2026-03-11T23:52:59Z",
+  "candidate_benchmark_names": [
+    "financeagent"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L1",
+  "decision_note": "L1 thread/diff audit. The merged PR (commit f364c7c7fd03) adds round-robin rotation over multiple semicolon-separated SEC_EDGAR_API_KEY values in the agent's EDGAR search tool to reduce sec-api.io rate-limit errors. It is an operational throughput improvement to the reference agent harness, not a defect in the benchmark questions, answers, rubric, or scoring; single-key behavior is unchanged and rate-limited requests were already retried (retry_http_errors(429, 503)).",
+  "reviewed_at": "2026-12-14T19:54:21Z",
+  "checked_urls": [
+    "https://github.com/vals-ai/finance-agent/pull/35",
+    "https://github.com/vals-ai/finance-agent/commit/f364c7c7fd0304f84368adfa275e14f77cea63c4"
+  ]
+}

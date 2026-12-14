@@ -1,0 +1,61 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ShishirPatil/gorilla/issues/774",
+  "repo": "shishirpatil/gorilla",
+  "source_type": "github_issue",
+  "github_number": 774,
+  "title": "[BFCL] Error when consecutively generate from multiple oss_models with vllm",
+  "body": "I have plenty of models and I want to test them all. So I run a bash script like this:\r\n```\r\nbfcl generate --model \"model_1\" --test-category simple\r\nbfcl generate --model \"model_2\" --test-category simple\r\n...\r\n```\r\nThe first generation was good. But the second run and thereafter encountered the following error:\r\n![image](https://github.com/user-attachments/assets/cb93bb9f-a4b6-4be9-99d5-889d5835577a)\r\nI suspect the reason is that VLLM_PORT still occupied by the previous run, so I got the output of `ps -aux` when the second run just began. However it seems the previous vllm server has already ended. \r\n![image](https://github.com/user-attachments/assets/3c68226c-f541-4f03-8c52-ec8a9268314e)\r\n\r\nNow I have no idea why this isn't working, could you help me with this?\r\nOr what's the recommended way if I want to run many models automatically?\r\n\r\nUpdate: \r\nJust after I open this issue, I find the error disappears if I wait long enough before the next run. (`sleep 60` after each line). \r\nBut still, I wonder if there's a better way to do this?",
+  "comments": [
+    {
+      "url": "https://github.com/ShishirPatil/gorilla/issues/774#issuecomment-2492567928",
+      "user": "HuanzhiMao",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-11-21T23:35:16Z",
+      "updated_at": "2024-11-21T23:35:16Z",
+      "body": "Hi @YifanHao,\r\nI think the issue you are encountering is because vllm takes some time to shutdown the server and clean up after all the inference are done, and so the best approach would be probably like what you are doing (eg, add some time interval between the runs). "
+    },
+    {
+      "url": "https://github.com/ShishirPatil/gorilla/issues/774#issuecomment-2503182855",
+      "user": "YifanHao",
+      "author_association": "NONE",
+      "created_at": "2024-11-27T08:05:49Z",
+      "updated_at": "2024-11-27T08:05:49Z",
+      "body": "Got it. Thanks for your reply!"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2024-11-21T09:28:01Z",
+  "github_updated_at": "2024-11-27T08:05:49Z",
+  "github_author": "YifanHao",
+  "github_author_association": "NONE",
+  "github_closed_at": "2024-11-27T08:05:49Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "bfcl"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "bfcl",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "bfcl__shishirpatil__gorilla__issue-774",
+  "task_names": [],
+  "resolution": "fixed",
+  "defect_title": "BFCL's local vLLM server can fail to rebind its port on consecutive generation runs",
+  "summary": "BFCL v1.2 reused the same local inference port across sequential generation runs and pinned vLLM 0.6.3, which bound its socket without SO_REUSEADDR. A second run could fail with EADDRINUSE even after the first server exited. BFCL PR #972 upgraded to vLLM 0.6.5, whose bind path enables SO_REUSEADDR.",
+  "decision_note": "The issue's traceback shows Errno 98 at vLLM's socket bind on the next BFCL generation run. The reporter observed that adding a delay avoided it. The released BFCL v1.2 local inference handler launches vLLM on the same configured port across runs and already waits for the server process to exit. The release pins vLLM 0.6.3, whose startup socket does not enable SO_REUSEADDR. Merged BFCL PR #972 upgrades to vLLM 0.6.5, whose startup socket enables that option. No matching canonical defect was found.\n\nThe Linux container started successfully. This is a shared server startup defect with no dataset task sampling. The reproduction isolates the bind operation from both pinned vLLM versions and closes an accepted TCP connection before immediately rebinding the same port. The 0.6.3 bind failed with [Errno 98] Address already in use, matching the issue, and the 0.6.5 bind succeeded. The container's /proc/net/tcp did not expose a state for either closed listener, so the test establishes the bind failure and fix without directly observing TIME_WAIT or running full model inference.\n\nExact reproduction command:\ndocker run --rm -i --network none --platform linux/amd64 python:3.11-slim python - <<'PY'\nimport errno\nimport socket\n\nfor label, reuse in [(\"vLLM 0.6.3\", False), (\"vLLM 0.6.5\", True)]:\n    def bind(port):\n        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n        try:\n            if reuse:\n                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n            sock.bind((\"\", port))\n        except OSError:\n            sock.close()\n            raise\n        return sock\n\n    with bind(0) as listener:\n        listener.listen()\n        port = listener.getsockname()[1]\n        with socket.create_connection((\"127.0.0.1\", port)) as client:\n            conn, _ = listener.accept()\n            with conn:\n                conn.sendall(b\"HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\n\\r\\n\")\n                conn.shutdown(socket.SHUT_WR)\n                while client.recv(4096):\n                    pass\n            client.shutdown(socket.SHUT_WR)\n\n    with open(\"/proc/net/tcp\") as sockets:\n        states = [row.split()[3] for row in list(sockets)[1:] if row.split()[1].endswith(f\":{port:04X}\")]\n    print(f\"{label}: kernel TCP states for closed listener: {states}\")\n    try:\n        with bind(port):\n            print(f\"{label}: immediate rebind succeeded\")\n    except OSError as error:\n        assert not reuse and error.errno == errno.EADDRINUSE, error\n        print(f\"{label}: immediate rebind failed: {error}\")\n    else:\n        assert reuse\nPY",
+  "checked_urls": [
+    "https://github.com/ShishirPatil/gorilla/issues/774",
+    "https://github.com/ShishirPatil/gorilla/issues/774#issuecomment-2492567928",
+    "https://github.com/user-attachments/assets/cb93bb9f-a4b6-4be9-99d5-889d5835577a",
+    "https://github.com/user-attachments/assets/3c68226c-f541-4f03-8c52-ec8a9268314e",
+    "https://github.com/shishirpatil/gorilla/releases/tag/v1.2",
+    "https://github.com/shishirpatil/gorilla/blob/79b1c6088d01982b5691518171ba98f9ff9d2639/berkeley-function-call-leaderboard/pyproject.toml#L50",
+    "https://github.com/shishirpatil/gorilla/blob/79b1c6088d01982b5691518171ba98f9ff9d2639/berkeley-function-call-leaderboard/bfcl/model_handler/local_inference/base_oss_handler.py",
+    "https://github.com/vllm-project/vllm/blob/fd47e57f4b0d5f7920903490bce13bc9e49d8dba/vllm/entrypoints/openai/api_server.py#L540-L544",
+    "https://github.com/vllm-project/vllm/blob/2d1b9baa8f57fc59912c7bcd07fd630fb9d72c9d/vllm/entrypoints/openai/api_server.py#L638-L647",
+    "https://github.com/shishirpatil/gorilla/commit/4d05b53fce8a2055957311817f6c7f9143acdc11"
+  ],
+  "reviewed_at": "2026-12-14T16:18:08Z"
+}
