@@ -8,7 +8,7 @@ An open record of defects in the benchmarks frontier labs report. It is public i
 ## What it tracks
 
 - We watch the GitHub repositories of benchmarks that frontier labs cite when they release models. The list is [config/repo-watch-map.json](config/repo-watch-map.json).
-- A Codex agent judges every issue and pull request in those repositories against written rules ([docs/curation-rules.md](docs/curation-rules.md)): is it a real defect in the current version of the benchmark, which tasks does it affect, and is it fixed.
+- An LLM agent (Codex or Claude) judges every issue and pull request in those repositories against written rules ([docs/curation-rules.md](docs/curation-rules.md)): is it a real defect in the current version of the benchmark, which tasks does it affect, and is it fixed.
 - Every judged thread ends with one status:
   - `confirmed`: a new defect in the current benchmark. It gets its own record in `defects/`.
   - `duplicate_evidence`: same root cause as an existing defect. It is added to that defect's evidence and not counted again.
@@ -28,7 +28,7 @@ An open record of defects in the benchmarks frontier labs report. It is public i
 
 ## Limits
 
-- Judgments are made by an LLM (Codex) and can be wrong. Use the [correction form](https://github.com/delphik-ai/open-defect/issues/new?template=correction.yml) when you see one.
+- Judgments are made by an LLM (Codex or Claude) and can be wrong. Use the [correction form](https://github.com/delphik-ai/open-defect/issues/new?template=correction.yml) when you see one.
 - About 400 entries were imported from an earlier version of this ledger. Their evidence level was inferred, not recorded at the time. They carry a `migration` object with `"legacy_audit_level_inferred": true`.
 - Some entries marked `fixed`, most of them imported, do not link a fix PR or commit; they rest on other evidence that the defect is gone.
 - A watched repository is not a covered one. Many watched repositories are still being read from their oldest threads. A benchmark with no records may simply not have been read yet.
@@ -46,7 +46,7 @@ config/       GitHub repositories watched for each benchmark, and where reports 
 scripts/      fetch threads, prepare candidates, apply decisions, validate, sync the database
 schemas/      JSON schemas for candidates and defects
 data/         per-repository fetch cursor
-docs/         judging rules the Codex agent runs with
+docs/         judging rules the LLM agent runs with
 sql/          tables the site reads
 ```
 
