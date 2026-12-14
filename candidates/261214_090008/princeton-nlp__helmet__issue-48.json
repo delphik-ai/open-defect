@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/princeton-nlp/HELMET/issues/48",
+  "repo": "princeton-nlp/helmet",
+  "source_type": "github_issue",
+  "github_number": 48,
+  "title": "infbench_choice marks empty or wrong answers correct when the gold letter is \"A\", because normalize_answer turns \"A\" into \"\"",
+  "body": "`normalize_answer` in `utils.py` removes the articles a/an/the. The gold letter `A` of the infbench_choice task is therefore normalized to an empty string, and any prediction that also normalizes to an empty string (no answer, or an `Answer:` followed by a newline and then the letter, which `parse_output` returns as `''`) gets `exact_match` true. The same predictions are scored wrong when the gold letter is B, C or D.\n\nRepro (the scoring part of `choice_post_process` in `data.py`, copied because it is a nested function; needs `rouge-score`, and `torch` and `pytrec_eval` are stubbed since the scoring does not use them):\n\n```python\nimport sys, types\nfor n in [\"torch\", \"pytrec_eval\"]:\n    sys.modules[n] = types.ModuleType(n)\nimport utils  # run from the repo root\n\ndef exact(pred, letter):\n    answer = [letter, f\"{letter}. some option text\"]\n    m = utils.calculate_metrics(pred, answer); m.pop(\"substring_exact_match\")\n    p = utils.parse_output(pred)\n    if p is not None:\n        n = utils.calculate_metrics(p, answer); n.pop(\"substring_exact_match\")\n        m = {k: max(v, n[k]) for k, v in m.items()}\n    return bool(m[\"exact_match\"])\n\nfor pred in [\"\", \"Answer:\\nB\", \"**Answer:**\\nD\"]:\n    print(repr(pred), \"gold=A:\", exact(pred, \"A\"), \"gold=B:\", exact(pred, \"B\"))\n```\n\nExpected: `False` for gold A, as for gold B.\nActual:\n\n```\n'' gold=A: True gold=B: False\n'Answer:\\nB' gold=A: True gold=B: False\n'**Answer:**\\nD' gold=A: True gold=B: False\n```\n\nWith the real InfiniteBench `longbook_choice_eng` item 0 (gold `A`), an empty completion and `Answer:\\nB` both score 100 on exact match.\n\nReproduces on main at `aeadacc6593e9a222a84b0660b186a4e23d2efda` (checked 2026-10-28). I have a one-line fix and can open a PR if you want it.\n",
+  "comments": [
+    {
+      "url": "https://github.com/princeton-nlp/HELMET/issues/48#issuecomment-6878790344",
+      "user": "catidegla",
+      "author_association": "NONE",
+      "created_at": "2026-11-14T14:27:20Z",
+      "updated_at": "2026-11-14T14:27:20Z",
+      "body": "The diagnosis is right, and the asymmetry is what makes it a measurement-validity problem rather than an edge case. Because only gold `A` collapses to the empty string under article stripping, the inflation lands specifically on the roughly 25% of items whose answer is A, and it rewards exactly the predictions that should score zero: empty completions and mis-parsed `Answer:\\n` outputs that `parse_output` returns as `\"\"`. So a model that fails to follow the answer format gets credited on A-gold items and penalized everywhere else, which biases comparisons in favor of the weaker-formatting model, on up to a quarter of the set. That is worth quantifying for any infbench_choice numbers already published.\n\nThe root is that `normalize_answer` is SQuAD-style free-text normalization (lowercase, strip punctuation, strip a/an/the, collapse whitespace), and a single-letter choice label is not free text: `A` is simultaneously a valid option id and an English article, so article stripping is a category error for this task. The robust fix is therefore a choice-specific comparison, matching the raw letter case-insensitively without article stripping, rather than only guarding the symptom. An empty-normalized-string guard in `calculate_metrics` (an empty string never counts as an exact match) is still worth adding as defense in depth, since it kills the whole \"both sides normalize to empty\" class, not just gold A.\n\nPlease do open the PR. The regression that locks it is your repro generalized: all four gold letters against an empty prediction and a mis-formatted one, asserting exact_match is false for every gold, so a later normalization tweak cannot resurrect this.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-02T12:30:32Z",
+  "github_updated_at": "2026-11-14T14:27:20Z",
+  "github_author": "damienen",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "helmet"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L3",
+  "benchmark_name": "helmet",
+  "scope": "task_specific",
+  "linked_defect_id": "helmet__princeton-nlp__helmet__issue-48",
+  "task_names": [
+    "infbench_choice_eng_130862"
+  ],
+  "resolution": "fixing",
+  "summary": "HELMET's InfiniteBench English book-choice grader strips the gold letter A as an article. Empty completions and wrong answers parsed as empty then receive exact-match credit on A-gold items.",
+  "decision_note": "The HELMET full-length LongQA config runs InfiniteBench longbook_choice_eng as infbench_choice_eng_130862. Issue #48 is the canonical report for that task's exact-match defect. The default-branch grader scores both raw and parsed output, and article stripping turns the gold label A into an empty string. Direct container reproduction completed with exit code 0 using the upstream example formatter and grader with a synthetic four-option fixture for infbench_choice_eng_130862. On the default branch, empty output, Answer: followed by a newline and B, and a bold Answer: prefix followed by a newline and D received exact-match scores of [1, 0, 0, 0] for gold A through D, matching the report. On the PR #49 head, those scores were [0, 0, 0, 0]. Correct single-letter predictions still matched their corresponding gold labels on both revisions. PR #49 is open and unmerged. The direct container check did not require Harbor preflight.\n\ndocker run --rm -i --platform linux/amd64 python:3.11-slim sh -c 'python -m pip install -q rouge-score==0.1.2 && python -' <<'PY'\nimport ast\nimport sys\nimport types\nfrom urllib.request import urlopen\n\nfor name in (\"torch\", \"pytrec_eval\"):\n    sys.modules[name] = types.ModuleType(name)\n\ndef read(commit, path):\n    url = f\"https://raw.githubusercontent.com/princeton-nlp/HELMET/{commit}/{path}\"\n    with urlopen(url, timeout=30) as response:\n        return response.read().decode()\n\nmain = \"aeadacc6593e9a222a84b0660b186a4e23d2efda\"\nfix = \"4c5553c946d819ca1d45fd337e0fed294a43b1d0\"\ntask = \"infbench_choice_eng_130862\"\nassert task in read(main, \"configs/longqa.yaml\")\nfor commit, patched in [(main, False), (fix, True)]:\n    env = {\"__name__\": \"helmet_utils\"}\n    exec(compile(read(commit, \"utils.py\"), \"utils.py\", \"exec\"), env)\n    tree = ast.parse(read(commit, \"data.py\"))\n    loader = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == \"load_infbench\")\n    names = {\"choice_post_process\", \"process_example\"}\n    functions = [node for node in ast.walk(loader) if isinstance(node, ast.FunctionDef) and node.name in names]\n    env[\"dataset\"] = task\n    exec(compile(ast.Module(body=functions, type_ignores=[]), \"data.py\", \"exec\"), env)\n    options = [\"first option\", \"second option\", \"third option\", \"fourth option\"]\n    print(commit, task, \"normalize(A) =\", repr(env[\"normalize_answer\"](\"A\")))\n    assert env[\"normalize_answer\"](\"A\") == (\"a\" if patched else \"\")\n    for prediction in (\"\", \"Answer:\\nB\", \"**Answer:**\\nD\", \"A\", \"B\", \"C\", \"D\"):\n        scores = []\n        for gold, correct_text in zip(\"ABCD\", options):\n            example = env[\"process_example\"]({\"input\": \"Choose one.\", \"options\": options, \"answer\": [correct_text]})\n            metrics, extra = env[\"choice_post_process\"]({\"output\": prediction}, example)\n            scores.append(int(metrics[\"exact_match\"]))\n            if prediction in (\"\", \"Answer:\\nB\"):\n                assert extra[\"parsed_output\"] == \"\"\n        print(repr(prediction), scores)\n        expected = [int(prediction == gold) for gold in \"ABCD\"]\n        if prediction not in \"ABCD\" or not prediction:\n            expected = [0, 0, 0, 0] if patched else [1, 0, 0, 0]\n        assert scores == expected, (commit, prediction, scores, expected)\nPY",
+  "checked_urls": [
+    "https://github.com/princeton-nlp/HELMET/issues/48",
+    "https://github.com/princeton-nlp/HELMET/issues/48#issuecomment-6878790344",
+    "https://github.com/princeton-nlp/HELMET/pull/49",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/configs/longqa.yaml#L1-L3",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/data.py#L568-L623",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/utils.py#L25-L40",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/utils.py#L75-L77",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/utils.py#L121-L130",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/utils.py#L164-L186",
+    "https://github.com/princeton-nlp/HELMET/commit/4c5553c946d819ca1d45fd337e0fed294a43b1d0",
+    "https://github.com/princeton-nlp/HELMET/blob/4c5553c946d819ca1d45fd337e0fed294a43b1d0/utils.py#L25-L42"
+  ],
+  "reviewed_at": "2026-12-14T00:18:45.432Z"
+}

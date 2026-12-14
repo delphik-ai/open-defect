@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Future-House/BixBench/pull/51",
+  "repo": "future-house/bixbench",
+  "source_type": "github_pr",
+  "github_number": 51,
+  "title": "fix(utils): select last complete XML tag pair and raise ValueError on missing tags in parse_response",
+  "body": "### Summary\n- Replaces fragile `text.find(f\"<{tag}>\")` / `text.find(f\"</{tag}>\")` slicing in `bixbench/utils.py::parse_response` with `re.findall(rf\"<{re.escape(tag)}>(.*?)</{re.escape(tag)}>\", text, flags=re.DOTALL)` selecting `matches[-1]` and raising `ValueError` when no complete `<tag>...</tag>` pair exists.\n- Previously, missing tags produced `start = -1 + len(tag) + 2` and `end = -1`, silently slicing `text[7:-1]` on prose/refusals instead of triggering the error-handling branch in callers such as `bixbench/zero_shot.py`; prompt-echo examples before the final answer were also selected first instead of the final answer block.\n- Adds isolated regression tests in `tests/test_parse_response_tags.py` (no overlap with open PRs `#44`–`#48`).\n\n### Verification\n- `pytest` on `tests/test_parse_response_tags.py`: `20 passed`\n- `ruff check` & `ruff format --check`: clean",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/bixbench/utils.py b/bixbench/utils.py\nindex f71b4a2..25c716c 100644\n--- a/bixbench/utils.py\n+++ b/bixbench/utils.py\n@@ -1,5 +1,6 @@\n import asyncio\n import random\n+import re\n import string\n import uuid\n from collections.abc import AsyncIterator, Awaitable, Iterable\n@@ -40,9 +41,12 @@ class LLMConfig(BaseModel):\n def parse_response(\n     text: str, tag: str = \"answer\", answer_mode: AnswerMode = AnswerMode.openanswer\n ) -> str:\n-    start = text.find(f\"<{tag}>\") + len(f\"<{tag}>\")\n-    end = text.find(f\"</{tag}>\")\n-    answer = text[start:end]\n+    matches = re.findall(\n+        rf\"<{re.escape(tag)}>(.*?)</{re.escape(tag)}>\", text, flags=re.DOTALL\n+    )\n+    if not matches:\n+        raise ValueError(f\"Missing complete <{tag}>...</{tag}> tags in response.\")\n+    answer = matches[-1]\n     if answer_mode == AnswerMode.openanswer:\n         return answer\n     return answer.strip().upper()\ndiff --git a/tests/test_parse_response_tags.py b/tests/test_parse_response_tags.py\nnew file mode 100644\nindex 0000000..5156598\n--- /dev/null\n+++ b/tests/test_parse_response_tags.py\n@@ -0,0 +1,36 @@\n+\"\"\"Tests for strict <tag>...</tag> extraction in bixbench.utils.parse_response.\"\"\"\n+\n+import pytest\n+from bixbench.utils import AnswerMode, parse_response\n+\n+\n+@pytest.mark.parametrize(\n+    (\"text\", \"expected\"),\n+    [\n+        (\n+            \"Example Output: <answer> X </answer>\\nFinal: <answer>b</answer>\",\n+            \"B\",\n+        ),\n+        (\n+            \"Reasoning with </answer> stray tag\\n<answer> c </answer>\",\n+            \"C\",\n+        ),\n+    ],\n+)\n+def test_parse_response_selects_last_complete_tag(text: str, expected: str) -> None:\n+    assert parse_response(text, answer_mode=AnswerMode.mcq) == expected\n+\n+\n+@pytest.mark.parametrize(\n+    \"text\",\n+    [\n+        \"Option A.\",\n+        \"I cannot answer this question.\",\n+        \"<answer>42.5\",\n+        \"42.5</answer>\",\n+        \"</answer> reasoning <answer>42.5\",\n+    ],\n+)\n+def test_parse_response_raises_on_missing_or_unclosed_tags(text: str) -> None:\n+    with pytest.raises(ValueError, match=\"Missing complete <answer>\"):\n+        parse_response(text, answer_mode=AnswerMode.openanswer)\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-22T08:22:49Z",
+  "github_updated_at": "2026-11-22T08:22:49Z",
+  "github_author": "goktugozkanmd",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "bixbench",
+    "bixbench-cli"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "bixbench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "bixbench__future-house__bixbench__pr-51",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The shared BixBench v1.5 zero-shot parser records a slice of untagged text as the prediction and selects an echoed example when it precedes the final tagged answer.",
+  "decision_note": "PR #51 is the canonical source of this existing defect and remains open. The BixBench v1.5 README points to the zero-shot runner, which loads futurehouse/BixBench and saves predictions from ZeroshotBaseline. The current parser slices at the first opening and closing tag positions without checking that they delimit a complete pair, and the caller records a failure only when parsing raises an exception. The PR selects the last matching pair and raises ValueError when no complete pair exists.\n\nThe prior Python 3.12 container reproduction applies to the same default-branch and PR commits inspected here. Harbor preflight did not apply to that direct container run. The reproduction sampled no benchmark task IDs because it exercised the shared zero-shot method with three stubbed completions. For tagless prose, an echoed example before the final answer, and a stray closing tag before a valid answer, the current caller recorded ('t answer this question', 'X', '') in predicted. With the PR parser, the same caller recorded ('failed', 'B', 'C'). These results reproduce the reported failure and verify the proposed behavior for all three fixtures.\n\nPublic reproduction command:\ndocker run --rm -i --platform linux/amd64 python:3.12-slim python - <<'PY'\nimport __future__\nimport ast\nimport asyncio\nimport re\nfrom urllib.request import urlopen\nfrom enum import Enum, auto\nfrom types import SimpleNamespace as NS\n\nmain = \"49311180bdacb324c596f2e07596c126f2004008\"\npatch = \"591e928431f728af1b14ccd89b220da26cb07101\"\ndef load(path, ref, names, env):\n    url = f\"https://raw.githubusercontent.com/Future-House/BixBench/{ref}/{path}\"\n    with urlopen(url, timeout=30) as response:\n        source = response.read().decode()\n    nodes = [n for n in ast.walk(ast.parse(source)) if getattr(n, \"name\", None) in names]\n    assert len(nodes) == len(names)\n    exec(compile(ast.Module(body=nodes, type_ignores=[]), path, \"exec\", flags=__future__.annotations.compiler_flag), env)\n\nasync def predict(env, mode, response):\n    async def complete(_messages):\n        return NS(model_dump=lambda: {\"text\": response})\n    harness = NS(answer_mode=env[\"AnswerMode\"][mode], _prep_query=lambda: (\"fixture\", \"B\", None),\n                 llm_client=NS(call_single=complete))\n    return (await env[\"generate_zeroshot_answers\"](harness, NS())).predicted\n\nfor ref, expected in ((main, (\"t answer this question\", \"X\", \"\")), (patch, (\"failed\", \"B\", \"C\"))):\n    env = {\"StrEnum\": Enum, \"auto\": auto, \"re\": re, \"Message\": NS}\n    load(\"bixbench/utils.py\", ref, {\"AnswerMode\", \"parse_response\"}, env)\n    load(\"bixbench/zero_shot.py\", main, {\"generate_zeroshot_answers\"}, env)\n    cases = ((\"openanswer\", \"I cannot answer this question.\"),\n             (\"mcq\", \"Example Output: <answer> X </answer>\\nFinal: <answer>b</answer>\"),\n             (\"mcq\", \"Reasoning </answer>\\n<answer>c</answer>\"))\n    actual = tuple(asyncio.run(predict(env, *case)) for case in cases)\n    print(ref, repr(actual))\n    assert actual == expected, (actual, expected)\nPY",
+  "reviewed_at": "2026-12-14T00:22:25Z",
+  "checked_urls": [
+    "https://github.com/Future-House/BixBench/pull/51",
+    "https://github.com/Future-House/BixBench/blob/49311180bdacb324c596f2e07596c126f2004008/README.md#v15-results-latest",
+    "https://github.com/Future-House/BixBench/blob/49311180bdacb324c596f2e07596c126f2004008/scripts/run_zeroshot.sh",
+    "https://github.com/Future-House/BixBench/blob/49311180bdacb324c596f2e07596c126f2004008/generate_zeroshot_evals.py",
+    "https://github.com/Future-House/BixBench/blob/49311180bdacb324c596f2e07596c126f2004008/bixbench/zero_shot.py",
+    "https://github.com/Future-House/BixBench/blob/49311180bdacb324c596f2e07596c126f2004008/bixbench/utils.py",
+    "https://github.com/Future-House/BixBench/commit/591e928431f728af1b14ccd89b220da26cb07101",
+    "https://github.com/Future-House/BixBench/blob/591e928431f728af1b14ccd89b220da26cb07101/bixbench/utils.py",
+    "https://github.com/Future-House/BixBench/blob/591e928431f728af1b14ccd89b220da26cb07101/tests/test_parse_response_tags.py"
+  ]
+}
