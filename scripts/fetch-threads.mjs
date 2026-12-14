@@ -27,6 +27,8 @@ function usage() {
     'backfilled from its first thread until a run reaches its newest thread; backfilling repos',
     'share --backfill-limit threads per run (default 100). Caught-up repos are fetched in full.',
     '--repo-order=<file>: a JSON list of repos; backfilling repos listed there go first, in that order.',
+    '--only=<file>: a JSON map of repo to thread numbers; fetch just those threads (a one-off backfill of',
+    '  threads never judged). Use with --full-backfill; other repos and report sources are skipped.',
   ].join('\n'))
   process.exit(1)
 }
@@ -44,6 +46,7 @@ const threadLimit = Number(argValue('--limit') || 0)
 const maxPages = Number(argValue('--max-pages') || 10)
 const backfillLimit = Number(argValue('--backfill-limit') || 100)
 const repoOrderFile = argValue('--repo-order')
+const onlyFile = argValue('--only')
 const token = process.env.GITHUB_TOKEN
 
 if (!runId || !/^\d{6}_\d{6}$/.test(runId)) usage()
@@ -306,7 +309,10 @@ async function buildThread(repo, issue, comments) {
 const watchMap = readWatchMap(watchMapPath)
 const state = readJson(stateFile, {})
 const repoStates = readRepoStates(state)
-const watched = [...watchMap.keys()].filter((repo) => !repoFilter || repo === normalizeRepo(repoFilter))
+const only = onlyFile
+  ? new Map(Object.entries(readJson(onlyFile)).map(([repo, numbers]) => [normalizeRepo(repo), new Set(numbers)]))
+  : null
+const watched = [...watchMap.keys()].filter((repo) => (!repoFilter || repo === normalizeRepo(repoFilter)) && (!only || only.has(repo)))
 if (!sinceArg && !fullBackfill && !state.repos) {
   throw new Error(`Missing fetch state ${stateFile}. Provide --since=<ISO8601>, --full-backfill, or an existing state file.`)
 }
@@ -328,7 +334,8 @@ for (const repo of orderRepos(watched, repoStates, repoOrder)) {
     continue
   }
   const sinceParam = since ? `&since=${encodeURIComponent(since)}` : ''
-  const { items: issues, reachedEnd } = await ghPaginate(`/repos/${repo}/issues?state=all${sinceParam}&sort=updated&direction=asc&per_page=100`, maxPages, budget)
+  const { items: listed, reachedEnd } = await ghPaginate(`/repos/${repo}/issues?state=all${sinceParam}&sort=updated&direction=asc&per_page=100`, maxPages, budget)
+  const issues = only ? listed.filter((issue) => only.get(repo).has(issue.number)) : listed
   let newestUpdatedAt = null
   const comments = await fetchComments(repo, issues)
   const built = await mapLimit(issues, DIFF_CONCURRENCY, (issue) => buildThread(repo, issue, comments.get(issue.number) || []))
@@ -358,7 +365,7 @@ function isReport(issue, source) {
 const reportSources = readJson(reportSourcesPath, {})
 for (const [sourceRepo, source] of Object.entries(reportSources)) {
   const repo = normalizeRepo(sourceRepo)
-  if (repoFilter && repo !== normalizeRepo(repoFilter)) continue
+  if ((repoFilter && repo !== normalizeRepo(repoFilter)) || only) continue
   const since = repoSince(repoStates[repo], { sinceArg, fullBackfill })
   const sinceParam = since ? `&since=${encodeURIComponent(since)}` : ''
   const { items, reachedEnd } = await ghPaginate(`/repos/${repo}/issues?state=all${sinceParam}&sort=updated&direction=asc&per_page=100`, maxPages)
