@@ -204,7 +204,9 @@ for (const { candidate } of confirmedFirst) {
     ...linked.defect,
     evidence_urls: unique([...linked.defect.evidence_urls, candidate.source_url]),
     resolution: candidate.resolution,
-    last_reviewed_at: candidate.reviewed_at,
+    // A duplicate that only adds evidence keeps the record's review date; a change of resolution moves it
+    // (12-15: the home page lists records that changed, not records with one more link).
+    last_reviewed_at: candidate.resolution !== linked.defect.resolution ? candidate.reviewed_at : linked.defect.last_reviewed_at,
     ...(candidate.github_author ? { corroborated_by: corroborators(linked.defect, candidate) } : {}),
   }
   writeJson(linked.file, next)
