@@ -7,9 +7,9 @@ An open record of defects in the benchmarks frontier labs report. It is public i
 
 ## What it tracks
 
-- We watch the GitHub repositories of benchmarks that frontier labs cite when they release models. The list is [config/repo-watch-map.json](config/repo-watch-map.json).
-- An LLM agent (Codex or Claude) judges every issue and pull request in those repositories against written rules ([docs/curation-rules.md](docs/curation-rules.md)): is it a real defect in the current version of the benchmark, which tasks does it affect, and is it fixed.
-- Every judged thread ends with one status:
+- We watch the GitHub repositories of benchmarks that frontier labs cite when they release models. The list is [config/repo-watch-map.json](config/repo-watch-map.json). Benchmarks whose tasks live on Hugging Face are watched there too: [config/hf-watch-map.json](config/hf-watch-map.json).
+- An LLM agent (Codex or Claude) judges, against written rules ([docs/curation-rules.md](docs/curation-rules.md)): every issue and pull request in those repositories; every commit that reached a default branch without a pull request (a direct push or a release commit), one task's part at a time; and every new commit and discussion of the watched Hugging Face datasets. For each: is it a real defect in the current version of the benchmark, which tasks does it affect, and is it fixed.
+- Every judged source (a thread, or one task's part of a commit) ends with one status:
   - `confirmed`: a new defect in the current benchmark. It gets its own record in `defects/`.
   - `duplicate_evidence`: same root cause as an existing defect. It is added to that defect's evidence and not counted again.
   - `not_present`: the claim may have been true once, but the current benchmark no longer has the problem.
@@ -20,10 +20,11 @@ An open record of defects in the benchmarks frontier labs report. It is public i
   - `L1`: the thread itself (body, comments, linked PR) shows the defect.
   - `L2`: the benchmark's source, data or fix diff was read.
   - `L3`: the defect was reproduced by running the benchmark.
-- Resolution:
-  - `found`: no fix yet.
-  - `fixing`: a fix PR is open.
-  - `fixed`: a fix PR was merged, a fix commit landed, or there is other clear evidence the defect no longer exists. A closed issue alone does not count as fixed.
+- Resolution, set by one check: is the defect still in the latest version (the latest release and the default branch)?
+  - `fixed`: it is gone. The record names the commit or pull request that removed it (a fix, or the task's removal) and the first release with it. A closed issue alone does not count as fixed.
+  - `fixing`: it is still there and a pull request that would fix it is open.
+  - `found`: it is still there and no fix is open.
+- A record is checked again whenever its task, the benchmark's shared code or data, its other repositories or Hugging Face data, a new release, or a linked pull request changes. A fixed record is checked again too, so a fix that is reverted turns the record back to `found`.
 - Counts on posttrain.dev and on the benchmark badge are per resolution: distinct affected tasks plus benchmark-level defects. Duplicate threads never add to a count.
 
 ## Limits

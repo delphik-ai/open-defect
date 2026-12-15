@@ -1,10 +1,14 @@
 # Curation rules
 
-How a GitHub issue or pull request becomes an Open Defect record, and how records are counted. Every candidate in `candidates/` and every defect in `defects/` was decided under these rules; the counts on posttrain.dev/benchmarks come from them.
+How a GitHub issue, pull request or commit, or a Hugging Face dataset commit or discussion, becomes an Open Defect record, and how records are counted. Every candidate in `candidates/` and every defect in `defects/` was decided under these rules; the counts on posttrain.dev/benchmarks come from them.
 
 ## Deciding a candidate
 
-Each candidate (`candidates/<run_id>/<source_key>.json`, one GitHub thread) is decided on its own:
+Each candidate (`candidates/<run_id>/<source_key>.json`: one GitHub or Hugging Face thread, or one task's part of a commit) is decided on its own.
+
+Commits are read from the default branch of every watched repository and from every watched Hugging Face dataset: each commit that came in without a pull request (a direct push, a release commit, a dataset revision), split by task, with the open records of that task listed. A part that fixes a shipped defect adds the commit to that defect's record with resolution `fixed`, or confirms the defect as fixed when no record has it; a part that reveals a shipped defect is confirmed; features, rewording, formatting and refactors are rejected. Commits that came in through a pull request are judged as that pull request.
+
+A record's resolution is decided in one place, after it is found: the record is checked against the latest version of its benchmark (the latest release and the default branch), by its own root cause rather than by whether its evidence file changed. Gone: `fixed`, with the commit or pull request that removed it and the first release that has it. Still there with an open pull request that would fix it: `fixing`. Still there otherwise: `found`. The check runs again whenever the record's task, the benchmark's shared code or data, its other sources or a linked pull request changes.
 
 ### 4.1 Decide benchmark attribution.
 This step is a required gate before confirmed or duplicate_evidence.
