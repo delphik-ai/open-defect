@@ -62,7 +62,7 @@ function gitCommit() {
   }
 }
 
-async function request(method, endpoint, body = null, query = '') {
+async function request(method, endpoint, body = null, query = '', prefer = 'return=representation', extraHeaders = {}) {
   const url = `${process.env.NEXT_PUBLIC_SUPABASE_URL}/rest/v1/${endpoint}${query}`
   const response = await fetch(url, {
     method,
@@ -70,7 +70,8 @@ async function request(method, endpoint, body = null, query = '') {
       apikey: process.env.SUPABASE_SECRET_KEY,
       Authorization: `Bearer ${process.env.SUPABASE_SECRET_KEY}`,
       'Content-Type': 'application/json',
-      Prefer: 'return=representation',
+      Prefer: prefer,
+      ...extraHeaders,
     },
     body: body === null ? undefined : JSON.stringify(body),
   })
@@ -81,9 +82,27 @@ async function request(method, endpoint, body = null, query = '') {
   return text ? JSON.parse(text) : null
 }
 
-async function insertRows(endpoint, rows) {
+// Insert or update in place (on the primary key), so a visitor never sees a record missing while a sync runs.
+async function upsertRows(endpoint, rows, onConflict) {
   for (let i = 0; i < rows.length; i += 500) {
-    await request('POST', endpoint, rows.slice(i, i + 500))
+    await request('POST', endpoint, rows.slice(i, i + 500), `?on_conflict=${onConflict}`, 'resolution=merge-duplicates,return=minimal')
+  }
+}
+
+async function getAll(endpoint, query) {
+  const out = []
+  for (let from = 0; ; from += 1000) {
+    const rows = await request('GET', endpoint, null, query, 'count=none', { 'Range-Unit': 'items', Range: `${from}-${from + 999}` })
+    out.push(...rows)
+    if (rows.length < 1000) return out
+  }
+}
+
+const inList = (values) => `(${values.map((v) => `"${String(v).replace(/(["\\])/g, '\\$1')}"`).join(',')})`
+
+async function deleteIn(endpoint, column, values, extra = '') {
+  for (let i = 0; i < values.length; i += 50) {
+    await request('DELETE', endpoint, null, `?${column}=in.${encodeURIComponent(inList(values.slice(i, i + 50)))}${extra}`, 'return=minimal')
   }
 }
 
@@ -126,11 +145,10 @@ const [run] = await request('POST', 'open_defect_sync_runs', {
 })
 
 try {
-  await request('DELETE', 'open_defect_artifact_tasks', null, '?artifact_id=not.is.null')
-  await request('DELETE', 'open_defect_artifacts', null, '?id=not.is.null')
-
+  // Upsert the new set, then delete only what left it. Until 12-15 this deleted every row first and inserted again,
+  // so for the minute a sync ran (or for good, when it failed half way) the site showed missing records and 404s.
   const artifactRows = artifacts.map((artifact) => ({ ...artifact, sync_run_id: run.id }))
-  await insertRows('open_defect_artifacts', artifactRows)
+  await upsertRows('open_defect_artifacts', artifactRows, 'id')
 
   const taskRows = []
   for (const artifact of artifacts) {
@@ -146,7 +164,22 @@ try {
       })
     }
   }
-  await insertRows('open_defect_artifact_tasks', taskRows)
+  await upsertRows('open_defect_artifact_tasks', taskRows, 'artifact_id,task_name')
+
+  // Remove links and records that are no longer in the files.
+  const wantLinks = new Set(taskRows.map((r) => `${r.artifact_id}\u0000${r.task_name}`))
+  const staleLinks = new Map()
+  for (const r of await getAll('open_defect_artifact_tasks', '?select=artifact_id,task_name')) {
+    if (wantLinks.has(`${r.artifact_id}\u0000${r.task_name}`)) continue
+    if (!staleLinks.has(r.artifact_id)) staleLinks.set(r.artifact_id, [])
+    staleLinks.get(r.artifact_id).push(r.task_name)
+  }
+  for (const [artifactId, names] of staleLinks) {
+    await deleteIn('open_defect_artifact_tasks', 'task_name', names, `&artifact_id=eq.${encodeURIComponent(artifactId)}`)
+  }
+  const wantIds = new Set(artifactRows.map((r) => r.id))
+  const staleIds = (await getAll('open_defect_artifacts', '?select=id')).map((r) => r.id).filter((id) => !wantIds.has(id))
+  await deleteIn('open_defect_artifacts', 'id', staleIds)
 
   // Health baseline: a benchmark is audited once every repo it is watched through has been
   // fetched to the end (committed fetch state, so a newly onboarded repo counts from the run
@@ -173,6 +206,8 @@ try {
     target,
     artifacts: artifactRows.length,
     task_links: taskRows.length,
+    removed_records: staleIds.length,
+    removed_task_links: [...staleLinks.values()].reduce((n, v) => n + v.length, 0),
     benchmark_baselines_updated: baselines,
     watched_benchmarks_missing_in_db: missingBenchmarks,
     summary,
