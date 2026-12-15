@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { isSourceUrl, parseGithubSourceUrl, taskPathKey } from './lib/artifact-keys.mjs'
+import { creditProblem } from './lib/credit.mjs'
 
 const root = process.cwd()
 const defectsDir = path.join(root, 'defects')
@@ -121,6 +122,9 @@ function validateDefect(file) {
   requireUrl(file, item, 'canonical_source_url')
   requireIsoDate(file, item, 'first_reported_at')
   requireIsoDate(file, item, 'last_reviewed_at')
+
+  const credit = creditProblem(item)
+  if (credit) errors.push(`${rel(file)}: ${credit}`)
 
   if (Array.isArray(item.evidence_urls)) {
     for (const url of item.evidence_urls) {

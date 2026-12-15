@@ -21,7 +21,7 @@ An open record of defects in the benchmarks frontier labs cite: what was reporte
   - `fixed`: no. It was fixed, or the task was removed.
 - `audit_level`: how far the check went. `L1` read the thread, `L2` read the source or the fix, `L3` reproduced it by running the benchmark.
 - `canonical_source_url`: the issue, pull request or commit the record is filed under. `evidence_urls`: everything else that was read.
-- `reported_by`: the GitHub user who opened the canonical issue or pull request. This is who gets credit.
+- `reported_by`: the GitHub user who opened the first issue or pull request about the defect. This is who gets credit.
 - Reports with the same root cause share one record.
 
 ## Report or correct
@@ -38,10 +38,19 @@ More in [CONTRIBUTING.md](CONTRIBUTING.md).
 - Verdicts are made by an LLM and can be wrong.
 - Only public GitHub and Hugging Face sources are read.
 - A benchmark with no records may simply not have been read yet.
-- About 400 older records were imported from an earlier version of this ledger. They carry a `migration` object.
+- For about 400 older records, `audit_level` was filled in afterwards, not recorded when they were judged. They carry a `migration` object.
 
 ## License
 
 - Code: Apache-2.0, see [LICENSE](LICENSE).
 - Text written by Delphik: CC BY 4.0, see [DATA_LICENSE.md](DATA_LICENSE.md). Text copied from upstream keeps its original terms.
-- To cite: [CITATION.cff](CITATION.cff).
+- To cite, use [CITATION.cff](CITATION.cff) or:
+
+  ```bibtex
+  @misc{opendefect,
+    title        = {Open Defect: an open record of defects in the benchmarks frontier labs cite},
+    author       = {Delphik},
+    year         = {2026},
+    howpublished = {\url{https://posttrain.dev/open-defect}}
+  }
+  ```
