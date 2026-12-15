@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/LiveCodeBench/LiveCodeBench/pull/171",
+  "repo": "livecodebench/livecodebench",
+  "source_type": "github_pr",
+  "github_number": 171,
+  "title": "fix(stdio): rebind stdout aliases before each program execution",
+  "body": "Fixes #167.\n\n`Capturing` replaced `sys.stdout` only after the submitted module had already executed, so a solution using `from sys import stdout` kept the original stream and its output was lost. Compile and run the program inside the captured context for each case, so module-level stdout aliases bind to the active stream.\n\n## Tests\n\n`pytest -q tests/test_stdio_imports.py` → 10 passed.\n",
+  "comments": [
+    {
+      "url": "https://github.com/LiveCodeBench/LiveCodeBench/pull/171#issuecomment-7720985995",
+      "user": "bosprimigenious",
+      "author_association": "NONE",
+      "created_at": "2026-12-15T02:20:09Z",
+      "updated_at": "2026-12-15T02:20:09Z",
+      "body": "Friendly ping for review — this rebinds stdout aliases before each program execution; clean CI, no conflicts. Happy to adjust anything. (Related: #169 and #170.)"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/lcb_runner/evaluation/testing_util.py b/lcb_runner/evaluation/testing_util.py\nindex ecc89474..9a35ffdd 100644\n--- a/lcb_runner/evaluation/testing_util.py\n+++ b/lcb_runner/evaluation/testing_util.py\n@@ -319,15 +319,6 @@ def grade_stdio(\n     ## we wrap the given code inside another function\n     code = make_function(code)\n \n-    compiled_sol = compile_code(code, timeout)\n-    if compiled_sol is None:\n-        return\n-\n-    method = get_function(compiled_sol, \"wrapped_function\")\n-\n-    if method is None:\n-        return\n-\n     all_results = []\n     total_execution_time = 0\n     for idx, (gt_inp, gt_out) in enumerate(zip(all_inputs, all_outputs)):\n@@ -337,9 +328,20 @@ def grade_stdio(\n         signal.alarm(timeout)\n         with Capturing() as captured_output:\n             try:\n-                start = time.time()\n-                call_method(method, gt_inp)\n-                total_execution_time += time.time() - start\n+                def run_program():\n+                    nonlocal total_execution_time\n+                    # Imports may bind stdin/stdout aliases at module scope.\n+                    # Initialize a fresh program with this case's streams active.\n+                    compiled_sol = compile_code(code, timeout)\n+                    method = get_function(compiled_sol, \"wrapped_function\")\n+                    if method is None:\n+                        raise ValueError(\"Missing wrapped_function\")\n+                    signal.alarm(timeout)\n+                    start = time.time()\n+                    method()\n+                    total_execution_time += time.time() - start\n+\n+                call_method(run_program, gt_inp)\n                 # reset the alarm\n                 signal.alarm(0)\n             except Exception as e:\ndiff --git a/tests/test_stdio_imports.py b/tests/test_stdio_imports.py\nnew file mode 100644\nindex 00000000..7bd8cfda\n--- /dev/null\n+++ b/tests/test_stdio_imports.py\n@@ -0,0 +1,77 @@\n+import signal\n+import unittest\n+\n+from lcb_runner.evaluation.testing_util import grade_stdio, timeout_handler\n+\n+\n+class StdioImportsTests(unittest.TestCase):\n+    def setUp(self):\n+        self.previous_handler = signal.signal(signal.SIGALRM, timeout_handler)\n+        self.addCleanup(signal.signal, signal.SIGALRM, self.previous_handler)\n+\n+    def check_program(self, code, expected=True):\n+        grades, _ = grade_stdio(code, [\"2 3\", \"4 5\", \"7 8\"], [\"6\", \"20\", \"56\"], 3)\n+        self.assertEqual(grades, [True] * 3 if expected else [-2])\n+\n+    def test_stdout_alias_is_bound_during_capture_for_every_case(self):\n+        self.check_program(\n+            \"from sys import stdout\\na,b=map(int,input().split())\\n\"\n+            \"stdout.write(str(a*b)+'\\\\n')\"\n+        )\n+\n+    def test_renamed_alias_and_nested_function(self):\n+        self.check_program(\n+            \"from sys import stdout as output\\n\"\n+            \"def answer(value):\\n    output.write(str(value)+'\\\\n')\\n\"\n+            \"a,b=map(int,input().split())\\nanswer(a*b)\"\n+        )\n+\n+    def test_stdin_alias_is_bound_to_each_cases_input(self):\n+        self.check_program(\n+            \"from sys import stdin, stdout\\n\"\n+            \"a,b=map(int,stdin.readline().split())\\nstdout.write(str(a*b))\"\n+        )\n+\n+    def test_module_attribute_control(self):\n+        self.check_program(\n+            \"import sys\\na,b=map(int,input().split())\\nsys.stdout.write(str(a*b))\"\n+        )\n+\n+    def test_wrong_answer_is_still_rejected(self):\n+        self.check_program(\n+            \"from sys import stdout\\na,b=map(int,input().split())\\nstdout.write(str(a+b))\",\n+            expected=False,\n+        )\n+\n+    def test_wildcard_import_remains_legal(self):\n+        self.check_program(\n+            \"from math import *\\na,b=map(int,input().split())\\nprint(prod([a,b]))\"\n+        )\n+\n+    def test_import_order_preserves_local_rebinding(self):\n+        self.check_program(\n+            \"a,b=map(int,input().split())\\nsys = a*b\\n\"\n+            \"def result():\\n    return sys\\nprint(result())\"\n+        )\n+\n+    def test_imports_stay_visible_to_global_declarations(self):\n+        self.check_program(\n+            \"import math as maths\\ndef solve():\\n    global maths\\n\"\n+            \"    a,b=map(int,input().split())\\n    print(maths.prod([a,b]))\\nsolve()\"\n+        )\n+\n+    def test_wildcard_import_order_preserves_shadowing(self):\n+        self.check_program(\n+            \"import math as pi\\nfrom math import *\\n\"\n+            \"a,b=map(int,input().split())\\nprint(int(pi*0)+a*b)\"\n+        )\n+\n+    def test_module_globals_still_contain_import_aliases(self):\n+        self.check_program(\n+            \"import math as maths\\na,b=map(int,input().split())\\n\"\n+            \"print(globals()['maths'].prod([a,b]))\"\n+        )\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "open",
+  "github_created_at": "2026-11-11T14:07:12Z",
+  "github_updated_at": "2026-12-15T02:20:09Z",
+  "github_author": "bosprimigenious",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "livecodebench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "livecodebench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "livecodebench__livecodebench__livecodebench__issue-167",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "LiveCodeBench's standard I/O grader can return Wrong Answer for a correct submission that writes through a module-level alias imported with `from sys import stdout`, because the alias retains the original stream and its output escapes capture.",
+  "decision_note": "The official README and dataset loader tie the shared standard I/O grader to the LiveCodeBench code generation release line. In the default-branch grader, `make_function` keeps top-level imports at module scope and `grade_stdio` executes the submitted module before `Capturing` replaces `sys.stdout`. Writes through the imported alias therefore bypass capture, matching issue #167's reported Wrong Answer on Codeforces `1873_A`. The PR diff moves module execution inside the capture for every test case and adds a regression test that exercises the same alias across multiple cases. PR #171 is open and unmerged.",
+  "reviewed_at": "2026-12-15T14:34:28Z",
+  "checked_urls": [
+    "https://github.com/LiveCodeBench/LiveCodeBench/pull/171",
+    "https://github.com/LiveCodeBench/LiveCodeBench/issues/167",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/README.md#L49-L62",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/benchmarks/code_generation.py#L124-L135",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/testing_util.py",
+    "https://github.com/LiveCodeBench/LiveCodeBench/commit/2517587c8a9a437dd6dc489992a1100a240268c2",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/2517587c8a9a437dd6dc489992a1100a240268c2/lcb_runner/evaluation/testing_util.py#L310-L346",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/2517587c8a9a437dd6dc489992a1100a240268c2/tests/test_stdio_imports.py"
+  ]
+}

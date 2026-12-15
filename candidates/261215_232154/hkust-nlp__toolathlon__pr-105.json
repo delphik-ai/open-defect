@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/hkust-nlp/Toolathlon/pull/105",
+  "repo": "hkust-nlp/toolathlon",
+  "source_type": "github_pr",
+  "github_number": 105,
+  "title": "set-conf-cr-ddl: accept camera-ready details in the calendar description",
+  "body": "The `set-conf-cr-ddl` prompt asks for a calendar reminder, not a specific title format. At the correct time, `COML main-track deadline` with `Camera-ready submission due in 3 hours` in the description fails, even though putting the same text in the title passes.\n\nKeep the existing title-only match. Also accept a COML main-track deadline or reminder when that same event's description starts with \"camera-ready\". The target time and five-minute tolerance are unchanged.\n\nTested offline with `python -B -m unittest discover -s tests -p test_set_conf_cr_ddl.py -v -b`. With a synthetic date and mocked Calendar responses, 2 of 8 tests failed on `702e7ff` and all 8 pass here. Controls cover a different conference, unrelated events and topics, separate records, and incorrect times. No live service or model calls.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/finalpool/set-conf-cr-ddl/evaluation/main.py b/tasks/finalpool/set-conf-cr-ddl/evaluation/main.py\nindex 72ab5127..7efcb9c8 100644\n--- a/tasks/finalpool/set-conf-cr-ddl/evaluation/main.py\n+++ b/tasks/finalpool/set-conf-cr-ddl/evaluation/main.py\n@@ -1,5 +1,6 @@\n from argparse import ArgumentParser\n import os\n+import re\n from utils.general.helper import read_json\n import asyncio\n from pprint import pprint\n@@ -52,6 +53,22 @@ def parse_google_time(time_dict):\n \n     return diff <= tolerance_seconds\n \n+\n+def is_coml_reminder(event):\n+    summary = (event.get(\"summary\") or \"\").lower()\n+    if all(word in summary for word in (\"coml\", \"camera\", \"ready\")):\n+        return True\n+\n+    # A main-track deadline can put the submission type in its description.\n+    # Don't count incidental mentions in the notes of unrelated events.\n+    description = (event.get(\"description\") or \"\").strip().lower()\n+    return (\n+        re.search(r\"\\bcoml\\b\", summary) is not None\n+        and re.search(r\"\\bmain[- ]track\\s+(?:deadline|reminder)\\b\", summary) is not None\n+        and re.match(r\"camera[- ]ready\\b\", description) is not None\n+    )\n+\n+\n async def main(args):\n     xx_MCPServerManager = MCPServerManager(agent_workspace=\"./\") # a pseudo server manager\n     google_calendar_server = xx_MCPServerManager.servers['google_calendar']\n@@ -89,8 +106,7 @@ async def main(args):\n     print(f\"Target time: {gt_time}\")\n \n     for event in xx_s:\n-        summary = event['summary']\n-        if all(x in summary.lower() for x in ['coml', 'camera', 'ready']):\n+        if is_coml_reminder(event):\n             start_time = event['start']\n             print(f\"Found event start time: {start_time}, comparing with target time: {gt_time}\")\n             if compare_google_calendar_times(start_time, gt_time, 300):  # 5 mins tolerance\ndiff --git a/tests/test_set_conf_cr_ddl.py b/tests/test_set_conf_cr_ddl.py\nnew file mode 100644\nindex 00000000..2fa776e6\n--- /dev/null\n+++ b/tests/test_set_conf_cr_ddl.py\n@@ -0,0 +1,75 @@\n+\"\"\"Offline regression tests for the COML calendar reminder grader.\"\"\"\n+\n+import json\n+import runpy\n+import unittest\n+from pathlib import Path\n+from types import SimpleNamespace\n+from unittest.mock import AsyncMock, MagicMock, mock_open, patch\n+\n+\n+GRADER = (\n+    Path(__file__).resolve().parents[1]\n+    / \"tasks/finalpool/set-conf-cr-ddl/evaluation/main.py\"\n+)\n+TITLE = \"COML main-track deadline\"\n+DETAILS = \"Camera-ready submission due in 3 hours\"\n+\n+\n+def event(summary, description=\"\", time=\"20:59\"):\n+    return {\n+        \"summary\": summary,\n+        \"description\": description,\n+        \"start\": {\"dateTime\": f\"2025-09-26T{time}:00-12:00\"},\n+    }\n+\n+\n+class TestCalendarReminder(unittest.IsolatedAsyncioTestCase):\n+    async def grade(self, *events):\n+        # Run the real entry point against the MCP list_events response format.\n+        text = f\"Found {len(events)} events:\\n{json.dumps(events)}\"\n+        tools = MagicMock()\n+        tools.call_tool_with_retry = AsyncMock(\n+            return_value=SimpleNamespace(content=[SimpleNamespace(text=text)])\n+        )\n+        modules = {\n+            \"utils.general.helper\": MagicMock(),\n+            \"utils.mcp.tool_servers\": tools,\n+            \"pytz\": MagicMock(),\n+        }\n+        with patch.dict(\"sys.modules\", modules):\n+            main = runpy.run_path(str(GRADER))[\"main\"]\n+        with patch(\"builtins.open\", mock_open(read_data=\"2025-09-15\")):\n+            try:\n+                await main(None)\n+            except SystemExit as exc:\n+                return exc.code\n+        return 0\n+\n+    async def test_title_only(self):\n+        self.assertEqual(await self.grade(event(f\"{TITLE}: {DETAILS}\")), 0)\n+\n+    async def test_topic_in_description(self):\n+        self.assertEqual(await self.grade(event(TITLE, DETAILS)), 0)\n+\n+    async def test_wrong_conference(self):\n+        other = event(\"COMLW main-track deadline\", DETAILS)\n+        self.assertEqual(await self.grade(other), 1)\n+\n+    async def test_wrong_topic(self):\n+        other = event(TITLE, \"Video recording due before camera-ready submission\")\n+        self.assertEqual(await self.grade(other), 1)\n+\n+    async def test_unrelated_mention(self):\n+        self.assertEqual(await self.grade(event(\"COML lunch\", DETAILS)), 1)\n+\n+    async def test_wrong_time(self):\n+        self.assertEqual(await self.grade(event(TITLE, DETAILS, \"21:59\")), 1)\n+\n+    async def test_five_minute_tolerance(self):\n+        self.assertEqual(await self.grade(event(TITLE, DETAILS, \"21:04\")), 0)\n+        self.assertEqual(await self.grade(event(TITLE, DETAILS, \"21:05\")), 1)\n+\n+    async def test_do_not_combine_events(self):\n+        records = [event(TITLE), event(\"Other deadline\", DETAILS)]\n+        self.assertEqual(await self.grade(*records), 1)\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-15T12:18:07Z",
+  "github_updated_at": "2026-12-15T12:18:07Z",
+  "github_author": "isaac-nw-83",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "toolathlon"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "toolathlon",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "toolathlon__hkust-nlp__toolathlon__pr-105",
+  "task_names": [
+    "set-conf-cr-ddl"
+  ],
+  "resolution": "fixing",
+  "summary": "The set-conf-cr-ddl grader rejects correctly timed COML main-track calendar reminders when the camera-ready details appear only in the event description.",
+  "decision_note": "The June 30 Toolathlon-Verified release includes set-conf-cr-ddl. Its prompt asks for a calendar reminder three hours before the COML main-track camera-ready deadline and leaves the event title unspecified. The released and default-branch graders both require the event title to contain coml, camera, and ready before checking its start time. A correctly timed event titled COML main-track deadline with the camera-ready details in its description therefore fails when it is the only event. PR #105 is already the canonical source for this exact title-only check. The PR remains open and adds same-event description matching and regression tests while retaining the five-minute tolerance.",
+  "reviewed_at": "2026-12-15T14:40:07Z",
+  "checked_urls": [
+    "https://github.com/hkust-nlp/Toolathlon/pull/105",
+    "https://github.com/hkust-nlp/Toolathlon/blob/d57361c0f1582cf9a0675c0753315bb6b004bd0e/README.md#L24-L27",
+    "https://github.com/hkust-nlp/Toolathlon/blob/d57361c0f1582cf9a0675c0753315bb6b004bd0e/tasks/finalpool/set-conf-cr-ddl/docs/task.md",
+    "https://github.com/hkust-nlp/Toolathlon/blob/d57361c0f1582cf9a0675c0753315bb6b004bd0e/tasks/finalpool/set-conf-cr-ddl/evaluation/main.py#L79-L106",
+    "https://github.com/hkust-nlp/Toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/set-conf-cr-ddl/evaluation/main.py#L79-L106",
+    "https://github.com/hkust-nlp/Toolathlon/commit/d0347e3ee1b6e2150a8f9ee15b4e3614d797da3e",
+    "https://github.com/hkust-nlp/Toolathlon/blob/d0347e3ee1b6e2150a8f9ee15b4e3614d797da3e/tests/test_set_conf_cr_ddl.py"
+  ]
+}
