@@ -30,14 +30,14 @@ An open record of defects in the benchmarks frontier labs cite: what was reporte
 
 ```text
 defects/      one JSON file per confirmed defect
-              defects/<benchmark>/tasks/<task>/        a defect in one task
-              defects/<benchmark>/tasks/_multi-task/   a defect in several tasks
-              defects/<benchmark>/common/              a benchmark-level defect (shared harness, grader or data)
-candidates/   every judged source with its status, including the ones that are not defects
+                <benchmark>/tasks/<task>/       a defect in one task
+                <benchmark>/tasks/_multi-task/  a defect in several tasks
+                <benchmark>/common/             a benchmark-level defect
+candidates/   every judged source with its status, defect or not
 config/       repositories and datasets watched for each benchmark
 docs/         the judging rules
 schemas/      JSON schemas of both file types
-scripts/      fetch threads, prepare candidates, apply verdicts, validate, load the site database
+scripts/      fetch threads, prepare candidates, apply verdicts, validate
 data/         fetch cursor of the thread reader
 sql/          tables the site reads
 ```
