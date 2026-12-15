@@ -1,16 +1,16 @@
 # Curation rules
 
-How a GitHub issue, pull request or commit, or a Hugging Face dataset commit or discussion, becomes an Open Defect record, and how records are counted. Every candidate in `candidates/` and every defect in `defects/` was decided under these rules; the counts on posttrain.dev/benchmarks come from them.
+How a GitHub issue, pull request or commit, or a Hugging Face dataset commit, becomes an Open Defect record, and how records are counted. Every candidate in `candidates/` and every defect in `defects/` was decided under these rules; the counts on posttrain.dev/benchmarks come from them.
 
 ## Deciding a candidate
 
-Each candidate (`candidates/<run_id>/<source_key>.json`: one GitHub or Hugging Face thread, or one task's part of a commit) is decided on its own.
+Each candidate (`candidates/<run_id>/<source_key>.json`: one GitHub issue or pull request, or one task's part of a GitHub or Hugging Face commit) is decided on its own, in the six steps below.
 
 Commits are read from the default branch of every watched repository and from every watched Hugging Face dataset: each commit that came in without a pull request (a direct push, a release commit, a dataset revision), split by task, with the open records of that task listed. A part that fixes a shipped defect adds the commit to that defect's record with resolution `fixed`, or confirms the defect as fixed when no record has it; a part that reveals a shipped defect is confirmed; features, rewording, formatting and refactors are rejected. Commits that came in through a pull request are judged as that pull request.
 
 A record's resolution is decided in one place, after it is found: the record is checked against the latest version of its benchmark (the latest release and the default branch), by its own root cause rather than by whether its evidence file changed. Gone: `fixed`, with the commit or pull request that removed it and the first release that has it. Still there with an open pull request that would fix it: `fixing`. Still there otherwise: `found`. The check runs again whenever the record's task, the benchmark's shared code or data, its other sources or a linked pull request changes.
 
-### 4.1 Decide benchmark attribution.
+### 1. Decide benchmark attribution.
 This step is a required gate before confirmed or duplicate_evidence.
 `candidate_benchmark_names` is a repo-derived candidate list, not benchmark attribution evidence.
 If one GitHub repo contains multiple benchmark seeds/splits/versions/variants, first prove the exact current variant from thread/source/task evidence.
@@ -22,15 +22,15 @@ If one GitHub repo contains multiple benchmark seeds/splits/versions/variants, f
 - For the Spider2 repo, distinguish Spider2-DBT from Spider2-Snow/Snowflake.
 - If a GitHub repo is shared by multiple benchmark variants, count only the current variant. Example: Spider2-Snow/Snowflake credential issues from `xlang-ai/spider2` are not `spider2-dbt` defects.
 - If the thread is outside the current benchmark seed/split/version, set terminal_status=out_of_scope.
-- For a benchmark without imported Harbor tasks (DB `is_stub`, no task count on the list), the current variant is its release line: its public releases up to the latest one. A thread about an older release of that line counts if the defect shipped in a public release; if a merged fix or commit has removed it since, it is confirmed with resolution fixed.
+- For a benchmark without imported Harbor tasks (no task count on posttrain.dev/benchmarks), the current variant is its release line: its public releases up to the latest one. A thread about an older release of that line counts if the defect shipped in a public release; if a merged fix or commit has removed it since, it is confirmed with resolution fixed.
 - If variant attribution cannot be proven, the candidate cannot end as confirmed or duplicate_evidence. Read more source/task evidence; if still unresolved, end as unverified or out_of_scope.
 
-### 4.2 Choose the required audit_level first.
+### 2. Choose the required audit_level first.
 Use the Audit Levels section below. Decide the required level before writing terminal_status.
 Social proof means at least one of: merged upstream fix, maintainer acknowledgement, maintainer-authored fix PR, added upstream regression test, or clear upstream source/dataset diff.
 A high-fanout claim without social proof requires L3; without L3 reproduction it must end as unverified.
 
-### 4.3 Decide scope and candidate task_names.
+### 3. Decide scope and candidate task_names.
 - task_specific: maps to at least one current benchmark task row. Write affected task names in `task_names`.
 - benchmark_level: affects shared harness/dataset/evaluator behavior, not one task. `task_names` must be `[]`.
 - out_of_scope: outside this benchmark seed/split/version; also used for outside benchmark defect scope. `task_names` must be `[]`.
@@ -39,7 +39,7 @@ A task_specific candidate cannot end as confirmed or duplicate_evidence without 
 Use current benchmark task names. If multiple tasks are affected, put every affected task in the array.
 For a benchmark without imported Harbor tasks, use the upstream dataset's task/instance/question id as the task name.
 
-### 4.4 Compare with existing defects artifacts. This step decides canonical-vs-duplicate only.
+### 4. Compare with existing defects artifacts. This step decides canonical-vs-duplicate only.
 - For task_specific candidates, first inspect artifacts for the same benchmark and related `task_names`.
 - For benchmark_level candidates, first inspect `defects/<benchmark_name>/common/` artifacts for the same benchmark.
 - If the same root cause already exists, the terminal_status candidate is duplicate_evidence.
@@ -47,8 +47,8 @@ For a benchmark without imported Harbor tasks, use the upstream dataset's task/i
 - If no same root cause exists, the terminal_status candidate is confirmed.
 - If ambiguous, open the existing canonical artifact's `canonical_source_url` and `evidence_urls`.
 
-### 4.5 Execute the audit required by 4.2.
-This step must be completed before writing the candidate JSON in step 5.
+### 5. Execute the audit required by step 2.
+Complete it before the candidate's decision is written.
 - L1: verify the required evidence in thread body/comments/linked PR.
 - L2: read the required PR diff/source/task artifact/task table and record URLs in `checked_urls`.
 - L3: verify reproduction command, Docker/Harbor run, or equivalent reproduction evidence and record it in `checked_urls` and `decision_note`.
@@ -69,12 +69,13 @@ Both require completed audit evidence.
 
 Final status values: confirmed / duplicate_evidence / not_present / unverified / out_of_scope / rejected.
 
-### 4.6 Decide resolution.
-- found: defect is still open.
-- fixing: a fix PR is open; a fix is in progress.
-- fixed: merged PR, fix commit, clear fix evidence exists.
+### 6. Decide resolution.
+Judge against the latest version of the benchmark (its latest release and its default branch):
+- fixed: the defect is gone. Name the commit or pull request that removed it (a fix, or the removal of the task).
+- fixing: the defect is still there and a pull request that would fix it is open.
+- found: the defect is still there and no fix is open.
 
-If a GitHub issue is still open but a fix PR/commit is clear, use fixed.
+A closed issue alone is not a fix; an issue still open whose fix has landed is fixed. Another benchmark (another version line in its own repository, a sibling set sharing a repository) changing or dropping the task does not change this benchmark's resolution. After a record is created, the status check described above sets its resolution again whenever one of its sources changes.
 
 ### Decision fields
 Every committed candidate must include these final decision fields.
@@ -120,16 +121,18 @@ JSON schemas and validation:
 
 `run_id` uses the `YYMMDD_HHMMSS` format.
 
-Build `source_key` from the GitHub source URL. `scripts/prepare-candidates.mjs` owns generation.
+Build `source_key` from the source. `scripts/prepare-candidates.mjs` owns generation for threads.
 
 ```text
-<owner>__<repo>__<issue|pr>-<number>
+<owner>__<repo>__<issue|pr>-<number>                 a GitHub issue or pull request
+<owner>__<repo>__commit-<sha12>__<part>              one task's part of a GitHub commit
+hf-<owner>__<dataset>__commit-<sha12>__<part>        one part of a Hugging Face dataset commit
 ```
 
 By default, `source_key` and `defect_key` are the same.
-The difference is usage: `source_key` names the GitHub thread candidate file, while `defect_key` names the canonical defect file.
-If one GitHub thread represents one canonical defect, `defect_key` exactly equals `source_key`.
-Only append a suffix to `defect_key` when one GitHub thread contains multiple distinct canonical defect root causes.
+The difference is usage: `source_key` names the candidate file, while `defect_key` names the canonical defect file.
+If one source represents one canonical defect, `defect_key` exactly equals `source_key`.
+Only append a suffix to `defect_key` when one source contains multiple distinct canonical defect root causes.
 
 Examples:
 
@@ -138,7 +141,7 @@ candidates/260608_183000/swe-bench__swe-bench__issue-294.json
 candidates/260608_183000/swe-bench__swe-bench__pr-171.json
 ```
 
-Stores a GitHub issue/PR candidate and its final decision. Non-defects still stay in candidates.
+Stores one candidate (a thread, or one part of a commit) and its final decision. Non-defects still stay in candidates.
 
 ```json
 {
@@ -214,14 +217,16 @@ Path rules:
 - If `scope=task_specific` and there are at least two tasks, use exactly `defects/<benchmark_name>/tasks/_multi-task/<defect_key>.json`
 - `task_path_key` is `encodeURIComponent(task_name)`.
 
-Build `defect_key` from the canonical source URL. By default, it uses the same format as a candidate `source_key`.
+Build `defect_key` from the canonical source. By default, it uses the same format as a candidate `source_key`.
 
 ```text
 <owner>__<repo>__<issue|pr>-<number>
+<owner>__<repo>__commit-<sha12>__<part>
+hf-<owner>__<dataset>__commit-<sha12>__<part>
 ```
 
 In the default case, `defect_key = source_key`.
-Only in the exceptional case where one GitHub thread contains multiple distinct canonical defect root causes, append a short root-cause suffix.
+Only in the exceptional case where one source contains multiple distinct canonical defect root causes, append a short root-cause suffix.
 
 ```text
 <owner>__<repo>__<issue|pr>-<number>__<short-root-cause>
@@ -258,8 +263,8 @@ Rules:
 
 - Only `confirmed` candidates create new defect artifacts.
 - `duplicate_evidence` only updates an existing defect's `evidence_urls`.
-- The canonical source defaults to the first in-scope defect issue.
-- Later issues/PRs do not replace the canonical source, even when clearer; add them to `evidence_urls`.
+- The canonical source is the thread or commit the record was created from. It does not change (the `id` is built from it); other threads and commits about the same root cause are added to `evidence_urls`.
+- `reported_by` names the author of the earliest-opened thread about the defect, the canonical source or a thread linked to it as duplicate evidence; the other reporters are in `corroborated_by`. A record created from a commit has no `reported_by`.
 - Task-specific defects list affected tasks in `task_names`.
 - Benchmark-level defects use `task_names: []`.
 - `scripts/validate-artifacts.mjs` enforces filename, id, and path rules.
@@ -285,7 +290,7 @@ Rules:
 
 The mapping key is GitHub repo `owner/repo`. The script normalizes it to lowercase.
 The mapping value is an array of candidate benchmark names.
-Codex reads thread/source/task evidence and decides the final `benchmark_name`.
+The judge (an LLM agent, Codex or Claude) reads thread/source/task evidence and decides the final `benchmark_name`.
 
 Repos to watch:
 - The benchmark's official repo, and official repos that fix its tasks, graders or data (for example `harbor-framework/terminal-bench-2-1`).
@@ -296,9 +301,7 @@ Repos not to watch:
 - Repos for another version line only. Map each line to its own row: `harbor-framework/terminal-bench` (TB3/4) to `terminal-bench-3-4`, not to the TB2 row `terminal-bench`.
 - Third-party variants, run tools and paper-artifact repos.
 
-Adding a repo needs nothing else: the next run starts its backfill, and its benchmarks get a health baseline once it is caught up.
-When a benchmark is added to a repo already watched, delete that repo's entry in `data/github-fetch-state.json` so its threads are judged again from the start.
-If a benchmark row is missing from the DB, `sync:db` reports it in `watched_benchmarks_missing_in_db`.
+Adding a repo needs nothing else: the next run reads its threads from the first one.
 
 ## Audit Levels
 
@@ -330,13 +333,13 @@ Harbor:
 - Use local `-p` only when the needed benchmark/variant/task is not in the registry, or when L3 needs a custom pre/post reproduction fixture.
 - If a Harbor run fails because of missing local prerequisites such as `git-lfs`, install/fix the prerequisite, clear the bad task cache, and rerun before deciding terminal_status.
 - Put benchmark-specific legacy adapter commands in `scripts/run-l3-harbor.mjs`.
-- `scripts/run-l3-harbor.mjs` is only a helper; Codex must still verify that the run observes the claimed defect behavior.
+- `scripts/run-l3-harbor.mjs` is only a helper; the judge must still verify that the run observes the claimed defect behavior.
 - If an adapter emits legacy Terminal-Bench tasks, migrate them before running Harbor and add task package names before building the dataset.
 - A failed adapter setup, missing credential, missing official dataset artifact, or Docker build failure is not L3 reproduction. Record the blocker in `decision_note` and leave the candidate unverified unless another valid audit level proves it.
 
 ## Counting Rules
 
-- Health count is not raw GitHub thread count.
+- The defect count is not a count of GitHub threads.
 - Task-specific defects count affected current task rows.
 - Benchmark-level defects count as one canonical defect.
 - Duplicate/fix/follow-up threads are evidence for the canonical defect, not separate counts.
