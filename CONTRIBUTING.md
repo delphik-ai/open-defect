@@ -13,13 +13,13 @@ There are two ways to help: report a defect, or correct an entry.
 
 - Use the [correction form](https://github.com/delphik-ai/open-defect/issues/new?template=correction.yml): link the record (a posttrain.dev URL or the path of the file in `defects/` or `candidates/`), say what is wrong, and add the evidence (GitHub links, commits, or a run anyone can repeat).
 - Typical corrections: wrong status, wrong benchmark or task attribution, wrong resolution, missing fix link, a summary that misstates the defect.
-- A benchmark that frontier labs report is missing: use the [benchmark request form](https://github.com/delphik-ai/open-defect/issues/new?template=benchmark-request.yml).
+- A benchmark that frontier labs cite is missing: use the [benchmark request form](https://github.com/delphik-ai/open-defect/issues/new?template=benchmark-request.yml).
 
 ## Who reviews
 
 - Delphik maintains this repository and reviews its issues and pull requests.
 - Judging runs on a schedule, not on demand. There is no fixed turnaround time.
-- Judgments are made by an LLM (Codex) against the written rules in [docs/curation-rules.md](docs/curation-rules.md). They can be wrong; that is what the correction form is for.
+- Judgments are made by an LLM (Codex or Claude) against the written rules in [docs/curation-rules.md](docs/curation-rules.md). They can be wrong; that is what the correction form is for.
 
 ## Pull requests
 
