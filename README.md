@@ -3,6 +3,7 @@
 An open record of defects in the benchmarks frontier labs cite: what was reported, what is real, and what got fixed. Updated daily.
 
 - Browse: [posttrain.dev/open-defect](https://posttrain.dev/open-defect)
+- How it works: [posttrain.dev/open-defect/how-it-works](https://posttrain.dev/open-defect/how-it-works) (the daily update and the judging rules, in short)
 - It is also the raw material for [Task Verification Bench](https://posttrain.dev/tvb).
 
 ## What is here
