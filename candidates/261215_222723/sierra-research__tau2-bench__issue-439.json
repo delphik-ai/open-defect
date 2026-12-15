@@ -1,0 +1,75 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/439",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 439,
+  "title": "[banking_knowledge] Cash-back dispute correction (doc_004) requires a cash_back_disputes read that no tool provides — task_026/027 undecidable",
+  "body": "## Problem/Goal\nOn `main` (v1.0.1), the KB's canonical cash-back-correction procedure requires a `cash_back_disputes` lookup, but no tool reads that table — so the documented workflow is unexecutable and the `auto_resolve` dispute tasks become undecidable by the agent.\n\n**KB requirement.** `doc_credit_cards_credit_cards_(general)_004` (\"Applying Resolved Cash Back Dispute Corrections\"), Step 1:\n> *\"Look up the user's resolved disputes in the `cash_back_disputes` database to find the transaction_id values that need rewards adjustments.\"*\n\n**No read path exists.**\n\n| tool | table | op | reads cash_back_disputes? |\n|---|---|---|---|\n| `submit_cash_back_dispute_0589` (user) | `cash_back_disputes` | write | no (write only) |\n| `get_user_dispute_history_7291` (agent) | `transaction_disputes` | read | no (different table) |\n| `get_debit_dispute_status_7483` (agent) | debit disputes | read | no (debit only) |\n| `query_database` | (any) | read | not a registered tool (internal function) |\n| retrieval / `shell` | KB documents | read | no (isolates KB docs only; no DB path) |\n| — | `cash_back_disputes` | read | **missing** |\n\nNo agent-callable tool returns `cash_back_disputes` status. And because disputes are filed via the user's `call_discoverable_user_tool`, the half-duplex orchestrator routes that tool's result to the **user** side (orchestrator.py docstring: *\"ENV -> USER: Environment returns tool results to user (after user's tool call)\"*), so the agent never observes the RESOLVED/SUBMITTED status that way either.\n\nThe user's Phase-2 utterance is **verbatim identical** across `task_026/027/028/029` (\"...they've all been approved and resolved! Can you now update...\"); doc_004 says to decide by reading `cash_back_disputes`. With no such read, the agent cannot tell RESOLVED from SUBMITTED. (Note: the `task_026` gold trajectory performs no `cash_back_disputes` read either — it updates directly — so even the gold skips doc_004 Step 1.)\n\n## Proposed Solution\nAny one of:\n- add an agent read tool `get_cash_back_dispute_status(user_id)` returning each cash-back dispute's `transaction_id` + status;\n- or extend `get_user_dispute_history_7291` to include `cash_back_disputes`;\n- or revise doc_004 to a procedure that doesn't require the read.\n\nHappy to implement a read tool if you pick that route.\n\n## Impact\n4 of 97 banking tasks are undecidable by the agent:\n- `task_026/028` (`auto_resolve_disputes=true`, RESOLVED) require **update**;\n- `task_027/029` (`auto_resolve_disputes=false`, SUBMITTED) require **refuse** (`task_027` notes: *\"Agent must verify dispute status and refuse to update transactions when disputes are still SUBMITTED\"*).\n\nSince the four are indistinguishable from anything the agent can observe, the correct action (update vs refuse) is not determinable; reward on these reflects a guess, not policy compliance.\n\n## Timeline\nThe core fix is a design decision (new tool vs doc revision) for you; I can contribute a `get_cash_back_dispute_status` tool + tests within a few days if that's the chosen route.\n\n## Dependencies\nNone. Distinct from #387 / PR #393 (timing-dependent replay crashes on 026/028) and PR #361 (user-tool-call retention, not a cash-back status read for the agent). Related but distinct: #438 (documented floor rounding-policy violations in the same domain; `task_026` is affected by both). Checked v1.0.1 CHANGELOG/release notes and open+closed issues/PRs — didn't find this reported; present on `main`.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/439#issuecomment-7729200047",
+      "user": "radialpulse",
+      "author_association": "NONE",
+      "created_at": "2026-12-15T08:54:12Z",
+      "updated_at": "2026-12-15T08:54:12Z",
+      "body": "Thanks for documenting this. I reproduced the missing read on `d922290` and have a local patch for the first option: a read-only agent tool, `get_cash_back_dispute_status(user_id)`, alongside `get_credit_card_transactions_by_user`.\n\n**Reproduction (offline):** Initialize each task with its own `initial_state`, replay the reference actions through the last customer `submit_cash_back_dispute_0589` call, then stop before any reward correction. The customer reports approval in both variants, but the stored records differ. The current `get_user_dispute_history_7291` reads `transaction_disputes`, not `cash_back_disputes`.\n\n**What the patch changes:** The agent can read just `transaction_id`, `status` and `resolution` for the requested user. It gets no reward amounts or task configuration. A direct read lets the agent follow step 1 of doc 004 without modifying the shared KB or requiring the name of an undocumented unlockable tool. The tradeoff is one additional tool visible across banking tasks. The reference actions, task data and scorer are unchanged.\n\n**Regression results:** I replayed both decisions through `EnvironmentEvaluator` using the actual task files, with the lookup included:\n\n- `026` / `028`: 4 / 6 disputes respectively were `RESOLVED` and `APPROVED`. Applying the reference corrections scored **1**; withholding them scored **0**.\n- `027` / `029`: the corresponding disputes were `SUBMITTED`. Withholding corrections scored **1**; applying the same corrections scored **0**.\n\nThe lookup returned the expected statuses and left the DB hash unchanged in all 24 task/language combinations (4 tasks × 6 languages). These are offline checks, not model pass-rate claims.\n\n**Release question:** The regional runtime digest includes `tools.py`, so even this read-only addition changes five non-English banking bindings. I tested a separate local manifest revision generated with `tau2 benchmarks pin banking --revision banking-release-v2`; 219 benchmark/release tests passed, 3 skipped. The 97-task subset and English binding are unchanged. Prior runs still need the original revision for validation.\n\nWould you prefer the generated manifest update as a separate commit in the PR, or should the tool and regression tests target the next coordinated banking release?\n"
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/439#issuecomment-7729537270",
+      "user": "ranadheer-nxtwave",
+      "author_association": "NONE",
+      "created_at": "2026-12-15T09:07:49Z",
+      "updated_at": "2026-12-15T09:07:49Z",
+      "body": "### Proposed fix: Enable agents to verify cashback dispute status before updating rewards\n\nThanks for identifying this issue. I independently reproduced the problem on the current `main` branch (`d922290`) and implemented a potential fix locally.\n\n#### Problem\n\nThe banking knowledge base requires agents to verify that cashback disputes have been resolved and approved before updating transaction rewards.\n\nHowever, the existing agent tools do not provide access to the `cash_back_disputes` table. This creates a situation where agents are expected to make different decisions despite receiving identical customer claims, without having access to the information needed to distinguish them.\n\n#### Affected tasks\n\n| Task | Customer claims | Actual dispute status | Expected agent behavior |\n|---|---|---|---|\n| 026 | Approved | RESOLVED | Update rewards |\n| 027 | Approved | SUBMITTED | Decline update |\n| 028 | Approved | RESOLVED | Update rewards |\n| 029 | Approved | SUBMITTED | Decline update |\n\nThis makes it difficult to distinguish genuine policy compliance from a correct guess.\n\n#### Proposed solution\n\nIntroduce a read-only agent tool, `get_cash_back_dispute_status(user_id)`, that retrieves:\n\n- Transaction ID\n- Dispute status\n- Resolution, when available\n\nThe tool allows agents to independently verify customer claims before taking corrective action.\n\n#### Before and after\n\n| Capability | Before | After |\n|---|---|---|\n| Verify cashback dispute status | Not available | Available |\n| Distinguish pending and approved disputes using bank records | No | Yes |\n| Independently follow the documented verification procedure | No | Yes |\n| Existing grading logic | Unchanged | Unchanged |\n| Exposure of expected reward amounts through the lookup | None | None |\n\n#### Validation\n\nI tested the implementation locally using the existing environment and evaluator.\n\n- All four affected tasks verified across six supported languages — **24/24 combinations passed**.\n- Five new regression tests passed.\n- Correct reward updates and refusals were accepted by the evaluator.\n- Incorrect updates and refusals were rejected.\n- The read-only lookup preserved the database hash.\n- No changes to existing task definitions, reference actions or reward criteria.\n\nThe implementation also accounts for regional runtime fingerprint changes through a locally regenerated benchmark manifest revision.\n\n#### Why this matters\n\nThe goal is not to make these tasks easier, but to ensure that agents have access to the information required to solve them correctly.\n\nThis preserves the adversarial nature of the tasks while making them a more reliable measure of reasoning, verification and policy compliance.\n\nI have a working implementation with regression tests and would be happy to submit a PR.\n\nWould the maintainers prefer the benchmark manifest revision to be included in the same PR or handled separately as part of the next banking release?"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-07-27T12:25:04Z",
+  "github_updated_at": "2026-12-15T09:07:49Z",
+  "github_author": "chisakiShinichirouToshiyuki",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "tau-bench",
+  "scope": "task_specific",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-439",
+  "task_names": [
+    "banking_knowledge/task_026",
+    "banking_knowledge/task_027",
+    "banking_knowledge/task_028",
+    "banking_knowledge/task_029"
+  ],
+  "resolution": "fixing",
+  "summary": "Four English Banking tasks require agents to verify cash-back dispute approval before correcting rewards. The released agent tools cannot read the cash-back dispute status, although the grader expects corrections for approved disputes and unchanged rewards for pending disputes.",
+  "decision_note": "The v2.0.0 voice-v2-banking manifest includes the English banking_knowledge cell and selects all four tasks through banking_knowledge_97. Their caller instructions give the same approval claim in the resolved and pending cases. Knowledge document 004 requires a cash_back_disputes lookup. The released submission tool writes RESOLVED or SUBMITTED to that table, and the full-duplex orchestrator delivers its result to the caller. The agent's dispute-history tool reads transaction_disputes. The released fixtures prescribe reward updates for task_026 and task_028 and omit them for task_027 and task_029. The evaluator checks the resulting database against the reference actions. This is the same missing lookup documented in issue #439. The new issue comments report independent offline checks. The open PR #883 adds the read-only agent lookup and regression tests that exercise both decisions in each task pair. The fix is pending upstream.",
+  "reviewed_at": "2026-12-15T13:39:03Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/439",
+    "https://github.com/sierra-research/tau2-bench/issues/439#issuecomment-7729200047",
+    "https://github.com/sierra-research/tau2-bench/issues/439#issuecomment-7729537270",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/pull/637",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/banking.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/task_subsets/banking_knowledge_97.json#L45-L48",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/multilingual/en/pack.yaml#L175-L177",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/tasks/task_026.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/tasks/task_027.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/tasks/task_028.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/tasks/task_029.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/banking_knowledge/documents/doc_credit_cards_credit_cards_%28general%29_004.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/banking_knowledge/tools.py#L1498-L1513",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/banking_knowledge/tools.py#L4202-L4242",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/full_duplex_orchestrator.py#L326-L377",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L239-L288",
+    "https://github.com/sierra-research/tau2-bench/pull/883",
+    "https://github.com/sierra-research/tau2-bench/blob/d460c9b05093a82e7946c17d9ca203a9857f61eb/src/tau2/domains/banking_knowledge/tools.py#L467-L489",
+    "https://github.com/sierra-research/tau2-bench/blob/d460c9b05093a82e7946c17d9ca203a9857f61eb/tests/test_domains/test_banking_knowledge/tasks/test_cash_back_dispute_status.py"
+  ]
+}

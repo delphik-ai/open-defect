@@ -1,0 +1,53 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/885",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 885,
+  "title": "fix(metrics): skip unscored runs in result_reward_analysis",
+  "body": "Fixes #678\n\n## Problem\n`result_reward_analysis()` passes every `simulation.reward_info` to\n`analyze_reward()`. Infrastructure-failure placeholders from\n`make_infra_failure_sim()` have `reward_info=None`, so it raises\n`AttributeError: 'NoneType' object has no attribute 'reward_breakdown'`.\nOne such record also blocks analysis of the scored simulations in the same batch.\n\n## Fix\nSkip simulations with `reward_info is None` and log a warning with the\nskipped/total count. This is the same pattern the neighbouring\n`result_reward_actions_analysis()` already uses. Scored rows are kept, and an\nall-unscored input returns an empty DataFrame.\n\n## Validation\nRepro from the issue:\n\n- Before: `AttributeError` at `break_down_metrics.py:34`.\n- After: returns an empty DataFrame and logs the skip.\n\nAdded `tests/test_break_down_metrics.py`. Related suites pass (airline, retail,\ntelecom and mock domains, evaluator, metrics, environment).\n\nThis is independent of #575 and #580, which fix component keys inside an\nexisting `RewardInfo`. This case has no `RewardInfo` object at all.",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/885#issuecomment-7731783979",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-12-15T10:31:09Z",
+      "updated_at": "2026-12-15T10:31:14Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nMetrics-only guard and logging; no auth, scoring logic, or data persistence changes.\n\n**Overview**\n**`result_reward_analysis()`** no longer crashes when a batch includes infrastructure-failure simulations that have no `reward_info`. Those runs are skipped, scored simulations still contribute rows, and if every run is unscored the function returns an **empty DataFrame** instead of raising an `AttributeError`.\n\nWhen any runs are skipped, a **warning** logs how many simulations were omitted out of the total (same idea as the nearby `result_reward_actions_analysis()` path).\n\nA new test in **`tests/test_break_down_metrics.py`** asserts that an infra-failure fixture from `make_infra_failure_sim()` (with `reward_info=None`) yields an empty frame without error.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit e3c5a13a0a4a8fb33e9489db943f62d6d05c00ce. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/metrics/break_down_metrics.py b/src/tau2/metrics/break_down_metrics.py\nindex 308357872..2b1ac9bcb 100644\n--- a/src/tau2/metrics/break_down_metrics.py\n+++ b/src/tau2/metrics/break_down_metrics.py\n@@ -116,13 +116,22 @@ def result_reward_analysis(results: Results):\n     agent_write_tools, user_write_tools = get_write_tools(\n         results.info.environment_info.domain_name\n     )\n+    skipped_count = 0\n     for simulation in results.simulations:\n+        if simulation.reward_info is None:\n+            skipped_count += 1\n+            continue\n         reward_analysis = analyze_reward(\n             simulation.reward_info, agent_write_tools, user_write_tools\n         )\n         reward_analysis[\"task_id\"] = simulation.task_id\n         reward_analysis[\"trial\"] = simulation.trial\n         rows.append(reward_analysis)\n+    if skipped_count > 0:\n+        logger.warning(\n+            f\"Skipped {skipped_count}/{len(results.simulations)} simulations \"\n+            \"with missing reward_info\"\n+        )\n     return pd.DataFrame(rows)\n \n \ndiff --git a/tests/test_break_down_metrics.py b/tests/test_break_down_metrics.py\nnew file mode 100644\nindex 000000000..c58510d6a\n--- /dev/null\n+++ b/tests/test_break_down_metrics.py\n@@ -0,0 +1,23 @@\n+from tau2.data_model.simulation import Info, Results\n+from tau2.metrics.break_down_metrics import result_reward_analysis\n+from tau2.runner.controller import make_infra_failure_sim\n+\n+\n+def _results(simulations):\n+    info = Info(\n+        git_commit=\"test\",\n+        num_trials=1,\n+        max_steps=10,\n+        max_errors=2,\n+        agent_info={\"implementation\": \"fixture\"},\n+        user_info={\"implementation\": \"fixture\"},\n+        environment_info={\"domain_name\": \"mock\", \"policy\": \"fixture\"},\n+    )\n+    return Results(info=info, tasks=[], simulations=simulations)\n+\n+\n+def test_result_reward_analysis_skips_unscored_runs():\n+    failed = make_infra_failure_sim(\"fixture-task\", trial=0, seed=0, error=\"boom\")\n+    assert failed.reward_info is None\n+    df = result_reward_analysis(_results([failed]))\n+    assert df.empty\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-15T10:30:57Z",
+  "github_updated_at": "2026-12-15T10:31:14Z",
+  "github_author": "durgaraouppalapati-nw",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-678",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "PR #885 proposes a fix for the shared reward breakdown crash reported in issue #678. It skips unscored infrastructure-error records and preserves scored rows in the batch.",
+  "decision_note": "The public v2.0.0 release includes the text-v1 benchmark and the shared result_reward_analysis path. The runner creates infrastructure-error placeholders whose reward_info defaults to None. The released analysis loop passes that value to analyze_reward, where the reward_breakdown dereference aborts the entire batch. The checked default-branch commit has the same analysis code. PR #885 explicitly links issue #678 and adds a guard before the dereference, logs the number of skipped records, and adds an all-unscored regression test using make_infra_failure_sim. The PR remains open.",
+  "reviewed_at": "2026-12-15T13:54:14Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/678",
+    "https://github.com/sierra-research/tau2-bench/pull/885",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/benchmarks/text.json",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/controller.py#L58-L77",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/simulation.py#L1128-L1130",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/break_down_metrics.py#L28-L34",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/break_down_metrics.py#L111-L126",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/metrics/break_down_metrics.py",
+    "https://github.com/sierra-research/tau2-bench/blob/e3c5a13a0a4a8fb33e9489db943f62d6d05c00ce/src/tau2/metrics/break_down_metrics.py#L111-L135",
+    "https://github.com/sierra-research/tau2-bench/blob/e3c5a13a0a4a8fb33e9489db943f62d6d05c00ce/tests/test_break_down_metrics.py#L19-L23"
+  ]
+}

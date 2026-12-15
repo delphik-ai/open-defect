@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/princeton-nlp/HELMET/issues/48",
+  "repo": "princeton-nlp/helmet",
+  "source_type": "github_issue",
+  "github_number": 48,
+  "title": "infbench_choice marks empty or wrong answers correct when the gold letter is \"A\", because normalize_answer turns \"A\" into \"\"",
+  "body": "`normalize_answer` in `utils.py` removes the articles a/an/the. The gold letter `A` of the infbench_choice task is therefore normalized to an empty string, and any prediction that also normalizes to an empty string (no answer, or an `Answer:` followed by a newline and then the letter, which `parse_output` returns as `''`) gets `exact_match` true. The same predictions are scored wrong when the gold letter is B, C or D.\n\nRepro (the scoring part of `choice_post_process` in `data.py`, copied because it is a nested function; needs `rouge-score`, and `torch` and `pytrec_eval` are stubbed since the scoring does not use them):\n\n```python\nimport sys, types\nfor n in [\"torch\", \"pytrec_eval\"]:\n    sys.modules[n] = types.ModuleType(n)\nimport utils  # run from the repo root\n\ndef exact(pred, letter):\n    answer = [letter, f\"{letter}. some option text\"]\n    m = utils.calculate_metrics(pred, answer); m.pop(\"substring_exact_match\")\n    p = utils.parse_output(pred)\n    if p is not None:\n        n = utils.calculate_metrics(p, answer); n.pop(\"substring_exact_match\")\n        m = {k: max(v, n[k]) for k, v in m.items()}\n    return bool(m[\"exact_match\"])\n\nfor pred in [\"\", \"Answer:\\nB\", \"**Answer:**\\nD\"]:\n    print(repr(pred), \"gold=A:\", exact(pred, \"A\"), \"gold=B:\", exact(pred, \"B\"))\n```\n\nExpected: `False` for gold A, as for gold B.\nActual:\n\n```\n'' gold=A: True gold=B: False\n'Answer:\\nB' gold=A: True gold=B: False\n'**Answer:**\\nD' gold=A: True gold=B: False\n```\n\nWith the real InfiniteBench `longbook_choice_eng` item 0 (gold `A`), an empty completion and `Answer:\\nB` both score 100 on exact match.\n\nReproduces on main at `aeadacc6593e9a222a84b0660b186a4e23d2efda` (checked 2026-10-28). I have a one-line fix and can open a PR if you want it.\n",
+  "comments": [
+    {
+      "url": "https://github.com/princeton-nlp/HELMET/issues/48#issuecomment-6878790344",
+      "user": "catidegla",
+      "author_association": "NONE",
+      "created_at": "2026-11-14T14:27:20Z",
+      "updated_at": "2026-11-14T14:27:20Z",
+      "body": "The diagnosis is right, and the asymmetry is what makes it a measurement-validity problem rather than an edge case. Because only gold `A` collapses to the empty string under article stripping, the inflation lands specifically on the roughly 25% of items whose answer is A, and it rewards exactly the predictions that should score zero: empty completions and mis-parsed `Answer:\\n` outputs that `parse_output` returns as `\"\"`. So a model that fails to follow the answer format gets credited on A-gold items and penalized everywhere else, which biases comparisons in favor of the weaker-formatting model, on up to a quarter of the set. That is worth quantifying for any infbench_choice numbers already published.\n\nThe root is that `normalize_answer` is SQuAD-style free-text normalization (lowercase, strip punctuation, strip a/an/the, collapse whitespace), and a single-letter choice label is not free text: `A` is simultaneously a valid option id and an English article, so article stripping is a category error for this task. The robust fix is therefore a choice-specific comparison, matching the raw letter case-insensitively without article stripping, rather than only guarding the symptom. An empty-normalized-string guard in `calculate_metrics` (an empty string never counts as an exact match) is still worth adding as defense in depth, since it kills the whole \"both sides normalize to empty\" class, not just gold A.\n\nPlease do open the PR. The regression that locks it is your repro generalized: all four gold letters against an empty prediction and a mis-formatted one, asserting exact_match is false for every gold, so a later normalization tweak cannot resurrect this.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-02T12:30:32Z",
+  "github_updated_at": "2026-11-14T14:27:20Z",
+  "github_author": "damienen",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "helmet"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "helmet",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "helmet__princeton-nlp__helmet__issue-48",
+  "task_names": [
+    "infbench_choice_eng_130862"
+  ],
+  "resolution": "fixing",
+  "summary": "HELMET gives exact-match credit to empty completions and some malformed answers on InfiniteBench choice items with gold label A. Article stripping reduces A and the empty or misparsed prediction to the same empty string.",
+  "decision_note": "Issue #48 is the original report for the existing canonical defect. HELMET's full-length LongQA configuration runs InfiniteBench longbook_choice_eng as infbench_choice_eng_130862. The loader uses the letter and the letter-prefixed option text as gold answers. The scorer takes the maximum of raw and parsed exact match. Its normalizer strips the gold letter A as an article.\n\nThe existing direct container reproduction covers the same default-branch and PR revisions and exercises the upstream choice_post_process for infbench_choice_eng_130862 with synthetic gold labels A through D. Harbor preflight did not apply to the direct container run. On main, normalize_answer(A) returned an empty string. Empty output and the tested malformed answers normalized to empty after parsing and scored [1, 0, 0, 0] for gold A through D, matching the report. On the PR #49 revision, the same outputs scored [0, 0, 0, 0]. Correct single-letter answers scored correctly on both revisions. PR #49 remains open and unmerged.\n\nReproduction command\ndocker run --rm -i python:3.11-slim sh -c 'pip install --disable-pip-version-check -q rouge-score==0.1.2 && python -' <<'PY'\nimport ast\nimport sys\nfrom types import ModuleType\nfrom urllib.request import urlopen\n\nmain = \"aeadacc6593e9a222a84b0660b186a4e23d2efda\"\nfix = \"4c5553c946d819ca1d45fd337e0fed294a43b1d0\"\n\ndef read(revision, path):\n    url = f\"https://raw.githubusercontent.com/princeton-nlp/HELMET/{revision}/{path}\"\n    with urlopen(url, timeout=30) as response:\n        return response.read().decode()\n\nfor name in (\"torch\", \"pytrec_eval\"):\n    sys.modules[name] = ModuleType(name)\n\nsource = ast.parse(read(main, \"data.py\"))\nloader = next(node for node in source.body if isinstance(node, ast.FunctionDef)\n              and node.name == \"load_infbench\")\nnode = next(node for node in ast.walk(loader) if isinstance(node, ast.FunctionDef)\n            and node.name == \"choice_post_process\")\ngrader = compile(ast.Module(body=[node], type_ignores=[]), \"data.py\", \"exec\")\n\nfor revision in (main, fix):\n    namespace = {}\n    exec(compile(read(revision, \"utils.py\"), \"utils.py\", \"exec\"), namespace)\n    exec(grader, namespace)\n    normalize = namespace[\"normalize_answer\"]\n    parse = namespace[\"parse_output\"]\n    score = namespace[\"choice_post_process\"]\n    assert normalize(\"A\") == (\"\" if revision == main else \"a\")\n    print(revision, \"normalize(A) =\", repr(normalize(\"A\")))\n    for prediction in (\"\", \"Answer:\\nB\", \"Answer:\\n\\nC\", \"**Answer:**\\nD\"):\n        assert normalize(parse(prediction)) == \"\"\n        actual = [\n            score({\"output\": prediction}, {\"answer\": [gold, f\"{gold}. some option text\"]})[0][\"exact_match\"]\n            for gold in \"ABCD\"\n        ]\n        print(repr(prediction), \"parsed =\", repr(parse(prediction)), \"A/B/C/D =\", actual)\n        assert actual == [revision == main, False, False, False]\n    for gold in \"ABCD\":\n        answer = {\"answer\": [gold, f\"{gold}. some option text\"]}\n        assert score({\"output\": gold}, answer)[0][\"exact_match\"]\nPY",
+  "reviewed_at": "2026-12-15T13:41:57Z",
+  "checked_urls": [
+    "https://github.com/princeton-nlp/HELMET/issues/48",
+    "https://github.com/princeton-nlp/HELMET/issues/48#issuecomment-6878790344",
+    "https://github.com/princeton-nlp/HELMET/pull/49",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/configs/longqa.yaml#L2",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/scripts/collect_results.py#L43",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/data.py#L568-L622",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/utils.py#L25-L40",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/utils.py#L75-L77",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/utils.py#L121-L130",
+    "https://github.com/princeton-nlp/HELMET/blob/aeadacc6593e9a222a84b0660b186a4e23d2efda/utils.py#L164-L186",
+    "https://github.com/princeton-nlp/HELMET/commit/4c5553c946d819ca1d45fd337e0fed294a43b1d0",
+    "https://github.com/princeton-nlp/HELMET/blob/4c5553c946d819ca1d45fd337e0fed294a43b1d0/utils.py#L25-L42"
+  ]
+}

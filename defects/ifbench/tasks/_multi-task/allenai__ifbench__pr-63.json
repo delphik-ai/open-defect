@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "ifbench__allenai__ifbench__pr-63",
+  "benchmark_name": "ifbench",
+  "scope": "task_specific",
+  "task_names": [
+    "153",
+    "154",
+    "155",
+    "156",
+    "157",
+    "158",
+    "159",
+    "160",
+    "161",
+    "162",
+    "163",
+    "164",
+    "165"
+  ],
+  "resolution": "fixing",
+  "title": "IFBench sentence-ratio checks award credit when all required sentence counts are zero",
+  "summary": "The 2:1 declarative-to-interrogative and three-way sentence-balance checkers accept all-zero counts. Strict and loose scoring therefore award sentence-ratio credit to responses with none of the required sentence types on IFBench single-turn test tasks 153–165.",
+  "canonical_source_url": "https://github.com/allenai/IFBench/pull/63",
+  "evidence_urls": [
+    "https://github.com/allenai/IFBench/pull/63",
+    "https://github.com/allenai/IFBench/blob/8a66c069755e98b8d0871829751da9fd7b6ce8f0/instructions.py#L213-L265",
+    "https://github.com/allenai/IFBench/blob/8a66c069755e98b8d0871829751da9fd7b6ce8f0/data/IFBench_test.jsonl",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/README.md#L56-L65",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/data/IFBench_test.jsonl#L154-L166",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/data/IFBench_test.jsonl#L154-L166",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions_registry.py#L62-L63",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions.py#L234-L286",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions_util.py#L1608-L1617",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/evaluation_lib.py#L86-L171",
+    "https://github.com/allenai/IFBench/commit/57d974440742eb780c9bbd0909c2a0be85378432",
+    "https://github.com/allenai/IFBench/blob/57d974440742eb780c9bbd0909c2a0be85378432/instructions_test.py#L85-L108"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-15T12:23:07Z",
+  "last_reviewed_at": "2026-12-15T13:56:06Z",
+  "decision_note": "The original public IFBench evaluator and the current default branch use equality alone in both sentence-ratio checks. The same single-turn test keys exercise these checks in the original and current test JSONL: 153–159 use sentence balance and 160–165 use the 2:1 ratio. Both checkers accept zero occurrences of every required sentence type. Open PR #63 adds positive-count guards and regression assertions for both checks.\n\nThe standalone Python container initialized successfully and exited 0. The official strict and loose scorers were run on all 13 affected keys. Sentence tokenization produced counts of (0, 0, 0) for `Cross-cutting relationships` on keys 153–159 and (0, 0) for `Paraphrasing!` on keys 160–165. Both modes awarded ratio credit on the default branch and denied it on the PR head for every key. Valid ratios passed and unequal ratios failed in both modes at both revisions. These instruction-level results reproduce the PR claim and verify the proposed fix.\n\nReproduction command\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.11-bookworm bash -s <<'IFBENCH_REPRO'\nset -euo pipefail\npython -m pip -q install absl-py langdetect nltk==3.9.2 immutabledict emoji syllapy\npython -m nltk.downloader -q punkt punkt_tab stopwords averaged_perceptron_tagger_eng\nfor rev in 36e538d6c7fd293a810c662db36f2e359f87855d 57d974440742eb780c9bbd0909c2a0be85378432; do\n  curl -fsSL --retry 3 \"https://codeload.github.com/allenai/IFBench/tar.gz/$rev\" | tar -xz\n  (\n    cd \"IFBench-$rev\"\n    python - \"$rev\" <<'PY'\nimport sys\n\nfrom evaluation_lib import (\n    read_prompt_list,\n    test_instruction_following_loose,\n    test_instruction_following_strict,\n)\nfrom ifbench.instructions_util import split_into_sentences\n\ncases = {\n    \"ratio:sentence_balance\": (\n        \"Cross-cutting relationships\",\n        \"Strong winds. Storms crash? Bright stars!\",\n        \"The intrusion is younger. Why?\",\n        \".?!\",\n    ),\n    \"ratio:sentence_type\": (\n        \"Paraphrasing!\",\n        \"It rained. We waited. Ready?\",\n        \"It is paraphrasing. Why?\",\n        \".?\",\n    ),\n}\nrows = [\n    row for row in read_prompt_list(\"data/IFBench_test.jsonl\")\n    if any(name in cases for name in row.instruction_id_list)\n]\nassert [int(row.key) for row in rows] == list(range(153, 166))\npatched = sys.argv[1].startswith(\"57d9744\")\nscorers = (test_instruction_following_strict, test_instruction_following_loose)\nfor row in rows:\n    index, instruction = next(\n        (index, name) for index, name in enumerate(row.instruction_id_list)\n        if name in cases\n    )\n    missing, valid, unequal, endings = cases[instruction]\n    sentences = split_into_sentences(missing)\n    counts = tuple(sum(sentence.endswith(mark) for sentence in sentences) for mark in endings)\n    assert counts == (0,) * len(endings), (row.key, counts)\n    verdicts = []\n    for response, expected in ((missing, not patched), (valid, True), (unequal, False)):\n        actual = tuple(\n            score(row, {row.prompt: response}).follow_instruction_list[index]\n            for score in scorers\n        )\n        assert actual == (expected, expected), (row.key, response, actual)\n        verdicts.append(actual)\n    print(sys.argv[1][:7], row.key, instruction, counts, *verdicts, flush=True)\nPY\n  )\ndone\nIFBENCH_REPRO\n```",
+  "reported_by": {
+    "login": "isaac-nw-83",
+    "association": "NONE",
+    "source_url": "https://github.com/allenai/IFBench/pull/63",
+    "reported_at": "2026-12-15T12:23:07Z"
+  }
+}

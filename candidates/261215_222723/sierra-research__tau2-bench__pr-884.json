@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/884",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 884,
+  "title": "fix(environment): score a raising env assertion as not met instead of crashing grading",
+  "body": "Fixes #839\n\n## Problem\n`EnvironmentEvaluator` and `FullDuplexEnvironmentEvaluator` call\n`run_env_assertion(..., raise_assertion_error=False)`. That flag only covers an\nassertion that returns `False`. If the assertion function itself raises, the\nexception escapes grading. For example, `MockTools.assert_task_status` raises\n`ValueError(\"Task ... not found\")` when the agent never created the task, which\nis exactly the run that should fail the assertion.\n\nPer the issue, the exception then propagates out of `evaluate_simulation`.\n`run_with_retry` re-runs the whole simulation and finally records an\n`INFRASTRUCTURE_ERROR` with no reward. The run is never scored as a failure.\n\n## Fix\nIn `Environment.run_env_assertion`, when `raise_assertion_error=False`, catch an\nexception raised by the assertion function, log a warning and return `False`.\n\n- With `raise_assertion_error=True` the exception still propagates, so behaviour\n  there is unchanged.\n- The \"returned non-bool\" `ValueError` is still raised, because that is a\n  task-definition bug and should not be hidden.\n\n## Validation\nOffline repro from the issue (mock task `create_task_1_with_env_assertions`, empty trajectory):\n\n- Before: `EnvironmentEvaluator.calculate_reward` raises `ValueError: Task task_2 not found`.\n- After: returns `reward = 0.0` with the assertion marked `met=False`.\n\nAdded `test_raising_env_assertion_scores_zero_instead_of_crashing` in\n`tests/test_environment.py`. Ran `tests/test_environment.py`,\n`tests/test_evaluator` and `tests/test_domains`:\nall passing.",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/884#issuecomment-7731511137",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-12-15T10:20:52Z",
+      "updated_at": "2026-12-15T10:20:59Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nSmall, localized change to grading-time assertion handling; strict assertion mode and non-bool assertion bugs behave as before.\n\n**Overview**\n**During grading**, env assertions that **throw** (e.g. lookup on state the agent never created) were bubbling out of `EnvironmentEvaluator` and could be treated as infrastructure failures instead of a scored miss.\n\n**`Environment.run_env_assertion`** now wraps the assertion call: when `raise_assertion_error=False`, any exception is logged and the method returns `False` (assertion not met). With `raise_assertion_error=True`, exceptions still propagate unchanged; non-bool return values still raise as task-definition errors.\n\nA regression test runs the mock task `create_task_1_with_env_assertions` on an empty trajectory and expects **reward 0.0** with **`met=False`** on env assertions, instead of grading crashing.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit be7f411e8f25abfc09767d6fb6a64d84d5dab053. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/environment/environment.py b/src/tau2/environment/environment.py\nindex dcb6b5a6a..d9ed6253f 100644\n--- a/src/tau2/environment/environment.py\n+++ b/src/tau2/environment/environment.py\n@@ -220,7 +220,19 @@ def run_env_assertion(\n         \"\"\"\n         if not isinstance(assertion, EnvAssertion):\n             raise ValueError(f\"Assertion must be an EnvAssertion. Got {assertion}\")\n-        res = self.run_env_function_call(assertion)\n+        try:\n+            res = self.run_env_function_call(assertion)\n+        except Exception as e:\n+            if raise_assertion_error:\n+                raise\n+            # The assertion function itself raised (e.g. it looks up an object\n+            # the agent never created). Score it as not met instead of letting\n+            # the error escape grading and be retried as infrastructure.\n+            logger.warning(\n+                f\"Env assertion {assertion.func_name} raised \"\n+                f\"{type(e).__name__}: {e}; scoring it as not met\"\n+            )\n+            return False\n         if not isinstance(res, bool):\n             raise ValueError(\n                 f\"Function {assertion.func_name} returned {type(res)} instead of bool\"\ndiff --git a/tests/test_environment.py b/tests/test_environment.py\nindex 0deac398a..410bad657 100644\n--- a/tests/test_environment.py\n+++ b/tests/test_environment.py\n@@ -710,3 +710,21 @@ def test_environment_set_state_strict_flag(\n             arguments={\"user_id\": \"user_1\", \"expected_number\": 2},\n         )\n     )\n+\n+\n+def test_raising_env_assertion_scores_zero_instead_of_crashing():\n+    \"\"\"An assertion function that raises must fail the check, not grading.\"\"\"\n+    from tau2.registry import registry\n+\n+    task = next(\n+        t\n+        for t in registry.get_tasks_loader(\"mock\")(None)\n+        if t.id == \"create_task_1_with_env_assertions\"\n+    )\n+    info = EnvironmentEvaluator.calculate_reward(\n+        environment_constructor=registry.get_env_constructor(\"mock\"),\n+        task=task,\n+        full_trajectory=[],\n+    )\n+    assert info.reward == 0.0\n+    assert [c.met for c in info.env_assertions] == [False]\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-15T10:20:37Z",
+  "github_updated_at": "2026-12-15T10:22:36Z",
+  "github_author": "durgaraouppalapati-nw",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-839",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "PR #884 proposes a fix for the grading defect reported in issue #839. An exception raised by an environment assertion can cause the runner to record a trial as an unscored infrastructure error after retries.",
+  "decision_note": "In the public τ-bench v2.0.0 release and on main, run_env_assertion lets exceptions escape even when the text or full-duplex evaluator requests a pass/fail result. The shipped mock case in issue #839 checks for task_2, which is absent from the initial state, so an empty trajectory makes assert_task_status raise. PR #884 addresses the same shared grading path by returning False when the assertion call raises in pass/fail mode. Its regression test expects a zero reward and met=False for that same mock case. The PR is open.",
+  "reviewed_at": "2026-12-15T13:53:45Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/884",
+    "https://github.com/sierra-research/tau2-bench/issues/839",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/environment/environment.py#L213-L231",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L133-L157",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator_env.py#L290-L313",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/mock/tasks.json#L29-L63",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/data/tau2/domains/mock/db.json#L1-L17",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/domains/mock/tools.py#L86-L92",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/progress.py#L92-L130",
+    "https://github.com/sierra-research/tau2-bench/blob/d92229001ad574251e4696545abcae1e74c3edaf/src/tau2/environment/environment.py#L213-L231",
+    "https://github.com/sierra-research/tau2-bench/commit/be7f411e8f25abfc09767d6fb6a64d84d5dab053",
+    "https://github.com/sierra-research/tau2-bench/blob/be7f411e8f25abfc09767d6fb6a64d84d5dab053/src/tau2/environment/environment.py#L213-L243",
+    "https://github.com/sierra-research/tau2-bench/blob/be7f411e8f25abfc09767d6fb6a64d84d5dab053/tests/test_environment.py#L715-L730"
+  ]
+}
