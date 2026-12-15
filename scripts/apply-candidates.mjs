@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { defectId, defectRelativePath, requireGithubSourceUrl } from './lib/artifact-keys.mjs'
+import { defectId, defectRelativePath, isSourceUrl, requireGithubSourceUrl } from './lib/artifact-keys.mjs'
 
 const root = process.cwd()
 
@@ -80,7 +80,7 @@ function githubEvidenceUrls(candidate) {
   return unique([
     candidate.source_url,
     ...(Array.isArray(candidate.checked_urls) ? candidate.checked_urls : []),
-  ]).filter((url) => typeof url === 'string' && url.startsWith('https://github.com/'))
+  ]).filter((url) => isSourceUrl(url))
 }
 
 function validateCountingCandidate(candidate) {

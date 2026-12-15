@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
-import { parseGithubSourceUrl, taskPathKey } from './lib/artifact-keys.mjs'
+import { isSourceUrl, parseGithubSourceUrl, taskPathKey } from './lib/artifact-keys.mjs'
 
 const root = process.cwd()
 const defectsDir = path.join(root, 'defects')
@@ -19,11 +19,11 @@ const scopes = new Set(['task_specific', 'benchmark_level', 'out_of_scope'])
 const defectScopes = new Set(['task_specific', 'benchmark_level'])
 const resolutions = new Set(['found', 'fixing', 'fixed'])
 const auditLevels = new Set(['L1', 'L2', 'L3'])
-const sourceTypes = new Set(['github_issue', 'github_pr', 'github_commit'])
+const sourceTypes = new Set(['github_issue', 'github_pr', 'github_commit', 'hf_commit', 'hf_discussion'])
 const runIdPattern = /^\d{6}_\d{6}$/
 // A commit source may be judged in parts (one per task it changed): <key>__<part>, with source_part.
-const sourceKeyPattern = /^[a-z0-9._-]+__[a-z0-9._-]+__(?:(issue|pr)-\d+|commit-[0-9a-f]{12}(?:__[a-z0-9][a-z0-9-]*)?)$/
-const defectKeyPattern = /^[a-z0-9._-]+__[a-z0-9._-]+__(?:(issue|pr)-\d+|commit-[0-9a-f]{12})(?:__[a-z0-9][a-z0-9-]*)?$/
+const sourceKeyPattern = /^[a-z0-9._-]+__[a-z0-9._-]+__(?:(issue|pr|discussion)-\d+|commit-[0-9a-f]{12}(?:__[a-z0-9][a-z0-9-]*)?)$/
+const defectKeyPattern = /^[a-z0-9._-]+__[a-z0-9._-]+__(?:(issue|pr|discussion)-\d+|commit-[0-9a-f]{12})(?:__[a-z0-9][a-z0-9-]*)?$/
 
 const errors = []
 const ids = new Map()
@@ -69,8 +69,9 @@ function requireArray(file, obj, field) {
 
 function requireUrl(file, obj, field) {
   requireString(file, obj, field)
-  if (typeof obj[field] === 'string' && !/^https:\/\/github\.com\/[^/]+\/[^/]+\/((issues|pull)\/\d+|commit\/[0-9a-f]{40}$)/.test(obj[field])) {
-    errors.push(`${rel(file)}: "${field}" must be a GitHub issue, PR or commit URL`)
+  if (typeof obj[field] === 'string' && !/^https:\/\/github\.com\/[^/]+\/[^/]+\/((issues|pull)\/\d+|commit\/[0-9a-f]{40}$)/.test(obj[field])
+      && !parseGithubSourceUrl(obj[field])) {
+    errors.push(`${rel(file)}: "${field}" must be a GitHub issue, PR or commit URL, or a Hugging Face dataset commit or discussion URL`)
   }
 }
 
@@ -123,8 +124,8 @@ function validateDefect(file) {
 
   if (Array.isArray(item.evidence_urls)) {
     for (const url of item.evidence_urls) {
-      if (typeof url !== 'string' || !url.startsWith('https://github.com/')) {
-        errors.push(`${rel(file)}: evidence_urls must contain GitHub URLs`)
+      if (!isSourceUrl(url)) {
+        errors.push(`${rel(file)}: evidence_urls must contain GitHub or Hugging Face URLs`)
       }
     }
     if (typeof item.canonical_source_url === 'string' && !item.evidence_urls.includes(item.canonical_source_url)) {
@@ -252,7 +253,7 @@ function validateCandidate(file) {
     errors.push(`${rel(file)}: github_number must match source_url (null for a commit)`)
   }
   if (!sourceTypes.has(item.source_type)) {
-    errors.push(`${rel(file)}: source_type must be github_issue, github_pr or github_commit`)
+    errors.push(`${rel(file)}: source_type must be github_issue, github_pr, github_commit, hf_commit or hf_discussion`)
   }
   if (parsedSource?.sourceKind !== 'commit' && !Number.isInteger(item.github_number)) {
     errors.push(`${rel(file)}: github_number must be an integer`)
