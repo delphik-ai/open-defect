@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/807",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 807,
+  "title": "fix(slides): check the transition on the requested slide after reordering",
+  "body": "## Why\n\nScore the first slide the user sees in the Impress task `21760ecb`. After reordering, the first slide can be stored in `slide2.xml`. Reading `slide1.xml` then rejects a correct dissolve and awards credit for applying it to the second slide.\n\n## What changed\n\nResolve the slide through the presentation's slide list before looking for the requested transition. Keep out-of-range indices at zero.\n\n## Verification\n\nRan `python -m pytest tests/test_slide_transition.py -q` on a two-slide PPTX saved before and after reordering. The two reordered scores were inverted on main. The updated check passes the ordinary order, both reordered positions and out-of-range indices. I did not run the desktop VM.\n\nAI assistance: Codex reproduced the issue, implemented the change and ran the tests.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/desktop_env/evaluators/metrics/slides.py b/desktop_env/evaluators/metrics/slides.py\nindex a74e13307..63730ea9e 100644\n--- a/desktop_env/evaluators/metrics/slides.py\n+++ b/desktop_env/evaluators/metrics/slides.py\n@@ -1258,41 +1258,14 @@ def check_left_panel(accessibility_tree):\n \n \n def check_transition(pptx_file, rules):\n-    slide_idx = rules['slide_idx']\n-    transition_type = rules['transition_type']\n-\n-    # Use the zipfile module to open the .pptx file\n-    with zipfile.ZipFile(pptx_file, 'r') as zip_ref:\n-        # Get the slide XML file\n-        slide_name = 'ppt/slides/slide{}.xml'.format(slide_idx + 1)\n-        try:\n-            zip_ref.getinfo(slide_name)\n-        except KeyError:\n-            # Slide does not exist\n-            return 0.\n-\n-        with zip_ref.open(slide_name) as slide_file:\n-            # 解析XML\n-            tree = ET.parse(slide_file)\n-            root = tree.getroot()\n-\n-            # XML namespace\n-            namespaces = {\n-                'a': 'http://schemas.openxmlformats.org/drawingml/2006/main',\n-                'p': 'http://schemas.openxmlformats.org/presentationml/2006/main',\n-            }\n-\n-            # Search for the transition element\n-            transition = root.find('.//p:transition', namespaces)\n-            if transition is not None:\n-                # Check if the transition is an expected transition\n-                dissolve = transition.find('.//p:{}'.format(transition_type), namespaces)\n-                if dissolve is not None:\n-                    return 1.\n-                else:\n-                    return 0.\n-            else:\n-                return 0.\n+    slides = Presentation(pptx_file).slides\n+    slide_idx = rules[\"slide_idx\"]\n+    if not 0 <= slide_idx < len(slides):\n+        return 0.0\n+\n+    namespaces = {\"p\": \"http://schemas.openxmlformats.org/presentationml/2006/main\"}\n+    path = f\".//p:transition//p:{rules['transition_type']}\"\n+    return float(slides[slide_idx].element.find(path, namespaces) is not None)\n \n \n def check_page_number_colors(pptx_file, rules):\ndiff --git a/tests/test_slide_transition.py b/tests/test_slide_transition.py\nnew file mode 100644\nindex 000000000..7ae286095\n--- /dev/null\n+++ b/tests/test_slide_transition.py\n@@ -0,0 +1,37 @@\n+import importlib.util\n+import tempfile\n+import unittest\n+from pathlib import Path\n+\n+from pptx import Presentation\n+from pptx.oxml.xmlchemy import OxmlElement\n+\n+ROOT = Path(__file__).resolve().parents[1]\n+SPEC = importlib.util.spec_from_file_location(\"slides\", ROOT / \"desktop_env/evaluators/metrics/slides.py\")\n+slides = importlib.util.module_from_spec(SPEC)\n+SPEC.loader.exec_module(slides)\n+\n+\n+class TransitionTest(unittest.TestCase):\n+    def test_dissolve_follows_slide_order(self):\n+        deck = Presentation()\n+        deck.slides.add_slide(deck.slide_layouts[6])\n+        second = deck.slides.add_slide(deck.slide_layouts[6])\n+        transition = OxmlElement(\"p:transition\")\n+        transition.append(OxmlElement(\"p:dissolve\"))\n+        second.element.append(transition)\n+\n+        with tempfile.TemporaryDirectory() as tmp:\n+            path = Path(tmp) / \"reordered.pptx\"\n+            deck.save(path)\n+            rules = {\"slide_idx\": 1, \"transition_type\": \"dissolve\"}\n+            self.assertEqual(slides.check_transition(path, rules), 1.0)\n+\n+            ids = deck.slides._sldIdLst\n+            ids.insert(0, ids[-1])\n+            deck.save(path)\n+\n+            for index, expected in [(0, 1.0), (1, 0.0), (2, 0.0), (-1, 0.0)]:\n+                with self.subTest(index=index):\n+                    rules = {\"slide_idx\": index, \"transition_type\": \"dissolve\"}\n+                    self.assertEqual(slides.check_transition(path, rules), expected)\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-15T02:31:18Z",
+  "github_updated_at": "2026-12-15T02:31:18Z",
+  "github_author": "ningsiyuan1024",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-807",
+  "task_names": [
+    "libreoffice_impress/21760ecb-8f62-40d2-8d85-0cee5725cb72"
+  ],
+  "resolution": "fixing",
+  "defect_title": "OSWorld Impress grader can score the wrong slide for the dissolve transition after reordering",
+  "summary": "The Impress task asks for a dissolve transition on the first visible slide. Its evaluator checks the numbered PPTX part slide1.xml, which can hold the second visible slide after reordering. In that case, a dissolve on the first slide alone scores 0, and a dissolve on the second slide alone scores 1.",
+  "decision_note": "The OSWorld task is listed in the released test_all.json and on the default branch. Its evaluator requests check_transition with slide_idx 0 and transition_type dissolve. The desktop-env-v1.0.3 release and the current default branch both select the slide part by filename. The PR diff follows the presentation slide list, and its regression fixture shows the mismatch by moving the slide containing the dissolve to the first position while retaining its slide2.xml part. The two positions therefore yield inverted scores under the released lookup. Source search found only this task using check_transition, and no canonical defect covers this root cause. PR #807 is open.",
+  "reviewed_at": "2026-12-15T09:06:08.343Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/807",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L139",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/libreoffice_impress/21760ecb-8f62-40d2-8d85-0cee5725cb72.json#L77-L83",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/slides.py#L880-L915",
+    "https://github.com/xlang-ai/OSWorld/blob/824274da89357f35f0be3d2dcb5c1f568c0ebf80/evaluation_examples/test_all.json#L139",
+    "https://github.com/xlang-ai/OSWorld/blob/824274da89357f35f0be3d2dcb5c1f568c0ebf80/evaluation_examples/examples/libreoffice_impress/21760ecb-8f62-40d2-8d85-0cee5725cb72.json#L77-L83",
+    "https://github.com/xlang-ai/OSWorld/blob/824274da89357f35f0be3d2dcb5c1f568c0ebf80/desktop_env/evaluators/metrics/slides.py#L1260-L1295",
+    "https://github.com/xlang-ai/OSWorld/commit/6dd6c9bab3ac0eb2c8998a8f567e583ab3871f7f",
+    "https://github.com/xlang-ai/OSWorld/blob/6dd6c9bab3ac0eb2c8998a8f567e583ab3871f7f/tests/test_slide_transition.py#L15-L37"
+  ]
+}

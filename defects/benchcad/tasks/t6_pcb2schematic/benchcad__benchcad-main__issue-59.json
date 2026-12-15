@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "benchcad__benchcad__benchcad-main__issue-59",
+  "benchmark_name": "benchcad",
+  "scope": "task_specific",
+  "task_names": [
+    "t6_pcb2schematic"
+  ],
+  "resolution": "found",
+  "title": "BenchCAD T6 position scoring can miss a fatal rail short after folding pads",
+  "summary": "BenchCAD 2.1 matches T6 prediction terminals by position before folding duplicate-net pads. The fault detector then applies terminal indices from the original match to the shortened list. Reordering terminals without moving any pin or changing connectivity can make the same rail short earn a positive score or be flagged as fatal and score zero.",
+  "canonical_source_url": "https://github.com/BenchCAD/BenchCAD-main/issues/59",
+  "evidence_urls": [
+    "https://github.com/BenchCAD/BenchCAD-main/issues/59",
+    "https://github.com/BenchCAD-org/benchcad-2-main/issues/25",
+    "https://github.com/BenchCAD-org/benchcad-2-main/blob/b3e96f65c015d5d83e5163eaf0bfa15197a6db2b/releases/benchcad-2.1.json",
+    "https://huggingface.co/datasets/BenchCAD/benchcad-2.0-public/tree/1ef73a9bb7410977c40bebf182c6016127982b3c/task6/cases/case008",
+    "https://github.com/BenchCAD-org/benchcad-2-main/blob/803d063b4777c1345eefc8ee5b1f8ab8d84ccbc9/envs/t6_pcb2schematic/task.toml",
+    "https://github.com/BenchCAD-org/benchcad-2-main/blob/803d063b4777c1345eefc8ee5b1f8ab8d84ccbc9/envs/common/ecad_graph/position.py",
+    "https://github.com/BenchCAD-org/benchcad-2-main/blob/803d063b4777c1345eefc8ee5b1f8ab8d84ccbc9/envs/common/ecad_graph/metric_v2.py",
+    "https://github.com/BenchCAD-org/benchcad-2-main/blob/803d063b4777c1345eefc8ee5b1f8ab8d84ccbc9/envs/common/ecad_graph/schema.py",
+    "https://github.com/BenchCAD-org/benchcad-2-main/blob/803d063b4777c1345eefc8ee5b1f8ab8d84ccbc9/envs/common/ecad_graph/verifier.py",
+    "https://github.com/BenchCAD-org/benchcad-2-main/blob/e23766bdd033c802a5bb15eb972064d663ef726e/envs/common/ecad_graph/position.py",
+    "https://github.com/BenchCAD-org/benchcad-2-main/blob/e23766bdd033c802a5bb15eb972064d663ef726e/envs/common/ecad_graph/metric_v2.py",
+    "https://github.com/BenchCAD-org/benchcad-2-main/blob/e23766bdd033c802a5bb15eb972064d663ef726e/envs/common/ecad_graph/schema.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-11T08:56:34Z",
+  "last_reviewed_at": "2026-12-15T08:55:51Z",
+  "decision_note": "The BenchCAD 2.1 release manifest pins the T6 scorer and the Public dataset revision cited by the report. The upstream task declaration identifies the affected task as t6_pcb2schematic. The position matcher builds sigma in the original terminal order. score_v2 folds the prediction before partition_faults reads sigma by index, so removing a middle terminal reassigns later pins. The three relevant source files match the default branch, and the follow-up report in the scorer repository is open.\n\nThe Python 3.13.5 container initialized successfully, and the unmodified synthetic T6 reference scored 1.0. The gated case008 files returned HTTP 403, so the reproduction uses a synthetic submission to the tagged T6 scorer. With GND and VCC+5V merged, keeping the switch terminals in reference order produced sigma [0, 1, 2] and kept [a, c], causing the surviving pin c to be interpreted as b. The submission scored 0.512182 without a fatal rail fault. Reversing only the terminal list scored 0.0 with a fatal rail fault. Applying pad folding before scoring gave 0.0 with a fatal fault in both orders. This reproduces the reported order dependence in t6_pcb2schematic. The reported case008 score was not independently measured.\n\nExact scorer reproduction:\n\n```sh\ndocker run --rm -i --cpus=1 --memory=512m python:3.13.5-slim python -u - <<'PY'\nimport sys, tempfile\nfrom pathlib import Path\nfrom urllib.request import urlopen\nroot = Path(tempfile.mkdtemp())\npkg = root / \"ecad_graph\"\npkg.mkdir()\nbase = \"https://raw.githubusercontent.com/BenchCAD-org/benchcad-2-main/803d063b4777c1345eefc8ee5b1f8ab8d84ccbc9/envs/common/ecad_graph/\"\nfor module in \"__init__ matcher metric_v2 milp name_aware observability position schema spatial_reference verifier\".split():\n    name = module + \".py\"\n    (pkg / name).write_bytes(urlopen(base + name, timeout=30).read())\nsys.path.insert(0, str(root))\nprint(\"Python\", sys.version.split()[0])\nimport copy\nfrom ecad_graph.position import PositionConfig, match_position, score_t6\nfrom ecad_graph.schema import COORDINATE_REFERENCE, Component, Graph, canonicalise_mechanical_pads\n\nswitch = Component(\"S\", \"switch\", [\"a\", \"b\", \"c\"], meta={\"mechanical_pads_folded\": [\"d\"]}, center=(0.1, 0.1))\ncomponents = {\"S\": switch}\nincidences = [(\"a\", \"g\"), (\"b\", \"v\"), (\"c\", \"p\")]\npositions = {\"a\": (-0.1, 0), \"b\": (0, 0), \"c\": (0.1, 0)}\nfor i, net in enumerate([\"g\", \"g\", \"g\", \"v\", \"v\", \"p\"] + [f\"signal{j // 2}\" for j in range(20)]):\n    t = f\"T{i}\"\n    components[t] = Component(t, \"test_point\", [t], center=(0.3 + 0.1 * (i % 6), 0.3 + 0.1 * (i // 6)))\n    incidences.append((t, net))\n    positions[t] = (0, 0)\nnets = {k: {\"meta\": {\"name\": label}} for k, label in [(\"g\", \"GND\"), (\"v\", \"VCC+5V\"), (\"p\", \"+5V\")]}\nnets.update({f\"signal{j}\": {\"meta\": {}} for j in range(10)})\ngt = Graph(components, nets, incidences, positions, COORDINATE_REFERENCE)\noracle = score_t6(gt, gt)[\"overall_v2\"]\nprint(\"oracle\", oracle)\nassert oracle == 1.0\nfor reverse in (False, True):\n    pred = copy.deepcopy(gt)\n    pred.incidences = [(t, \"g\" if n == \"v\" else n) for t, n in pred.incidences]\n    del pred.nets[\"v\"]\n    if reverse:\n        pred.components[\"S\"].terminals.reverse()\n    match, _ = match_position(pred, gt, PositionConfig())\n    folded = canonicalise_mechanical_pads(pred, gt)\n    result = score_t6(pred, gt)\n    faults = result[\"fault_detail\"][\"fatal_rail_faults\"]\n    fixed = score_t6(folded, gt)\n    print(reverse, match.terminal_map[\"S\"], folded.components[\"S\"].terminals, result[\"overall_v2\"], bool(faults), result[\"channels\"], fixed[\"overall_v2\"], bool(fixed[\"fault_detail\"][\"fatal_rail_faults\"]))\n    assert bool(faults) == reverse\n    assert (result[\"overall_v2\"] == 0) == reverse\n    assert fixed[\"overall_v2\"] == 0 and fixed[\"fault_detail\"][\"fatal_rail_faults\"]\nPY\n```",
+  "reported_by": {
+    "login": "mylcode",
+    "association": "NONE",
+    "source_url": "https://github.com/BenchCAD/BenchCAD-main/issues/59",
+    "reported_at": "2026-12-11T08:56:34Z"
+  }
+}

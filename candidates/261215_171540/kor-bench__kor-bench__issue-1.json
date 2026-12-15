@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/KOR-Bench/KOR-Bench/issues/1",
+  "repo": "kor-bench/kor-bench",
+  "source_type": "github_issue",
+  "github_number": 1,
+  "title": "About some case",
+  "body": "Hi，这里有一个case的标答想请问一下是否有误，operation这个subtask下：\n{\"idx\": \"4\", \"question\": \"Compute 19※28※4※(104※13).\\nPlease ensure the answer is a single number and wrap it in double square brackets, like this: [[your answer]].\", \"answer\": \"[[5]]\", \"rule_id\": \"1\", \"needle\": [\"Define an operation such that when a is a multiple of b, a※b = a/b + 2.\", \"When b is a multiple of a, a※b = b/a + 2.\", \"If a is not a multiple of b and b is not a multiple of a, a※b = 24.\"]}\n\n这里如果按照rule来计算的话，我自己算以及多个模型的算法都是：19※28※4※(104※13)=19*28*4*10=24*4*10=8*10=24。标答的5是怎么计算出来的呢？\n\n同样operation任务下，idx为50的shot对应的答案是[[e^2-\\\\frac{1}{x^2}]]，而原题是：f(x)=e^x, g(x)=ln(x), 规则是:f▽g = f(x) + g''(x)。这些看起来反规则的答案导致在对cot进行采样的时候总是采不出正确的出来。",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2025-04-08T09:27:26Z",
+  "github_updated_at": "2025-04-16T13:10:48Z",
+  "github_author": "Violettttee",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "kor-bench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "kor-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "kor-bench__kor-bench__kor-bench__issue-1",
+  "task_names": [
+    "operation/4"
+  ],
+  "resolution": "found",
+  "summary": "KOR-Bench Operation row 4 is keyed as [[5]]. Applying rule 1 left to right gives [[24]], which the evaluator rejects against the shipped answer key.",
+  "decision_note": "Issue #1 is the original report for the existing gold-answer defect on operation/4 in the official KOR-Bench Operation split. The public default-branch dataset at https://github.com/KOR-Bench/KOR-Bench/commit/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7 still ships the reported rule-1 expression with the gold answer [[5]]. The subsequent change since the dataset was published added the license. The issue is open and the key remains unchanged.\n\nThe direct dataset and evaluator replay exited 0 and reproduced the mismatch on operation/4. The inner expression yields 10, left-to-right evaluation yields 24, and the five binary groupings yield only 3 and 24. The upstream evaluator rejected [[24]] and accepted [[5]] against the stored key. The same replay checked all ten rule-17 three-shot prompts, operation/161 through operation/170. Each includes the separately reported demonstration 50, which gives e^2 - 1/x^2 where rule 17 gives e^x - 1/x^2. The linked defect covers the scored answer key for operation/4. This direct replay uses the pinned public dataset, evaluator and prompt loader, so Harbor preflight is inapplicable.\n\ndocker run --rm -i --platform linux/amd64 python:3.12-slim python - <<'PY'\nimport ast\nimport json\nimport re\nfrom textwrap import dedent\nfrom urllib.request import urlopen\n\nbase = \"https://raw.githubusercontent.com/KOR-Bench/KOR-Bench/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/\"\ndef read(path):\n    with urlopen(base + path, timeout=20) as response:\n        return response.read().decode(\"utf-8\")\n\ndata = {name: [json.loads(line) for line in read(f\"data/operation/{name}.jsonl\").splitlines() if line.strip()]\n        for name in (\"sample\", \"rule\", \"three-shot\")}\ndef read_json_or_jsonl(path, name, key=None):\n    assert path == \"data/operation\"\n    return {row[key]: row for row in data[name]} if key else data[name]\n\ntemplate = read(\"config/prompt/three-shot.yaml\").split(\"operation_prompt_format:\", 1)[1].split(\"puzzle_prompt_format:\", 1)[0]\ndef read_yaml(mode):\n    assert mode == \"three-shot\"\n    return {\"operation_prompt_format\": [dedent(template.split(\"- |\", 1)[1]).lstrip(\"\\n\").rstrip() + \"\\n\"]}\n\ndef load_functions(path, names, assignments=()):\n    source = ast.parse(read(path), path)\n    source.body = [node for node in source.body\n                   if (isinstance(node, ast.FunctionDef) and node.name in names)\n                   or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in assignments for t in node.targets))]\n    exec(compile(source, path, \"exec\"), globals())\n\nload_functions(\"infer/data_loader.py\", {\"load_data\"})\nload_functions(\"eval/eval_utils.py\",\n               {\"evaluate_response_vs_answer\", \"extract_text_from_brackets\", \"is_in_idx_ranges\", \"contains_or\"},\n               {\"idx_ranges\"})\n\ndef op(a, b):\n    if a % b == 0:\n        return a // b + 2\n    if b % a == 0:\n        return b // a + 2\n    return 24\n\ndef groupings(values):\n    if len(values) == 1:\n        return {values[0]}\n    return {op(a, b) for i in range(1, len(values))\n            for a in groupings(values[:i]) for b in groupings(values[i:])}\n\nrow = next(row for row in data[\"sample\"] if row[\"idx\"] == \"4\")\nassert row[\"rule_id\"] == \"1\" and \"19※28※4※(104※13)\" in row[\"question\"]\nassert row[\"answer\"] == \"[[5]]\"\ninner = op(104, 13)\nleft = op(op(op(19, 28), 4), inner)\nresults = groupings((19, 28, 4, inner))\nassert left == 24 and results == {3, 24}\nscores = [evaluate_response_vs_answer(answer, row[\"answer\"], \"operation\", row[\"rule_id\"], row[\"idx\"])\n          for answer in (\"[[24]]\", row[\"answer\"])]\nprint(\"operation/4:\", \"inner\", inner, \"left-to-right\", left, \"grouping results\", sorted(results), \"gold\", row[\"answer\"], \"scores for 24 and 5\", scores)\nassert scores == [False, True]\n\nshot = next(row for row in data[\"three-shot\"] if row[\"idx\"] == \"50\")\nassert shot[\"rule_id\"] == \"17\" and \"f(x)=e^x, g(x)=ln(x)\" in shot[\"question\"]\nassert shot[\"answer\"] == r\"[[e^2-\\frac{1}{x^2}]]\"\naffected = [row[\"idx\"] for prompt, row in load_data(\"operation\", \"three-shot\")\n            if shot[\"question\"] in prompt and shot[\"answer\"] in prompt]\nassert affected == [str(i) for i in range(161, 171)]\nprint(\"shot 50:\", shot[\"answer\"], \"expected\", r\"[[e^x-\\frac{1}{x^2}]]\", \"prompt rows\", \",\".join(affected))\nPY",
+  "reviewed_at": "2026-12-15T08:27:37Z",
+  "checked_urls": [
+    "https://github.com/KOR-Bench/KOR-Bench/issues/1",
+    "https://github.com/KOR-Bench/KOR-Bench/commit/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7",
+    "https://github.com/KOR-Bench/KOR-Bench/commit/d7d048a43ab1677a05aaaccfbeed90d29ea57736",
+    "https://github.com/KOR-Bench/KOR-Bench/blob/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/README.md#L26",
+    "https://github.com/KOR-Bench/KOR-Bench/blob/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/data/operation/sample.jsonl#L4",
+    "https://github.com/KOR-Bench/KOR-Bench/blob/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/data/operation/sample.jsonl#L161-L170",
+    "https://github.com/KOR-Bench/KOR-Bench/blob/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/data/operation/rule.jsonl#L1",
+    "https://github.com/KOR-Bench/KOR-Bench/blob/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/data/operation/rule.jsonl#L17",
+    "https://github.com/KOR-Bench/KOR-Bench/blob/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/data/operation/three-shot.jsonl#L50",
+    "https://github.com/KOR-Bench/KOR-Bench/blob/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/infer/data_loader.py#L6-L34",
+    "https://github.com/KOR-Bench/KOR-Bench/blob/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/config/prompt/three-shot.yaml#L112-L150",
+    "https://github.com/KOR-Bench/KOR-Bench/blob/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/eval/eval_utils.py#L253-L298",
+    "https://github.com/KOR-Bench/KOR-Bench/blob/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/eval/eval_utils.py#L8-L31",
+    "https://github.com/KOR-Bench/KOR-Bench/blob/bb8194dff8e51e2e2247cf62aa9932c3d57d53d7/eval/eval_utils.py#L63-L121"
+  ]
+}

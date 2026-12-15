@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/issues/357",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_issue",
+  "github_number": 357,
+  "title": "MBPP+ reuses old scores when `--version` changes",
+  "body": "When I ask EvalPlus to score the same samples against a different MBPP+ version, it loads the old results file and prints the old score. It says it loaded saved results, but doesn’t say they’re from a different version.\n\nI checked this offline on `26d6d00` with Python 3.13.5 and one synthetic task. The same solution scored `1.000` on `local-v1`. For `local-v2`, I added one test the solution fails. With the old results file still in place, EvalPlus printed `1.000`; with a fresh results file, it printed `0.000`. The two files have different dataset hashes.\n\n<details>\n<summary>Small reproduction (no model calls or benchmark downloads)</summary>\n\nSave this as `repro.py` in an empty directory and run `XDG_CACHE_HOME=\"$PWD/cache\" python repro.py` with EvalPlus installed.\n\n```python\nimport json\nfrom pathlib import Path\n\nfrom evalplus.data.utils import CACHE_DIR\nfrom evalplus.evaluate import evaluate\n\ncache = Path(CACHE_DIR)\ncache.mkdir(parents=True, exist_ok=True)\ntask = {\n    \"task_id\": \"Mbpp/999\",\n    \"prompt\": \"def magnitude(x):\\n\",\n    \"canonical_solution\": \"    return abs(x)\\n\",\n    \"entry_point\": \"magnitude\",\n    \"contract\": \"\",\n    \"base_input\": [[2]],\n    \"atol\": 0,\n}\nfor version, inputs in [(\"local-v1\", [[3]]), (\"local-v2\", [[3], [-4]])]:\n    (cache / f\"MbppPlus-{version}.jsonl\").write_text(\n        json.dumps(dict(task, plus_input=inputs)) + \"\\n\"\n    )\n\nPath(\"samples.jsonl\").write_text(json.dumps({\n    \"task_id\": task[\"task_id\"],\n    \"solution\": \"def magnitude(x):\\n    return x\\n\",\n}) + \"\\n\")\n\nargs = dict(dataset=\"mbpp\", samples=\"samples.jsonl\", parallel=1)\nevaluate(**args, version=\"local-v1\")  # MBPP+ pass@1: 1.000\nevaluate(**args, version=\"local-v2\")  # MBPP+ pass@1: 1.000 (stale)\nevaluate(**args, version=\"local-v2\", output_file=\"v2.json\")  # 0.000\n```\n\n</details>\n\nI got the same result on #354, which checks whether the saved run includes Plus results, not which dataset version it used.\n\nCould EvalPlus stop and tell the user how to rerun when the saved dataset hash doesn’t match the requested version? I’m happy to put together a small fix if that’s the behavior you want.",
+  "comments": [
+    {
+      "url": "https://github.com/evalplus/evalplus/issues/357#issuecomment-7693845227",
+      "user": "bosprimigenious",
+      "author_association": "NONE",
+      "created_at": "2026-12-14T09:29:37Z",
+      "updated_at": "2026-12-14T09:29:37Z",
+      "body": "I opened a pull request that reuses a saved results file only when its dataset hash matches the requested version: https://github.com/evalplus/evalplus/pull/358"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-12-13T17:26:00Z",
+  "github_updated_at": "2026-12-14T09:29:37Z",
+  "github_author": "manjast",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "evalplus",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "evalplus__evalplus__evalplus__issue-357",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The shared EvalPlus evaluator can reuse scores from a different dataset version because its result-cache lookup does not compare dataset hashes. In MBPP+, this can report a passing score for a solution that fails the requested test suite. Open PR #358 adds a hash check before reuse.",
+  "decision_note": "This is a follow-up review of the canonical report in issue #357. EvalPlus v0.3.1 derives the result file from the samples and reads a cache hit before selecting or hashing the requested dataset for either HumanEval+ or MBPP+. The fresh path records the dataset hash. The shared cache lookup makes this a benchmark-level EvalPlus defect. Synthetic Mbpp/999 is a reproduction fixture. PR #354 guards against missing Plus outcomes, and a complete result from a different version passes that guard.\n\nThe earlier Linux amd64 container setup succeeded with Python 3.11 and EvalPlus 0.3.1. Its sole fixture, synthetic Mbpp/999, scored 1.000 on local-v1 and again on local-v2 when the prior results file and hash were reused. A fresh local-v2 evaluation wrote a different hash and scored 0.000. These recorded L3 results match the issue. The reporter’s public Linux rerun on the PR #358 head scored 0.000 on local-v2 while preserving the local-v1 file. The PR compares saved and requested dataset hashes before reuse and includes a regression test for the version switch. The PR is open and unmerged, so the resolution is fixing.\n\nReleased-version reproduction command\n\ndocker run --rm -i --platform linux/amd64 python:3.11-slim bash -c 'export XDG_CACHE_HOME=\"$PWD/cache\" MBPP_OVERRIDE_PATH=; python -m pip install --quiet '\\''evalplus==0.3.1'\\'' '\\''transformers==4.46.3'\\'' && python -' <<'PY'\nimport contextlib\nimport io\nimport json\nfrom pathlib import Path\n\nfrom evalplus.data.utils import CACHE_DIR\nfrom evalplus.evaluate import evaluate\n\ncache = Path(CACHE_DIR)\ncache.mkdir(parents=True, exist_ok=True)\ntask = dict(task_id=\"Mbpp/999\", prompt=\"def magnitude(x):\\n\",\n            canonical_solution=\"    return abs(x)\\n\", entry_point=\"magnitude\",\n            contract=\"\", base_input=[[2]], atol=0)\nfor version, inputs in [(\"local-v1\", [[3]]), (\"local-v2\", [[3], [-4]])]:\n    (cache / f\"MbppPlus-{version}.jsonl\").write_text(\n        json.dumps(dict(task, plus_input=inputs)) + \"\\n\")\nPath(\"samples.jsonl\").write_text(json.dumps(dict(\n    task_id=task[\"task_id\"], solution=\"def magnitude(x):\\n    return x\\n\")) + \"\\n\")\nresult = Path(\"samples_eval_results.json\")\nobserved = []\nfor version, fresh in [(\"local-v1\", False), (\"local-v2\", False), (\"local-v2\", True)]:\n    if fresh:\n        result.unlink()\n    stdout = io.StringIO()\n    with contextlib.redirect_stdout(stdout):\n        evaluate(dataset=\"mbpp\", samples=\"samples.jsonl\", parallel=1, version=version)\n    output = stdout.getvalue()\n    print(version, \"fresh\" if fresh else \"default\", output, sep=\"\\n\")\n    data = json.loads(result.read_text())\n    observed.append((data[\"hash\"], data[\"eval\"][\"Mbpp/999\"][0][\"plus_status\"]))\n    plus_output = output.split(\"mbpp+ (base + extra tests)\", 1)[1]\n    assert (\"0.000\" if fresh else \"1.000\") in plus_output\n    assert (\"Load from previous results\" in output) == (version == \"local-v2\" and not fresh)\nprint(observed)\nassert observed[0] == observed[1] and observed[0][0] != observed[2][0]\nassert [status for _, status in observed] == [\"pass\", \"pass\", \"fail\"]\nPY",
+  "reviewed_at": "2026-12-15T08:55:49Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/issues/357",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L154-L190",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py#L299-L334",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/mbpp.py#L181-L203",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/utils.py#L14-L29",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/evaluate.py#L160-L203",
+    "https://github.com/evalplus/evalplus/pull/354",
+    "https://github.com/evalplus/evalplus/blob/266eadc3c3f0efd583c9f5137d693d20d3d2d144/evalplus/evaluate.py#L173-L188",
+    "https://github.com/evalplus/evalplus/issues/357#issuecomment-7693845227",
+    "https://github.com/evalplus/evalplus/pull/358",
+    "https://github.com/evalplus/evalplus/pull/358#issuecomment-7698658290",
+    "https://github.com/evalplus/evalplus/blob/3702db9a08afcef1caca64af8e684927625376de/evalplus/evaluate.py#L170-L185",
+    "https://github.com/evalplus/evalplus/blob/3702db9a08afcef1caca64af8e684927625376de/evalplus/evaluate.py#L219-L256",
+    "https://github.com/evalplus/evalplus/blob/3702db9a08afcef1caca64af8e684927625376de/tests/test_versioned_eval_results.py#L115-L130"
+  ]
+}

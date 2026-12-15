@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/724",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 724,
+  "title": "[multi_apps/5bc63fb9] Gold DOCX stores literal \"\\n\" text instead of real line breaks",
+  "body": "## Task\n\n`multi_apps/5bc63fb9-276a-4439-a7c1-9dc76401737f`\n\nThe instruction asks the agent to copy Gemini's responses (values) from a JSON file into `gemini_results.docx`, each response as a new paragraph separated by a new line, and highlight every \"Iliad\". The evaluator uses `compare_docx_files_and_ignore_new_lines` with `options.ignore_blanks=false` against `gemini_results_Gold.docx`.\n\n## Observed behavior\n\nThe parsed JSON string values contain newline characters (serialized as `\\n` in the raw JSON file). When an agent parses the JSON and writes the actual response text with real line breaks (`<w:br/>`), the generated DOCX matches the gold file in all 6 non-empty paragraphs and all 33 \"Iliad\" highlights.\n\nHowever, `gemini_results_Gold.docx` contains the literal printable characters `\\` and `n` where line breaks should be. Reading the gold file via `python-docx` (`repr(p.text)`) yields:\n\n```text\n'**The Iliad: A Masculine Epic**\\\\n\\\\n* **Focus on War and Heroism:** The Iliad is primarily concerned with the ...'\n```\n\nBecause `compare_docx_files_and_ignore_new_lines` (in `desktop_env/evaluators/metrics/docs.py`) performs exact paragraph text matching when `ignore_blanks=false`, it returns `0.0`.\n\n## Expected behavior\nA DOCX that faithfully renders the parsed JSON string values with actual line breaks should pass the evaluation.\n\n## Suggested fix\nNormalize literal `\\n` sequences and actual line breaks (or paragraph breaks) before comparison in the evaluator, so that both parsed-JSON outputs and raw GUI copy-paste outputs are scored fairly.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-11-30T15:55:47Z",
+  "github_updated_at": "2026-12-14T17:46:28Z",
+  "github_author": "Changhao-Xiang",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-12-14T17:46:27Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-724",
+  "task_names": [
+    "multi_apps/5bc63fb9-276a-4439-a7c1-9dc76401737f"
+  ],
+  "resolution": "fixed",
+  "summary": "OSWorld's Gemini response task scored correctly decoded DOCX line breaks as 0 because its reference stored literal backslash-n sequences and required exact paragraph text. PR #729 fixed the comparison for this task on the default branch. The published desktop-env-v1.0.3 release still has the old behavior.",
+  "decision_note": "Issue #724 is the canonical report for this same task and reference mismatch. The desktop-env-v1.0.3 task manifest includes multi_apps/5bc63fb9-276a-4439-a7c1-9dc76401737f, the only task exercised, and its task configuration selects compare_docx_files_and_ignore_new_lines with ignore_blanks=false. PR #729 enabled allow_escaped_newlines for this task and reached the default branch in the integration merge. The merged regression test covers decoded line breaks, literal copies, and changes to paragraph content, boundaries, and order.\n\nThe Python container started, installed python-docx 1.2.0, and retrieved the pinned public JSON and reference DOCX. The reference contained six nonempty paragraphs with 46 literal backslash-n sequences. The decoded output contained 46 Word line breaks and 33 highlighted occurrences of Iliad. The published release (9d6f711d234b84cbff1b5199211610baa03b000c) scored the decoded, literal-copy, and altered-text documents 0, 1, and 0 respectively. The default branch (824274da89357f35f0be3d2dcb5c1f568c0ebf80) scored the same documents 1, 1, and 0. This reproduces the reported rejection in the published release and verifies the merged fix.\n\nReproduction command\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 1024m python:3.12-slim sh -ec 'python -m pip -q install python-docx==1.2.0 && python -' <<'PY'\nimport ast\nimport json\nimport logging\nimport re\nfrom tempfile import TemporaryDirectory\nfrom urllib.request import urlopen\nfrom pathlib import Path\n\nfrom docx import Document\nfrom docx.enum.text import WD_COLOR_INDEX\n\ntask_id = \"5bc63fb9-276a-4439-a7c1-9dc76401737f\"\ndata = \"https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/e28460ae734cb1b33901d232cef8747c20ccd677/multi_apps/\" + task_id + \"/\"\ndef read(url):\n    with urlopen(url, timeout=60) as response:\n        return response.read()\n\ndef gemini(obj):\n    if isinstance(obj, dict):\n        for key, value in obj.items():\n            if key == \"GEMINI\":\n                yield value\n            else:\n                yield from gemini(value)\n\nvalues = list(gemini(json.loads(read(data + \"LLM%20results.json\"))))\nwith TemporaryDirectory() as directory:\n    root = Path(directory)\n    gold = root / \"gemini_results_Gold.docx\"\n    gold.write_bytes(read(data + gold.name))\n    gold_paragraphs = [p.text for p in Document(gold).paragraphs if p.text]\n    assert len(values) == len(gold_paragraphs) == 6\n    assert gold_paragraphs == [value.replace(\"\\n\", r\"\\n\") for value in values]\n    print(\"paragraphs\", len(values), \"gold escaped breaks\", sum(p.count(r\"\\n\") for p in gold_paragraphs))\n\n    outputs = {}\n    for label, paragraphs in (\n        (\"parsed\", values),\n        (\"literal\", gold_paragraphs),\n        (\"wrong_text\", [values[0] + \" altered\", *values[1:]]),\n    ):\n        doc = Document()\n        for paragraph in paragraphs:\n            p = doc.add_paragraph()\n            for part in re.split(\"(Iliad)\", paragraph):\n                run = p.add_run(part)\n                if part == \"Iliad\":\n                    run.font.highlight_color = WD_COLOR_INDEX.YELLOW\n        output = root / (label + \".docx\")\n        doc.save(output)\n        outputs[label] = str(output)\n\n    parsed = Document(outputs[\"parsed\"])\n    breaks = sum(len(p._p.xpath(\".//w:br\")) for p in parsed.paragraphs)\n    highlights = sum(run.font.highlight_color == WD_COLOR_INDEX.YELLOW for p in parsed.paragraphs for run in p.runs)\n    print(\"parsed Word line breaks\", breaks, \"highlighted runs\", highlights)\n    assert (breaks, highlights) == (46, 33)\n\n    for revision, expected in (\n        (\"9d6f711d234b84cbff1b5199211610baa03b000c\", [0, 1, 0]),\n        (\"824274da89357f35f0be3d2dcb5c1f568c0ebf80\", [1, 1, 0]),\n    ):\n        source = \"https://raw.githubusercontent.com/xlang-ai/OSWorld/\" + revision + \"/\"\n        evaluator = json.loads(read(source + \"evaluation_examples/examples/multi_apps/\" + task_id + \".json\"))[\"evaluator\"]\n        metric_file = source + \"desktop_env/evaluators/metrics/docs.py\"\n        module = ast.parse(read(metric_file))\n        metric = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == evaluator[\"func\"])\n        namespace = dict(Document=Document, re=re, logger=logging.getLogger(__name__))\n        exec(compile(ast.Module(body=[metric], type_ignores=[]), metric_file, \"exec\"), namespace)\n        compare = namespace[metric.name]\n        scores = [compare(path, str(gold), **evaluator[\"options\"]) for path in outputs.values()]\n        print(revision, dict(zip(outputs, scores)))\n        assert scores == expected\nPY\n```",
+  "reviewed_at": "2026-12-15T08:46:30Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/724",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/multi_apps/5bc63fb9-276a-4439-a7c1-9dc76401737f.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/docs.py",
+    "https://github.com/xlang-ai/OSWorld/pull/729",
+    "https://github.com/xlang-ai/OSWorld/pull/796",
+    "https://github.com/xlang-ai/OSWorld/commit/957833d6896de3a57d8aa432caae71c5083a2c9b",
+    "https://github.com/xlang-ai/OSWorld/blob/957833d6896de3a57d8aa432caae71c5083a2c9b/tests/test_gemini_response_line_breaks.py",
+    "https://github.com/xlang-ai/OSWorld/blob/824274da89357f35f0be3d2dcb5c1f568c0ebf80/evaluation_examples/examples/multi_apps/5bc63fb9-276a-4439-a7c1-9dc76401737f.json",
+    "https://github.com/xlang-ai/OSWorld/blob/824274da89357f35f0be3d2dcb5c1f568c0ebf80/desktop_env/evaluators/metrics/docs.py",
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/e28460ae734cb1b33901d232cef8747c20ccd677/multi_apps/5bc63fb9-276a-4439-a7c1-9dc76401737f/LLM%20results.json",
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/e28460ae734cb1b33901d232cef8747c20ccd677/multi_apps/5bc63fb9-276a-4439-a7c1-9dc76401737f/gemini_results_Gold.docx"
+  ]
+}

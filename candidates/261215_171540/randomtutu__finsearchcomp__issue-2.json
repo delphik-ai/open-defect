@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/randomtutu/FinSearchComp/issues/2",
+  "repo": "randomtutu/finsearchcomp",
+  "source_type": "github_issue",
+  "github_number": 2,
+  "title": "eval.py can't read judge scores, plus a few small fixes",
+  "body": "Hi, thanks for releasing FinSearchComp! I hit a few issues while running the eval at commit 55b6393:\n\n1. **Judge scores are never read.** `parse_judge_output` looks for a ```` ```json ```` fence and reads `answer_score[0][0]`. But the judge prompts ask for a flat `{\"answer_score\": 0}`, or `{\"score\": 0}` for T1. So every answer is saved as -100000. You can see this in the bundled `chat-test-eval.json`.\n2. **Accuracy is always 0.** `non_ts_valid_evals` is never incremented. The overall average also leaves out items with accuracy 0.\n3. **`chat.py` won't run.** Lines 131-135 still have merge-conflict markers.\n4. **A newer akshare breaks T1.** akshare 1.20.44 renamed `forex_spot_em`, `stock_zh_index_spot_em` and `stock_hk_index_spot_em`. Pinning `akshare<1.20.44` fixes it.\n\nI have a small patch for all four. It doesn't change the prompts or the scoring rules. Happy to open a PR.\n\nAlso, which judge model did you use for the paper? I couldn't find it in the paper or the code.\n\nThanks!",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-11-20T05:54:01Z",
+  "github_updated_at": "2026-11-20T05:54:01Z",
+  "github_author": "Salliberg",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "finsearchcomp"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "finsearchcomp",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "finsearchcomp__randomtutu__finsearchcomp__issue-2",
+  "task_names": [],
+  "resolution": "found",
+  "summary": "The shared FinSearchComp evaluator rejects the flat score objects its judge prompts request and records -100000 instead. Its non-time-sensitive accuracy counters also stay at zero even when the parser accepts a valid score. This issue is already the canonical source for the scoring defect.",
+  "decision_note": "The official README identifies the complete FinSearchComp release and its shared evaluator. At commit 55b6393fcf3c8f749ba5a69a70b20d4ef6f67caf, the parser requires a json-tagged fence and a doubly nested answer_score, while the published judge prompts use a flat answer_score in an untagged fence (T2/T3) or a flat score (T1). The issue is the existing canonical report for this mismatch. The only PR (#1) changes SECURITY.md, and the open issue has no evaluator fix. The standalone Python container ran successfully without Harbor preflight. The audit executed the upstream parser on prompt examples from all 635 published questions, including the SHA-256 sample (T3)Complex_Historical_Investigation_227, (T3)Complex_Historical_Investigation_071, (T2)Simple_Historical_Lookup_592, (T1)Time_Sensitive_Data_Fetching_120, and (T1)Time_Sensitive_Data_Fetching_165. Every example returned -100000, as did all 10 replayed judge responses from the bundled evaluation, matching the reported parser failure. Adding the json fence to a flat answer_score still returned -100000. A positive control with a nested score produced score and original_accuracy of 1.0 but accuracy of 0.0, matching the reported aggregation failure. Reproduce with:\n\ndocker run --rm -i python:3.11-slim python - <<'PY'\nimport ast\nimport hashlib\nimport json\nimport logging\nimport re\nfrom typing import Any, Dict\nfrom urllib.request import urlopen\n\nbase = 'https://raw.githubusercontent.com/randomtutu/FinSearchComp/55b6393fcf3c8f749ba5a69a70b20d4ef6f67caf/'\ndef read(path):\n    with urlopen(base + path, timeout=30) as response:\n        return response.read().decode()\n\nsource = ast.parse(read('finsearchcomp/eval/eval.py'))\nnames = {'parse_judge_output', 'evaluate_response', 'process_file'}\nnodes = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name in names or isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == 'DEFAULT_ERROR_SCORE' for target in node.targets)]\nlogging.disable(logging.CRITICAL)\nenv = dict(Any=Any, Dict=Dict, re=re, json=json, logger=logging.getLogger(), get_judge_user_input=lambda data, answer: answer)\nexec(compile(ast.Module(body=nodes, type_ignores=[]), '<upstream evaluator>', 'exec'), env)\n\nfence = chr(96) * 3\nparse = env['parse_judge_output']\nprocess = env['process_file']\nerror = env['DEFAULT_ERROR_SCORE']\nrows = json.loads(read('data/finsearchcomp_data.json'))\nseed = 'finsearchcomp__randomtutu__finsearchcomp__issue-2'\nsample = sorted(rows, key=lambda row: hashlib.sha256((seed + row['prompt_id']).encode()).hexdigest())[:5]\nprint('SHA-256 sample:', [row['prompt_id'] for row in sample])\ndef judge_output(row):\n    prompt = row['judge_system_prompt']\n    if row['prompt_id'].startswith('(T1)'):\n        return re.search(r'\\{\"score\"\\s*:\\s*[01]\\s*\\}', prompt).group()\n    return re.search(fence + r'\\s*\\{\"answer_score\"\\s*:\\s*[01]\\s*\\}\\s*' + fence, prompt).group()\n\nassert len(rows) == 635\nassert all(parse(judge_output(row)) == error for row in rows)\nprint('Prompt examples rejected:', len(rows), 'of', len(rows), 'with', error)\n\nbundled = json.loads(read('finsearchcomp/result/eval-result/chat-test-eval.json'))\nevaluations = [evaluation for row in bundled for evaluation in row['evaluations']]\nassert len(evaluations) == 10 and all(parse(evaluation['judge_response']) == evaluation['score'] == error for evaluation in evaluations)\nprint('Bundled responses replayed:', len(evaluations), 'with', error)\n\nflat_tagged = fence + 'json\\n{\"answer_score\":1}\\n' + fence\nnested_tagged = fence + 'json\\n{\"answer_score\":[[1]]}\\n' + fence\nassert parse(flat_tagged) == error and parse(nested_tagged) == 1\nrow = next(row for row in sample if not row['prompt_id'].startswith('(T1)'))\ntask_id = row['prompt_id']\npayload = dict(row, dialogues=[dict(prompt_id=task_id, model_response='example')])\nresult = process(payload, lambda prompts, histories: [nested_tagged])\nassert result['original_accuracy'] == 1 and result['accuracy'] == 0\nprint('Positive control:', task_id, result['evaluations'][0]['score'], result['original_accuracy'], result['accuracy'])\nPY",
+  "checked_urls": [
+    "https://github.com/randomtutu/FinSearchComp/issues/2",
+    "https://github.com/randomtutu/FinSearchComp/pull/1",
+    "https://github.com/randomtutu/finsearchcomp/blob/55b6393fcf3c8f749ba5a69a70b20d4ef6f67caf/README.md#L54-L77",
+    "https://github.com/randomtutu/finsearchcomp/blob/55b6393fcf3c8f749ba5a69a70b20d4ef6f67caf/data/finsearchcomp_data.json",
+    "https://github.com/randomtutu/finsearchcomp/blob/55b6393fcf3c8f749ba5a69a70b20d4ef6f67caf/finsearchcomp/eval/eval.py#L109-L127",
+    "https://github.com/randomtutu/finsearchcomp/blob/55b6393fcf3c8f749ba5a69a70b20d4ef6f67caf/finsearchcomp/eval/eval.py#L178-L243",
+    "https://github.com/randomtutu/finsearchcomp/blob/55b6393fcf3c8f749ba5a69a70b20d4ef6f67caf/finsearchcomp/result/eval-result/chat-test-eval.json",
+    "https://github.com/randomtutu/finsearchcomp/commit/55b6393fcf3c8f749ba5a69a70b20d4ef6f67caf"
+  ],
+  "reviewed_at": "2026-12-15T08:42:43Z"
+}

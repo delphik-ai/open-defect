@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "programbench__facebookresearch__programbench__issue-76",
+  "benchmark_name": "programbench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "ProgramBench leaks a file descriptor each time it copies a branch test report",
+  "summary": "The shared ProgramBench v1.2.5 evaluator discards the open descriptor returned by tempfile.mkstemp when it copies a branch's JUnit report. Unlinking the temporary file leaves that descriptor open. A sufficiently large batch can exhaust the process's descriptor limit and record affected evaluations as zero-score errors. Open PR #77 closes the descriptor.",
+  "canonical_source_url": "https://github.com/facebookresearch/ProgramBench/issues/76",
+  "evidence_urls": [
+    "https://github.com/facebookresearch/ProgramBench/issues/76",
+    "https://github.com/facebookresearch/ProgramBench/pull/77",
+    "https://github.com/facebookresearch/ProgramBench/releases/tag/v1.2.5",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/docs/README.md#L43-L75",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/eval/eval.py#L396-L450",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/eval/eval.py#L695-L739",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/eval/eval.py#L870-L883",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/eval/eval_batch.py#L322-L364",
+    "https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/eval/eval_batch.py#L425-L450",
+    "https://github.com/facebookresearch/ProgramBench/blob/895f65916bc5ba34a915d36da321fde0301125ad/src/programbench/eval/eval.py#L412-L466",
+    "https://github.com/facebookresearch/ProgramBench/blob/ccaa583625fff5d5df8da9b11de06b6b63053e47/src/programbench/eval/eval.py#L413-L432",
+    "https://github.com/facebookresearch/ProgramBench/blob/ccaa583625fff5d5df8da9b11de06b6b63053e47/tests/test_eval_reliability.py#L36-L65"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-14T12:08:07Z",
+  "last_reviewed_at": "2026-12-15T09:01:22Z",
+  "decision_note": "Item 1 of issue #76 describes the file descriptor leak. The ProgramBench CLI uses the same report-copy method for each live branch, and the batch executor evaluates instances in threads within one process. In v1.2.5, the method discards the descriptor returned by `tempfile.mkstemp` and later unlinks the path. If an `OSError` escapes evaluation, the batch exception handler returns an instance summary with score 0.0 and `error_code` set to `OSError`. The default branch retains the leak. Open PR #77 closes the descriptor immediately after allocation.\n\nThe command exited with code 0. The fixture ran the report-copy method from v1.2.5 and the head of PR #77, substituting only a deterministic XML copy for the Docker copy subprocess. It exercised the shared helper without running benchmark tasks. With `RLIMIT_NOFILE` set to 1024, v1.2.5 retained 25 extra descriptors after 25 copies and hit errno 24 (Too many open files) after 1,020 successful copies. The PR head retained zero extra descriptors after 25 copies and completed all 1,100 copies. This reproduces the one-descriptor-per-copy leak and the resulting descriptor exhaustion.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.12-slim python - <<'PY'\nimport ast\nimport errno\nimport logging\nimport os\nfrom pathlib import Path\nimport resource\nimport subprocess\nimport tempfile\nimport time\nfrom types import SimpleNamespace\nfrom unittest.mock import patch\nfrom urllib.request import urlopen\n\nrelease = \"27f02157c785f8da3647aa6dbbe6b9137f99f10e\"\nproposed_fix = \"ccaa583625fff5d5df8da9b11de06b6b63053e47\"\nxml = \"<testsuites/>\"\n\ndef copy_fixture(cmd, **kwargs):\n    assert cmd[1:3] == [\"cp\", \"fixture:/workspace/eval/results.xml\"]\n    Path(cmd[-1]).write_text(xml)\n    return subprocess.CompletedProcess(cmd, 0, \"\", \"\")\n\ndef descriptors():\n    fd_dir = Path(\"/proc/self/fd\")\n    return {int(fd) for fd in os.listdir(fd_dir) if (fd_dir / fd).exists()}\n\nfor commit, expected_growth in ((release, 25), (proposed_fix, 0)):\n    url = f\"https://raw.githubusercontent.com/facebookresearch/ProgramBench/{commit}/src/programbench/eval/eval.py\"\n    with urlopen(url, timeout=30) as response:\n        tree = ast.parse(response.read(), filename=url)\n    evaluator = next(node for node in tree.body\n                     if isinstance(node, ast.ClassDef) and node.name == \"Evaluator\")\n    method = next(node for node in evaluator.body\n                  if isinstance(node, ast.FunctionDef) and node.name == \"_copy_file_from_container\")\n    namespace = dict(globals(), log=logging.getLogger(\"fixture\"), ContainerEnvironment=object)\n    exec(compile(ast.Module(body=[method], type_ignores=[]), url, \"exec\"), namespace)\n    copy_report = namespace[method.name]\n    env = SimpleNamespace(executable=\"docker\", container_id=\"fixture\")\n    log_entries = []\n    before = descriptors()\n    original_limit = resource.getrlimit(resource.RLIMIT_NOFILE)\n    error = None\n    try:\n        resource.setrlimit(resource.RLIMIT_NOFILE, (1024, original_limit[1]))\n        with patch.object(subprocess, \"run\", side_effect=copy_fixture):\n            for index in range(1100):\n                try:\n                    result = copy_report(None, env=env, log_buf=log_entries,\n                                         container_path=\"/workspace/eval/results.xml\",\n                                         step_name=\"results_read\")\n                except OSError as exc:\n                    error = exc\n                    break\n                assert result == xml\n                if index == 24:\n                    growth = len(descriptors()) - len(before)\n                    print(commit, \"FD growth after 25 copies:\", growth, flush=True)\n                    assert growth == expected_growth\n        print(commit, \"completed copies:\", len(log_entries), \"error:\",\n              (error.errno, error.strerror) if error else None, flush=True)\n        if expected_growth:\n            assert error is not None and error.errno == errno.EMFILE\n            assert 25 <= len(log_entries) < 1100\n        else:\n            assert error is None and len(log_entries) == 1100\n    finally:\n        resource.setrlimit(resource.RLIMIT_NOFILE, original_limit)\n        for fd in descriptors() - before:\n            os.close(fd)\nPY\n```",
+  "reported_by": {
+    "login": "hrhrng",
+    "association": "NONE",
+    "source_url": "https://github.com/facebookresearch/ProgramBench/issues/76",
+    "reported_at": "2026-12-14T12:08:07Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "hrhrng",
+      "source_url": "https://github.com/facebookresearch/ProgramBench/pull/77",
+      "reported_at": "2026-12-14T14:24:20Z"
+    }
+  ]
+}

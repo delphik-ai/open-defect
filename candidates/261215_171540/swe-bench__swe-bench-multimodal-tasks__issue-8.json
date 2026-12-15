@@ -1,0 +1,58 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/swe-bench-multimodal-tasks/issues/8",
+  "repo": "swe-bench/swe-bench-multimodal-tasks",
+  "source_type": "github_issue",
+  "github_number": 8,
+  "title": "carbon a11y tests fetch the ACE engine and rule archive at eval time (~4.5% flake)",
+  "body": "`accessibility-checker` reaches the network **during evaluation**, which makes carbon's\na11y-bearing tests non-deterministic. Measured rate on a full 133-instance run: 6 flaked\n(127/133 first pass), all recovered by one automatic retry.\n\nFailure signature:\n\n```\nTypeError: ace.Checker is not a constructor      (ACEngineManager.ts)\nTypeError: ace_ibma.Checker is not a constructor\n```\n\n### What is fetched\n\nTwo separate things, both at eval time:\n\n1. the engine — `lib/engine/ace-node.js`\n2. the rule archive itself\n\n`.achecker.yml` (`ruleArchive: 07Oct2020`, set in `constants.py`) pins *which* archive is\nused, so results are reproducible, but it does not make either fetch local.\n\n### Investigated: vendoring the engine\n\nWorks, but is only half the fix. Verified in a container:\n\n- copy `ace-node.js` into `node_modules/accessibility-checker/lib/engine/`\n- patch `aChecker.loadLocalEngine` to use it when present — necessary, because the function\n  otherwise calls `request.get(rulePack + \"/ace-node.js\")` unconditionally and overwrites\n  whatever is there. Its only short-circuit is an in-memory `ace` variable.\n\nWith `able.ibm.com` blackholed (v4 **and** v6) the engine loaded fine — 0 ACE errors — but\nthe a11y suites then emitted **419 ECONNREFUSED** fetching the rule archive, failing 10\ncomponent suites (Button, Link, Accordion, Checkbox, Tag, Loading, ...).\n\n### What a complete fix needs\n\n- mirror `/archives/2020.10.07/` into the image\n- point `rulePack` at a local server (`ACConfigLoader` supports a custom rule server)\n\nThat means rebuilding + re-pushing 133 images *and* running a static server inside every\ncarbon evaluation. Judged not worth it for a 4.5% transient that one retry clears.\n\n### Gotcha for anyone who picks this up\n\nThe archive id does **not** map to a URL of the same name. `07Oct2020` resolves via\n`https://able.ibm.com/rules/archives.json` to path `/archives/2020.10.07`.\n`https://able.ibm.com/rules/archives/07Oct2020/js/ace-node.js` returns **404**;\n`https://able.ibm.com/rules/archives/2020.10.07/js/ace-node.js` returns 200 (404 KB).\nBuilding an image from the guessed URL would silently bake a 404 page into 133 images.\n\n### Current mitigation\n\nRetry once on failure (carbon rebuild pipeline does this: 127/133 → 133/133), plus\n`--maxWorkers=4` for carbon, which appears to reduce the rate further — two instances that\nfailed uncapped passed with the cap.\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/swe-bench-multimodal-tasks/issues/8#issuecomment-5260183723",
+      "user": "john-b-yang",
+      "author_association": "MEMBER",
+      "created_at": "2026-08-11T23:45:20Z",
+      "updated_at": "2026-08-11T23:45:20Z",
+      "body": "**Not planned.** Documenting the investigation so nobody repeats it.\n\nA build-time fix was prototyped and does work — vendor `ace-node.js` into the image and\nshort-circuit the loader so nothing is fetched during evaluation. Verified twice with\n`able.ibm.com` blackholed over IPv4 and IPv6, once by hand and once on a generator-built\nimage: **163/163 suites, 1347 tests, 0 ACE errors**, fully offline.\n\nIt was not adopted because carbon spans two `accessibility-checker` generations:\n\n| generation | loader | patchable |\n|---|---|---|\n| older | `ACHelper.js` / `loadLocalEngine` | yes — plain JS |\n| 3.1.32 | `ACEngineManager.js` / `loadEngineLocal` | no — transpiled `__awaiter`/`__generator` state machine |\n\n8 of 9 randomly sampled instances hit the newer generation, so the patch covers only part\nof the repo. A version-agnostic fix is possible, since both generations do\n`GET rulePack + \"/ace-node.js\"`, but the newer one resolves `rulePack` by fetching\n`archives.json` *from* `ruleServer`. That means running a local HTTP server inside every\ncarbon evaluation serving two files, plus `.achecker.yml` keys for both generations\n(`customRuleServer`/`rulePack` for the old, `ruleServer` for the new). A background\nprocess per evaluation is a worse trade than the flake it removes.\n\n**Empirical mitigation, which is what we use:** re-run the affected instance. Measured over\na full 133-instance carbon rebuild, 127 passed first time and all 6 stragglers passed on a\nsingle automatic retry (133/133). Capping jest at `--maxWorkers=4` also appears to reduce\nthe rate — two instances that failed uncapped passed with the cap.\n\nGotcha if anyone revisits: the archive id is not its URL. `07Oct2020` resolves via\n`https://able.ibm.com/rules/archives.json` to `/archives/2020.10.07`;\n`/archives/07Oct2020/js/ace-node.js` returns 404, so building from the guessed URL would\nsilently bake an error page into the images.\n"
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-08-11T22:57:14Z",
+  "github_updated_at": "2026-08-11T23:45:20Z",
+  "github_author": "john-b-yang",
+  "github_author_association": "MEMBER",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench-multimodal"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "swebench-multimodal",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swebench-multimodal__swe-bench__swe-bench-multimodal-tasks__issue-8",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Carbon accessibility tests depend on IBM’s CDN during SWE-bench Multimodal grading",
+  "summary": "The shared Carbon evaluator fetches the ACE engine and rule archive data from IBM during grading. Interrupted downloads can cause accessibility tests to fail with a checker initialization error. Open PR #12 moves these downloads off the grading network path by serving build-time copies over loopback.",
+  "decision_note": "The published SWE-bench Multimodal v2 test Parquet contains 133 Carbon rows out of 480. All 133 use the shared Carbon Yarn test path, and their evaluation scripts contain no loopback rule server. The published carbon-13851 row uses the corresponding image and invokes Jest through Yarn with a four-worker cap. Its Dockerfile writes ruleArchive: 07Oct2020, and the shared generator documents that the pin still leaves the engine and rule data on the CDN. https://huggingface.co/datasets/SWE-bench/SWE-bench_Multimodal/blob/4e6662d51c48e475f7f346e4fa09a6f8b31fcaa5/data/test-00000-of-00001.parquet https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/CHANGELOG.md#L66-L71 https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/tasks/carbon-design-system__carbon-13851/task.yaml#L1-L16 https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/tasks/carbon-design-system__carbon-13851/Dockerfile#L120-L126 https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/dockerfile_gen/constants.py#L1100-L1117\n\nThe maintainer reported six first-pass failures in a 133-instance rebuild, all recovered with one retry. The upstream repair log ties ECONNRESET while fetching the engine to the checker constructor error. The existing archive-version fix addresses rule compatibility. The existing Jest worker cap reduces contention. The changelog documents the continuing network dependency separately from the worker cap. https://github.com/swe-bench/swe-bench-multimodal-tasks/issues/8#issuecomment-5260183723 https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/docs/repair-log.md#L1644-L1649 https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/CHANGELOG.md#L86-L92 https://github.com/swe-bench/swe-bench-multimodal-tasks/commit/428217a1e7cd6525eca68a075cfea6da095e7c8e https://github.com/swe-bench/swe-bench-multimodal-tasks/commit/1224461f755c1dd3887f4af57e7d1cedcbab47f6\n\nOpen PR #12 adds build-time copies of the engines and archive metadata, then starts a loopback server for the checker during grading. The fix is pending upstream. https://github.com/swe-bench/swe-bench-multimodal-tasks/pull/12 https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/298f8aea4f5621e41028d5f19b5b81b36d252e5a/dockerfile_gen/constants.py#L1124-L1172 https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/298f8aea4f5621e41028d5f19b5b81b36d252e5a/dockerfile_gen/__init__.py#L750-L757 https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/298f8aea4f5621e41028d5f19b5b81b36d252e5a/dockerfile_gen/__init__.py#L772-L789",
+  "reviewed_at": "2026-12-15T08:33:17Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/swe-bench-multimodal-tasks/issues/8",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/issues/8#issuecomment-5260183723",
+    "https://huggingface.co/datasets/SWE-bench/SWE-bench_Multimodal/blob/4e6662d51c48e475f7f346e4fa09a6f8b31fcaa5/data/test-00000-of-00001.parquet",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/CHANGELOG.md#L66-L71",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/CHANGELOG.md#L86-L92",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/tasks/carbon-design-system__carbon-13851/task.yaml#L1-L16",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/tasks/carbon-design-system__carbon-13851/Dockerfile#L120-L126",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/dockerfile_gen/constants.py#L1100-L1117",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/8d3ed32f37af9ceb8b5778b92a0088384ed057d4/docs/repair-log.md#L1644-L1649",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/commit/428217a1e7cd6525eca68a075cfea6da095e7c8e",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/commit/1224461f755c1dd3887f4af57e7d1cedcbab47f6",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/pull/12",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/298f8aea4f5621e41028d5f19b5b81b36d252e5a/dockerfile_gen/constants.py#L1124-L1172",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/298f8aea4f5621e41028d5f19b5b81b36d252e5a/dockerfile_gen/__init__.py#L750-L757",
+    "https://github.com/swe-bench/swe-bench-multimodal-tasks/blob/298f8aea4f5621e41028d5f19b5b81b36d252e5a/dockerfile_gen/__init__.py#L772-L789"
+  ]
+}

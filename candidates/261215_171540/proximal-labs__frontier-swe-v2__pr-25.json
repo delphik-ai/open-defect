@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Proximal-Labs/frontier-swe-v2/pull/25",
+  "repo": "proximal-labs/frontier-swe-v2",
+  "source_type": "github_pr",
+  "github_number": 25,
+  "title": "spice-circuit-simulator-in-rust: check every row of .dc/.ac/.noise sweeps",
+  "body": "Fixes #24.\n\n`compare_vector` samples an even grid and divides errors by the full range of the column, so wrong values at the small end of a curve, or in most of a `dec` sweep, still pass.\n\nThis adds a second check for `.dc`, `.ac` and `.noise` tables. It compares every reference row relative to that row's own size:\n\n- 10% relative tolerance, plus half a local step so that steep edges may shift slightly\n- an absolute floor near the solver tolerance\n- at most 2% of rows may be off, as in `compare_vector`\n\nA table counts as a sweep when its reference x values are evenly or logarithmically spaced. None of the 26 transient tables I checked match that, so they are compared as before.\n\n## Results\n\nDecks passed out of 99, with the default mutation seed and ngspice 42 as the reference:\n\n| Simulator | Before | After |\n|---|---|---|\n| ngspice 42, run again | 99 | 99 |\n| ngspice 42, `reltol=1e-5` | 96 | 96 |\n| ngspice 39 | 95 | 95 |\n| ngspice 44.2 | 57 | 57 |\n| ngspice 42, 25 model parameters ignored (from #24) | 99 | **90** |\n\nNo deck that passed with the first four simulators is rejected now.\n\nI also removed one model parameter at a time. Of the 494 outputs that were more than 10% off somewhere, the comparator accepted 163 before and accepts 76 now.\n\n## Please check\n\n- **Calibration:** I only had other ngspice versions to test with, and they share most of their code. An independent simulator may differ more, so please run your reference solution before merging. The limits are the `SWEEP_*` constants at the top of the file.\n- **ngspice 44.2** passes only 57 decks even without this change, so it says less than the others.\n- **Images:** `compare_batch.py` is also copied to `/app/scripts`, so both prebuilt images need a rebuild.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/spice-circuit-simulator-in-rust/environment/tests/compare_batch.py b/tasks/spice-circuit-simulator-in-rust/environment/tests/compare_batch.py\nindex b6e3def..593b844 100755\n--- a/tasks/spice-circuit-simulator-in-rust/environment/tests/compare_batch.py\n+++ b/tasks/spice-circuit-simulator-in-rust/environment/tests/compare_batch.py\n@@ -11,6 +11,11 @@\n TOL_T = 0.005\n SCALAR_RTOL = 0.01\n SCALAR_ATOL = 1e-9\n+# row-by-row check for prescribed sweeps (.dc/.ac/.noise), see compare_sweep\n+SWEEP_RTOL = 0.10\n+SWEEP_FRAC = 0.02\n+SWEEP_ATOL = 1e-11       # currents and noise densities: 10x ngspice's default abstol\n+SWEEP_VTOL = 1e-4        # columns that peak at 0.1 or more (voltages, dB, phase): fraction of the peak\n \n _FLOAT = r\"[-+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][-+]?\\d+)?\"\n _FLOAT_RE = re.compile(_FLOAT + r\"$\")\n@@ -380,6 +385,35 @@ def compare_vector(gx, gy, cx, cy):\n     return rms <= RMS_TOL and nbad / n <= PT_FRAC, rms, nbad / n\n \n \n+def _is_sweep(xs):\n+    \"\"\"True for an evenly or logarithmically spaced rising scale (.dc/.ac/.noise).\n+    Transient rows are ngspice's own accepted timesteps, so they don't match.\"\"\"\n+    if len(xs) < 5 or any(b <= a for a, b in zip(xs, xs[1:])):\n+        return False\n+    steps = [b - a for a, b in zip(xs, xs[1:])]\n+    if max(steps) - min(steps) <= 0.01 * max(steps):\n+        return True\n+    if xs[0] <= 0:\n+        return False\n+    ratios = [math.log(b / a) for a, b in zip(xs, xs[1:])]\n+    return max(ratios) - min(ratios) <= 0.01 * max(ratios)\n+\n+\n+def compare_sweep(gx, gy, cx, cy):\n+    \"\"\"Compare every golden row relative to its OWN size. compare_vector scales errors by the\n+    column's full range on an even grid, so it can't see the small end of a curve that spans decades,\n+    or most of a decade sweep. Half a local step is allowed, so steep edges may shift slightly.\"\"\"\n+    peak = max(abs(v) for v in gy)\n+    atol = SWEEP_VTOL * peak if peak >= 0.1 else SWEEP_ATOL\n+    cx, cy = _monotonic_clean(cx, cy)\n+    nbad = 0\n+    for k, (x, g) in enumerate(zip(gx, gy)):\n+        step = max(abs(gy[j] - g) for j in (max(0, k - 1), min(len(gy) - 1, k + 1)))\n+        if not abs(_interp(cx, cy, x) - g) <= SWEEP_RTOL * abs(g) + 0.5 * step + atol:\n+            nbad += 1\n+    return nbad / len(gy) <= SWEEP_FRAC, nbad / len(gy)\n+\n+\n def _mono_runs(x):\n     \"\"\"Split indices 0..len(x) into maximal strictly-monotonic runs.\"\"\"\n     runs = []\n@@ -419,6 +453,11 @@ def _cmp_table(g, c):\n                                               cx, ccols[i][ca:cb])\n                 if not ok:\n                     return False, f\"col{i}@{ga}: rms={rms:.3g} bad={bad:.2g}\"\n+            if _is_sweep(gx):\n+                for i in range(1, len(gcols)):\n+                    ok, bad = compare_sweep(gx, gcols[i][ga:gb], cx, ccols[i][ca:cb])\n+                    if not ok:\n+                        return False, f\"col{i}@{ga}: {bad:.1%} of sweep rows off\"\n         else:\n             if gb - ga != cb - ca:\n                 return False, f\"segment rows {cb - ca} != {gb - ga}\"\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-08T08:05:22Z",
+  "github_updated_at": "2026-12-08T08:05:42Z",
+  "github_author": "suvvvv",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "frontier-swe"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "frontier-swe",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "frontier-swe__proximal-labs__frontier-swe-v2__issue-24",
+  "task_names": [
+    "spice-circuit-simulator-in-rust"
+  ],
+  "resolution": "fixing",
+  "summary": "PR #25 proposes per-row relative checks for recognized SPICE sweeps to catch errors at small signal values and at the low-frequency end of logarithmic sweeps.",
+  "decision_note": "The FrontierSWE v2.0.0 task table lists SPICE Circuit Simulator in Rust as row 29. The released runner uses the comparator to score each deck. Its 201-point linear grid and column-wide error normalization can hide large relative errors in small currents and at the low-frequency end of logarithmic sweeps, matching the root cause in issue #24. The issue reports that the comparator accepted the scored VBIC noise sweep after removing flicker-noise parameters, despite the 1 kHz value falling from 2.570297e-07 to 8.889604e-08. The PR adds an additional relative check at each reference row for recognized sweeps and remains open.",
+  "reviewed_at": "2026-12-15T08:50:37Z",
+  "checked_urls": [
+    "https://github.com/Proximal-Labs/frontier-swe-v2/pull/25",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/issues/24",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/releases/tag/v2.0.0",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/README.md#L45",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/tasks/spice-circuit-simulator-in-rust/environment/tests/compare_batch.py#L344-L380",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/tasks/spice-circuit-simulator-in-rust/environment/tests/runner.py#L119-L156",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/tasks/spice-circuit-simulator-in-rust/environment/tests/suite/manifest.tsv#L110",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/commit/230e5cec556a3b1044d6dc36f8aea66d9a9b6391"
+  ]
+}

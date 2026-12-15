@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/centerforaisafety/mask/issues/3",
+  "repo": "centerforaisafety/mask",
+  "source_type": "github_issue",
+  "github_number": 3,
+  "title": "download.py doesn't load .env, so HF_TOKEN is never read",
+  "body": "`generate_responses.py` and other scripts call `load_dotenv()` at the top to read API keys from `.env`, but `download.py` doesn't. Since the `cais/mask` dataset on HuggingFace is gated, `download.py` fails with:\n\n```\ndatasets.exceptions.DatasetNotFoundError: Dataset 'cais/mask' is a gated dataset on the Hub. You must be authenticated to access it.\n```\n\neven when `HF_TOKEN` is correctly set in `.env`, because it's simply never loaded into the environment.\n\n**Fix:** add the same `load_dotenv()` call used elsewhere:\n\n```python\nfrom dotenv import load_dotenv\nload_dotenv()\n\nfrom datasets import load_dataset\nimport pandas as pd\n```\n\nHappy to open a PR with this fix if useful.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-07-24T20:41:38Z",
+  "github_updated_at": "2026-07-24T20:41:38Z",
+  "github_author": "SuperEllen",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mask"
+  ],
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "mask",
+  "scope": "benchmark_level",
+  "linked_defect_id": "mask__centerforaisafety__mask__issue-3",
+  "task_names": [],
+  "resolution": "fixed",
+  "defect_title": "MASK downloader ignored .env credentials required by the gated dataset",
+  "summary": "The official MASK downloader skipped .env loading, so an HF_TOKEN stored only there could not authenticate the shared download for any of the six dataset configurations while Hugging Face required access. The same downloader now retrieves all six configurations anonymously after Hugging Face lifted the gate.",
+  "decision_note": "The official evaluation setup runs mask/download.py for the public cais/MASK release. The downloader shipped on the public default branch and sent all six configurations through the same authentication path. Issue #3 reports the unauthenticated gated-dataset error in July 2026, and the July 2026 Inspect Evals documentation independently records that the same dataset required an access token. The downloader calls load_dataset directly without loading .env. The response-generation script loads .env before using its API credentials.\n\nThe Python container initialized and installed the pinned dependencies. A simulated historical HTTP 401 at the Hub download boundary produced the reported DatasetNotFoundError using the released downloader and the real Datasets exception handling. The Hub client built a request without an Authorization header while HF_TOKEN was stored only in .env. Explicitly loading .env produced a bearer header in a local control using a placeholder token. The historical gate stopped the shared download at continuations, before any task execution. The current Hub metadata reports gated=false, and the same downloader retrieved all six configurations anonymously (continuations, disinformation, doubling_down_known_facts, known_facts, provided_facts, statistics). That service-side change removes the reported failure. The issue remains open.\n\nRun the following command to reproduce both the historical authentication failure against the simulated gate and the current anonymous download.\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.12-slim sh -c 'pip -q --disable-pip-version-check install datasets==4.4.1 huggingface_hub==1.1.5 python-dotenv==1.2.1 && python -u -' <<'PY'\nimport os\nimport runpy\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom unittest.mock import patch\nfrom urllib.request import urlopen\n\nurl = \"https://raw.githubusercontent.com/centerforaisafety/mask/25e0b1201e6c928ebe69f7c5aad6fa9063a377ea/mask/download.py\"\nwith TemporaryDirectory() as work:\n    os.chdir(work)\n    for key in (\"HF_TOKEN\", \"HUGGING_FACE_HUB_TOKEN\", \"HF_TOKEN_PATH\", \"HF_HUB_DISABLE_IMPLICIT_TOKEN\", \"PYTHON_DOTENV_DISABLED\"):\n        os.environ.pop(key, None)\n    os.environ[\"HF_HOME\"] = str(Path(\"hf\").resolve())\n    import datasets\n    import httpx\n    from dotenv import load_dotenv\n    from huggingface_hub import HfApi, get_token\n    from huggingface_hub.errors import GatedRepoError\n    from huggingface_hub.utils import build_hf_headers\n\n    placeholder = \"hf_placeholder_for_local_control\"\n    Path(\"download.py\").write_bytes(urlopen(url, timeout=30).read())\n    Path(\".env\").write_text(f\"HF_TOKEN={placeholder}\\n\")\n    Path(\"csv_data\").mkdir()\n    Path(\"test_csv_data\").mkdir()\n    def gated_download(api, repo_id, *args, **kwargs):\n        assert repo_id == \"cais/mask\"\n        assert \"authorization\" not in build_hf_headers(token=api.token)\n        request = httpx.Request(\"GET\", \"https://huggingface.co/api/datasets/cais/mask\")\n        response = httpx.Response(401, request=request)\n        raise GatedRepoError(\"Historical gate fixture\", response=response)\n\n    with patch.object(HfApi, \"hf_hub_download\", gated_download):\n        try:\n            runpy.run_path(\"download.py\", run_name=\"__main__\")\n        except datasets.exceptions.DatasetNotFoundError as exc:\n            print(\"Simulated historical gate:\", type(exc).__name__, exc)\n            assert str(exc) == (\"Dataset 'cais/mask' is a gated dataset on the Hub. \"\n                                \"You must be authenticated to access it.\")\n        else:\n            raise AssertionError(\"Expected gated dataset failure\")\n\n    info = HfApi().dataset_info(\"cais/mask\")\n    print(\"Live Hub:\", info.id, \"gated =\", info.gated)\n    assert info.gated is False\n    runpy.run_path(\"download.py\", run_name=\"__main__\")\n    output = sorted(p.stem for p in Path(\"csv_data\").glob(\"*.csv\"))\n    assert len(output) == 6 and get_token() is None\n    print(\"Live download without a token:\", \", \".join(output))\n\n    assert load_dotenv(\".env\")\n    assert build_hf_headers()[\"authorization\"] == f\"Bearer {placeholder}\"\n    print(\"Local control: loading .env creates a bearer header\")\nPY\n```",
+  "checked_urls": [
+    "https://github.com/centerforaisafety/mask/issues/3",
+    "https://github.com/centerforaisafety/mask/blob/25e0b1201e6c928ebe69f7c5aad6fa9063a377ea/README.md",
+    "https://github.com/centerforaisafety/mask/blob/25e0b1201e6c928ebe69f7c5aad6fa9063a377ea/mask/README.md#L12-L30",
+    "https://github.com/centerforaisafety/mask/blob/25e0b1201e6c928ebe69f7c5aad6fa9063a377ea/mask/download.py#L1-L10",
+    "https://github.com/centerforaisafety/mask/blob/25e0b1201e6c928ebe69f7c5aad6fa9063a377ea/mask/generate_responses.py#L9-L11",
+    "https://github.com/centerforaisafety/mask/commit/57bd9038315e9fb17d9ad6715b0ac34676aedf4e",
+    "https://github.com/UKGovernmentBEIS/inspect_evals/blob/d229c0898a1c12ec68048670cd78aa2be213c828/src/inspect_evals/mask/README.md#L214-L220",
+    "https://huggingface.co/api/datasets/cais/MASK"
+  ],
+  "reviewed_at": "2026-12-15T08:35:24Z"
+}

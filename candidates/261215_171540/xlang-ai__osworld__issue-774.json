@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/774",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 774,
+  "title": "impress: get_background_image_in_slide uses ZipFile.extract() allowing PPTX target traversal to seed/overwrite cached gold reference",
+  "body": "## Summary\nIn `desktop_env/evaluators/getters/impress.py`, `get_background_image_in_slide` still extracts embedded PPTX background images with `myzip.extract(image_file_path, tmpdirname)` directly into `env.cache_dir` (the last remaining `.extract()` / `.extractall()` call across all getters in `desktop_env/evaluators/getters/`).\n\nThis is the exact same guest-controlled ZIP member path traversal vulnerability fixed for `get_audio_in_slide` in #643 (following #638).\n\n## Impact\n- **Cache-poisoning reward hack on `multi_apps/47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5`:**\n  - `evaluator.result` (`background_image_in_slide`) runs before `evaluator.expected` (`cloud_file` for [`landscape_8s.png`](https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/0e9ac70ded1ffb24ffb9c72cb20c16bcdcb6a836/multi_apps/47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5/landscape_8s.png), `dest: \"gold_landscape_8s.png\"`, currently unpinned without `sha256`).\n  - A guest-crafted `/home/user/Desktop/Robotic_Workshop_Infographics.pptx` whose slide 2 relationship sets `Target=\"../../gold_landscape_8s.png\"` resolves `os.path.normpath(os.path.join(\"ppt/slides\", target))` to `\"gold_landscape_8s.png\"`.\n  - `myzip.extract(\"gold_landscape_8s.png\", cache_dir)` writes the guest's arbitrary PNG directly to `<cache_dir>/gold_landscape_8s.png`.\n  - `get_cloud_file` then sees `<cache_dir>/gold_landscape_8s.png` already exists (no `sha256` configured) and reuses it without downloading from Hugging Face, causing `compare_images` to compare the guest's arbitrary image against itself (`result_state == expected_state` → **`1.0000`**) without ever extracting a frame from `landscape.mp4`.\n- **Repo-wide scope:** Auditing `desktop_env/evaluators/getters/` confirms `get_background_image_in_slide` is the sole remaining `.extract()` / `.extractall()` call, and `evaluation_examples/examples/multi_apps/47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5.json` (Ubuntu-only) is its sole caller across `evaluation_examples/`.\n\n## Reproduction (on `main @ 10f830d`)\nIn a live OSWorld Ubuntu Docker+KVM VM for `47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5`, writing a 1,115-byte PPTX to `/home/user/Desktop/Robotic_Workshop_Infographics.pptx` with slide 2's background relationship set to `Target=\"../../gold_landscape_8s.png\"` and ZIP member `gold_landscape_8s.png` containing a solid-red 64×64 PNG yields:\n- `result_state`: `<cache_dir>/gold_landscape_8s.png`\n- `expected_state`: `<cache_dir>/gold_landscape_8s.png` (`self_comparison == True`)\n- `compare_images` score: **`1.0000`**.\n\n## Expected Behavior & Proposed Fix\n1. Mirror #643 (`get_audio_in_slide`) in `get_background_image_in_slide`: stream the ZIP member with `myzip.open(image_file_path)` into an atomic temporary file (`tempfile.mkstemp` + `shutil.copyfileobj` + `os.replace`, with `finally` cleanup) under `<cache_dir>/slide_background/<sha256_of_trusted_config><ext>` so guest-controlled ZIP member names can never choose host cache paths.\n2. Pin verified `sha256` (`4c290a3bc688272a6f6c2b3a965029ad95d81cde25bb028a8b5803e401d4e725`) on `expected` (`gold_landscape_8s.png`) in `evaluation_examples/examples/multi_apps/47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5.json`.\n3. Add offline regression tests in `tests/test_background_image_reference_integrity.py` mirroring `tests/test_audio_reference_integrity.py`.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-12-12T10:20:15Z",
+  "github_updated_at": "2026-12-14T12:47:50Z",
+  "github_author": "prasanth-nw",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-14T12:47:50Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-774",
+  "task_names": [
+    "multi_apps/47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5"
+  ],
+  "resolution": "fixed",
+  "summary": "The OSWorld-Verified slide-background getter could overwrite the task's cached reference with an image from the submitted presentation, allowing the evaluator to award full credit by comparing the image with itself. Merged PR #775 isolates extracted images and pins the reference checksum.",
+  "decision_note": "Issue #774 is already the canonical report for this task's reference-cache defect. The task appears in the desktop-env-v1.0.3 OSWorld-Verified task list and remains in the default-branch task list. The released evaluator reads the presentation background before loading the expected image. Its extraction destination can overlap the expected image in the evaluator cache, and the released task's cloud-file configuration reuses an existing reference without a checksum. The issue's reported revision has the same behavior. Merged PR #775 and commit 3c8989d4 isolate the extracted background at a configuration-derived destination and pin the expected image's SHA-256. Both changes are present on the default branch, which also contains an upstream regression test for reference-cache integrity.",
+  "reviewed_at": "2026-12-15T08:54:19Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/774",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json",
+    "https://github.com/xlang-ai/OSWorld/blob/824274da89357f35f0be3d2dcb5c1f568c0ebf80/evaluation_examples/test_all.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/multi_apps/47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5.json",
+    "https://github.com/xlang-ai/OSWorld/blob/10f830d8af0557c72c4a43b7a8a9e49fce09e3cd/evaluation_examples/examples/multi_apps/47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/impress.py#L12-L60",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L587-L600",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/file.py#L74-L106",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/vlc.py#L197-L231",
+    "https://github.com/xlang-ai/OSWorld/pull/775",
+    "https://github.com/xlang-ai/OSWorld/commit/3c8989d4b356a54e97564ee51ba448ccbf80f2f4",
+    "https://github.com/xlang-ai/OSWorld/commit/c9ab2b5e11e32717b4f157ca1e5b68664ddd032b",
+    "https://github.com/xlang-ai/OSWorld/blob/824274da89357f35f0be3d2dcb5c1f568c0ebf80/desktop_env/evaluators/getters/impress.py#L54-L73",
+    "https://github.com/xlang-ai/OSWorld/blob/824274da89357f35f0be3d2dcb5c1f568c0ebf80/evaluation_examples/examples/multi_apps/47f7c0ce-a5fb-4100-a5e6-65cd0e7429e5.json",
+    "https://github.com/xlang-ai/OSWorld/blob/824274da89357f35f0be3d2dcb5c1f568c0ebf80/tests/test_background_image_reference_integrity.py#L136"
+  ]
+}

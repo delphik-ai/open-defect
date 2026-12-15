@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/swe-bench-tasks/issues/40",
+  "repo": "swe-bench/swe-bench-tasks",
+  "source_type": "github_issue",
+  "github_number": 40,
+  "title": "django__django-14011: test.patch modifies django/test/testcases.py, and the behavioral test is never graded",
+  "body": "### Summary\n\n`django__django-14011` asks for `LiveServerTestCase`'s `ThreadedWSGIServer` to close database connections at the end of each request thread. I examined `tasks/django__django-14011/` at 3d07b46 and found two problems that, together, reject valid fixes and would accept a fix that does nothing.\n\n### 1. `test.patch` modifies framework code and requires an undocumented argument\n\nThe first file in `test.patch` is `django/test/testcases.py`, which is framework code rather than a test. The patch makes `LiveServerThread._create_server()` pass a new keyword argument to the server class:\n\n```python\ndef _create_server(self, connections_override=None):\n    return self.server_class(\n        (self.host, self.port),\n        QuietWSGIRequestHandler,\n        allow_reuse_address=False,\n        connections_override=connections_override,\n    )\n```\n\nAt the base commit (`e4430f22c8`), `ThreadedWSGIServer` inherits `socketserver.TCPServer.__init__`, which does not accept `connections_override`. Only `gold.patch` adds this argument, together with a private `_close_connections()` hook. Moreover, before applying `test.patch`, `eval.sh` (line 14) runs:\n\n```bash\ngit checkout e4430f22c8e3d29ce5d9d0263fba57121938d06d django/test/testcases.py tests/servers/tests.py\n```\n\nThis discards any change a submission makes to `django/test/testcases.py`.\n\n**Root cause.** `extract_patches()` in [`swebench/collect/utils.py`](https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/collect/utils.py#L342-L348) assigns every file whose path contains `test` to the test patch, which split `django/test/testcases.py` out of upstream django/django#14011. Among the 500 Verified instances, this is the only one whose `test.patch` modifies a file under `django/test/`.\n\n### 2. The behavioral test is skipped and therefore not graded\n\n`eval.sh` (line 170) runs the tests with `--settings=test_sqlite`, which uses an in-memory SQLite database. In this setting, `DatabaseWrapper.close()` is a no-op (`if not self.is_in_memory_db(): ...`). For this reason, `gold.patch` also modifies `django/db/backends/sqlite3/features.py` to add `servers.tests.LiveServerTestCloseConnectionTest.test_closes_connections` to `django_test_skips` for in-memory databases. This is the only test that checks whether connections are closed; because it is skipped under `gold.patch`, it appears in neither FAIL_TO_PASS nor PASS_TO_PASS.\n\n### Effect on grading\n\n- **Valid fixes fail.** The 17 FAIL_TO_PASS tests are existing `LiveServerBase` tests. They fail on the base only because `setUpClass` raises `TypeError: __init__() got an unexpected keyword argument 'connections_override'`. Any fix that does not add this argument scores 0/17, including the `close_request()` override suggested in `hints.md`, a `process_request_thread()` override, and any fix in `django/test/testcases.py`.\n- **A no-op fix would pass.** `LiveServerThread` calls `_create_server()` with `connections_override=None`, and no graded test checks connection closing. A `ThreadedWSGIServer.__init__` that accepts the argument and ignores it should therefore pass all 17 FAIL_TO_PASS and both PASS_TO_PASS tests. This conclusion is derived from the code; I have not run it.\n\n**Published logs.** In the `swe-bench-submissions` bucket, 45 submission prefixes (12 under `verified/`, 33 under `bash-only/`) date from 2025-10 or later. Of these, 39 include `logs/django__django-14011/test_output.txt`, and all 39 fail with this `TypeError`. Several of the corresponding patches close connections as the issue requests:\n\n- `bash-only/20260217_mini-v2.0.0_claude-4-6-opus` and `bash-only/20260219_mini-v2.0.0_gpt-5-2-codex` override `ThreadedWSGIServer.process_request_thread()` to call `connections.close_all()`.\n- `verified/20251015_Prometheus_v1.2.1_gpt5` makes the same change in `django/test/testcases.py`, which `eval.sh` reverts.\n\nNot every patch is a fix; for example, `bash-only/20260226_mini-v2.0.0_gemini-3-pro-high` is empty.\n\n### Possible directions\n\nDocumenting `connections_override` in `problem_statement.md` would not be sufficient, because connection closing would remain ungraded.\n\n1. **Revise the test data.**\n   - Remove the `django/test/testcases.py` hunk from `test.patch`, and move the 17 existing tests to PASS_TO_PASS.\n   - Replace `LiveServerTestCloseConnectionTest` with a FAIL_TO_PASS test that checks that connections are closed after a request thread. The test should not depend on `connections_override`, the `_close_connections` hook, or a particular overridden method, so that `close_request()`, `process_request_thread()`, and `gold.patch` all pass.\n   - The test must also work under `test_sqlite`, for example by using a file-backed SQLite connection or by observing a call to `connections.close_all()`, under a test name not covered by `gold.patch`'s skip entry.\n   - Regenerate `eval.sh`.\n2. **Flag the instance.** If the Verified task specifications are to remain frozen, `django__django-14011` could be listed as a known broken instance, for example under `Known issues` in `CHANGELOG.md` or in the next Verified revision.\n\nI have not yet written or run the replacement test. If option 1 is preferred, I would be glad to prepare a PR, with results inside the task image for the base, `gold.patch`, and a few published patches.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-12-05T15:49:35Z",
+  "github_updated_at": "2026-12-05T15:55:57Z",
+  "github_author": "zhihz",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-verified"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "swebench-verified",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "swebench-verified__swe-bench__swe-bench-tasks__issue-40",
+  "task_names": [
+    "django__django-14011"
+  ],
+  "resolution": "found",
+  "defect_title": "SWE-bench Verified requires a reference-only server argument and omits connection cleanup from grading for django__django-14011",
+  "summary": "The evaluator restores Django's test framework file to its base version and applies a test patch that requires the gold fix's undocumented connections_override constructor argument. This can discard or reject valid connection-cleanup fixes. The only direct connection-cleanup test is skipped under the gold patch with in-memory SQLite and is absent from both graded test lists.",
+  "decision_note": "The public SWE-bench Verified test row for django__django-14011 contains the same framework and server-test patch split as the pinned task files. The collector assigns paths containing test to the test patch, which places the LiveServerThread framework change in test.patch. The evaluator resets django/test/testcases.py before applying that patch. The patched LiveServerThread passes connections_override to the server constructor, and the base Django implementation forwards that keyword to the standard-library constructor. The gold patch adds support for the argument and skips test_closes_connections for in-memory SQLite. The evaluator selects test_sqlite, and the released row's 17 FAIL_TO_PASS and two PASS_TO_PASS entries omit the connection-cleanup test. These source and dataset checks establish the overwrite and grading gap. A no-op submission's score was not tested. Issue #215 tracks the separate Docker log decoding failure. Issue #744 discusses the private hook in the skipped test. Issue #40 remains open and the audited task revision still has the defect.",
+  "reviewed_at": "2026-12-15T08:49:42Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/swe-bench-tasks/issues/40",
+    "https://datasets-server.huggingface.co/filter?dataset=SWE-bench%2FSWE-bench_Verified&config=default&split=test&where=%22instance_id%22%3D%27django__django-14011%27&length=1",
+    "https://github.com/swe-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-14011/task.yaml",
+    "https://github.com/swe-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-14011/problem_statement.md",
+    "https://github.com/swe-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-14011/test.patch",
+    "https://github.com/swe-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-14011/gold.patch",
+    "https://github.com/swe-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-14011/tests.json",
+    "https://github.com/swe-bench/swe-bench-tasks/blob/3d07b464b7b311a0cbfb5ed5b2d8a3b96f84a33d/tasks/django__django-14011/eval.sh",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/collect/utils.py#L328-L349",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/grading.py#L378-L388",
+    "https://github.com/django/django/blob/e4430f22c8e3d29ce5d9d0263fba57121938d06d/django/core/servers/basehttp.py#L62-L82",
+    "https://github.com/django/django/blob/e4430f22c8e3d29ce5d9d0263fba57121938d06d/django/db/backends/sqlite3/base.py#L270-L276",
+    "https://github.com/SWE-bench/SWE-bench/issues/215",
+    "https://github.com/SWE-bench/SWE-bench/issues/744"
+  ]
+}

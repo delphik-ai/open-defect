@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/swe-bench-multilingual-tasks/pull/6",
+  "repo": "swe-bench/swe-bench-multilingual-tasks",
+  "source_type": "github_pr",
+  "github_number": 6,
+  "title": "Add eval script generation and infrastructure improvements",
+  "body": "## Summary\n- Add `_get_eval_script()` to generate eval.sh scripts for multilingual instances\n- Use a/ side filenames for test patch reset (fixes file rename handling)\n- Add `_strip_eof_delimiters()` for content-only Dockerfile change detection\n- Smart regeneration: skip writing Dockerfiles when only heredoc delimiters changed\n- Add `.parquet` file loading support in `load_instances()`\n\n## Files changed\n- `src/sb_dockerfile_gen/__init__.py` — eval script gen + infra\n\n## Test plan\n- [ ] `python -c \"from sb_dockerfile_gen import _get_eval_script\"` succeeds\n- [ ] Generated eval scripts match expected format\n- [ ] Parquet loading works\n\nGenerated with [Claude Code](https://claude.com/claude-code)\n\n**Note:** Source-only PR — Dockerfiles will be regenerated in a separate PR after all source PRs merge.",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/swe-bench-multilingual-tasks/pull/6#issuecomment-4114910486",
+      "user": "klieret",
+      "author_association": "MEMBER",
+      "created_at": "2026-03-24T02:15:36Z",
+      "updated_at": "2026-03-24T02:15:36Z",
+      "body": "Tysm!"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/sb_dockerfile_gen/__init__.py b/src/sb_dockerfile_gen/__init__.py\nindex 6115649..c81252b 100644\n--- a/src/sb_dockerfile_gen/__init__.py\n+++ b/src/sb_dockerfile_gen/__init__.py\n@@ -1,4 +1,6 @@\n import importlib.resources as resources\n+import json\n+import re\n from argparse import ArgumentParser\n from pathlib import Path\n \n@@ -33,6 +35,8 @@\n from sb_dockerfile_gen.constants import (\n     CONTAINER_ENV_NAME,\n     CONTAINER_WORKDIR,\n+    END_TEST_OUTPUT,\n+    START_TEST_OUTPUT,\n )\n import sb_dockerfile_gen.fixtures\n from sb_dockerfile_gen.utils import (\n@@ -147,6 +151,55 @@ def _get_dockerfile(instance) -> str:\n     return monolithic_dockerfile\n \n \n+# ── Eval script generation ─────────────────────────────────────────────\n+\n+\n+def _get_eval_script(instance: dict) -> str:\n+    \"\"\"Generate the eval.sh script for a multilingual instance.\"\"\"\n+    repo = instance[\"repo\"]\n+    version = instance.get(\"version\")\n+    base_commit = instance[\"base_commit\"]\n+    test_patch = instance[\"test_patch\"]\n+    specs = MAP_REPO_VERSION_TO_SPECS[repo][version]\n+\n+    # Files modified by the test patch – use a/ side for reset so renames work\n+    test_files_old = re.findall(r\"diff --git a/(.*) b/.*\", test_patch)\n+    reset_tests_command = f\"git checkout {base_commit} {' '.join(test_files_old)}\"\n+\n+    HEREDOC_DELIMITER = \"EOF_114329324912\"\n+    apply_test_patch_command = (\n+        f\"git apply -v - <<'{HEREDOC_DELIMITER}'\\n{test_patch}\\n{HEREDOC_DELIMITER}\"\n+    )\n+\n+    # test_cmd is a list for multilingual\n+    test_cmd = specs[\"test_cmd\"]\n+    if isinstance(test_cmd, list):\n+        test_command = \" && \".join(test_cmd)\n+    else:\n+        test_command = test_cmd\n+\n+    eval_commands = [\n+        \"#!/bin/bash\",\n+        \"set -uxo pipefail\",\n+        f\"cd {CONTAINER_WORKDIR}\",\n+        f\"git config --global --add safe.directory {CONTAINER_WORKDIR}\",\n+        \"git status\",\n+        \"git show\",\n+        f\"git -c core.fileMode=false diff {base_commit}\",\n+        reset_tests_command,\n+        apply_test_patch_command,\n+    ]\n+    if \"build\" in specs:\n+        eval_commands.extend(specs[\"build\"])\n+    eval_commands += [\n+        f\": '{START_TEST_OUTPUT}'\",\n+        f\"({test_command}) | cat\",\n+        f\": '{END_TEST_OUTPUT}'\",\n+        reset_tests_command,\n+    ]\n+    return \"\\n\".join(eval_commands) + \"\\n\"\n+\n+\n # ── CLI ────────────────────────────────────────────────────────────────\n \n \n@@ -158,7 +211,10 @@ def load_instances(\n     \"\"\"Load instances from HuggingFace dataset name or local JSON/JSONL file.\"\"\"\n     path = Path(dataset_name_or_path)\n     if path.exists() and path.is_file():\n-        if path.suffix == \".jsonl\":\n+        if path.suffix == \".parquet\":\n+            import pandas as pd\n+            instances = pd.read_parquet(path).to_dict(orient=\"records\")\n+        elif path.suffix == \".jsonl\":\n             with open(path) as f:\n                 instances = [json.loads(line) for line in f if line.strip()]\n         else:\n",
+  "github_state": "closed",
+  "github_created_at": "2026-03-11T15:49:32Z",
+  "github_updated_at": "2026-03-24T02:15:41Z",
+  "github_author": "aorwall",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2026-03-24T02:15:39Z",
+  "github_merged_at": "2026-03-24T02:15:39Z",
+  "candidate_benchmark_names": [
+    "swebench_multilingual"
+  ],
+  "terminal_status": "not_present",
+  "audit_level": "L2",
+  "decision_note": "PR #6 concerns the SWE-bench Multilingual test split. The initial published task bundle already reset the source paths for all five scripts whose test patches contained explicit renames: babel__babel-16130, laravel__framework-53696, projectlombok__lombok-3371, projectlombok__lombok-3422, and valkey-io__valkey-928. The released v4.1.0 harness also selected source paths through get_modified_files. The destination-path reset appeared in a development version of the task generator. Commit 641b857 had removed eval-script generation from main, and PR #6 reintroduced it with source-path selection already in place. The reported rename regression therefore did not ship in the public benchmark. The remaining changes add generation and Parquet support and reduce Dockerfile rewrites.",
+  "reviewed_at": "2026-12-15T08:30:06Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/swe-bench-multilingual-tasks/pull/6",
+    "https://github.com/SWE-bench/swe-bench-multilingual-tasks/blob/6e08cbcd763c869abd7aae4bcb9e1b3991180777/sweb.yaml",
+    "https://github.com/SWE-bench/swe-bench-multilingual-tasks/commit/9d9c26785651962af1243b02f0f0a6182bfdcb66",
+    "https://github.com/SWE-bench/swe-bench-multilingual-tasks/blob/9d9c26785651962af1243b02f0f0a6182bfdcb66/src/dockerfiles/babel__babel-16130/eval.sh#L6-L23",
+    "https://github.com/SWE-bench/SWE-bench/blob/726c5461e2ef52d83cf1ea2107870a8bb3328d57/swebench/harness/test_spec/utils.py#L59-L71",
+    "https://github.com/SWE-bench/SWE-bench/blob/726c5461e2ef52d83cf1ea2107870a8bb3328d57/swebench/harness/utils.py#L334-L343",
+    "https://github.com/SWE-bench/swe-bench-multilingual-tasks/commit/641b857ac8803b67f9c1822b9e72e81b4ec86919",
+    "https://github.com/SWE-bench/swe-bench-multilingual-tasks/commit/7e4fff3341cfba09ccd35a598fdbd17012db07f5",
+    "https://github.com/SWE-bench/swe-bench-multilingual-tasks/commit/524d6bb40102ad7b48e3ef257e32f16a16d2e19b"
+  ]
+}

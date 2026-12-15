@@ -1,0 +1,46 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/875",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 875,
+  "title": "fix: close staged artifacts before linking on Windows",
+  "body": "## Summary\n\nOn Windows, `write_artifact` publishes the output and then raises `PermissionError: [WinError 32]` when it tries to unlink the still-open staging file. I found this while testing intake localization.\n\n## Changes Made\n\nClose the completed file before creating the hard link. Python 3.12's `delete_on_close=False` keeps the staging name available until the context exits. Existing outputs remain protected against replacement. No new dependency or API change.\n\n## Testing\n\n- Run `uv run pytest tests/test_utils/test_artifacts.py tests/test_domains/test_intake/test_localization_intake.py tests/test_multilingual/test_localization_artifact.py`. The new regression and four existing cases failed on Windows before the fix. All 61 tests passed after it.\n- I also ran 120 six-writer races with identical and conflicting payloads. Each produced one winner and no leftover staging file. A simulated link failure propagated and cleaned up.\n- Windows, Python 3.12.16, locked dev dependencies. `make check-all` passed. `make test` passed 2,774, skipped 52, failed 146 and reported 16 errors. On clean d9222900 I saw 2,591 passes, 52 skips, 250 failures and 94 errors. Every remaining failed or errored test ID also failed or errored there. The remaining issues include other Windows file operations and frozen binding checks.\n- These were sparse checkouts with the Python sources, tests and domain data. I did not run live APIs, optional voice/knowledge/gym suites, GPU or other platforms. OpenAI Codex assisted with investigation, implementation and testing.\n\n## Documentation\n\nThe existing function contract stays the same. The inline comment explains the Windows handle lifetime.\n\n## Checklist\n\n- [ ] Core tests pass locally (baseline failures detailed above)\n- [x] Code follows style guidelines\n- [x] Documentation updated\n- [x] Breaking changes noted\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/875#issuecomment-7704918874",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-12-14T15:52:16Z",
+      "updated_at": "2026-12-14T15:52:26Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nLocalized change to atomic artifact write/cleanup with a regression test; public API and overwrite semantics are unchanged.\n\n**Overview**\nFixes **`write_artifact`** failing on Windows with `PermissionError` when cleaning up the staging file while its handle was still open.\n\nThe temp file now uses **`delete_on_close=False`** (Python 3.12) so the path stays valid until the `with` block ends, and the stream is **explicitly closed** before **`os.link`** creates the final artifact. The old **`delete=False` + manual `unlink`** path is removed; identical-content reruns still return **`False`** without overwriting, and conflicting writes still raise **`FileExistsError`**.\n\nAdds **`tests/test_utils/test_artifacts.py`** to assert idempotent writes, rejection of conflicting content, unchanged bytes on disk, and no leftover files in the output directory.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 92e07ea282fce769d2381b944f9e220e00089eff. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->"
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/utils/artifacts.py b/src/tau2/utils/artifacts.py\nindex c6ed807ce7..6385199ea6 100644\n--- a/src/tau2/utils/artifacts.py\n+++ b/src/tau2/utils/artifacts.py\n@@ -49,12 +49,13 @@ def write_artifact(artifact: BaseModel, output: Path) -> bool:\n     # Publish complete bytes without replacing an existing artifact, including\n     # when two writers race. A killed write leaves only a temporary file.\n     with tempfile.NamedTemporaryFile(\n-        mode=\"w\", encoding=\"utf-8\", dir=output.parent, delete=False\n+        mode=\"w\", encoding=\"utf-8\", dir=output.parent, delete_on_close=False\n     ) as stream:\n         temporary = Path(stream.name)\n+        stream.write(content)\n+        # Windows needs the handle closed before the context removes the link.\n+        stream.close()\n         try:\n-            stream.write(content)\n-            stream.flush()\n             os.link(temporary, output)\n         except FileExistsError:\n             if output.read_text(encoding=\"utf-8\") == content:\n@@ -62,6 +63,4 @@ def write_artifact(artifact: BaseModel, output: Path) -> bool:\n             raise FileExistsError(\n                 f\"Artifact already exists; use a new output path: {output}\"\n             ) from None\n-        finally:\n-            temporary.unlink(missing_ok=True)\n     return True\ndiff --git a/tests/test_utils/test_artifacts.py b/tests/test_utils/test_artifacts.py\nnew file mode 100644\nindex 0000000000..27bd168e19\n--- /dev/null\n+++ b/tests/test_utils/test_artifacts.py\n@@ -0,0 +1,25 @@\n+from pathlib import Path\n+\n+import pytest\n+from pydantic import BaseModel\n+\n+from tau2.utils.artifacts import write_artifact\n+\n+\n+class Draft(BaseModel):\n+    value: str\n+\n+\n+def test_write_artifact_cleans_up_without_overwriting(tmp_path: Path):\n+    output = tmp_path / \"draft.json\"\n+    original = Draft(value=\"first\")\n+    assert write_artifact(original, output)\n+    before = output.read_bytes()\n+    assert Draft.model_validate_json(before) == original\n+\n+    assert not write_artifact(original, output)\n+    with pytest.raises(FileExistsError, match=\"Artifact already exists\"):\n+        write_artifact(Draft(value=\"other\"), output)\n+\n+    assert output.read_bytes() == before\n+    assert list(tmp_path.iterdir()) == [output]\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-14T15:51:59Z",
+  "github_updated_at": "2026-12-14T15:52:26Z",
+  "github_author": "anticipate218",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "PR #875 reports that Windows raises WinError 32 during cleanup after publishing a staged artifact. The official τ-bench v2.0.0 release calls unlink while the temporary stream is still open. The PR closes the stream before linking and adds a regression test for draft publication and cleanup. In the release, callers of this writer are confined to language-pack authoring and candidate-judge authoring, validation, and promotion. Released benchmark runs read installed manifests and published language packs, and production scoring uses packaged judge definitions. The reported failure concerns authoring and publication tooling outside the scope of defects in running or scoring the released benchmark.",
+  "reviewed_at": "2026-12-15T09:03:12Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/875",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/utils/artifacts.py#L44-L67",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/language-authoring.md#L3-L16",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/judges/validation.py#L425-L475",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/presets.py#L370-L388",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/multilingual/runtime.py#L139-L160",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/docs/judge-validation.md#L11-L38",
+    "https://github.com/sierra-research/tau2-bench/blob/92e07ea282fce769d2381b944f9e220e00089eff/src/tau2/utils/artifacts.py#L44-L66",
+    "https://github.com/sierra-research/tau2-bench/blob/92e07ea282fce769d2381b944f9e220e00089eff/tests/test_utils/test_artifacts.py#L13-L25"
+  ]
+}
