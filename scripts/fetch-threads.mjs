@@ -335,7 +335,12 @@ for (const repo of orderRepos(watched, repoStates, repoOrder)) {
   }
   const sinceParam = since ? `&since=${encodeURIComponent(since)}` : ''
   const { items: listed, reachedEnd } = await ghPaginate(`/repos/${repo}/issues?state=all${sinceParam}&sort=updated&direction=asc&per_page=100`, maxPages, budget)
-  const issues = only ? listed.filter((issue) => only.get(repo).has(issue.number)) : listed
+  // GitHub's since is inclusive: the thread updated at the cursor itself was read by the run that set it.
+  // For a caught-up repo, leave it out (12-15: one such thread per repo, about 175 a run, was judged again).
+  const fresh = since && repoStates[repo]?.caught_up_at && !sinceArg
+    ? listed.filter((issue) => issue.updated_at > since)
+    : listed
+  const issues = only ? fresh.filter((issue) => only.get(repo).has(issue.number)) : fresh
   let newestUpdatedAt = null
   const comments = await fetchComments(repo, issues)
   const built = await mapLimit(issues, DIFF_CONCURRENCY, (issue) => buildThread(repo, issue, comments.get(issue.number) || []))
