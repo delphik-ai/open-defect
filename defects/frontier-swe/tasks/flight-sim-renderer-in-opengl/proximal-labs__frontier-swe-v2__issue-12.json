@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "frontier-swe__proximal-labs__frontier-swe-v2__issue-12",
+  "benchmark_name": "frontier-swe",
+  "scope": "task_specific",
+  "task_names": [
+    "flight-sim-renderer-in-opengl"
+  ],
+  "resolution": "found",
+  "title": "Root-owned restored sources can cause false zero scores in the Flight-Sim Renderer verifier",
+  "summary": "The separate Flight-Sim Renderer verifier rebuilds submissions as the agent user. If the Docker artifact transfer restores the source tree as root-owned, incremental Makefiles can fail to write object and dependency files under src. The verifier then assigns a zero reward before evaluating any scene, even when the same submission builds in the agent environment.",
+  "canonical_source_url": "https://github.com/Proximal-Labs/frontier-swe-v2/issues/12",
+  "evidence_urls": [
+    "https://github.com/Proximal-Labs/frontier-swe-v2/issues/12",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/issues/12#issuecomment-5737694494",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/releases/tag/v2.0.0",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/CHANGELOG.md#L3-L14",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/0df6e17a15cc8ef502ca748e8faaf1de8663098b/README.md#L13-L24",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/0df6e17a15cc8ef502ca748e8faaf1de8663098b/tasks/flight-sim-renderer-in-opengl/task.toml#L3-L35",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/0df6e17a15cc8ef502ca748e8faaf1de8663098b/tasks/flight-sim-renderer-in-opengl/environment/tests/verify.py#L157-L186",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/README.md#L13-L24",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/tasks/flight-sim-renderer-in-opengl/task.toml#L3-L35",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/tasks/flight-sim-renderer-in-opengl/environment/tests/verify.py#L157-L186",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/tasks/flight-sim-renderer-in-opengl/environment/tests/verify.py#L293-L315",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/commit/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df",
+    "https://github.com/harbor-framework/harbor/blob/1e5c5c6db929a10a140d05e606882c671ae20729/src/harbor/trial/artifact_handler.py#L199-L205",
+    "https://github.com/harbor-framework/harbor/blob/1e5c5c6db929a10a140d05e606882c671ae20729/src/harbor/environments/docker/docker_unix.py#L153-L162",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/issues/7"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-09-17T03:28:18Z",
+  "last_reviewed_at": "2026-12-15T05:15:03Z",
+  "decision_note": "The September 3 changelog records the first public FrontierSWE v2 release, whose task table lists Flight-Sim Renderer in OpenGL. The verifier source is identical in that release and v2.0.0. The task transfers /app to a separate verifier and excludes render and object files while retaining dependency files. Harbor 0.23.0 restores the directory through upload_dir, whose Linux Docker backend uses compose cp without archive mode. The task starts its build as agent without restoring ownership of the transferred source tree and writes zero reward if make fails.\n\nThe public issue reports a clean agent build followed by a verifier failure on src/cloth.d, with no scenes evaluated. The L3 container fixture tested flight-sim-renderer-in-opengl using the released verify.py, a minimal incremental Makefile, and a tar restore that models root-owned Docker transfers. Harbor preflight was inapplicable to this direct container run. The same submission compiled as agent before transfer. After restore, src was root-owned with mode 0755 and main.d was root-owned with mode 0644. The released verifier reported Permission denied opening src/main.d, reward 0.0, build_ok 0.0, and an empty scenes array. Changing only the restored source tree's ownership to agent made the same verifier build succeed with build_ok 1.0. The fixture used an empty scene manifest to isolate compilation.\n\nThe v2.0.0 task changes address preflight readiness and image pinning. The current upstream task and its open issue show no ownership fix. Issue #7 concerns source-size accounting for crash dumps, and the existing startup-readiness fix concerns preflight timing.\n\nReproduction command follows.\n\ncurl -fsSL https://raw.githubusercontent.com/Proximal-Labs/frontier-swe-v2/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/tasks/flight-sim-renderer-in-opengl/environment/tests/verify.py | docker run --rm -i --platform linux/amd64 debian:bookworm bash -c 'set -eu\ncat > /verify.py\napt-get update -qq\napt-get install -y -qq g++ make python3-numpy procps passwd util-linux >/dev/null\nuseradd -m agent\ninstall -d -o agent -g agent /submission/src /app\ninstall -d /scored\nprintf '\\''[]\\n'\\'' > /scored/manifest.json\nprintf '\\''{}\\n'\\'' > /world.json\nprintf '\\''int main() { return 0; }\\n'\\'' > /submission/src/main.cpp\nprintf '\\''render: src/main.o\\n\\t$(CXX) -o $@ $<\\nsrc/%%.o: src/%%.cpp\\n\\t$(CXX) -MMD -MP -c -o $@ $<\\n'\\'' > /submission/Makefile\nchown -R agent:agent /submission\nrunuser -u agent -- make -C /submission\ntar --exclude=render --exclude='\\''*.o'\\'' -C /submission -cf - Makefile src | tar --no-same-owner -C /app -xf -\nstat -c '\\''%U:%G %a %n'\\'' /app/src /app/src/main.d\npython3 /verify.py\ncat /logs/verifier/reward.json /logs/verifier/details.json\npython3 -c '\\''import json; r=json.load(open(\"/logs/verifier/reward.json\")); d=json.load(open(\"/logs/verifier/details.json\")); assert r == {\"reward\": 0.0, \"build_ok\": 0.0} and d[\"scenes\"] == [] and \"Permission denied\" in d[\"build_tail\"]'\\''\nchown -R agent:agent /app/src\npython3 /verify.py\ncat /logs/verifier/reward.json /logs/verifier/details.json\npython3 -c '\\''import json,os; assert json.load(open(\"/logs/verifier/reward.json\"))[\"build_ok\"] == 1 and os.access(\"/app/render\",os.X_OK)'\\'''",
+  "reported_by": {
+    "login": "rabhub",
+    "association": "NONE",
+    "source_url": "https://github.com/Proximal-Labs/frontier-swe-v2/issues/12",
+    "reported_at": "2026-09-17T03:28:18Z"
+  }
+}
