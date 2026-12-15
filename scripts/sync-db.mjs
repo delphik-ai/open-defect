@@ -169,7 +169,7 @@ try {
   // Remove links and records that are no longer in the files.
   const wantLinks = new Set(taskRows.map((r) => `${r.artifact_id}\u0000${r.task_name}`))
   const staleLinks = new Map()
-  for (const r of await getAll('open_defect_artifact_tasks', '?select=artifact_id,task_name')) {
+  for (const r of await getAll('open_defect_artifact_tasks', '?select=artifact_id,task_name&order=artifact_id,task_name')) {
     if (wantLinks.has(`${r.artifact_id}\u0000${r.task_name}`)) continue
     if (!staleLinks.has(r.artifact_id)) staleLinks.set(r.artifact_id, [])
     staleLinks.get(r.artifact_id).push(r.task_name)
@@ -178,7 +178,7 @@ try {
     await deleteIn('open_defect_artifact_tasks', 'task_name', names, `&artifact_id=eq.${encodeURIComponent(artifactId)}`)
   }
   const wantIds = new Set(artifactRows.map((r) => r.id))
-  const staleIds = (await getAll('open_defect_artifacts', '?select=id')).map((r) => r.id).filter((id) => !wantIds.has(id))
+  const staleIds = (await getAll('open_defect_artifacts', '?select=id&order=id')).map((r) => r.id).filter((id) => !wantIds.has(id))
   await deleteIn('open_defect_artifacts', 'id', staleIds)
 
   // Health baseline: a benchmark is audited once every repo it is watched through has been
