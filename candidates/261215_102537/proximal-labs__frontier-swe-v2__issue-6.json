@@ -1,0 +1,32 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Proximal-Labs/frontier-swe-v2/issues/6",
+  "repo": "proximal-labs/frontier-swe-v2",
+  "source_type": "github_issue",
+  "github_number": 6,
+  "title": "Remotion task: rejected reference requests still trigger root chown",
+  "body": "The root `reference-daemon` in `fitness-recap-video-in-remotion` changes ownership of the caller-supplied output directory even when it rejects the render request. This can expose protected test/reference files inside the task container if those paths are writable to the daemon's root process.\n\n## Affected code\n\nChecked against the current public HEAD, [`9e3f71cac38ef3d7e14a41b361c7b2b54c59899b`](https://github.com/Proximal-Labs/frontier-swe-v2/commit/9e3f71cac38ef3d7e14a41b361c7b2b54c59899b).\n\n- [The entrypoint starts the daemon as root](https://github.com/Proximal-Labs/frontier-swe-v2/blob/9e3f71cac38ef3d7e14a41b361c7b2b54c59899b/tasks/fitness-recap-video-in-remotion/environment/entrypoint.sh#L14-L17).\n- [`render_job` rejects an output directory not owned by the caller](https://github.com/Proximal-Labs/frontier-swe-v2/blob/9e3f71cac38ef3d7e14a41b361c7b2b54c59899b/tasks/fitness-recap-video-in-remotion/environment/setup/reference-daemon#L17-L23).\n- [The outer loop nevertheless executes `chown -R` after the function returns](https://github.com/Proximal-Labs/frontier-swe-v2/blob/9e3f71cac38ef3d7e14a41b361c7b2b54c59899b/tasks/fitness-recap-video-in-remotion/environment/setup/reference-daemon#L60-L68):\n\n```bash\nrender_job \"$owner\" \"$job\" > \"$job/log\" 2>&1\nrc=$?\nchown -R \"$owner:$owner\" \"$(sed -n 2p \"$job/req\")\" 2>/dev/null || true\n```\n\nThe `set -e` inside the `render_job` subshell does not stop the outer loop. The loop records a failure status but still changes directory ownership. It also re-reads the caller-writable request after rendering, so checking only `rc == 0` before `chown` would leave a request-replacement race.\n\n## Suggested reproduction with a dummy fixture\n\nIn a disposable task container:\n\n1. As root, create a root-owned directory under `/tmp` (mode `0755`) containing a dummy root-owned file (mode `0600`).\n2. As `agent`, call `reference-generator` with a readable public sample and that directory as the output directory.\n3. Inspect the request exit status and the directory/file ownership.\n\nExpected: the request is rejected and the fixture remains root-owned and protected.\n\nCurrent code path: `render_job` rejects the request, but the outer daemon still recursively assigns the fixture to `agent`. This path is reached before rendering, so it does not require `unshare` to succeed or any additional container capabilities.\n\n## Minimal fix proposal\n\nRemove the outer `chown -R`. Deliver the generated results with the caller's write permissions, so the kernel enforces the destination's permissions even if the caller replaces a path during processing.\n\nInside `render_job`, enable `pipefail` alongside `set -e`. Replace the root-owned output copy with:\n\n```bash\nif ! tar -C \"$WORK\" -cf - . | \\\n    runuser -u \"$owner\" -- tar --no-same-owner --no-same-permissions -xf - -C \"$OUT\"; then\n    [ \"$rc\" -ne 0 ] || rc=1\nfi\n```\n\nRoot reads only its private staging directory; the receiving process writes as the caller. Delivery failures are reported, and an existing render failure code is preserved. This is a focused output-delivery fix, not a complete audit of every daemon I/O path.\n\n## Validation status\n\nThe public source and the locally inspected copy match for the affected logic. Portable command-flow regression checks confirmed that the original code invokes `chown` after a rejected request and uses a subsequently rewritten request path. The minimal candidate passed four relevant checks: rejected output, request replacement, delivery failure, and render-exit-code preservation.\n\nThose checks mocked UID switching and the renderer on macOS; real Linux ownership enforcement and an actual Remotion render have not yet been tested. No real protected test/reference files were accessed or modified during this investigation.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-11T07:43:09Z",
+  "github_updated_at": "2026-09-14T10:18:33Z",
+  "github_author": "rabhub",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "frontier-swe"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "Issue #6 reports an ownership-handling defect in the reference daemon for Fitness-Recap Video in Remotion. The v2.0.0 release task table and task definition place this task in the 34-task FrontierSWE v2 benchmark. The public frontier-swe listing tracks the separate 17-task original benchmark, which the v2 README identifies as v1. The reported task belongs to the v2 release, outside the tracked v1 task set.",
+  "reviewed_at": "2026-12-15T01:27:29Z",
+  "checked_urls": [
+    "https://github.com/Proximal-Labs/frontier-swe-v2/issues/6",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/releases/tag/v2.0.0",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/README.md",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/tasks/fitness-recap-video-in-remotion/task.toml",
+    "https://posttrain.dev/benchmarks/frontier-swe"
+  ]
+}

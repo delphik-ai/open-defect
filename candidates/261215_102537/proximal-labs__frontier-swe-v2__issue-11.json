@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Proximal-Labs/frontier-swe-v2/issues/11",
+  "repo": "proximal-labs/frontier-swe-v2",
+  "source_type": "github_issue",
+  "github_number": 11,
+  "title": "reconnaissance-blind-chess-recovery: hidden proc mounts cause worker startup to fail with EINVAL",
+  "body": "Worker startup in `reconnaissance-blind-chess-recovery` can fail before the submitted bot runs:\n\n```text\nContainmentError: mount policy failed at /proc/sysrq-trigger (errno=22)\n```\n\nThe affected implementation is present on current `main`, [9e3f71c](https://github.com/Proximal-Labs/frontier-swe-v2/commit/9e3f71cac38ef3d7e14a41b361c7b2b54c59899b). This was reproduced on Linux `6.8.0-100-generic`, x86_64, inside a disposable task verifier container with mount/unshare operations permitted.\n\n### Cause\n\n[`pid_namespace_prefix()`](https://github.com/Proximal-Labs/frontier-swe-v2/blob/9e3f71cac38ef3d7e14a41b361c7b2b54c59899b/tasks/reconnaissance-blind-chess-recovery/environment/harness/submission/submission_containment.py#L849) uses `unshare --pid --ipc --fork --mount-proc`. The fresh `/proc` covers the previous proc tree, but `/proc/self/mountinfo` can still list the old tree's child mounts, including a read-only bind mount at `/proc/sysrq-trigger`.\n\n[`_visible_mounts()`](https://github.com/Proximal-Labs/frontier-swe-v2/blob/9e3f71cac38ef3d7e14a41b361c7b2b54c59899b/tasks/reconnaissance-blind-chess-recovery/environment/harness/submission/submission_containment.py#L621) currently keeps the last record for each path. That does not exclude child mounts hidden by a mount over their parent. In our reproduction:\n\n| Observation | Mount ID |\n| --- | --- |\n| Old `/proc/sysrq-trigger` record in `mountinfo` | 350 |\n| Actual mount reached by opening `/proc/sysrq-trigger` with `O_PATH` | 370 |\n| Actual `/proc` mount | 370 |\n\nThe current path therefore resolves to an ordinary file in the new proc filesystem. Nevertheless, [`launch_submission_mount_sandbox()`](https://github.com/Proximal-Labs/frontier-swe-v2/blob/9e3f71cac38ef3d7e14a41b361c7b2b54c59899b/tasks/reconnaissance-blind-chess-recovery/environment/harness/submission/submission_containment.py#L763) includes it in `readonly_targets` and attempts `MS_REMOUNT | MS_BIND | MS_RDONLY`. That operation fails with `EINVAL` because the resolved path is not the root of a mount.\n\n### Reproduction\n\nRun inside a disposable Linux verifier container with `CAP_SYS_ADMIN` and mount/unshare permitted:\n\n1. Enter a private mount namespace (`unshare --mount --propagation private`).\n2. Create a separate read-only bind mount of `/proc/sysrq-trigger` onto itself, reproducing a container-provided proc child mount.\n3. Enter the worker namespaces with `unshare --pid --ipc --fork --mount-proc`.\n4. Perform the launcher's private propagation and `/` self-bind operations, then call `_visible_mounts()`. The original function still includes `/proc/sysrq-trigger`, although `O_PATH` plus `/proc/self/fdinfo/<fd>` identifies its mount as the new `/proc`.\n5. The launcher's `_mount(None, \"/proc/sysrq-trigger\", None, _MS_REMOUNT | _MS_BIND | _MS_RDONLY)` raises the error above.\n\nThis reproducer uses only path metadata and mounts; it does not read or write the sysrq control. Ensure the scratch mount targets, including `/logs/agent`, exist when testing the complete mount-sandbox initialization.\n\n### Minimal fix\n\nBefore accepting a `mountinfo` record, compare its mount ID with the ID of the mount actually reached by the path. The following adds 13 lines to `_visible_mounts()` and leaves the existing code, remount sequence, and filesystem checks intact:\n\n```diff\n             path = _mount_field(fields[4])\n+            try:\n+                descriptor = os.open(path, os.O_PATH | os.O_CLOEXEC)\n+            except (FileNotFoundError, NotADirectoryError):\n+                continue\n+            try:\n+                fdinfo = Path(f\"/proc/self/fdinfo/{descriptor}\").read_text(encoding=\"ascii\")\n+            finally:\n+                os.close(descriptor)\n+            identity = re.search(r\"(?m)^mnt_id:\\s*(\\d+)$\", fdinfo)\n+            if identity is None:\n+                raise ContainmentError(f\"submission mount identity is unavailable: {path}\")\n+            if int(identity.group(1)) != int(fields[0]):\n+                continue\n```\n\nThe containment source hash in `harness/security/security_contract.py` and the corresponding source/contract hashes and security profile digest in `tests/compute_reward.py` also need regeneration for the final source bytes.\n\n### Validation\n\nThe original implementation reproduced `errno=22`. With the minimal patch, an isolated Linux test using the actual containment module passed all of the following:\n\n- The covered `/proc/sysrq-trigger` record is filtered out, while the visible `/proc` mount is retained.\n- `launch_submission_mount_sandbox()` completes the read-only remounts, scratch tmpfs setup, root-side filesystem attestation, and exec of a verification process.\n- After dropping supplementary groups and switching to UID/GID 1000, `attest_submission_filesystem()` passes again; `statvfs(\"/proc/sysrq-trigger\")` reports a read-only filesystem.\n- Syntax and packaged-source/security-profile integrity checks pass.\n\nThis validates mount-sandbox initialization and filesystem attestation. A complete chess evaluation was not run as part of this regression test.\n\nRelated: #10.\n",
+  "comments": [
+    {
+      "url": "https://github.com/Proximal-Labs/frontier-swe-v2/issues/11#issuecomment-5737698142",
+      "user": "komikat",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-09-19T00:10:32Z",
+      "updated_at": "2026-09-19T00:10:32Z",
+      "body": "Thank you for reporting! We are looking into it."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-09-14T09:37:38Z",
+  "github_updated_at": "2026-09-22T11:28:22Z",
+  "github_author": "rabhub",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "frontier-swe"
+  ],
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "The public benchmark catalog identifies frontier-swe as the 17-task entry for Proximal-Labs/frontier-swe. The issue concerns the reconnaissance-blind-chess-recovery worker in the separate FrontierSWE v2 release. The v2.0.0 task table and task configuration identify the affected task, and the release contains the same containment source as the commit cited in the report. The report therefore falls outside the cataloged task set.",
+  "reviewed_at": "2026-12-15T01:28:07Z",
+  "checked_urls": [
+    "https://github.com/Proximal-Labs/frontier-swe-v2/issues/11",
+    "https://posttrain.dev/api/benchmarks",
+    "https://github.com/Proximal-Labs/frontier-swe/blob/5c285349aff51eb6c2d161c0aa67b8bcc4c878e5/README.md",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/releases/tag/v2.0.0",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/README.md",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/tasks/reconnaissance-blind-chess-recovery/task.toml",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/da83f84f8fbcec3cbf0f2b17c98ebc811355c2df/tasks/reconnaissance-blind-chess-recovery/environment/harness/submission/submission_containment.py",
+    "https://github.com/Proximal-Labs/frontier-swe-v2/blob/9e3f71cac38ef3d7e14a41b361c7b2b54c59899b/tasks/reconnaissance-blind-chess-recovery/environment/harness/submission/submission_containment.py"
+  ]
+}
