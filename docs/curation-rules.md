@@ -13,7 +13,7 @@ If one GitHub repo contains multiple benchmark seeds/splits/versions/variants, f
 - Pick one benchmark from candidate_benchmark_names that matches the thread/source/task evidence.
 - A report-source thread (`config/report-sources.json`: issues people file on this repository for benchmarks whose own repository takes no issues) gets candidate_benchmark_names from the issue form's Benchmark field and `benchmark:<slug>` labels. If that is empty or names no benchmark on posttrain.dev/benchmarks, pick the benchmark from the thread's evidence; if none fits, the candidate is out_of_scope.
 - For multi-benchmark repos, verify current benchmark variant attribution from at least one of: benchmark name in title/body/comment, task id, dataset path, config, PR diff, or task table.
-- For the SWE-bench repo, distinguish Verified/Lite/Multimodal/Pro.
+- For the SWE-bench repo, distinguish Verified, Multilingual, Multimodal and the full SWE-bench (SWE-bench Pro has its own repository).
 - For Terminal-Bench repos, tell the three task sets apart: TB1 (`terminal-bench-1`, terminal-bench-core), TB2 (`terminal-bench`: 2.0, and 2.1 which fixes the same 89 tasks), TB3/4 (`terminal-bench-3-4`: one continuous set released as 3.0, 4.0, 4.1).
 - For the Spider2 repo, distinguish Spider2-DBT from Spider2-Snow/Snowflake.
 - If a GitHub repo is shared by multiple benchmark variants, count only the current variant. Example: Spider2-Snow/Snowflake credential issues from `xlang-ai/spider2` are not `spider2-dbt` defects.
