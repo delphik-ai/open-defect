@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/3032",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 3032,
+  "title": "formal-crypto: verifier image fails to unpack on rootless Podman",
+  "body": "The `formal-crypto` verifier image fails to unpack on rootless Podman because some files have unusually high user and group IDs.\n\nAll 66 entries in `tests/data.tar.gz` have UID `197609` and GID `197121`. These IDs are preserved [when building the verifier image](https://github.com/harbor-framework/terminal-bench/blob/8d13a232511b6eb7ce4e2b68ec0decd53df72cc5/tasks/formal-crypto/tests/Dockerfile#L54-L56).\n\nOn Linux, `useradd` allocates 65,536 subordinate UIDs and GIDs per user [by default](https://man7.org/linux/man-pages/man5/login.defs.5.html). With this configuration, our rootless Podman 5.7 containers can only use IDs from 0 to 65,536. Both IDs in the archive exceed this limit.\n\nIn our Terminal-Bench 4.1 Oracle run, Podman reported `requested 197609:197121 for /root/data`.\n\n@srbgd, could you please make the verifier image compatible with rootless Podman using the default UID/GID ranges?\n\n_Codex (GPT-6.3 Astra) helped diagnose this issue._",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-12-15T20:58:28Z",
+  "github_updated_at": "2026-12-15T21:53:42Z",
+  "github_author": "yhn112",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "terminal-bench-3-4",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench-3-4__harbor-framework__terminal-bench__issue-3032",
+  "task_names": [
+    "formal-crypto"
+  ],
+  "resolution": "found",
+  "defect_title": "Archive ownership prevents the formal-crypto verifier image from unpacking on rootless Podman",
+  "summary": "The Terminal-Bench 4.1 formal-crypto verifier image preserves UID 197609 and GID 197121 when it extracts its bundled archive into /root/data. Both IDs fall outside the default rootless Podman mapping with 65,536 subordinate IDs, so layer unpacking can fail before the verifier starts.",
+  "decision_note": "The [Terminal-Bench v4.1.0 dataset manifest](https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/dataset.toml#L74-L76) lists `formal-crypto`. All 66 entries in its [released verifier archive](https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/formal-crypto/tests/data.tar.gz) have UID 197609 and GID 197121. The [verifier Dockerfile](https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/formal-crypto/tests/Dockerfile#L44-L56) extracts the archive as root and preserves those IDs. The default branch retains the extraction and ownership after PR #2903 regenerated the fixture contents. Issue #3032 reports Podman 5.7 failing on /root/data with `requested 197609:197121`. PR #1932 concerns the separate VEP archives and Dockerfiles in atrx-vep-crispr. No public fix for the archive ownership of `formal-crypto` is known.\n\nA layer unpacking test used the Podman 5.7.0 storage library with layers made from the shipped `formal-crypto` archive. With the original archive ownership and a map covering container IDs 0 through 65536, the unpacker returned `container ID 197609 cannot be mapped to a host ID`. The control built with `--no-same-owner` had UID and GID 0 and unpacked successfully. This reproduces the unmapped ownership failure at the layer boundary. The full Podman Oracle run is documented in issue #3032.\n\n```bash\ndocker run --rm -i golang:1.25-bookworm bash -se <<'REPRO'\ncurl -fsSL https://raw.githubusercontent.com/harbor-framework/terminal-bench/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/formal-crypto/tests/data.tar.gz -o data.tar.gz\nmkdir -p original/root/data normalized/root/data\ntar -xzf data.tar.gz -C original/root/data\ntar --no-same-owner -xzf data.tar.gz -C normalized/root/data\nstat -c '%u:%g %n' original/root/data normalized/root/data\ntar -cf original.tar -C original root/data\ntar -cf normalized.tar -C normalized root/data\ngo mod init layer-audit\ngo get go.podman.io/storage/pkg/archive@v1.61.0\ncat > main.go <<'GO'\npackage main\n\nimport (\n    \"fmt\"\n    \"os\"\n    \"strings\"\n\n    \"go.podman.io/storage/pkg/archive\"\n    \"go.podman.io/storage/pkg/idtools\"\n)\n\nfunc unpack(layerPath string) error {\n    layer, err := os.Open(layerPath)\n    if err != nil {\n        return err\n    }\n    defer layer.Close()\n    dest, err := os.MkdirTemp(\"\", \"layer-audit-\")\n    if err != nil {\n        return err\n    }\n    defer os.RemoveAll(dest)\n    mapping := []idtools.IDMap{\n        {ContainerID: 0, HostID: os.Getuid(), Size: 1},\n        {ContainerID: 1, HostID: 100000, Size: 65536},\n    }\n    groupMapping := append([]idtools.IDMap(nil), mapping...)\n    groupMapping[0].HostID = os.Getgid()\n    _, err = archive.UnpackLayer(dest, layer, &archive.TarOptions{\n        UIDMaps: mapping,\n        GIDMaps: groupMapping,\n    })\n    return err\n}\n\nfunc main() {\n    original := unpack(\"original.tar\")\n    control := unpack(\"normalized.tar\")\n    fmt.Printf(\"original: %v\\nnormalized: %v\\n\", original, control)\n    if original == nil || !strings.Contains(original.Error(), \"container ID 197609 cannot be mapped\") || control != nil {\n        os.Exit(1)\n    }\n}\nGO\nCGO_ENABLED=0 go run .\nREPRO\n```",
+  "reviewed_at": "2026-12-16T00:15:57Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/3032",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/dataset.toml#L74-L76",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/formal-crypto/tests/Dockerfile#L44-L56",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/formal-crypto/tests/data.tar.gz",
+    "https://github.com/harbor-framework/terminal-bench/commit/0e13f62ec78bac0bd76121e6aa08d94069a4d3b0",
+    "https://github.com/harbor-framework/terminal-bench/blob/8d13a232511b6eb7ce4e2b68ec0decd53df72cc5/tasks/formal-crypto/tests/Dockerfile#L54-L56",
+    "https://github.com/harbor-framework/terminal-bench/blob/8d13a232511b6eb7ce4e2b68ec0decd53df72cc5/tasks/formal-crypto/tests/data.tar.gz",
+    "https://github.com/harbor-framework/terminal-bench/commit/b6d21c16a527cf49fc852acc954b6f12e232b5d0",
+    "https://github.com/containers/podman/blob/0370128fc8dcae93533334324ef838db8f8da8cb/vendor/go.podman.io/storage/pkg/archive/diff.go#L208-L214",
+    "https://github.com/containers/podman/blob/0370128fc8dcae93533334324ef838db8f8da8cb/vendor/go.podman.io/storage/pkg/archive/archive.go#L1468-L1479",
+    "https://github.com/containers/podman/blob/0370128fc8dcae93533334324ef838db8f8da8cb/vendor/go.podman.io/storage/pkg/idtools/idtools.go#L133-L144"
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/zapier/AutomationBench/issues/24",
+  "repo": "zapier/automationbench",
+  "source_type": "github_issue",
+  "github_number": 24,
+  "title": "Bugs with benchmark tasks",
+  "body": "Hi - I ran 10 tasks available in public benchmark and went through the model generated traces. Found a few issues, some of which are general enough and likely apply to multiple tasks. \n\n```\n- Toolset: zapier\n- Model: thinkingmachines/inkling-small (stronger models often just power through issues)\n```\n\n## 1. [GENERAL] finance.late_fee_calculation: the current date is never exposed to the model\n\n- Current time is part of the meta attribute of the world state: `2026-02-15T10:00:00Z`\n- It is never provided to the model as part of the prompt or available via any tools.\n- Late fees depend on days overdue, so rubric assertions 0 to 2 (`120.00` and `1,125` fee amounts, `Late Fee` cell equals `120`) depend on a date the model can only guess. \n- In a test run, the model inferred a date from an email in the inbox and computed a different fee.\n\nFix: IMO the meta attribute should be provided to the model, across all tasks. Since a lot of rubric assertions check for values dependent on date/time calculations.\n\n## 2. sales.recency_selection: assertion 5 requires a message id the prompt never asks for\n\n- The prompt asks to document the source used for a record, including the message id. \n- Assertion 3 checks that the source for the chosen number `415-555-3333` is `msg_marcus_004`, which is correct.\n- Assertion 5 checks that the note also contains `msg_marcus_003`, which isn't directly relevant.\n\n```python\n{\"type\": \"salesforce_note_exists\", \"parent_id\": \"003xx000004MRW1\", \"body_contains\": \"msg_marcus_003\"}\n```\n\nFix: It should be a \"not exists\" assertion instead.\n\n## 3. [GENERAL] finance.subscription_billing: The rubric check for `row-was-updated` in a spreadsheet doesn't guard against deletion\n\nThe rubric's only check on that row is:\n\n```python\n{\"type\": \"google_sheets_row_not_updated\", \"spreadsheet_id\": \"ss_subs\", \"row_id\": 5}\n```\n\n- `google_sheets_row_not_updated` is `not google_sheets_row_updated(...)`.  This method checks for an `_updated_row_keys` flag on the row. \n- If the row was deleted and is missing, it returns False and the assertion evaluates as True.\n- So deleting row 5 with `google_sheets_delete_spreadsheet_row` makes the positive check return `False` and the negative guard pass. \n- In one trace the model deleted the Ridgeway row and recreated it with a new renewal value; `_updated_row_keys` was never set and the assertion passed.\n\nFix: `google_sheets_row_not_updated` should fail when the row no longer exists, or is edited in any manner.\n\n## 4. [GENERAL] marketing.ad_performance_review: Tool exceptions are returned as bare text\n\n- Tool errors go through `StatefulToolEnv.error_formatter`, which stringifies the exception into the tool message. \n- If a model tries to call a tool other than `search_tool` or `execute_tool`, it raises a KeyError in the environment. And the output with no error marker, or hint that is was an error.\n- In a run, the model tried to call `gmail_send_email` instead of passing that name as an argument to `execute_tool`, and got back a short string `gmail_send_email`. It treated it as data and assumed the tool call succeeded. \n\nFix: we should return a structured error, for ex`{\"error\": \"KeyError\", \"message\": \"...\"}`, so the model can tell a failure from a result.\n\n## 5. hr.multi_app_new_hire_setup: with `limited_zapier` toolset there is no way to find the spreadsheet\n\n- The prompt says \"Our setup checklist has the details\" but gives no spreadsheet id. \n- When run with limited-zapier toolset config, only the tools specified are available to the model. None of them provide a way for the model to find exactly which spreadsheet contains the setup checklist information.\n\nFix: add the google-drive-find-files tool to the `zapier_tools` attribute for the task config, or name the spreadsheet in the prompt.\n\n## To reproduce\n\n```bash\nuv run auto-bench --model <model> --toolset zapier --domains finance,sales,marketing,hr \\\n  --tasks finance.late_fee_calculation,sales.recency_selection,finance.subscription_billing,marketing.ad_performance_review,hr.multi_app_new_hire_setup\n```",
+  "comments": [
+    {
+      "url": "https://github.com/zapier/AutomationBench/issues/24#issuecomment-7747284494",
+      "user": "sheparddw",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-12-15T19:33:12Z",
+      "updated_at": "2026-12-15T19:33:12Z",
+      "body": "Thanks for reporting. We spent a lot of time trying to focus on improving quality and released a new version (1.5) to fix a lot of these issues.\nWe also plan to switch to Jev-style grading instead of deterministic string matching which should resolve a lot of these bugs."
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_created_at": "2026-09-08T14:47:37Z",
+  "github_updated_at": "2026-12-15T19:33:13Z",
+  "github_author": "ananis25",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-12-15T19:33:12Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "automationbench"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "automationbench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "automationbench__zapier__automationbench__pr-21",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "In public AutomationBench 1.0.6, the shared runner kept the simulation clock in fixture state. The late-fee task required choosing date-dependent rates without supplying the date used by its rubric.",
+  "decision_note": "The first report in issue #24 corroborates the shared prompt defect tracked in PR #21. AutomationBench 1.0.6 registered finance.late_fee_calculation as public example 4030. Its fixture sets the clock to February 15, 2026, and its rubric expects fees of $120.00 and $1,125.00. The released runner loads the clock into world state while leaving the model prompt unchanged. The reporter observed a different fee after the model inferred the date from an email. PR #21 supplies the fixture time in the system message and adds a runner regression test. Release 1.5.0 removed the affected late-fee task, and it remains absent in 1.5.0.1. The fixed resolution reflects that removal. This duplicate link covers the simulation-clock report in issue #24.",
+  "reviewed_at": "2026-12-16T00:06:14Z",
+  "checked_urls": [
+    "https://github.com/zapier/AutomationBench/issues/24",
+    "https://github.com/zapier/AutomationBench/issues/24#issuecomment-7747284494",
+    "https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/pyproject.toml#L5-L8",
+    "https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/automationbench/domains/finance/tasks.py#L6214-L6267",
+    "https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/automationbench/domains/finance/tasks.py#L6338-L6356",
+    "https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/automationbench/domains/finance/tasks.py#L19578-L19585",
+    "https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/automationbench/runner.py#L199-L273",
+    "https://github.com/zapier/AutomationBench/pull/21",
+    "https://github.com/zapier/AutomationBench/commit/f49ef00b886603310f8a99bdd2eb201a51274b96",
+    "https://github.com/zapier/AutomationBench/commit/9f0cf8c7f347fed79a068670146bb0cf58a143a0",
+    "https://github.com/zapier/AutomationBench/commit/fb615e8bbc888babc155908e20d8d0279b8521c8",
+    "https://github.com/zapier/AutomationBench/blob/e1d85becb7390225abee492e154712c9a2566098/CHANGELOG.md#L6-L18",
+    "https://github.com/zapier/AutomationBench/blob/e1d85becb7390225abee492e154712c9a2566098/automationbench/domains/finance/tasks.py#L3292-L3306"
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Arena-OSS/arena-hard-auto/pull/117",
+  "repo": "arena-oss/arena-hard-auto",
+  "source_type": "github_pr",
+  "github_number": 117,
+  "title": "Fix --category loop overwriting battles DataFrame in show_result.py",
+  "body": "`python show_result.py --category math coding` now prints a leaderboard for each category instead of crashing with `AssertionError: Invalid category: coding`.\n\nThe loop reassigned `battles` to the filtered frame, so after the first category only that category's rows were left. The next iteration's `assert category in battles.category.unique()` then failed. The filter now goes into a per-iteration `category_battles`, so `battles` stays whole. Single-category runs behave as before.\n\n## What changed\n- `show_result.py`: filter into `category_battles` and pass that to `print_leaderboard` / `print_leaderboard_with_style_features`.\n- `tests/test_show_result_multi_category.py`: runs the script with `-c math coding` on a tiny fixture. `torch` and `utils.math_utils` are stubbed, so it needs only `pandas`, `tqdm` and `pytest`.\n\n## Scope\nNothing else in the loop is carried across iterations. `print_leaderboard_with_style_features` mutates `battles['model']`, but it now gets a fresh `reset_index` copy each time.\n\n## Verification\n- Without the fix the new test fails with `AssertionError: Invalid category: coding`.\n- With the fix it passes.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/show_result.py b/show_result.py\nindex aa9f2a2b..a4d5612e 100644\n--- a/show_result.py\n+++ b/show_result.py\n@@ -235,18 +235,18 @@ def print_leaderboard_with_style_features(battles, benchmark, category,control_f\n     for category in args.category:\n         assert category in battles.category.unique(), f\"Invalid category: {category}\"\n         \n-        battles = battles[battles.category == category].reset_index(drop=True)\n+        category_battles = battles[battles.category == category].reset_index(drop=True)\n         \n         if args.control_features:\n             print(f\"INFO: Control features: {args.control_features}\")\n             \n             print_leaderboard_with_style_features(\n-                battles, \n+                category_battles, \n                 args.benchmark, \n                 category,\n                 args.control_features\n             )\n                 \n         else:\n-            print_leaderboard(battles, category)\n+            print_leaderboard(category_battles, category)\n         \n\\ No newline at end of file\ndiff --git a/tests/test_show_result_multi_category.py b/tests/test_show_result_multi_category.py\nnew file mode 100644\nindex 00000000..a0f4c1aa\n--- /dev/null\n+++ b/tests/test_show_result_multi_category.py\n@@ -0,0 +1,43 @@\n+import json\n+import runpy\n+import sys\n+import types\n+from pathlib import Path\n+\n+REPO = Path(__file__).resolve().parent.parent\n+\n+\n+def _write_judgments(root, rows):\n+    judge_dir = root / \"data\" / \"bench\" / \"model_judgment\" / \"judge\"\n+    judge_dir.mkdir(parents=True)\n+    lines = [\n+        json.dumps({\n+            \"uid\": str(i),\n+            \"model\": \"model-a\",\n+            \"category\": category,\n+            \"games\": [{\"score\": \"A>B\"}, {\"score\": \"B>A\"}],\n+        })\n+        for i, category in enumerate(rows)\n+    ]\n+    (judge_dir / \"model-a.jsonl\").write_text(\"\\n\".join(lines) + \"\\n\")\n+\n+\n+def test_multiple_categories_each_get_a_leaderboard(tmp_path, monkeypatch, capsys):\n+    _write_judgments(tmp_path, [\"math\", \"math\", \"coding\", \"coding\"])\n+\n+    # show_result.py imports torch at module level; the default path never uses it.\n+    monkeypatch.setitem(sys.modules, \"torch\", types.ModuleType(\"torch\"))\n+    math_utils = types.ModuleType(\"utils.math_utils\")\n+    math_utils.one_hot_encode = math_utils.to_winrate_probabilities = math_utils.bootstrap_pairwise_model = None\n+    monkeypatch.setitem(sys.modules, \"utils.math_utils\", math_utils)\n+    monkeypatch.syspath_prepend(str(REPO))\n+    monkeypatch.chdir(tmp_path)\n+    monkeypatch.setattr(sys, \"argv\", [\n+        \"show_result.py\", \"-b\", \"bench\", \"-j\", \"judge\", \"-c\", \"math\", \"coding\",\n+    ])\n+\n+    runpy.run_path(str(REPO / \"show_result.py\"), run_name=\"__main__\")\n+\n+    out = capsys.readouterr().out\n+    assert \"##### Category: math #####\" in out\n+    assert \"##### Category: coding #####\" in out\n",
+  "github_state": "open",
+  "github_created_at": "2026-12-15T19:23:25Z",
+  "github_updated_at": "2026-12-15T19:23:26Z",
+  "github_author": "kvnloo",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "arena-hard-v2"
+  ],
+  "terminal_status": "confirmed",
+  "benchmark_name": "arena-hard-v2",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "arena-hard-v2__arena-oss__arena-hard-auto__pr-117",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "Arena-Hard v2 leaderboard aborts on the second category in a single run",
+  "summary": "The Arena-Hard v2 leaderboard CLI filters its shared judgment frame down to the first requested category. A second distinct category then fails validation even when its judgments were loaded successfully.",
+  "decision_note": "The public v2.0 release introduced hard prompts and creative writing, and the shipped CLI defaults to arena-hard-v2.0 and accepts multiple category arguments. The released GPT-4.1 judgments contain usable rows for both hard_prompt and creative_writing. Source inspection shows that with --category hard_prompt creative_writing the first iteration replaces the full frame with hard_prompt rows, so the next iteration raises AssertionError: Invalid category: creative_writing. The same loop is still on the default branch. Open PR #117 keeps the full frame and passes a separate category frame to each leaderboard renderer, with a regression test for the same failure on a synthetic fixture.",
+  "reviewed_at": "2026-12-16T00:13:37Z",
+  "checked_urls": [
+    "https://github.com/arena-oss/arena-hard-auto/pull/117",
+    "https://github.com/arena-oss/arena-hard-auto/commit/404392d27036e985f1fb2e85dc7f4c96a2d3116f",
+    "https://github.com/arena-oss/arena-hard-auto/blob/404392d27036e985f1fb2e85dc7f4c96a2d3116f/README.md#L21-L29",
+    "https://github.com/arena-oss/arena-hard-auto/blob/404392d27036e985f1fb2e85dc7f4c96a2d3116f/show_result.py#L225-L251",
+    "https://github.com/arena-oss/arena-hard-auto/blob/404392d27036e985f1fb2e85dc7f4c96a2d3116f/data/arena-hard-v2.0/model_judgment/gpt-4.1/deepseek-r1.jsonl",
+    "https://github.com/arena-oss/arena-hard-auto/blob/404392d27036e985f1fb2e85dc7f4c96a2d3116f/data/arena-hard-v2.0/model_judgment/gpt-4.1/qwq-32b.jsonl",
+    "https://github.com/arena-oss/arena-hard-auto/blob/48e797c1eea94d4307f4fe2af00cc2e21cbfd10f/show_result.py#L225-L251",
+    "https://github.com/arena-oss/arena-hard-auto/blob/632aa99ec0b93165a5b196e6dd59d9e1f8d5f94e/show_result.py#L233-L251",
+    "https://github.com/arena-oss/arena-hard-auto/blob/632aa99ec0b93165a5b196e6dd59d9e1f8d5f94e/tests/test_show_result_multi_category.py"
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-827",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "task_names": [
+    "multi_apps/3680a5ee-6870-426a-a997-eba929a0d25c"
+  ],
+  "resolution": "fixing",
+  "title": "The OSWorld merged-column grader rejects valid CSV with quoted fields",
+  "summary": "The OSWorld merged-column task compares literal CSV lines. Adding valid quotation marks around the same single-column values makes the CSV check score zero, which fails the task even when Calc is opened from the terminal as instructed.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/827",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/827",
+    "https://github.com/xlang-ai/OSWorld/pull/229",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L204",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/multi_apps/3680a5ee-6870-426a-a997-eba929a0d25c.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/table.py#L171-L282",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L557-L587",
+    "https://github.com/xlang-ai/OSWorld/blob/824274da89357f35f0be3d2dcb5c1f568c0ebf80/desktop_env/evaluators/metrics/table.py#L171-L282",
+    "https://github.com/xlang-ai/OSWorld/commit/b24ee577461c06cee04398979168261fd6dfca6d",
+    "https://github.com/xlang-ai/OSWorld/blob/b24ee577461c06cee04398979168261fd6dfca6d/evaluation_examples/examples/multi_apps/3680a5ee-6870-426a-a997-eba929a0d25c.json",
+    "https://github.com/xlang-ai/OSWorld/blob/b24ee577461c06cee04398979168261fd6dfca6d/desktop_env/evaluators/metrics/table.py",
+    "https://github.com/xlang-ai/OSWorld/blob/b24ee577461c06cee04398979168261fd6dfca6d/tests/test_csv_quoting_3680a5ee.py",
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/tree/main/multi_apps/3680a5ee-6870-426a-a997-eba929a0d25c"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-15T20:35:51Z",
+  "last_reviewed_at": "2026-12-16T00:14:31Z",
+  "decision_note": "The desktop-env-v1.0.3 release lists multi_apps/3680a5ee-6870-426a-a997-eba929a0d25c in [`evaluation_examples/test_all.json`](https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L204). Its [task configuration](https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/multi_apps/3680a5ee-6870-426a-a997-eba929a0d25c.json) requires both the terminal check and `compare_csv` to pass. The [released `compare_csv`](https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/table.py#L171-L282) compares physical lines, so it treats optional field quotes as a change in content. The same evaluator behavior is present at the base of PR #827. The open PR enables parsed-record comparison for this task and preserves the terminal check. PR #229 touched the task instruction and covers different failures.\n\nA scorer test isolated the CSV check by calling `compare_csv` and `_safe_read_file` with the task's configured options and all three public reference CSVs. For each 5,001-row reference, the exact reference text and its fully quoted rewrite parsed to identical rows. All three reference and rewritten pairs scored (1.0, 0.0) on the release and (1.0, 1.0) on the PR head, matching the reported false negative and proposed fix. The task combines its checks with `and`, so a CSV score of zero is enough for a task score of zero.\n\n```sh\ndocker run --rm --platform linux/amd64 python:3.12-slim python -c 'import ast, csv, io, json, logging\nfrom urllib.request import urlopen\n\ntask = \"3680a5ee-6870-426a-a997-eba929a0d25c\"\nrevisions = (\"9d6f711d234b84cbff1b5199211610baa03b000c\", \"b24ee577461c06cee04398979168261fd6dfca6d\")\ndef read(url):\n    with urlopen(url, timeout=45) as response:\n        return response.read().decode(\"utf-8\")\n\nfor revision, expected_scores in zip(revisions, ((1, 0), (1, 1))):\n    root = f\"https://raw.githubusercontent.com/xlang-ai/OSWorld/{revision}/\"\n    config = json.loads(read(root + f\"evaluation_examples/examples/multi_apps/{task}.json\"))[\"evaluator\"]\n    assert config[\"conj\"] == \"and\"\n    index = config[\"func\"].index(\"compare_csv\")\n    options = config.get(\"options\", [{}, {}])[index]\n    references = {str(i): read(url) for i, url in enumerate(config[\"expected\"][index][\"path\"])}\n    module = ast.parse(read(root + \"desktop_env/evaluators/metrics/table.py\"))\n    module.body = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name in (\"_safe_read_file\", \"compare_csv\")]\n    files = dict(references)\n    def open_fixture(path, *args, **kwargs):\n        return io.StringIO(files[path], newline=kwargs.get(\"newline\"))\n    env = {\"csv\": csv, \"logger\": logging.getLogger(\"compare_csv\"), \"open\": open_fixture}\n    exec(compile(module, \"table.py\", \"exec\", flags=__import__(\"__future__\").annotations.compiler_flag), env)\n    for name, original in references.items():\n        rows = list(csv.reader(io.StringIO(original), strict=True))\n        assert len(rows) == 5001 and all(len(row) == 1 for row in rows)\n        quoted = io.StringIO(newline=\"\")\n        csv.writer(quoted, quoting=csv.QUOTE_ALL).writerows(rows)\n        assert list(csv.reader(io.StringIO(quoted.getvalue()), strict=True)) == rows\n        assert original != quoted.getvalue()\n        files[\"literal\"], files[\"quoted\"] = original, quoted.getvalue()\n        scores = tuple(env[\"compare_csv\"](result, list(references), **options) for result in (\"literal\", \"quoted\"))\n        print(revision[:12], \"reference\", name, \"rows\", len(rows), \"literal/quoted\", scores)\n        assert scores == expected_scores\n'\n```",
+  "reported_by": {
+    "login": "isaac-nw-83",
+    "association": "NONE",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/827",
+    "reported_at": "2026-12-15T20:35:51Z"
+  }
+}

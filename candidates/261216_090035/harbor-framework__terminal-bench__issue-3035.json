@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/3035",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 3035,
+  "title": "atrx-vep-crispr: environment image fails to unpack on rootless Podman",
+  "body": "The `atrx-vep-crispr` environment image fails to unpack on rootless Podman because a directory in the image has unusually high user and group IDs.\n\nIn our Terminal-Bench 4.1 run, Podman reported `requested 197609:197121 for /app/data/ensembl-vep-release-115`. Oracle never started.\n\nOn Linux, `useradd` allocates 65,536 subordinate UIDs and GIDs per user [by default](https://man7.org/linux/man-pages/man5/login.defs.5.html). With this configuration, our rootless Podman 5.7 containers can only use IDs from 0 to 65,536. Both IDs on this directory exceed that limit.\n\n@lluong-scale, could you please make the environment image compatible with rootless Podman using the default UID/GID ranges?\n\n_Codex (GPT-6.3 Astra) helped diagnose this issue._",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-12-15T22:03:42Z",
+  "github_updated_at": "2026-12-15T22:03:42Z",
+  "github_author": "yhn112",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "terminal-bench-3-4",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench-3-4__harbor-framework__terminal-bench__pr-1932",
+  "task_names": [
+    "atrx-vep-crispr"
+  ],
+  "resolution": "found",
+  "summary": "Terminal-Bench 4.1 ships a VEP archive whose directory owner exceeds the default rootless Podman UID and GID mappings. The atrx-vep-crispr agent image preserves those IDs, and issue #3035 reports that Podman 5.7 rejects the layer before Oracle starts.",
+  "decision_note": "The v4.1.0 release contains atrx-vep-crispr. Its bundled VEP archive records UID 197609 and GID 197121 for the ensembl-vep-release-115 directory. The released agent and verifier Dockerfiles extract the archive as root and preserve its numeric ownership. Issue #3035 reports those same IDs for /app/data/ensembl-vep-release-115 during rootless Podman 5.7 layer unpacking, before Oracle starts. This is the archive ownership defect addressed by PR #1932. The PR closed unmerged, and the default branch retains the original agent extraction and archive.\n\nThe reproduction covered atrx-vep-crispr with a focused layer-unpacking test. Harbor preflight was inapplicable because the command runs the unpacker directly. The test used empty entries carrying the archive ownership values. GNU tar preserved 197609:197121 with default extraction. With a 65,536-ID mapping, Moby rejected the resulting layer with \"Container ID 197609 cannot be mapped to a host ID\". Extraction with --no-same-owner gave both entries owner 0:0, and the same unpacker accepted the layer. This reproduces the ownership-mapping failure reported by Podman at the layer boundary using Moby.\n\n```sh\ndocker run --rm -i golang:1.24-bookworm sh -s <<'AUDIT'\nset -eu\ncurl -fsSL https://codeload.github.com/moby/moby/tar.gz/4c9b3b011ae4c30145a7b344c870bdda01b454e2 | tar -xz\ncd moby-4c9b3b011ae4c30145a7b344c870bdda01b454e2\nmkdir input before after\ntouch input/vep input/refseq\ntar --numeric-owner --owner=197609 --group=197121 -cf input.tar -C input vep\ntar --numeric-owner --owner=502 --group=20 -rf input.tar -C input refseq\ntar -xf input.tar -C before\ntar --no-same-owner -xf input.tar -C after\nfor stage in before after; do\n  stat -c '%n %u:%g' \"$stage/vep\" \"$stage/refseq\"\n  tar -cf \"$stage.tar\" -C \"$stage\" vep refseq\ndone\ncat > owner-audit.go <<'GO'\npackage main\n\nimport (\n    \"fmt\"\n    \"os\"\n    \"strings\"\n\n    \"github.com/docker/docker/pkg/archive\"\n    \"github.com/docker/docker/pkg/idtools\"\n)\n\nfunc main() {\n    mapping := []idtools.IDMap{{ContainerID: 0, HostID: 100000, Size: 65536}}\n    options := &archive.TarOptions{IDMap: idtools.IdentityMapping{UIDMaps: mapping, GIDMaps: mapping}}\n    for _, stage := range []string{\"before\", \"after\"} {\n        input, err := os.Open(stage + \".tar\")\n        if err != nil {\n            panic(err)\n        }\n        root, err := os.MkdirTemp(\"\", \"layer-\")\n        if err != nil {\n            panic(err)\n        }\n        _, err = archive.ApplyUncompressedLayer(root, input, options)\n        input.Close()\n        os.RemoveAll(root)\n        fmt.Printf(\"%s layer: %v\\n\", stage, err)\n        if stage == \"before\" && (err == nil || !strings.Contains(err.Error(), \"Container ID 197609 cannot be mapped\")) {\n            os.Exit(1)\n        }\n        if stage == \"after\" && err != nil {\n            os.Exit(1)\n        }\n    }\n}\nGO\ncp vendor.mod go.mod\ncp vendor.sum go.sum\ngo run -mod=vendor owner-audit.go\nAUDIT\n```",
+  "reviewed_at": "2026-12-16T00:16:01Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/3035",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/atrx-vep-crispr/task.toml#L7-L8",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/atrx-vep-crispr/environment/Dockerfile#L40-L48",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/atrx-vep-crispr/tests/Dockerfile#L63-L70",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/atrx-vep-crispr/environment/data/ensembl-vep-release-115.tar.gz",
+    "https://github.com/harbor-framework/terminal-bench/blob/8d13a232511b6eb7ce4e2b68ec0decd53df72cc5/tasks/atrx-vep-crispr/environment/Dockerfile#L40-L48",
+    "https://github.com/harbor-framework/terminal-bench/blob/8d13a232511b6eb7ce4e2b68ec0decd53df72cc5/tasks/atrx-vep-crispr/environment/data/ensembl-vep-release-115.tar.gz",
+    "https://github.com/harbor-framework/terminal-bench/pull/1932",
+    "https://github.com/harbor-framework/terminal-bench/commit/b6d21c16a527cf49fc852acc954b6f12e232b5d0",
+    "https://github.com/moby/moby/blob/4c9b3b011ae4c30145a7b344c870bdda01b454e2/pkg/archive/diff.go#L183-L187",
+    "https://github.com/moby/moby/blob/4c9b3b011ae4c30145a7b344c870bdda01b454e2/pkg/archive/archive.go#L1401-L1416"
+  ]
+}
