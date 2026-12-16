@@ -43,15 +43,15 @@ More in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-- Code: Apache-2.0, see [LICENSE](LICENSE).
-- Text written by Delphik: CC BY 4.0, see [DATA_LICENSE.md](DATA_LICENSE.md). Text copied from upstream keeps its original terms.
-- To cite, use [CITATION.cff](CITATION.cff) or:
+Code: [Apache-2.0](LICENSE). Text written by Delphik: [CC BY 4.0](DATA_LICENSE.md). Text copied from upstream keeps its original terms.
 
-  ```bibtex
-  @misc{opendefect,
-    title        = {Open Defect: an open record of defects in the benchmarks frontier labs cite},
-    author       = {Delphik},
-    year         = {2026},
-    howpublished = {\url{https://posttrain.dev/open-defect}}
-  }
-  ```
+## Citation
+
+```bibtex
+@misc{delphik2026opendefect,
+  title  = {Open Defect},
+  author = {{Delphik}},
+  year   = {2026},
+  url    = {https://github.com/delphik-ai/open-defect}
+}
+```
