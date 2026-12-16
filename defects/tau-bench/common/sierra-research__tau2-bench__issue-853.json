@@ -30,6 +30,11 @@
   "first_reported_at": "2026-12-12T23:26:10Z",
   "last_reviewed_at": "2026-12-15T08:54:16Z",
   "decision_note": "The v2.0.0 text manifest maps the issue's --benchmark text command to the released text-v1 frame. The release documents when a saved run needs a new output directory. The CLI passes the reported flags into shared run settings, encode_conditions retains those fields, and extend_plan rejects the resulting mixed fingerprints before scheduling work. The same guard and serialization remain on the default branch.\n\nIn a clean container, the released runner saved a text-v1 plan for English airline task 0. It accepted both the original settings and changes to the worker count and global limit as controls. Changing max_concurrency from 8 to 1, setting provider_limits to openai=2, setting log_level to DEBUG, or setting max_retries to 5 independently produced the issue's exact ValueError. The reproduction uses the release's plan resolver, on-disk plan, and resume guard with a mocked batch dispatcher, so it requires no model calls.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.12-bookworm bash -s <<'SH'\nset -eu\ngit init -q bench\ncd bench\ngit fetch -q --depth=1 https://github.com/sierra-research/tau2-bench.git 989d3285ae669e49503324bdb9981bf14fccedeb\ngit checkout -q FETCH_HEAD\npip install -q -e .\nLITELLM_LOCAL_MODEL_COST_MAP=True python - <<'PY'\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom unittest.mock import patch\n\nfrom tau2.data_model.simulation import TextRunConfig\nfrom tau2.runner.presets import BenchmarkRequest, ExecutionSettings, execute_plan, resolve_benchmark\n\nwith TemporaryDirectory() as directory, patch(\"tau2.runner.batch.run_domains\") as batch:\n    output = Path(directory) / \"airline\"\n    def run(settings=None, **changes):\n        config = TextRunConfig(task_ids=[\"0\"], llm_agent=\"openai/gpt-4.1\", **({\"max_concurrency\": 8} | changes))\n        plan = resolve_benchmark(BenchmarkRequest(preset=\"text\", template=config, output=output, domains=[\"airline\"], languages=[\"en\"]))\n        assert plan.frame.benchmark_version == \"text-v1\"\n        assert plan.configs[0].benchmark.selected_task_ids == [\"0\"]\n        execute_plan(plan, output, settings or ExecutionSettings(workers=1))\n\n    run()\n    assert (output / \"benchmark-plan.json\").is_file()\n    run()\n    run(ExecutionSettings(workers=2, global_limit=2))\n    assert batch.call_count == 3\n    print(\"Saved text-v1/en/airline/0 plan and accepted same settings plus changed workers/global limit.\")\n    for changes in [{\"max_concurrency\": 1}, {\"provider_limits\": {\"openai\": 2}}, {\"log_level\": \"DEBUG\"}, {\"max_retries\": 5}]:\n        try:\n            run(**changes)\n        except ValueError as error:\n            assert str(error) == \"Cannot resume different effective benchmark conditions; use a new output path\", error\n            print(f\"{changes}: {error}\")\n        else:\n            raise AssertionError(f\"Unexpected resume success: {changes}\")\n    assert batch.call_count == 3\nPY\nSH\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
   "reported_by": {
     "login": "xinxuxin",
     "association": "NONE",
@@ -42,5 +47,6 @@
       "source_url": "https://github.com/sierra-research/tau2-bench/pull/874",
       "reported_at": "2026-12-14T14:54:44Z"
     }
-  ]
+  ],
+  "issue_threads_open": true
 }

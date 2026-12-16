@@ -24,6 +24,11 @@
   "first_reported_at": "2024-11-21T09:28:01Z",
   "last_reviewed_at": "2026-12-14T16:18:08Z",
   "decision_note": "The issue's traceback shows Errno 98 at vLLM's socket bind on the next BFCL generation run. The reporter observed that adding a delay avoided it. The released BFCL v1.2 local inference handler launches vLLM on the same configured port across runs and already waits for the server process to exit. The release pins vLLM 0.6.3, whose startup socket does not enable SO_REUSEADDR. Merged BFCL PR #972 upgrades to vLLM 0.6.5, whose startup socket enables that option.\n\nIn a clean Linux container, the reproduction isolates the shared server startup failure by testing the bind operation from both pinned vLLM versions without sampling dataset tasks. It closes an accepted TCP connection before immediately rebinding the same port. The 0.6.3 bind failed with [Errno 98] Address already in use, matching the issue, and the 0.6.5 bind succeeded. The container's /proc/net/tcp did not expose a state for either closed listener, so the test establishes the bind failure and fix without directly observing TIME_WAIT or running full model inference.\n\nExact reproduction command:\n\n```bash\ndocker run --rm -i --network none --platform linux/amd64 python:3.11-slim python - <<'PY'\nimport errno\nimport socket\n\nfor label, reuse in [(\"vLLM 0.6.3\", False), (\"vLLM 0.6.5\", True)]:\n    def bind(port):\n        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n        try:\n            if reuse:\n                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n            sock.bind((\"\", port))\n        except OSError:\n            sock.close()\n            raise\n        return sock\n\n    with bind(0) as listener:\n        listener.listen()\n        port = listener.getsockname()[1]\n        with socket.create_connection((\"127.0.0.1\", port)) as client:\n            conn, _ = listener.accept()\n            with conn:\n                conn.sendall(b\"HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\n\\r\\n\")\n                conn.shutdown(socket.SHUT_WR)\n                while client.recv(4096):\n                    pass\n            client.shutdown(socket.SHUT_WR)\n\n    with open(\"/proc/net/tcp\") as sockets:\n        states = [row.split()[3] for row in list(sockets)[1:] if row.split()[1].endswith(f\":{port:04X}\")]\n    print(f\"{label}: kernel TCP states for closed listener: {states}\")\n    try:\n        with bind(port):\n            print(f\"{label}: immediate rebind succeeded\")\n    except OSError as error:\n        assert not reuse and error.errno == errno.EADDRINUSE, error\n        print(f\"{label}: immediate rebind failed: {error}\")\n    else:\n        assert reuse\nPY\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/shishirpatil/gorilla/commit/4d05b53fce8a2055957311817f6c7f9143acdc11",
+  "verdict_at": "2025-04-09T16:31:01-07:00",
+  "delphik_verdict": "defect",
   "reported_by": {
     "login": "YifanHao",
     "association": "NONE",
@@ -319,5 +324,6 @@
       "line": 50,
       "text": "oss_eval_vllm = [\"vllm==0.6.3\"]"
     }
-  ]
+  ],
+  "issue_threads_open": false
 }
