@@ -119,6 +119,22 @@ function defectsById() {
   return result
 }
 
+// Is the claim a defect (curation-rules.md step 7): the latest maintainer judgment of the root cause decides; without
+// one, Delphik's. A candidate without a maintainer judgment never replaces a maintainer's. Candidates judged before
+// 12-16 have neither field: a counting candidate then means Delphik judged it a defect.
+function verdictFields(prev, candidate) {
+  const m = candidate.maintainer_judgment && candidate.maintainer_judgment.verdict !== 'none' ? candidate.maintainer_judgment : null
+  const delphik = candidate.delphik_verdict || prev?.delphik_verdict || 'defect'
+  const prevByMaintainer = prev?.verdict_by === 'maintainer'
+  if (m && (!prevByMaintainer || Date.parse(m.at) >= Date.parse(prev.verdict_at))) {
+    return { verdict: m.verdict, verdict_by: 'maintainer', verdict_source_url: m.source_url, verdict_at: m.at, delphik_verdict: delphik }
+  }
+  if (prevByMaintainer) {
+    return { verdict: prev.verdict, verdict_by: 'maintainer', verdict_source_url: prev.verdict_source_url, verdict_at: prev.verdict_at, delphik_verdict: delphik }
+  }
+  return { verdict: delphik, verdict_by: 'delphik', verdict_source_url: null, verdict_at: null, delphik_verdict: delphik }
+}
+
 const candidates = candidateFiles(inputPath).map((file) => ({ file, candidate: readJson(file) }))
 const existingDefects = defectsById()
 
@@ -142,6 +158,12 @@ for (const { candidate } of confirmedFirst) {
   validateCountingCandidate(candidate)
 
   if (candidate.terminal_status === 'confirmed') {
+    const judged = verdictFields(null, candidate)
+    if (judged.verdict !== 'defect' && judged.delphik_verdict !== 'defect') {
+      // A record needs one of the two judgments to say defect (curation-rules.md, Defect rules).
+      skipped += 1
+      continue
+    }
     const defectKey = defectKeyFor(candidate)
     const expectedId = defectId(candidate.benchmark_name, defectKey)
     if (candidate.linked_defect_id !== expectedId) {
@@ -176,6 +198,7 @@ for (const { candidate } of confirmedFirst) {
       first_reported_at: candidate.github_created_at,
       last_reviewed_at: candidate.reviewed_at,
       decision_note: candidate.decision_note,
+      ...judged,
       ...(candidate.github_author ? { reported_by: threadOf(candidate) } : {}),
     })
     existingDefects.set(expectedId, { file: outPath, defect: readJson(outPath) })
@@ -187,13 +210,16 @@ for (const { candidate } of confirmedFirst) {
   if (!linked) {
     throw new Error(`${candidate.source_url}: linked_defect_id does not match an existing defect artifact`)
   }
+  const judged = verdictFields(linked.defect, candidate)
+  const changed = candidate.resolution !== linked.defect.resolution || judged.verdict !== linked.defect.verdict
   const next = withCredit({
     ...linked.defect,
     evidence_urls: unique([...linked.defect.evidence_urls, candidate.source_url]),
     resolution: candidate.resolution,
-    // A duplicate that only adds evidence keeps the record's review date; a change of resolution moves it
-    // (12-15: the home page lists records that changed, not records with one more link).
-    last_reviewed_at: candidate.resolution !== linked.defect.resolution ? candidate.reviewed_at : linked.defect.last_reviewed_at,
+    ...judged,
+    // A duplicate that only adds evidence keeps the record's review date; a change of resolution or verdict moves
+    // it (12-15: the home page lists records that changed, not records with one more link).
+    last_reviewed_at: changed ? candidate.reviewed_at : linked.defect.last_reviewed_at,
   }, candidate.github_author ? [threadOf(candidate)] : [])
   writeJson(linked.file, next)
   existingDefects.set(candidate.linked_defect_id, { file: linked.file, defect: next })

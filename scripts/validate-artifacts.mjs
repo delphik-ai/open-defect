@@ -19,6 +19,9 @@ const countingCandidateStatuses = new Set(['confirmed', 'duplicate_evidence'])
 const scopes = new Set(['task_specific', 'benchmark_level', 'out_of_scope'])
 const defectScopes = new Set(['task_specific', 'benchmark_level'])
 const resolutions = new Set(['found', 'fixing', 'fixed'])
+// Is the claim a defect (curation-rules.md step 7): the maintainer's judgment first, Delphik's without one.
+const verdicts = new Set(['defect', 'not_defect', 'unverified'])
+const maintainerVerdicts = new Set(['defect', 'not_defect', 'none'])
 const auditLevels = new Set(['L1', 'L2', 'L3'])
 const sourceTypes = new Set(['github_issue', 'github_pr', 'github_commit', 'hf_commit', 'hf_discussion'])
 const runIdPattern = /^\d{6}_\d{6}$/
@@ -117,6 +120,21 @@ function validateDefect(file) {
   }
   if (!auditLevels.has(item.audit_level)) {
     errors.push(`${rel(file)}: audit_level must be L1, L2, or L3`)
+  }
+  if (!verdicts.has(item.verdict)) errors.push(`${rel(file)}: verdict must be defect, not_defect, or unverified`)
+  if (!verdicts.has(item.delphik_verdict)) errors.push(`${rel(file)}: delphik_verdict must be defect, not_defect, or unverified`)
+  if (item.verdict_by === 'maintainer') {
+    if (item.verdict === 'unverified') errors.push(`${rel(file)}: a maintainer verdict is defect or not_defect`)
+    if (!isSourceUrl(item.verdict_source_url || '')) errors.push(`${rel(file)}: a maintainer verdict needs verdict_source_url`)
+    requireIsoDate(file, item, 'verdict_at')
+  } else if (item.verdict_by === 'delphik') {
+    if (item.verdict !== item.delphik_verdict) errors.push(`${rel(file)}: verdict_by delphik means verdict equals delphik_verdict`)
+    if (item.verdict_source_url !== null || item.verdict_at !== null) errors.push(`${rel(file)}: verdict_by delphik has null verdict_source_url and verdict_at`)
+  } else {
+    errors.push(`${rel(file)}: verdict_by must be maintainer or delphik`)
+  }
+  if (item.issue_threads_open !== undefined && ![true, false, null].includes(item.issue_threads_open)) {
+    errors.push(`${rel(file)}: issue_threads_open must be true, false, or null`)
   }
 
   requireUrl(file, item, 'canonical_source_url')
@@ -288,6 +306,13 @@ function validateCandidate(file) {
       errors.push(`${rel(file)}: confirmed/duplicate_evidence candidates require scope task_specific or benchmark_level`)
     }
     if (!resolutions.has(item.resolution)) errors.push(`${rel(file)}: resolution must be found, fixing, or fixed`)
+    // Written by judgments from 12-16 on; older candidates have neither.
+    if (item.delphik_verdict !== undefined && !verdicts.has(item.delphik_verdict)) errors.push(`${rel(file)}: invalid delphik_verdict`)
+    if (item.maintainer_judgment !== undefined) {
+      const m = item.maintainer_judgment
+      if (!m || !maintainerVerdicts.has(m.verdict)) errors.push(`${rel(file)}: maintainer_judgment.verdict must be defect, not_defect, or none`)
+      else if (m.verdict !== 'none' && (!isSourceUrl(m.source_url || '') || !m.at)) errors.push(`${rel(file)}: maintainer_judgment needs source_url and at`)
+    }
     if (item.linked_defect_id && item.benchmark_name && !item.linked_defect_id.startsWith(`${item.benchmark_name}__`)) {
       errors.push(`${rel(file)}: linked_defect_id must start with benchmark_name__`)
     }

@@ -106,6 +106,16 @@ async function deleteIn(endpoint, column, values, extra = '') {
   }
 }
 
+// Is a record counted as a defect (curation-rules.md step 7 and Counting Rules): its verdict is defect, and it is not a
+// found record whose issue threads were all closed without a fix. Records judged before 12-16 have no verdict yet.
+function standingOf(artifact) {
+  const verdict = artifact.verdict || 'defect'
+  if (verdict !== 'defect') return verdict === 'not_defect' ? 'not_defect' : 'unverified'
+  if (artifact.resolution === 'found' && artifact.issue_threads_open === false) return 'closed_unfixed'
+  return artifact.resolution
+}
+const COUNTED = new Set(['found', 'fixing', 'fixed'])
+
 const files = walk(path.resolve(defectsDir)).filter((file) => file.endsWith('.json')).sort()
 const artifacts = files.map((file) => {
   const artifact = readJson(file)
@@ -126,6 +136,8 @@ const artifacts = files.map((file) => {
     first_reported_at: artifact.first_reported_at,
     last_reviewed_at: artifact.last_reviewed_at,
     decision_note: artifact.decision_note,
+    standing: standingOf(artifact),
+    counted: COUNTED.has(standingOf(artifact)),
     artifact_path: artifactPath,
     artifact,
   }
@@ -133,9 +145,10 @@ const artifacts = files.map((file) => {
 
 const summary = artifacts.reduce((acc, artifact) => {
   acc.by_resolution[artifact.resolution] = (acc.by_resolution[artifact.resolution] || 0) + 1
+  acc.by_standing[artifact.standing] = (acc.by_standing[artifact.standing] || 0) + 1
   acc.by_scope[artifact.scope] = (acc.by_scope[artifact.scope] || 0) + 1
   return acc
-}, { by_resolution: {}, by_scope: {}, target })
+}, { by_resolution: {}, by_standing: {}, by_scope: {}, target })
 
 const [run] = await request('POST', 'open_defect_sync_runs', {
   source_commit: gitCommit(),
@@ -143,6 +156,21 @@ const [run] = await request('POST', 'open_defect_sync_runs', {
   status: 'running',
   summary,
 })
+
+// standing and counted need migration 20261216200000_open_defect_standing (post repository). A database without it
+// (the legacy dev project gets no migrations) is synced without the two columns, so the daily run does not stop there.
+let hasStanding = true
+try {
+  await request('GET', 'open_defect_artifacts', null, '?select=standing&limit=1')
+} catch (error) {
+  if (!/standing/.test(String(error.message))) throw error
+  hasStanding = false
+  console.warn('open_defect_artifacts has no standing column (migration 20261216200000 not applied): syncing without standing and counted')
+  for (const artifact of artifacts) {
+    delete artifact.standing
+    delete artifact.counted
+  }
+}
 
 try {
   // Upsert the new set, then delete only what left it. Until 12-15 this deleted every row first and inserted again,
@@ -159,6 +187,7 @@ try {
         benchmark_name: artifact.benchmark_name,
         task_name: taskName,
         resolution: artifact.resolution,
+        ...(hasStanding ? { counted: artifact.counted } : {}),
         artifact_path: artifact.artifact_path,
         sync_run_id: run.id,
       })

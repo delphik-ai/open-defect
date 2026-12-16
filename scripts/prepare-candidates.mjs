@@ -115,6 +115,7 @@ function normalizeCandidate(raw) {
     comments: Array.isArray(raw.comments) ? raw.comments : [],
     linked_pr_diff: cappedDiff(raw.linked_pr_diff ?? null, sourceUrl),
     github_state: raw.github_state || raw.state || '',
+    ...('github_state_reason' in raw ? { github_state_reason: raw.github_state_reason } : {}),
     github_created_at: raw.github_created_at || raw.created_at,
     github_updated_at: raw.github_updated_at || raw.updated_at,
     ...('github_author' in raw ? {

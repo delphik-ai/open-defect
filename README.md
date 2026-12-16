@@ -16,6 +16,8 @@ An open record of defects in the benchmarks frontier labs cite: what was reporte
 
 ## Reading a record
 
+- `verdict`: is it a defect? The maintainer's judgment comes first (a merged fix, or a statement about the behavior); without one, Delphik's. `verdict_by` says whose it is, and `delphik_verdict` keeps Delphik's own.
+  - Only records with `verdict: defect` are counted. A found record whose issue threads were all closed without a fix (`issue_threads_open: false`) is counted as closed without a fix.
 - `resolution`: is the defect still in the latest version of the benchmark?
   - `found`: yes, and no fix is open.
   - `fixing`: yes, and a pull request that would fix it is open.
@@ -36,7 +38,7 @@ More in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Limits
 
-- Verdicts are made by an LLM and can be wrong.
+- Delphik's judgments are made by an LLM and can be wrong. A maintainer's judgment, where there is one, comes first.
 - Only public GitHub and Hugging Face sources are read.
 - A benchmark with no records may simply not have been read yet.
 - For about 400 older records, `audit_level` was filled in afterwards, not recorded when they were judged. They carry a `migration` object.

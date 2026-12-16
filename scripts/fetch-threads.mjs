@@ -296,6 +296,8 @@ async function buildThread(repo, issue, comments) {
     comments,
     linked_pr_diff: linkedPrDiff,
     github_state: issue.state || '',
+    // completed, not_planned, duplicate or reopened: how a maintainer closed it (not by itself a verdict, step 7).
+    github_state_reason: issue.state_reason || null,
     github_created_at: issue.created_at || null,
     github_updated_at: issue.updated_at || null,
     // Who opened the thread and when it closed or merged: reporter credit and maintainer response.

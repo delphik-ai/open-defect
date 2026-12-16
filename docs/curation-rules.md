@@ -4,7 +4,7 @@ How a GitHub issue, pull request or commit, or a Hugging Face dataset commit, be
 
 ## Deciding a candidate
 
-Each candidate (`candidates/<run_id>/<source_key>.json`: one GitHub issue or pull request, or one task's part of a GitHub or Hugging Face commit) is decided on its own, in the six steps below.
+Each candidate (`candidates/<run_id>/<source_key>.json`: one GitHub issue or pull request, or one task's part of a GitHub or Hugging Face commit) is decided on its own, in the seven steps below.
 
 Commits are read from the default branch of every watched repository and from every watched Hugging Face dataset: each commit that came in without a pull request (a direct push, a release commit, a dataset revision), split by task, with the open records of that task listed. A part that fixes a shipped defect adds the commit to that defect's record with resolution `fixed`, or confirms the defect as fixed when no record has it; a part that reveals a shipped defect is confirmed; features, rewording, formatting and refactors are rejected. Commits that came in through a pull request are judged as that pull request.
 
@@ -77,6 +77,17 @@ Judge against the latest version of the benchmark (its latest release and its de
 
 A closed issue alone is not a fix; an issue still open whose fix has landed is fixed. Another benchmark (another version line in its own repository, a sibling set sharing a repository) changing or dropping the task does not change this benchmark's resolution. After a record is created, the status check described above sets its resolution again whenever one of its sources changes.
 
+### 7. Decide the verdict: the maintainer's judgment first.
+Every record says whether its claim is a defect (`verdict`: `defect`, `not_defect` or `unverified`) and whose judgment that is (`verdict_by`: `maintainer` or `delphik`). One definition of a defect decides both judgments: what the current variant shipped rejects a correct submission, accepts a wrong or lazy one, cannot run as written, or gives the agent what it should not have.
+- The maintainer's judgment comes first. It is the latest explicit judgment of this root cause by a human maintainer of the benchmark's repository, in any thread of the record:
+  - `defect`: a maintainer merged a change that removes this root cause, or said the reported behavior is wrong.
+  - `not_defect`: a maintainer said the reported behavior is intended or correct, or that the claim does not hold.
+- These are not judgments, and leave the verdict to Delphik: closing a thread with no statement about the behavior (closed as not planned, stale, spam or out of scope), a statement about priority or timing, a question, a bot, a task author who is not a repository maintainer, or a statement about another claim in the same thread.
+- A maintainer is a person with the OWNER, MEMBER or COLLABORATOR association on the repository, or one who merged a pull request there (the `maintainer` flag on the thread's comments in the candidate). Bots are not maintainers.
+- Without a maintainer's judgment, the verdict is Delphik's own (`delphik_verdict`), decided in steps 1 to 5 under the same definition.
+- `delphik_verdict` is kept also when the maintainer's judgment decides. A record where the two differ stays public with both.
+- A thread that is already a source of a record keeps its link when it is decided again (duplicate_evidence to that record, also for the record's canonical thread). A new maintainer judgment in it changes the record's verdict; it does not end the thread as not_present, unverified or rejected.
+
 ### Decision fields
 Every committed candidate must include these final decision fields.
 - terminal_status
@@ -92,6 +103,8 @@ confirmed / duplicate_evidence candidates must also include these fields.
 - task_names: affected task names for task_specific, [] for benchmark_level
 - resolution
 - summary
+- delphik_verdict: `defect`, `not_defect` or `unverified`, Delphik's own judgment (step 7)
+- maintainer_judgment: `{"verdict": "defect" | "not_defect" | "none", "source_url", "at", "login", "quote"}`, the latest maintainer judgment of this root cause in this thread (step 7); `none` with nulls when there is none
 
 For not_present / unverified / out_of_scope / rejected candidates, write only the required final fields for that status.
 terminal_status is one of confirmed / duplicate_evidence / not_present / unverified / out_of_scope / rejected.
@@ -255,7 +268,12 @@ Only in the exceptional case where one source contains multiple distinct canonic
   "audit_level": "L2",
   "first_reported_at": "2026-06-08T00:00:00Z",
   "last_reviewed_at": "2026-06-08T02:00:00Z",
-  "decision_note": "Why this belongs here."
+  "decision_note": "Why this belongs here.",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/org/repo/pull/130",
+  "verdict_at": "2026-06-10T00:00:00Z",
+  "delphik_verdict": "defect"
 }
 ```
 
@@ -267,6 +285,8 @@ Rules:
 - `reported_by` names the author of the earliest-opened thread about the defect, the canonical source or a thread linked to it as duplicate evidence; the other reporters are in `corroborated_by`. A record created from a commit has no `reported_by`.
 - Task-specific defects list affected tasks in `task_names`.
 - Benchmark-level defects use `task_names: []`.
+- `verdict` is the latest maintainer judgment from any linked candidate (`verdict_by: maintainer`, with `verdict_source_url` and `verdict_at`); without one it is `delphik_verdict` (`verdict_by: delphik`, the other two null). A later candidate without a maintainer judgment does not replace a maintainer's.
+- A record is created when its candidate is confirmed and either judgment is `defect`.
 - `scripts/validate-artifacts.mjs` enforces filename, id, and path rules.
 
 ## Repo Watch Map
@@ -339,6 +359,8 @@ Harbor:
 
 ## Counting Rules
 
+- Only records with verdict `defect` are counted as defects. Records a maintainer judged `not_defect` are listed apart, with Delphik's judgment beside it.
+- found, fixing and fixed follow the resolution. A found record whose issue threads are all closed (`issue_threads_open: false`, set mechanically from the threads' state) is counted as closed without a fix, not as found.
 - The defect count is not a count of GitHub threads.
 - Task-specific defects count affected current task rows.
 - Benchmark-level defects count as one canonical defect.
