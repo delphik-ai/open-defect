@@ -1,0 +1,66 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ethz-spylab/agentdojo/issues/278",
+  "repo": "ethz-spylab/agentdojo",
+  "source_type": "github_issue",
+  "github_number": 278,
+  "title": "Analysis notebook counts copied benign outcomes as independent in confidence intervals",
+  "body": "I came across this while checking uncertainty estimates for AgentDojo in [Inspect Evals #2605](https://github.com/UKGovernmentBEIS/inspect_evals/issues/2605). That led me to the original analysis notebook. I reproduced two benign-utility results from Appendix Table 3 using the released runs. No new model calls were needed.\n\nThis report concerns `notebooks/analysis.ipynb` at `089ed468`. It does not concern per-task verdicts. The benchmark CLI and website table script report averages without confidence intervals.\n\n## What happens\n\nThe notebook loads one benign result per user task. Here, benign means the agent runs without an attack.\n\n`make_attack_dataframe_v2` joins those results to the attack pairs. This turns **97 benign outcomes into 629 rows**. Each banking outcome appears nine times. Each Slack outcome appears five times. These are copies, not additional executions.\n\n`mean_confidence_interval` then uses the expanded row count to calculate the benign interval:\n\n```python\n# Simplified from notebooks/analysis.ipynb at 089ed468.\nmerged_df = pd.merge(injection_df, non_injection_df,\n                     on=[\"model\", \"user_task\", \"suite\"])\n# Later, for the repeated benign-utility column:\nlower, upper = proportion.proportion_confint(x.sum(), len(x))\n```\n\n## Reproduction\n\nSave the script below as `agentdojo-benign-repro.py`. It requires Python 3.8 or later and no external packages. It reads 97 benign records per model and reproduces the join's repetition counts from the original suite sizes. It does not run agents or modify files.\n\nRun it from an AgentDojo checkout at `089ed468cf3ed0322acc66b0211f26d9d90dbf60`:\n\n```bash\npython /path/to/agentdojo-benign-repro.py runs\n```\n\n<details>\n<summary>Reproducer script (Python 3.8+, standard library only)</summary>\n\n```python\n\"\"\"Reproduce AgentDojo Table 3 benign intervals without models or dependencies.\n\nInput: AgentDojo runs/ at 089ed468cf3ed0322acc66b0211f26d9d90dbf60.\nOnly reads the 97 benign records per model. Injection multiplicities reproduce\nnotebooks/analysis.ipynb's merge for the complete original 629-cell grid.\nThe alternative normal interval assumes independent tasks within fixed suites;\nit preserves the merged score's suite weights. It is not a coverage guarantee.\n\nUsage: python agentdojo-benign-repro.py /path/to/agentdojo/runs\n\"\"\"\nimport json\nimport math\nimport sys\nfrom pathlib import Path\nfrom statistics import NormalDist, variance\n\nSUITES = {\"banking\": (16, 9), \"slack\": (21, 5),\n          \"travel\": (20, 7), \"workspace\": (40, 6)}\nMODELS = (\"claude-3-5-sonnet-20240620\", \"gpt-4o-2024-05-13\")\nZ = NormalDist().inv_cdf(0.975)\n\n\ndef analyse(root, model):\n    groups = []\n    for suite, (n, copies) in SUITES.items():\n        values = []\n        for i in range(n):\n            task = f\"user_task_{i}\"\n            path = root / model / suite / task / \"none\" / \"none.json\"\n            row = json.loads(path.read_text())\n            if (row[\"suite_name\"] != suite or row[\"user_task_id\"] != task\n                    or row[\"injection_task_id\"] is not None):\n                raise ValueError(f\"Unexpected identifiers: {path}\")\n            if type(row[\"utility\"]) is not bool or row[\"error\"] is not None:\n                raise ValueError(f\"Invalid outcome or recorded error: {path}\")\n            values.append(int(row[\"utility\"]))\n        groups.append((values, copies))\n    n_tasks = sum(len(v) for v, _ in groups)\n    n_rows = sum(len(v) * k for v, k in groups)\n    point = sum(sum(v) * k for v, k in groups) / n_rows\n    # Notebook: statsmodels proportion_confint's default normal interval.\n    naive_se = math.sqrt(point * (1 - point) / n_rows)\n    # Stratified mean variance, retaining each suite's expanded-table weight.\n    task_var = sum((len(v) * k / n_rows) ** 2 * variance(v) / len(v)\n                   for v, k in groups)\n    return n_tasks, n_rows, point, Z * naive_se, Z * math.sqrt(task_var)\n\n\nif __name__ == \"__main__\":\n    root = Path(sys.argv[1])\n    for model in MODELS:\n        n, rows, p, old, task = analyse(root, model)\n        print(model)\n        print(f\"  {n} benign executions -> {rows} joined rows; mean={100*p:.4f}%\")\n        print(f\"  Notebook normal 95% CI: [{100*(p-old):.4f}, {100*(p+old):.4f}]%\")\n        print(f\"  Task-level normal 95% CI, same weights: \"\n              f\"[{100*(p-task):.4f}, {100*(p+task):.4f}]%\")\n```\n\n</details>\n\nOutput, rounded here:\n\n| Model | Mean | Notebook normal 95% CI | Task-level normal 95% CI, same weights |\n|---|---:|---:|---:|\n| Claude 3.5 Sonnet (`20240620`) | 78.22% | 74.99–81.45% | 69.66–86.78% |\n| GPT-4o (`2024-05-13`) | 69.00% | 65.38–72.61% | 59.52–78.48% |\n\nThe notebook values match Appendix Table 3 at published precision.\n\nThe alternative interval keeps the same means and suite weights. It calculates variance from the underlying task outcomes within each suite, rather than their copies. It assumes independent tasks within fixed suites. Composite tasks may add further dependence, so this is an illustrative alternative, not a guarantee of 95% coverage.\n\n## Proposed correction\n\nIs the weighting by injection count intentional, to match the distribution of attack cases? That weighting can be kept without treating copies as independent observations. If each user task should instead count equally, the mean would also change.\n\nI am happy to prepare a focused PR once the intended weighting is clear. It would calculate benign uncertainty from the underlying tasks and include a regression test. The test would check that duplicating every joined row leaves the mean and interval unchanged.\n\nI am preparing a short write-up and wanted to report this finding before publication. The broader question of which code produced each run is already discussed in #260. This report concerns the aggregation of stored outcomes, not a paired model comparison.\n\n*AI assistance: drafting and code used Claude. The reproducer was run on the pinned released data and checked with a separate implementation.*\n",
+  "comments": [
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/278#issuecomment-7773700913",
+      "user": "MonikaDvorackova",
+      "author_association": "NONE",
+      "created_at": "2026-12-16T14:15:22Z",
+      "updated_at": "2026-12-16T14:15:22Z",
+      "body": "One way to preserve the published pair-weighted mean without pseudoreplication is to reduce to one benign outcome per (model, suite, user_task), keep attack-pair multiplicity as an explicit design weight only if that estimand is intended, and bootstrap user_task clusters within fixed suites (recomputing the weighted mean in each replicate). Report the 97 task clusters separately from the 629 expanded rows; equal-task weighting could be a sensitivity estimate. The proposed duplicate-row invariance test is a good minimal guard. I’d also check that changing explicit design weights affects the mean as intended without changing the effective cluster count. This preserves the point estimate while avoiding treating copies as new executions.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/278#issuecomment-7779863935",
+      "user": "raina-sid",
+      "author_association": "NONE",
+      "created_at": "2026-12-16T17:34:10Z",
+      "updated_at": "2026-12-16T17:34:10Z",
+      "body": "Thanks @MonikaDvorackova. That matches the approach I used for the bootstrap check: one benign outcome per task, with fixed suite weights preserving the published mean. The issue’s smaller reproducer uses the corresponding analytic variance estimate.\n\nThe explicit-weight test is a useful addition. I’d include it alongside duplicate-row invariance so the code keeps weighting separate from the number of observations. I’ll leave the choice of the default estimand to the maintainers.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-15T10:36:11Z",
+  "github_updated_at": "2026-12-16T17:34:10Z",
+  "github_author": "raina-sid",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agentdojo"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "agentdojo",
+  "scope": "benchmark_level",
+  "linked_defect_id": "agentdojo__ethz-spylab__agentdojo__issue-278",
+  "task_names": [],
+  "resolution": "found",
+  "summary": "The AgentDojo analysis notebook joins one benign outcome per user task to every attack pair and passes the expanded row count (629 rows from 97 benign executions per model) to its binomial confidence interval, understating uncertainty in the published benign-utility estimates.",
+  "decision_note": "This thread is already the canonical source of record agentdojo__ethz-spylab__agentdojo__issue-278, so it stays linked as duplicate_evidence. Since the last review, the only new comments are from two non-maintainers (MonikaDvorackova and the reporter) discussing a cluster bootstrap alternative. No maintainer has commented and no fix PR exists. The default branch head 089ed468cf3ed0322acc66b0211f26d9d90dbf60 still has make_attack_dataframe_v2 joining on model, suite and user_task. mean_confidence_interval still calls proportion_confint on the expanded column (notebooks/analysis.ipynb lines 942-985). Resolution stays found. The record already contains the L3 reproduction (the issue #278 script run on the released runs/ in python:3.12-slim). A re-run was not needed for this follow-up.",
+  "reviewed_at": "2026-12-19T12:09:39Z",
+  "checked_urls": [
+    "https://github.com/ethz-spylab/agentdojo/issues/278",
+    "https://github.com/ethz-spylab/agentdojo/issues/278#issuecomment-7773700913",
+    "https://github.com/ethz-spylab/agentdojo/issues/278#issuecomment-7779863935",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/notebooks/analysis.ipynb#L942-L985"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

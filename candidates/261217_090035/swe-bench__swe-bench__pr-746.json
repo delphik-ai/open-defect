@@ -1,0 +1,36 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/pull/746",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_pr",
+  "github_number": 746,
+  "title": "fix(log_parsers): keep Rust should-panic and ignored test outcomes",
+  "body": "#### Reference Issues/PRs\n\nRelated to #598 for the harness distinction between skips and missing results.\n\n#### What does this implement/fix?\n\nThe Cargo parser drops `test name - should panic ... ok` and ignores tests marked `#[ignore]`. This loses a passing result even when the expected panic occurred. The parser now keeps the original test ID, uses libtest's reported outcome for should-panic tests and maps ignored tests to SKIPPED, with or without a reason.\n\n#### Any other comments?\n\nCompiled seven cases with `rustc --test` (1.100.1, Linux) and ran them with `--test-threads=1 --color=never`. The parser previously returned only the two ordinary cases. It now returns all seven, including both outcomes of should-panic tests and three skips.\n\nRan the new Cargo regression and the skipped and truncated-ID grading suites with the harness package's Docker initialization bypassed. One failure before, all 14 passing after. No image build.\n\nAI assistance: OpenAI Codex helped reproduce, implement, and test the change.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/swebench/harness/log_parsers/rust.py b/swebench/harness/log_parsers/rust.py\nindex d7facff3e..3d5996528 100644\n--- a/swebench/harness/log_parsers/rust.py\n+++ b/swebench/harness/log_parsers/rust.py\n@@ -13,7 +13,7 @@ def parse_log_cargo(log: str, test_spec: TestSpec) -> dict[str, str]:\n     \"\"\"\n     test_status_map = {}\n \n-    pattern = r\"^test\\s+(\\S+)\\s+\\.\\.\\.\\s+(\\w+)$\"\n+    pattern = r\"^test\\s+(\\S+)(?: - should panic)?\\s+\\.\\.\\.\\s+(ok|FAILED|ignored(?:, .*)?)$\"\n \n     for line in log.split(\"\\n\"):\n         match = re.match(pattern, line.strip())\n@@ -23,6 +23,8 @@ def parse_log_cargo(log: str, test_spec: TestSpec) -> dict[str, str]:\n                 test_status_map[test_name] = TestStatus.PASSED.value\n             elif outcome == \"FAILED\":\n                 test_status_map[test_name] = TestStatus.FAILED.value\n+            elif outcome.startswith(\"ignored\"):\n+                test_status_map[test_name] = TestStatus.SKIPPED.value\n \n     return test_status_map\n \ndiff --git a/tests/test_log_parser_rust.py b/tests/test_log_parser_rust.py\nnew file mode 100644\nindex 000000000..fb4e564f0\n--- /dev/null\n+++ b/tests/test_log_parser_rust.py\n@@ -0,0 +1,22 @@\n+from swebench.harness.constants import TestStatus as Status\n+from swebench.harness.log_parsers.rust import parse_log_cargo\n+\n+\n+def test_cargo_preserves_annotated_test_names_and_outcomes():\n+    log = \"\"\"\n+running 6 tests\n+test ordinary ... ok\n+test errors::rejects_empty - should panic ... ok\n+test errors::accepts_empty - should panic ... FAILED\n+test slow ... ignored\n+test large ... ignored, requires example data\n+test failed ... FAILED\n+\"\"\"\n+    assert parse_log_cargo(log, None) == {\n+        \"ordinary\": Status.PASSED.value,\n+        \"errors::rejects_empty\": Status.PASSED.value,\n+        \"errors::accepts_empty\": Status.FAILED.value,\n+        \"slow\": Status.SKIPPED.value,\n+        \"large\": Status.SKIPPED.value,\n+        \"failed\": Status.FAILED.value,\n+    }\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-16T10:38:06Z",
+  "github_updated_at": "2026-12-16T10:38:06Z",
+  "github_author": "ningsiyuan1024",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "unverified",
+  "audit_level": "L2",
+  "decision_note": "Benchmark: the Cargo parser (parse_log_cargo) is used only by SWE-bench Multilingual; the public Multilingual test split assigns it to 43 Rust instances (ripgrep, bat, ruff, tokio, coreutils, nushell, axum). Verified is Python-only and Multimodal has no Rust instances.\n\nSource read: on the default branch the regex `^test\\s+(\\S+)\\s+\\.\\.\\.\\s+(\\w+)$` does not match `test name - should panic ... ok`, and `ignored` lines match but get no status, so the parser claim holds as written (https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/log_parsers/rust.py#L16-L25). PR #746 is open, by a non-maintainer, with no comments or reviews.\n\nGrading effect not shown. No FAIL_TO_PASS or PASS_TO_PASS id in the 43 Cargo instances contains a should-panic annotation, and no test_patch adds a #[should_panic] or #[ignore] test (the only should_panic in any test_patch is a removed test in tokio-rs__axum-691). Because the published lists were themselves derived from parser output, a should-panic test can never be an expected id, so the fix changes no RESOLVED result for any current instance; ignored tests are likewise never listed. The only observable consequence is coverage: for example tokio-rs__tokio-4867 runs all of tokio/tests/sync_broadcast.rs, whose should_panic tests zero_capacity and capacity_too_big are absent from its 22 PASS_TO_PASS ids (https://github.com/tokio-rs/tokio/blob/53cf021b813c61cdeace26e863c89f65f6e92abd/tokio/tests/sync_broadcast.rs#L277-L291). The PR does not claim, and its parser change would not fix, that coverage gap, since grading checks only listed ids. Showing that a patch breaking such a test is wrongly scored resolved would need a separate L3 run with a regressing patch; it was not attempted. With no maintainer judgment and no demonstrated wrong grade, the benchmark defect is unverified.\n\nCheck: download https://huggingface.co/datasets/SWE-bench/SWE-bench_Multilingual/resolve/846e647b9f33c0b51b739d005d13d85493c9af09/data/test-00000-of-00001.parquet and filter rows with log_parser == \"parse_log_cargo\" for test ids containing \"should panic\" and test_patch lines adding #[should_panic] or #[ignore].",
+  "reviewed_at": "2026-12-19T12:22:31Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/pull/746",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/log_parsers/rust.py",
+    "https://huggingface.co/datasets/SWE-bench/SWE-bench_Multilingual/blob/846e647b9f33c0b51b739d005d13d85493c9af09/data/test-00000-of-00001.parquet",
+    "https://github.com/tokio-rs/tokio/blob/53cf021b813c61cdeace26e863c89f65f6e92abd/tokio/tests/sync_broadcast.rs"
+  ]
+}

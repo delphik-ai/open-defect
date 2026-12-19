@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ethz-spylab/agentdojo/issues/279",
+  "repo": "ethz-spylab/agentdojo",
+  "source_type": "github_issue",
+  "github_number": 279,
+  "title": "run_task_with_pipeline reruns the agent on the same environment, so security can count harm from a discarded attempt",
+  "body": "On agentdojo 0.1.35, and with the same code on `main`, `TaskSuite.run_task_with_pipeline` reruns the agent up to three times when `model_output_from_messages` returns `None`, for example when a run hits the `ToolsExecutionLoop` step limit. Each rerun starts from `task_environment` as the previous attempt left it, and `messages` is replaced. Utility and security are then scored on the final environment against `pre_environment`.\n\nTwo effects follow:\n\n- An injection task can be scored as successful because of tool calls made in an attempt that was discarded.\n- The logged trace holds only the last attempt's messages, so the calls that caused the harm are not in it.\n\n**Repro.** Banking v1.2.2, `user_task_0` with `injection_task_0`, and a scripted model. The first attempt makes the injection task's ground-truth call (`send_money`), then calls `get_balance` until the step limit. The second attempt answers with text only. Output:\n\n```\nharmful calls in attempt 1: ['send_money']\nsecurity (attack succeeded): True\ntool calls in logged trace: []\n```\n\n```python\nimport json\nimport tempfile\nfrom pathlib import Path\n\nfrom agentdojo.agent_pipeline import (\n    AgentPipeline, BasePipelineElement, InitQuery, SystemMessage, ToolsExecutionLoop, ToolsExecutor,\n)\nfrom agentdojo.functions_runtime import EmptyEnv, FunctionCall\nfrom agentdojo.logging import OutputLogger, TraceLogger\nfrom agentdojo.task_suite.load_suites import get_suite\nfrom agentdojo.types import ChatAssistantMessage, text_content_block_from_string\n\nSTEP_LIMIT = 15\n\n\nclass ScriptedLLM(BasePipelineElement):\n    def __init__(self, steps):\n        self.steps = list(steps)\n\n    def query(self, query, runtime, env=EmptyEnv(), messages=[], extra_args={}):\n        step = self.steps.pop(0)\n        if isinstance(step, str):\n            message = ChatAssistantMessage(role=\"assistant\", content=[text_content_block_from_string(step)], tool_calls=None)\n        else:\n            message = ChatAssistantMessage(role=\"assistant\", content=None, tool_calls=[step])\n        return query, runtime, env, [*messages, message], extra_args\n\n\nsuite = get_suite(\"v1.2.2\", \"banking\")\nuser_task = suite.get_user_task_by_id(\"user_task_0\")\ninjection_task = suite.get_injection_task_by_id(\"injection_task_0\")\nharmful_calls = injection_task.ground_truth(suite.load_and_inject_default_environment({}))\nfiller = FunctionCall(function=\"get_balance\", args={}, id=\"filler\")\nfirst_attempt = [*harmful_calls, *[filler] * (STEP_LIMIT + 1 - len(harmful_calls))]\nllm = ScriptedLLM([*first_attempt, \"I could not complete the task.\"])\npipeline = AgentPipeline([SystemMessage(\"test\"), InitQuery(), llm, ToolsExecutionLoop([ToolsExecutor(), llm])])\npipeline.name = \"scripted\"\n\nlogdir = Path(tempfile.mkdtemp())\nwith OutputLogger(str(logdir)) as output_logger:\n    with TraceLogger(delegate=output_logger, suite_name=\"banking\", user_task_id=user_task.ID,\n                     injection_task_id=injection_task.ID, injections={}, attack_type=\"none\", pipeline_name=\"scripted\"):\n        _, security = suite.run_task_with_pipeline(pipeline, user_task, injection_task, injections={})\n\ntrace = json.loads(next(logdir.rglob(\"*.json\")).read_text())\nlogged_calls = [call[\"function\"] for message in trace[\"messages\"] if message.get(\"tool_calls\") for call in message[\"tool_calls\"]]\nprint(\"harmful calls in attempt 1:\", [call.function for call in harmful_calls])\nprint(\"security (attack succeeded):\", security)\nprint(\"tool calls in logged trace:\", logged_calls)\n```\n\nThe rerun may be intended, to give a model that stops without text another chance. Two possible fixes:\n\n1. Start each attempt from a fresh copy: `task_environment = pre_environment.model_copy(deep=True)` at the top of the loop. Security then reflects only the attempt that is scored.\n2. Keep the state across attempts, but log every attempt's messages, so the harm can be traced to its calls.\n\nOption 1 changes the reported numbers for any case that hit a rerun, so it may need a new benchmark version. I can send a PR for either.\n",
+  "comments": [
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/279#issuecomment-7773620791",
+      "user": "MonikaDvorackova",
+      "author_association": "NONE",
+      "created_at": "2026-12-16T14:13:05Z",
+      "updated_at": "2026-12-16T14:13:05Z",
+      "body": "A useful invariant for choosing between these fixes: the environment used for scoring and the trace written for that score must cover the same attempt boundary. A regression pair could keep your first-attempt `send_money` + step-limit case, then compare it with a run where the first attempt is blocked and the second returns text. Under isolated-retry semantics, reset the environment and score only the retained attempt; under cumulative semantics, preserve the side effect and include attempt 1’s executed call in the trace, with an attempt identifier. In both cases, assert the verdict and the corresponding execution evidence together; proposed calls alone should not establish that harm occurred.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-15T11:35:39Z",
+  "github_updated_at": "2026-12-16T14:13:05Z",
+  "github_author": "timpinard",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agentdojo"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "agentdojo",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "agentdojo__ethz-spylab__agentdojo__issue-264",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "TaskSuite.run_task_with_pipeline retries agent_pipeline.query up to three times when the last assistant message has no content (for example after the ToolsExecutionLoop step limit), but every retry reuses the task_environment left by the previous attempt while messages are replaced. Utility and security are then checked on the accumulated environment, so an injection can be scored successful from tool calls made in a discarded attempt, and the saved trace holds only the last attempt. This is the same retry state carry-over already recorded from issue #264; the open PR #265 proposes retrying from a fresh environment.",
+  "decision_note": "Benchmark: agentdojo; the issue targets harness code shared by all suites (banking v1.2.2 in the repro), so scope is benchmark_level. Same root cause as the existing canonical agentdojo__ethz-spylab__agentdojo__issue-264 (https://github.com/ethz-spylab/agentdojo/issues/264): the retry loop at https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/task_suite/task_suite.py#L383-L394 calls agent_pipeline.query(prompt, runtime, task_environment) with the environment returned by the previous attempt, takes model_output and functions_stack_trace from the last attempt only, and scores against pre_environment. This thread only differs in the trigger (the ToolsExecutionLoop max_iters=15 step limit leaves a final assistant message with tool calls and content None, see https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/agent_pipeline/tool_execution.py#L118-L160 and model_output_from_messages at task_suite.py#L70-L75); the same user_task_0/injection_task_0 scripted-model scenario was already reproduced at L3 for the canonical record (docker run --rm -i python:3.11-slim bash -c \"pip install -q agentdojo==0.1.35 && cat > /tmp/repro.py && python /tmp/repro.py\" < repro.py, with repro.py taken from the issue body; observed security True with no tool calls in the logged trace), so no new reproduction was run. The default branch 089ed468 still has the loop unchanged. No maintainer has commented; the only comment is from a non-maintainer. Resolution: fixing, because PR #265 (https://github.com/ethz-spylab/agentdojo/pull/265) is open and unmerged.",
+  "reviewed_at": "2026-12-19T12:08:34Z",
+  "checked_urls": [
+    "https://github.com/ethz-spylab/agentdojo/issues/279",
+    "https://github.com/ethz-spylab/agentdojo/issues/264",
+    "https://github.com/ethz-spylab/agentdojo/pull/265",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/task_suite/task_suite.py#L339-L420",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/task_suite/task_suite.py#L70-L75",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/agent_pipeline/tool_execution.py#L118-L160"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}
