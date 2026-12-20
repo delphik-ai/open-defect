@@ -1,0 +1,63 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/837",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 837,
+  "title": "compare_audios awards high partial credit to silent, constant-DC, and truncated audio exports",
+  "body": "### Summary\n\n`compare_audios` in `desktop_env/evaluators/metrics/vlc.py` (used by `vlc/8f080098-ddb1-424c-b438-4e96e5e4786e`, `libreoffice_impress/c59742c0-4323-4b9d-8a02-723c251deaa0`, and `multi_apps/778efd0a-153f-4842-9214-f05fc176b877`) has three evaluator integrity bugs that inflate scores on failed audio exports:\n\n1. **Silent / constant-DC exports receive ~0.52 partial credit (and 1.0 against silence):**\n   - `librosa.feature.mfcc` clips zero power to `-100 dB`, producing a non-zero constant `MFCC[0]` row. After `librosa.util.normalize(..., axis=1)`, an all-zero WAV becomes `[-1, 0, ..., 0]` on every frame and scores **`0.523`** against a 5s multi-tone track (`1.0` against another silent file). Constant-DC audio (`0.5`) similarly scores **`0.334`**.\n2. **Truncated exports receive 0.47–0.99 partial credit:**\n   - Because `fastdtw` warps arbitrary lengths and normalizes by `len(path)` without checking duration (unlike `compare_videos`, which was hardened in `0fe57476`), stopping a VLC Convert/Save or recording early still scores high:\n     - 1-sample clip (`0.000045s`) vs 3s audio -> **`0.467`**\n     - 100-sample clip (`0.0045s`) vs 3s audio -> **`0.629`**\n     - 1s prefix of 5s audio -> **`0.736`** (`0.999` for steady tone)\n     - 2.5s prefix of 5s audio -> **`0.876`**\n3. **Non-finite samples / zero-norm MFCC frames can propagate `NaN`:**\n   - `scipy.spatial.distance.cosine` returns `nan` on zero-norm vectors, which propagates through `fastdtw` and `np.exp(-normalized_distance)` into `result.txt` and causes `show_result.py` to raise `ValueError: Invalid score in result.txt: 'nan'`.\n\n### Expected Behavior\n\n- Silent, constant-DC, non-finite, or severely length-mismatched exports should score `0.0`.\n- Small codec/container duration drift (e.g., MP4 -> MP3/WAV encoder padding up to `max(0.25s, 5% of reference duration)`) should continue to score normally.\n- `compare_audios` should always return a finite Python `float` in `[0.0, 1.0]`.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_state_reason": "completed",
+  "github_created_at": "2026-12-17T04:07:53Z",
+  "github_updated_at": "2026-12-19T20:47:12Z",
+  "github_author": "prasanth-nw",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-19T20:47:12Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "task_names": [
+    "vlc/8f080098-ddb1-424c-b438-4e96e5e4786e",
+    "libreoffice_impress/c59742c0-4323-4b9d-8a02-723c251deaa0",
+    "multi_apps/778efd0a-153f-4842-9214-f05fc176b877"
+  ],
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-837",
+  "resolution": "fixed",
+  "defect_title": "OSWorld compare_audios gives silent, constant-DC and truncated audio exports high partial scores and can return NaN",
+  "summary": "The compare_audios metric, the sole evaluator of OSWorld tasks vlc/8f080098 (extract a song to MP3), libreoffice_impress/c59742c0 (insert Baseball.mp3) and multi_apps/778efd0a (extract a soundtrack to planet.wav), scored audio by MFCC + fastdtw with the DTW distance normalized by path length, and had no duration or signal check. A silent or constant-DC file scored about 0.3-0.5 against real audio (1.0 against silence). A truncated export, even a 1-sample clip, scored 0.47-0.99 because DTW warps any length. Zero-norm MFCC frames could make the score NaN. Failed or partial exports therefore earned large partial credit. This shipped in desktop-env-v1.0.3 and earlier releases. Maintainer-merged PR #838 rejects silent, non-finite and length-mismatched audio (more than 0.25 s and more than 5%) and guards NaN, with regression tests.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/838",
+    "at": "2026-12-19T20:47:11Z",
+    "login": "Timothyxxx",
+    "quote": null
+  },
+  "decision_note": "Benchmark: original OSWorld task set in xlang-ai/OSWorld (releases v0.1.0, v0.1.16, desktop-env-v1.0.3). The three named tasks use func compare_audios with no threshold or conj, so the raw similarity is the task score (https://github.com/xlang-ai/OSWorld/blob/c9ab2b5e11e32717b4f157ca1e5b68664ddd032b/evaluation_examples/examples/vlc/8f080098-ddb1-424c-b438-4e96e5e4786e.json, .../libreoffice_impress/c59742c0-4323-4b9d-8a02-723c251deaa0.json, .../multi_apps/778efd0a-153f-4842-9214-f05fc176b877.json); vlc/8f080098 and multi_apps/778efd0a are in the v0.1.16 test_all.json. In desktop-env-v1.0.3 (9d6f711) and at c9ab2b5, compare_audios only rejects unloadable or empty audio, then returns exp(-DTW distance / len(path)) over normalized MFCCs with plain scipy cosine (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/vlc.py#L285-L296). It has no duration, silence or finiteness check, unlike compare_videos after 0fe5747. This matches the mechanism in the report: silence gives a constant MFCC[0] row, DTW warps truncated clips, and zero-norm frames give NaN in cosine. The score numbers in the report were not re-run here. Maintainer fix: Timothyxxx merged PR #838 on 2026-12-19 (merge commit a466d08, commits d1a754d and 8b8c0bd), after reproducing a boundary case of the new duration gate in review. The PR adds silent/constant-DC rejection, a duration gate (reject when the gap exceeds both 0.25 s and 5% of the reference), NaN-safe cosine and finite output, plus tests/test_audio_reference_integrity.py regressions. The fix is on the default branch but not in a release yet. This is a different root cause from PR #643, which is about the c59742c0 reference being read from the agent-controlled VM. No other record covers this. Re-check: run `pip install librosa fastdtw scipy`, then call compare_audios from desktop_env/evaluators/metrics/vlc.py at 9d6f711 on an all-zero WAV and on a 1 s prefix of a 5 s tone, each compared with the full reference.",
+  "reviewed_at": "2026-12-20T01:35:33Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/837",
+    "https://github.com/xlang-ai/OSWorld/pull/838",
+    "https://github.com/xlang-ai/OSWorld/pull/838#issuecomment-7870631478",
+    "https://github.com/xlang-ai/OSWorld/commit/a466d08ffda43d25c57c3945bb60c61e1d37eed4",
+    "https://github.com/xlang-ai/OSWorld/commit/d1a754d76b646eff1bc03498ad00552671cd3613",
+    "https://github.com/xlang-ai/OSWorld/commit/8b8c0bda37457869c9428b848cb6cb16140a88bc",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/vlc.py#L285-L296",
+    "https://github.com/xlang-ai/OSWorld/blob/c9ab2b5e11e32717b4f157ca1e5b68664ddd032b/desktop_env/evaluators/metrics/vlc.py#L290-L353",
+    "https://github.com/xlang-ai/OSWorld/blob/c9ab2b5e11e32717b4f157ca1e5b68664ddd032b/evaluation_examples/examples/vlc/8f080098-ddb1-424c-b438-4e96e5e4786e.json",
+    "https://github.com/xlang-ai/OSWorld/blob/c9ab2b5e11e32717b4f157ca1e5b68664ddd032b/evaluation_examples/examples/libreoffice_impress/c59742c0-4323-4b9d-8a02-723c251deaa0.json",
+    "https://github.com/xlang-ai/OSWorld/blob/c9ab2b5e11e32717b4f157ca1e5b68664ddd032b/evaluation_examples/examples/multi_apps/778efd0a-153f-4842-9214-f05fc176b877.json",
+    "https://github.com/xlang-ai/OSWorld/blob/0c5fbb8be4c60264133acef8032977bd6143e335/desktop_env/evaluators/metrics/vlc.py",
+    "https://github.com/xlang-ai/OSWorld/blob/0c5fbb8be4c60264133acef8032977bd6143e335/evaluation_examples/test_all.json",
+    "https://github.com/xlang-ai/OSWorld/commit/0fe57476402f3d7c9ed387630d68f761498b7a18",
+    "https://github.com/xlang-ai/OSWorld/pull/643"
+  ]
+}

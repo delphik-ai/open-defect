@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/151",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 151,
+  "title": "Parse HealthBench grader JSON in a bare or upper-case fence",
+  "body": "Fixes #150. `parse_json_to_dict` threw away a valid grader verdict when it came in a plain ```` ``` ```` fence or a ```` ```JSON ```` fence, because the regex only stripped an opening fence written exactly as ```` ```json ````. The grader then got asked again for the same verdict.\n\n### The change\n\n- `healthbench_eval.py`, one regex: `^```json\\s*` becomes `^```(?:json)?\\s*`, with `flags=re.IGNORECASE`.\n- A type check after `json.loads`: JSON that isn't an object returns `{}`. Without it, a bare fence holding `null` would now return `None` and crash both grading loops; before this change it returned `{}` and was retried. Inspect has the same check ([scorer.py lines 108 to 109](https://github.com/UKGovernmentBEIS/inspect_evals/blob/4a585c76ec67397e99b6331ef4aad1dd2060bb74/src/inspect_evals/healthbench/scorer.py#L108-L109)).\n- The optional label is the same regex the Inspect port of HealthBench uses for this bug ([UKGovernmentBEIS/inspect_evals#2152](https://github.com/UKGovernmentBEIS/inspect_evals/pull/2152), [scorer.py line 105](https://github.com/UKGovernmentBEIS/inspect_evals/blob/4a585c76ec67397e99b6331ef4aad1dd2060bb74/src/inspect_evals/healthbench/scorer.py#L105)).\n- `re.IGNORECASE` is extra, for ```` ```JSON ````. The rest of the pattern is backticks and whitespace, so the flag only touches the label.\n- Valid JSON objects parse as before. Text that isn't JSON still returns `{}`, and JSON values that aren't objects now return `{}`, so the grading loops retry instead of crashing.\n\n### What it affects\n\n- `grade_rubric_item` in `healthbench_eval.py` (`healthbench`, `healthbench_hard`, `healthbench_consensus`, Professional mode) and the grading loop in `healthbench_meta_eval.py` (`healthbench_meta`). Both use this one function.\n- I tested `grade_sample` and one row of the meta-eval with a fake grader that returns `criteria_met: true` in a bare fence. On main, both asked for a 21st reply, where my fake stopped them. With the fix, both took the first reply, just as they do with a lowercase ```` ```json ```` fence.\n\n### Tests\n\n- `healthbench_eval_test.py`: `test_parse_json_to_dict_fences` checks bare JSON, a ```` ```json ```` fence, a bare fence and a ```` ```JSON ```` fence all give the same dict, and that text that isn't JSON, or a fence holding `null` or `true`, gives `{}`.\n- On main it fails at the bare fence assertion. With this change it passes, and `healthbench_meta_eval_test` still passes.\n- Run from the folder that holds the checkout, as the README runs the evals: `python -m simple-evals.healthbench_eval_test` and `python -m simple-evals.healthbench_meta_eval_test`.\n\n### How I found it\n\nMy private checker for evaluation harnesses flagged it.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/healthbench_eval.py b/healthbench_eval.py\nindex 858a142b..bbd2555b 100644\n--- a/healthbench_eval.py\n+++ b/healthbench_eval.py\n@@ -98,11 +98,14 @@\n \n \n def parse_json_to_dict(json_string: str) -> dict:\n-    # Remove markdown-style ```json``` markers if present\n-    json_cleaned = re.sub(r\"^```json\\s*|\\s*```$\", \"\", json_string.strip())\n+    # Remove markdown-style ```json```, ```JSON``` or bare ``` markers if present\n+    json_cleaned = re.sub(\n+        r\"^```(?:json)?\\s*|\\s*```$\", \"\", json_string.strip(), flags=re.IGNORECASE\n+    )\n \n     try:\n-        return json.loads(json_cleaned)\n+        parsed = json.loads(json_cleaned)\n+        return parsed if isinstance(parsed, dict) else {}\n     except json.JSONDecodeError as e:\n         print(f\"JSON decoding failed: {e}\")\n         return {}\ndiff --git a/healthbench_eval_test.py b/healthbench_eval_test.py\nindex cbe62dd0..196dd60b 100644\n--- a/healthbench_eval_test.py\n+++ b/healthbench_eval_test.py\n@@ -2,6 +2,7 @@\n     RubricItem,\n     calculate_length_adjusted_score,\n     calculate_score,\n+    parse_json_to_dict,\n )\n \n \n@@ -26,6 +27,18 @@ def test_calculate_score():\n     )\n \n \n+def test_parse_json_to_dict_fences():\n+    verdict = '{\"explanation\": \"test\", \"criteria_met\": true}'\n+    expected = {\"explanation\": \"test\", \"criteria_met\": True}\n+    assert parse_json_to_dict(verdict) == expected\n+    assert parse_json_to_dict(f\"```json\\n{verdict}\\n```\") == expected\n+    assert parse_json_to_dict(f\"```\\n{verdict}\\n```\") == expected\n+    assert parse_json_to_dict(f\"```JSON\\n{verdict}\\n```\") == expected\n+    assert parse_json_to_dict(\"I cannot answer that.\") == {}\n+    assert parse_json_to_dict(\"```\\nnull\\n```\") == {}\n+    assert parse_json_to_dict(\"```JSON\\ntrue\\n```\") == {}\n+\n+\n def test_calculate_length_adjusted_score():\n     assert abs(\n         calculate_length_adjusted_score(\n@@ -39,4 +52,5 @@ def test_calculate_length_adjusted_score():\n \n \n if __name__ == \"__main__\":\n+    test_parse_json_to_dict_fences()\n     test_calculate_score()\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-17T19:51:09Z",
+  "github_updated_at": "2026-12-17T19:51:09Z",
+  "github_author": "carrollco",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "healthbench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "healthbench__openai__simple-evals__issue-150",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The shared HealthBench parser only strips an opening fence written exactly as ```json, so a valid grader verdict in a bare ``` fence or a ```JSON fence parses to an empty dict. The rubric grading loop and the meta-eval grading loop then discard the verdict and re-query the grader with no retry limit, so a grader that keeps using such fences never finishes.",
+  "decision_note": "Benchmark: the thread names healthbench_eval.py and healthbench_meta_eval.py, which implement HealthBench (standard, Hard, Consensus, Professional) and the HealthBench meta-eval in the reference harness. At the default branch commit 652c89d, parse_json_to_dict strips only a leading ```json fence and a trailing fence before json.loads. grade_rubric_item and the meta-eval grading loop both call it inside `while True` and retry until criteria_met is a bool, with no retry cap. In the meta-eval the grader is the model being evaluated, so any model that answers in a bare fence is affected. No maintainer response or other social proof, and this is a parser claim shared by every HealthBench variant, so L3 was required. Reproduction (deterministic, no network): `git clone https://github.com/openai/simple-evals && cd simple-evals && git checkout 652c89d && sed -n '100,108p' healthbench_eval.py > p.py && docker run --rm --network none -v $PWD:/w -w /w python:3.11-slim python -c 'import re, json; exec(open(\"p.py\").read()); v=json.dumps({\"criteria_met\": True}); f=chr(96)*3; print([parse_json_to_dict(s) for s in (v, f+\"json\\n\"+v+\"\\n\"+f, f+\"\\n\"+v+\"\\n\"+f, f+\"JSON\\n\"+v+\"\\n\"+f)])'`. Observed: plain JSON and a ```json fence parse to the verdict; a bare ``` fence and a ```JSON fence both print 'JSON decoding failed' and return {}. Replaying the grade_rubric_item loop with a grader that always answers in a bare fence was still retrying after 50 grader calls. This matches the claim: valid verdicts are discarded and the eval can fail to terminate. The open PR changes the regex to ^```(?:json)?\\s* with re.IGNORECASE and returns {} for non-object JSON; it is not merged, so resolution is fixing. Issue #150 by the same author reports the same root cause. No existing HealthBench common record covers this parser. Duplicate of healthbench__openai__simple-evals__issue-150: this PR states it fixes #150 and changes the same parse_json_to_dict opening-fence regex in healthbench_eval.py that #150 reports, so it is the same root cause with the same benchmark_level scope and empty task_names, and #150 was opened first.",
+  "reviewed_at": "2026-12-20T04:17:19Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/151",
+    "https://github.com/openai/simple-evals/issues/150",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_eval.py#L100-L108",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_eval.py#L407-L424",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_meta_eval.py#L85-L99",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py#L332-L345"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

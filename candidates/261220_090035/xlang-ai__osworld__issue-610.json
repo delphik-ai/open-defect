@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/610",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 610,
+  "title": "PyAutoGUI default pause remains enabled in action subprocesses",
+  "body": "The default action subprocess keeps PyAutoGUI's implicit 0.1-second pause, even though the desktop server sets `pyautogui.PAUSE = 0`.\n\nThis affects `PythonController.execute_python_command()` on main at `b138d348256078fa634fc3b73567a7337c793e6b`.\n\n### Cause\n\nThe server [sets `pyautogui.PAUSE = 0` in its own process](https://github.com/xlang-ai/OSWorld/blob/b138d348256078fa634fc3b73567a7337c793e6b/desktop_env/server/main.py#L65-L68). However, the controller [builds a fresh `python -c` command](https://github.com/xlang-ai/OSWorld/blob/b138d348256078fa634fc3b73567a7337c793e6b/desktop_env/controllers/python.py#L195-L206), and `/execute` [runs it with `subprocess.run()`](https://github.com/xlang-ai/OSWorld/blob/b138d348256078fa634fc3b73567a7337c793e6b/desktop_env/server/main.py#L77-L107).\n\nThe new interpreter imports PyAutoGUI with its [default `PAUSE = 0.1`](https://pyautogui.readthedocs.io/en/latest/#fail-safes); it does not inherit the server's module globals. The [default command prefix](https://github.com/xlang-ai/OSWorld/blob/b138d348256078fa634fc3b73567a7337c793e6b/desktop_env/controllers/python.py#L29-L37) sets `FAILSAFE = False` but does not set `PAUSE`. Disabling the fail-safe does not disable the pause.\n\n### Reproduction\n\nWith an OSWorld VM running, the controller path can be checked without sending mouse or keyboard events:\n\n```python\nfrom desktop_env.controllers.python import PythonController\n\ncontroller = PythonController(\"<vm-ip>\", 5000)\nresult = controller.execute_python_command(\"print(pyautogui.PAUSE)\")\nprint(result[\"output\"].strip())\n```\n\nThe current default prefix leaves the value at `0.1`. The expected value is `0`, consistent with the server's configuration.\n\n### Impact and proposed fix\n\nEach applicable PyAutoGUI call can add approximately 100 ms of implicit waiting. A single action containing several such calls can accumulate multiple pauses. This waiting is separate from the explicit `pause` in `DesktopEnv.step()`, so setting the explicit post-action wait to zero does not remove it. This does not account for all execution latency.\n\nSet `pyautogui.PAUSE = 0` in `PYAUTOGUI_PKGS_PREFIX`, before the action code runs. Explicit sleeps and action-level overrides can continue to control waiting.\n\nA headless regression check captures the controller's actual `/execute` payload and runs its Python code in a new interpreter with a minimal PyAutoGUI stub initialized to the documented defaults. It observes `0.1` before the fix and `0` afterward, and verifies that action code can still override `PAUSE`. No full VM benchmark was run.\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/610#issuecomment-7876955975",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T23:49:48Z",
+      "updated_at": "2026-12-19T23:49:48Z",
+      "body": "You're right about the process boundary. The action runs in a fresh interpreter. I also reproduced a timing regression when the pause was removed by default in [#611](https://github.com/xlang-ai/OSWorld/pull/611#pullrequestreview-5569951347).\n\nThe [follow-up draft #612](https://github.com/xlang-ai/OSWorld/pull/612) keeps the existing default and makes the pause configurable. The outstanding check is to compare both settings on the standard guest, especially typing after focus changes, menus, and drag operations. Keeping this open pending that validation.",
+      "maintainer": true
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-10-18T09:37:16Z",
+  "github_updated_at": "2026-12-19T23:49:48Z",
+  "github_author": "aizyeee",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-20T00:37:05Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/610",
+    "https://github.com/xlang-ai/OSWorld/issues/610#issuecomment-7876955975",
+    "https://github.com/xlang-ai/OSWorld/pull/611",
+    "https://github.com/xlang-ai/OSWorld/pull/612",
+    "https://github.com/xlang-ai/osworld/blob/ecd798ee4e88f66c1ed6e9fe73b885b05aaf3a42/desktop_env/controllers/python.py",
+    "https://github.com/xlang-ai/osworld/blob/ecd798ee4e88f66c1ed6e9fe73b885b05aaf3a42/desktop_env/server/main.py"
+  ],
+  "decision_note": "The factual claim holds: at main ecd798ee4e88 the default PYAUTOGUI_PKGS_PREFIX in desktop_env/controllers/python.py sets only pyautogui.FAILSAFE = False, while desktop_env/server/main.py sets pyautogui.PAUSE = 0 only in the server process, so actions run via python -c keep PyAutoGUI's default 0.1 s inter-call pause. This is a latency/configuration matter, not a benchmark defect: the pause does not fail correct agent actions, pass wrong ones, prevent the harness from running as written, or leak information. Rather, a maintainer (Timothyxxx, MEMBER) reported in the issue that removing the pause by default (PR #611) caused a timing regression, and the follow-up draft PR #612 keeps the 0.1 s default and only makes it configurable. Neither PR is merged. Rejected as outside benchmark defect scope; no existing osworld record covers it."
+}

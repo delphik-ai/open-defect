@@ -1,0 +1,53 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/facebookresearch/ProgramBench/issues/78",
+  "repo": "facebookresearch/programbench",
+  "source_type": "github_issue",
+  "github_number": 78,
+  "title": "age: a submission's vendor/ can prevent Go test helpers from building after the branch overlay",
+  "body": "Could the evaluator build the Go test helpers for `age` in a module directory isolated from the submission's dependencies?\n\nIn [ProgramBench v1.2.5, _run_test_branch](https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/eval/eval.py#L637-L645), each branch starts from the post-compile image and extracts the test archive into the existing workspace. This preserves necessary build artifacts. It can also leave a submission's `vendor/modules.txt` next to a different `go.mod` supplied by the test branch.\n\nWith [automatic vendoring](https://go.dev/ref/mod#vendoring), Go checks that those files agree. A submission can compile successfully, yet a subsequent helper build can stop with `go: inconsistent vendoring` before any behavioral tests run. If the test script exits there, the [results reader](https://github.com/facebookresearch/ProgramBench/blob/27f02157c785f8da3647aa6dbbe6b9137f99f10e/src/programbench/eval/eval.py#L695-L709) then looks for a missing `eval/results.xml`. Retrying from the same image repeats the conflict.\n\n### Minimal offline example\n\nThis models the workspace overlay using synthetic modules. It needs Go 1.20+ and a POSIX shell, with no benchmark data or network access.\n\n```sh\nset -eu\nexport GOWORK=off GOPROXY=off GOFLAGS=''\ncd \"$(mktemp -d)\"\nmkdir lib workspace\nprintf 'module example.org/lib\\n\\ngo 1.20\\n' > lib/go.mod\nprintf 'package lib\\n' > lib/lib.go\ncd workspace\ncat > go.mod <<'EOF'\nmodule example.org/submission\n\ngo 1.20\n\nrequire example.org/lib v1.0.0\nreplace example.org/lib => ../lib\nEOF\nprintf 'package main\\nimport _ \"example.org/lib\"\\nfunc main() {}\\n' > main.go\ngo mod vendor\ngo build -o executable .\n\n# Simulate a test archive replacing go.mod while leaving vendor/ intact.\nprintf 'module example.org/tests\\n\\ngo 1.20\\n' > go.mod\nmkdir helper\nprintf 'package main\\nfunc main() {}\\n' > helper/main.go\ngo build -o test-helper ./helper\n```\n\nThe last command should demonstrate the conflict even though the helper only uses the standard library. As a control, build the same helper with the same test `go.mod` in a clean directory.\n\n### Suggested regression check\n\nCompare a vendored submission and a non-vendored one with the same executable. Both should reach behavioral testing and produce JUnit XML. Building the helpers in a clean, branch-owned module directory would preserve the submission executable and any runtime assets. It would also help to surface a helper build failure directly when no XML is produced.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-17T03:33:07Z",
+  "github_updated_at": "2026-12-17T03:33:07Z",
+  "github_author": "lyl980403",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "programbench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "programbench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "programbench__facebookresearch__programbench__issue-78",
+  "task_names": [
+    "filosottile__age.706dfc1"
+  ],
+  "resolution": "found",
+  "defect_title": "A vendored Go submission makes the age test helpers fail to build, so the age branches produce no results",
+  "summary": "ProgramBench extracts each age test archive over the compiled submission workspace without cleaning it. The archive replaces go.mod with upstream age's, while any submission vendor/ directory stays in place. Both branch run.sh scripts then go build the age helper tools under set -e. Go rejects the inconsistent vendor/modules.txt, so the script exits before pytest and writes no eval/results.xml. A working submission that vendored its dependencies therefore cannot be scored on age.",
+  "decision_note": "Benchmark: ProgramBench (single-variant repo); the issue names the age task, instance filosottile__age.706dfc1. On main at 895f65916bc5ba34a915d36da321fde0301125ad (v1.2.5), Evaluator._run_test_branch starts every branch from the post-compile image without wiping the workspace and extracts the branch test archive on top of the submission with copy_in_tar (https://github.com/facebookresearch/ProgramBench/blob/895f65916bc5ba34a915d36da321fde0301125ad/src/programbench/eval/eval.py#L641-L668), then reads eval/results.xml (https://github.com/facebookresearch/ProgramBench/blob/895f65916bc5ba34a915d36da321fde0301125ad/src/programbench/eval/eval.py#L716-L727). Both age test archives in the public test dataset at revision 5954a1957b5e0d770ec2c5523506abd212806315 (https://huggingface.co/datasets/programbench/ProgramBench-Tests/tree/5954a1957b5e0d770ec2c5523506abd212806315/filosottile__age.706dfc1/tests) ship the upstream age go.mod/go.sum. Their eval/run.sh scripts run go build for the helpers (./cmd/age-keygen, ./cmd/age-inspect, ./cmd/age-plugin-batchpass) under set -e before pytest. df88744325cf uses set -euo pipefail. 8ebac061b133 uses set -e and builds age-keygen and age-plugin-batchpass. Any vendor/ directory left by the submission therefore stays next to the replaced go.mod.\n\nReproduction was run in the evaluator's default image, with network enabled as in the evaluator test containers (Go 1.21.0 with GOTOOLCHAIN=auto, which downloads go1.25.5 as age's go.mod requires). It built a minimal submission whose go.mod requires a locally replaced module, with and without running go mod vendor. The run then extracted df88744325cf.tar.gz over the workspace and ran the archive's first helper build:\n\n```bash\ndocker run --rm -v \"$PWD/df88744325cf.tar.gz:/t.tgz\" programbench/filosottile_1776_age.706dfc1:task_cleanroom_v6 bash -c 'W=$(mktemp -d); cd $W; mkdir ../lib sub; printf \"module example.org/lib\\n\\ngo 1.20\\n\" > ../lib/go.mod; printf \"package lib\\n\" > ../lib/lib.go; printf \"module example.org/submission\\n\\ngo 1.20\\n\\nrequire example.org/lib v1.0.0\\nreplace example.org/lib => ../lib\\n\" > go.mod; printf \"package main\\nimport _ \\\"example.org/lib\\\"\\nfunc main() {}\\n\" > sub/main.go; go mod vendor; go build -o executable ./sub; tar xzf /t.tgz; go build -o ./age-keygen ./cmd/age-keygen; echo exit=$?'\n```\n\nControl without go mod vendor: the submission built, and the helper build succeeded (exit 0). Vendored: the submission built, but the helper build failed with exit 1 and the error \"example.org/lib: is marked as replaced in vendor/modules.txt, but not replaced in go.mod\". This matches the claimed inconsistent-vendoring failure. Under set -e, run.sh stops before pytest, so no eval/results.xml is produced and the branch has no results. A vendored submission therefore cannot be scored on age, even when its executable works. The issue is open with no comments, no maintainer response, and no fix. HEAD still has the same overlay code. No other public report covers this root cause.",
+  "reviewed_at": "2026-12-20T01:52:00Z",
+  "checked_urls": [
+    "https://github.com/facebookresearch/ProgramBench/issues/78",
+    "https://github.com/facebookresearch/ProgramBench/blob/895f65916bc5ba34a915d36da321fde0301125ad/src/programbench/eval/eval.py#L641-L727",
+    "https://github.com/facebookresearch/ProgramBench/blob/895f65916bc5ba34a915d36da321fde0301125ad/src/programbench/eval/eval.py#L316",
+    "https://github.com/facebookresearch/ProgramBench/blob/895f65916bc5ba34a915d36da321fde0301125ad/src/programbench/data/tasks/filosottile__age.706dfc1/tests.json",
+    "https://huggingface.co/datasets/programbench/ProgramBench-Tests/blob/5954a1957b5e0d770ec2c5523506abd212806315/filosottile__age.706dfc1/tests/df88744325cf.tar.gz",
+    "https://huggingface.co/datasets/programbench/ProgramBench-Tests/blob/5954a1957b5e0d770ec2c5523506abd212806315/filosottile__age.706dfc1/tests/8ebac061b133.tar.gz",
+    "https://go.dev/ref/mod#vendoring"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

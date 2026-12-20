@@ -1,0 +1,35 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/issues/152",
+  "repo": "openai/simple-evals",
+  "source_type": "github_issue",
+  "github_number": 152,
+  "title": "OpenAI samplers retry 401, 403 and 404 errors without a limit",
+  "body": "When the API returns 401 for a bad key or 404 for an unknown model, `ChatCompletionSampler` keeps retrying the same request. It retries with a wait that doubles every time and has no limit, so a run looks busy while doing nothing. The 21st wait is about 12 days.\n\n### Where\n\nAll on main at 652c89d:\n\n- `sampler/chat_completion_sampler.py`, `o_chat_completion_sampler.py` and `responses_sampler.py`: every error except `openai.BadRequestError` goes to `except Exception`, which does `time.sleep(2**trial)` inside `while True`.\n- No cap on the number of tries and no cap on a single wait.\n- That covers errors that can't succeed on a retry: 401 (wrong key), 403 (no access) and 404 (unknown model).\n\n### Numbers\n\n`ChatCompletionSampler` against a local server that answers every request with one status, with `time.sleep` replaced by a recorder (nothing actually waits), stopped after 22 tries:\n\n| Status | Tries before I stopped it | 21st wait | First 22 waits added up |\n|---|---|---|---|\n| 401 | 22, still going | 1,048,576 s (12.1 days) | 48.5 days |\n| 404 | 22, still going | 1,048,576 s (12.1 days) | 48.5 days |\n\nThe first few waits are 1, 2, 4, 8 and 16 seconds, so for the first minute it looks like an ordinary rate limit.\n\n### Reproduction\n\nSave as `repro.py` in the folder that holds your `simple-evals` checkout and run `NO_PROXY='*' no_proxy='*' OPENAI_API_KEY=x python repro.py` (the proxy settings keep the request on your machine even if you use a proxy). Nothing leaves your machine.\n\n```python\nimport http.server, importlib, json, threading, time\n\nclass Handler(http.server.BaseHTTPRequestHandler):\n    def do_POST(self):\n        self.rfile.read(int(self.headers.get(\"content-length\", 0)))\n        body = json.dumps({\"error\": {\"message\": \"bad key\"}}).encode()\n        self.send_response(401)\n        self.send_header(\"content-length\", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n    def log_message(self, *args):\n        pass\n\nserver = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), Handler)\nthreading.Thread(target=server.serve_forever, daemon=True).start()\n\nsampler_module = importlib.import_module(\"simple-evals.sampler.chat_completion_sampler\")\nwaits = []\ndef fake_sleep(seconds):\n    waits.append(seconds)\n    if len(waits) == 22:\n        raise KeyboardInterrupt\ntime.sleep = fake_sleep\n\nsampler = sampler_module.ChatCompletionSampler()\nsampler.client = sampler_module.OpenAI(api_key=\"wrong\", base_url=f\"http://127.0.0.1:{server.server_port}/v1\", max_retries=0)\ntry:\n    sampler([{\"role\": \"user\", \"content\": \"hi\"}])\nexcept KeyboardInterrupt:\n    print(f\"still retrying after {len(waits)} tries; last wait {waits[-1]} s\")\n```\n\nOn main it prints one line per try, each starting `Rate limit exception so wait and retry` although the error is a 401, and ends with `still retrying after 22 tries; last wait 2097152 s`.\n\n### Suggested fix\n\nRaise `AuthenticationError`, `PermissionDeniedError` and `NotFoundError` as soon as the client returns them. I have a six-line fix across the three OpenAI samplers, with a local regression test.\n\n### How I found it\n\nMy private checker for evaluation code flagged it.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-18T20:55:28Z",
+  "github_updated_at": "2026-12-18T20:55:28Z",
+  "github_author": "carrollco",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-20T03:01:01Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/issues/152",
+    "https://github.com/openai/simple-evals/pull/153",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/sampler/chat_completion_sampler.py"
+  ],
+  "decision_note": "The report is accurate about the code: at main 652c89d0ca9df547706735883097e9537d40dc47, sampler/chat_completion_sampler.py (https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/sampler/chat_completion_sampler.py) catches every error other than BadRequestError in a while True loop with uncapped exponential backoff, so 401, 403 and 404 responses are retried indefinitely. The trigger is a misconfigured run (wrong API key, no access, or an unknown model name) supplied by the user; with a valid configuration the samplers return responses and every benchmark is sampled and scored as written. A run that hangs instead of failing fast on invalid credentials produces no score at all, so it does not reject correct answers, credit wrong ones, or change any result; it is an error-handling and usability issue in the shared API client wrapper, not a defect of the BrowseComp, HealthBench, MMMLU or SimpleQA data, harness or scoring. This differs from issue #148, where a correctly configured HealthBench run can loop forever on grader output. The thread also names no single benchmark. Open PR #153 (not maintainer-authored) proposes raising these errors immediately; no maintainer has commented."
+}

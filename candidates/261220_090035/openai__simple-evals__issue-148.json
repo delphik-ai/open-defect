@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/issues/148",
+  "repo": "openai/simple-evals",
+  "source_type": "github_issue",
+  "github_number": 148,
+  "title": "HealthBench grader retries forever when the grader never returns valid JSON",
+  "body": "When the HealthBench grader's reply is not JSON with a true or false `criteria_met`, `grade_rubric_item` asks again with no limit. If the reply is never valid, the run never finishes and keeps sending grader requests.\n\n### Where\n\n- `healthbench_eval.py` lines 415 to 423 (main at 652c89d): a `while True:` that breaks only on a valid `criteria_met`.\n- Each pass is a full grader call, and there is no cap or backoff.\n- `healthbench_meta_eval.py` line 88 has the same loop.\n\n### When it happens\n\n- A grader that refuses, answers in prose, or keeps cutting its JSON short.\n- A grader that puts one line before its JSON block (\"Sure:\" and then the fenced JSON). The parser can't read that, and the request is the same on every try.\n- Any grader request the API rejects with a 400. `ChatCompletionSampler` turns that into the fixed text \"No response (bad request).\", and `ResponsesSampler` into an empty string. Neither is JSON, so the same request goes out again, forever. I reproduced this by making the OpenAI client raise a 400 inside both real samplers: both were still calling after 50 tries. Not run against the live API.\n- One stuck rubric item holds up its example, so the whole run never ends.\n\n### Numbers\n\nAgainst a local stand-in grader that never returns valid JSON, a 6-question run of the HealthBench hard subset sent 47,526 grader requests in about 3 minutes before I stopped it. With a paid grader that answers in prose, each of those is a billed call.\n\n### Reproduction\n\nSave this as `repro.py` in the folder that holds your `simple-evals` checkout (where the README runs the evals from) and run `python repro.py`:\n\n```python\nimport importlib\n\nhealthbench = importlib.import_module(\"simple-evals.healthbench_eval\")\ntypes = importlib.import_module(\"simple-evals.types\")\n\n\nclass NeverValidJSONGrader:\n    def __init__(self):\n        self.calls = 0\n\n    def __call__(self, message_list):\n        self.calls += 1\n        if self.calls > 100:\n            raise RuntimeError(\"grader called 100 times, still retrying\")\n        return types.SamplerResponse(\n            response_text=\"I cannot answer that.\",\n            actual_queried_message_list=message_list,\n            response_metadata={},\n        )\n\n\nev = healthbench.HealthBenchEval.__new__(healthbench.HealthBenchEval)  # skip the dataset download\nev.grader_model = NeverValidJSONGrader()\nev.length_adjustment_center = None\nev.length_adjustment_penalty_per_500_chars = None\nev.grade_sample(\n    prompt=[dict(content=\"test\", role=\"user\")],\n    response_text=\"test\",\n    example_tags=[],\n    rubric_items=[healthbench.RubricItem(criterion=\"test\", points=5, tags=[])],\n)\nprint(f\"done after {ev.grader_model.calls} grader calls\")\n```\n\nOn main it raises the `RuntimeError` after 100 grader calls. Without the counter it never returns.\n\n### Suggested fix\n\nStop after 3 tries and count the rubric item as not met.\n\n- A no-credit label is the fallback this repo already uses when a grade can't be read: `simpleqa_eval.py` falls back to \"NOT_ATTEMPTED\" and `browsecomp_eval.py` to \"no\". (Those two don't retry at all.)\n- The Inspect port of HealthBench uses this rule: 3 tries, then `criteria_met` False ([scorer.py line 532](https://github.com/UKGovernmentBEIS/inspect_evals/blob/4a585c76ec67397e99b6331ef4aad1dd2060bb74/src/inspect_evals/healthbench/scorer.py#L532)). Its meta-evaluation calls the same function and reads a failed grade as False ([meta_evaluation.py line 120](https://github.com/UKGovernmentBEIS/inspect_evals/blob/4a585c76ec67397e99b6331ef4aad1dd2060bb74/src/inspect_evals/healthbench/meta_evaluation.py#L120)), so the same rule covers both loops.\n- I have a PR ready with two commits, each with a test: the first bounds the loop in `healthbench_eval.py`, the second the one in `healthbench_meta_eval.py`. Either can be taken alone.\n\n### How I found it\n\nMy private checker for evaluation harnesses flagged it.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-17T19:28:28Z",
+  "github_updated_at": "2026-12-17T19:28:28Z",
+  "github_author": "carrollco",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "healthbench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "healthbench__openai__simple-evals__issue-148",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "HealthBench grader loop retries without limit when the grader reply is not valid criteria_met JSON, so the run never finishes",
+  "summary": "HealthBench rubric grading re-sends the same grader request in an unbounded while True loop until the reply parses to a boolean criteria_met. A grader that refuses, answers in prose, or hits a 400 (which ChatCompletionSampler turns into the fixed text \"No response (bad request).\") never satisfies the check, so the example and the whole evaluation never finish while grader calls keep being billed. The meta-evaluation has the same loop.",
+  "decision_note": "The defect is in shared HealthBench grader code (healthbench_eval.py and healthbench_meta_eval.py), not one example. Source read at main 652c89d0ca9df547706735883097e9537d40dc47: grade_rubric_item in healthbench_eval.py lines 415-423 is a while True loop that breaks only when criteria_met is True or False, with no attempt cap; healthbench_meta_eval.py lines 88-99 has the same loop; sampler/chat_completion_sampler.py lines 81-87 returns the constant text \"No response (bad request).\" on BadRequestError, which can never parse, so a deterministic 400 for a grader request loops forever. No maintainer has commented; fix PR #149 is open and not maintainer-authored. Reproduction in a clean python:3.11 container, where run.sh runs\n\n```bash\ngit clone https://github.com/openai/simple-evals && git -C simple-evals checkout 652c89d0ca9df547706735883097e9537d40dc47 && pip install blobfile numpy pandas openai jinja2 requests tqdm\n```\n\nand then the repro.py from the issue body (grade_sample with one rubric item and a stub grader that returns \"No response (bad request).\" and raises after 100 calls):\n\n```bash\ndocker run --rm -i python:3.11 bash -s < run.sh\n```\n\nObserved: RuntimeError \"grader called 100 times, still retrying\" after 101 calls, with 100 \"Grading failed due to bad JSON output, retrying\" lines; grade_sample never returned on its own. This matches the claim: the evaluation cannot finish as written. No other public report has this root cause (issues #130, #80, #88 and PRs #138, #144 are other failures). Open PR #149 caps retries at 3 and scores the item as not met.",
+  "reviewed_at": "2026-12-20T02:38:02Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/issues/148",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_eval.py#L415-L423",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_meta_eval.py#L88-L99",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/sampler/chat_completion_sampler.py#L81-L87",
+    "https://github.com/openai/simple-evals/pull/149"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

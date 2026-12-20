@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/TIGER-AI-Lab/MMLU-Pro/pull/88",
+  "repo": "tiger-ai-lab/mmlu-pro",
+  "source_type": "github_pr",
+  "github_number": 88,
+  "title": "Require a word boundary after the option letter in answer extraction",
+  "body": "- `extract_answer` (`answer is \\(?([A-J])\\)?`) and `extract_again` (`.*[aA]nswer:\\s*([A-J])`) do not check that the letter ends a word, so the first letter of a capitalised word is read as the option: \"The answer is Hydrogen\" gives H, and \"the answer is January 22nd. The answer is (H).\" gives J (question_id 8382 in the shipped Meta-Llama-3.1-70B-Instruct outputs, key H, scored 0). Reported in #84\n- fix: add `\\b` after the letter, as #8 did for `extract_final`. Same change in `evaluate_from_api.py`, `evaluate_from_local.py`, `compute_accuracy.py` and `_PATTERNS` in `evaluate_from_apiX.py` (that file uses CRLF; the patch keeps it). 8 lines, nothing else changed\n- \"(B)\", \"C.\", \"E,\", \"D)\", \"Answer: G\" and a bare letter at the end of the text are still extracted as before. When the first match is a word, the extractor now moves on to the next \"answer is\" match or falls back to `extract_again` / `extract_final`, as it already did when nothing matched\n\nEffect on the shipped outputs in `eval_results/` (all 48 zips, 575,807 responses, `compute_accuracy.extract_answer(text, 'l2')`, unmatched counted as wrong):\n- 141 extractions change (0.024%): 29 become correct, 20 stop being correct. The largest change for one model is +0.10 pp (`sonnet-3.5_0shots`, 12 responses like \"the correct answer is Joan Baez. Final Answer: (H)\" that were read as J); every other file moves by 0.03 pp or less, most by 0\n- most of the 20 lost points were luck: the word happened to start with the key letter (\"the most likely answer is California. The answer is (G).\" with key C). Some are multi-letter answers such as \"The answer is (AIF)\": the old pattern took the first letter, now the text falls through to `extract_final` (last standalone letter). Neither is a single answer, but this changes how those are scored, so it is your call\n- `python compute_accuracy.py` on two unzipped files: claude-3.5-sonnet 0.76118 / 0.76135 (L1 / L2) before and after (unchanged, same as the leaderboard 76.12); gemini-1.5-pro-002 L1 0.70266 -> 0.70241, L2 0.70266 -> 0.70250\n- because some published numbers can move slightly, this affects comparability with the leaderboard. Happy to drop any of the four files from the PR if you prefer to keep a script frozen\n\nTests: the repo has no test suite, so I used a small script that loads the extractor functions with `ast` (no GPU, no API key) and checks 11 outputs (the cases from #84 plus the formats above) in all four files (44 checks): 11 fail on `main` (f418b11), 0 with this commit. `python -m py_compile` passes on the four files.\n\nFixes #84\n\nReproduced and tested locally before submission.\n\nThis PR was written with the help of AI agents.\n\nSubmitted by Phuderoso, with help from AI agents.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/compute_accuracy.py b/compute_accuracy.py\nindex 1efd664..4a0b00b 100644\n--- a/compute_accuracy.py\n+++ b/compute_accuracy.py\n@@ -11,14 +11,14 @@\n \n def extract_answer(text, level):\n     if level == 'l1':\n-        pattern = r\"answer is \\(?([A-J])\\)?\"\n+        pattern = r\"answer is \\(?([A-J])\\b\\)?\"\n         match = re.search(pattern, text)\n         if match:\n             return match.group(1)\n         else:\n             return None\n     elif level == 'l2':\n-        pattern = r\"answer is \\(?([A-J])\\)?\"\n+        pattern = r\"answer is \\(?([A-J])\\b\\)?\"\n         match = re.search(pattern, text)\n         if match:\n             return match.group(1)\n@@ -27,7 +27,7 @@ def extract_answer(text, level):\n \n \n def extract_again(text):\n-    match = re.search(r'.*[aA]nswer:\\s*([A-J])', text)\n+    match = re.search(r'.*[aA]nswer:\\s*([A-J])\\b', text)\n     if match:\n         return match.group(1)\n     else:\ndiff --git a/evaluate_from_api.py b/evaluate_from_api.py\nindex a1ccba1..c797341 100644\n--- a/evaluate_from_api.py\n+++ b/evaluate_from_api.py\n@@ -187,7 +187,7 @@ def format_example(question, options, cot_content=\"\"):\n \n \n def extract_answer(text):\n-    pattern = r\"answer is \\(?([A-J])\\)?\"\n+    pattern = r\"answer is \\(?([A-J])\\b\\)?\"\n     match = re.search(pattern, text)\n     if match:\n         return match.group(1)\n@@ -197,7 +197,7 @@ def extract_answer(text):\n \n \n def extract_again(text):\n-    match = re.search(r'.*[aA]nswer:\\s*([A-J])', text)\n+    match = re.search(r'.*[aA]nswer:\\s*([A-J])\\b', text)\n     if match:\n         return match.group(1)\n     else:\ndiff --git a/evaluate_from_apiX.py b/evaluate_from_apiX.py\nindex 6fd8986..1dc5ca3 100644\n--- a/evaluate_from_apiX.py\n+++ b/evaluate_from_apiX.py\n@@ -36,7 +36,7 @@\n # -------------------------------------------------------------------------\r\n # Global Configuration & Patterns\r\n # -------------------------------------------------------------------------\r\n-_PATTERNS = (r\"answer is \\(?([A-J])\\)?\", r\"[aA]nswer:\\s*([A-J])\", r\"\\b[A-J]\\b\")\r\n+_PATTERNS = (r\"answer is \\(?([A-J])\\b\\)?\", r\"[aA]nswer:\\s*([A-J])\\b\", r\"\\b[A-J]\\b\")\r\n API_KEY = \"\"\r\n args = None\r\n GLOBAL_TOKENIZER = None\r\ndiff --git a/evaluate_from_local.py b/evaluate_from_local.py\nindex 8e35e17..c08f70e 100644\n--- a/evaluate_from_local.py\n+++ b/evaluate_from_local.py\n@@ -109,7 +109,7 @@ def generate_cot_prompt(val_df, curr, k):\n \n \n def extract_answer(text):\n-    pattern = r\"answer is \\(?([A-J])\\)?\"\n+    pattern = r\"answer is \\(?([A-J])\\b\\)?\"\n     match = re.search(pattern, text)\n     if match:\n         return match.group(1)\n@@ -119,7 +119,7 @@ def extract_answer(text):\n \n \n def extract_again(text):\n-    match = re.search(r'.*[aA]nswer:\\s*([A-J])', text)\n+    match = re.search(r'.*[aA]nswer:\\s*([A-J])\\b', text)\n     if match:\n         return match.group(1)\n     else:\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-17T12:53:04Z",
+  "github_updated_at": "2026-12-17T12:53:04Z",
+  "github_author": "Phuderoso",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mmlu-pro"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "mmlu-pro",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "linked_defect_id": "mmlu-pro__tiger-ai-lab__mmlu-pro__issue-84",
+  "resolution": "fixing",
+  "summary": "Open PR #88 proposes the fix for the canonical defect reported in issue #84. The marker-based patterns in the official MMLU-Pro evaluators and compute_accuracy.py have no word boundary after the A-J capture, so they read the first letter of a capitalized word as the answer option. The PR adds that boundary in all four scripts.",
+  "decision_note": "This PR says it fixes issue #84, which is already the canonical record for this root cause. In that record, an L3 reproduction on question 8382 of the published Llama-3.1-70B five-shot archive showed the parser reading J from \"January\" instead of the final answer H. The PR diff (8 lines) adds `\\b` after `([A-J])` in the `answer is` and `Answer:` patterns of evaluate_from_local.py, evaluate_from_api.py, compute_accuracy.py and `_PATTERNS` in evaluate_from_apiX.py. The default branch at f418b116db00b065c2aea046518d8fcf74d39872 still has all of these patterns without the boundary. The PR is open and unmerged, with no comments or reviews, so the canonical record moves from found to fixing. The PR body also gives the effect on the 48 published result archives (141 of 575,807 extractions change). That is supporting evidence of scale, not a new root cause. No maintainer has commented.",
+  "reviewed_at": "2026-12-20T01:44:30Z",
+  "checked_urls": [
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/pull/88",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/pull/88/files",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/commit/176d0ec0fed315c82ed34e7907629a003a6baf92",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/issues/84",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/pull/8",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f418b116db00b065c2aea046518d8fcf74d39872/evaluate_from_local.py#L111-L126",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f418b116db00b065c2aea046518d8fcf74d39872/evaluate_from_api.py#L189-L204",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f418b116db00b065c2aea046518d8fcf74d39872/compute_accuracy.py#L12-L34",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f418b116db00b065c2aea046518d8fcf74d39872/evaluate_from_apiX.py#L39"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

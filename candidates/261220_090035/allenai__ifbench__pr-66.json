@@ -1,0 +1,61 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/allenai/IFBench/pull/66",
+  "repo": "allenai/ifbench",
+  "source_type": "github_pr",
+  "github_number": 66,
+  "title": "Validate column count across all rows in SpecialCharacterCSVChecker",
+  "body": "﻿## Problem\n\nIn `SpecialCharacterCSVChecker.check_following` (`custom:csv_special_character`), the row loop returned `True` immediately upon encountering the first row with a double-quoted special-character field:\n\n```python\nfor row in data[1:]:\n    if len(row) != 5:\n        return False\n    if any(re.match(r'\".*[^\\d\\w\\s].*\"', field) for field in row):\n        return True\n```\n\nBecause of the early return, any subsequent rows in `data[1:]` were never checked for `len(row) == 5`, allowing malformed CSV responses with missing or extra columns in later rows to pass whenever an earlier row contained a quoted special character.\n\n## Fix\n\n- Record `has_special_character = True` when a matching quoted field is seen and return `has_special_character` only after validating `len(row) == 5` across all 14 data rows.\n- Add unit tests and strict/loose `evaluation_lib` tests covering quoted special-character fields in the first, middle, and last rows alongside malformed column counts in earlier and later rows.\n\n## Verification\n\n```\npytest instructions_test.py -q\n138 passed, 177 subtests passed\n```\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/allenai/IFBench/pull/66#issuecomment-7873505064",
+      "user": "shihchengwei-lab",
+      "author_association": "NONE",
+      "created_at": "2026-12-19T19:41:03Z",
+      "updated_at": "2026-12-19T19:41:03Z",
+      "body": "I found one edge case where the stricter column check causes loose evaluation to abort with `csv.Error`.\n\nUsing the new test helper in this PR:\n\n```python\nresponse = self._build_special_csv(1)\nresponse = (\n    response.rsplit('\\n', 1)[0]\n    + '\\n14,Home,*\",\"A\\rB\",99,150'\n)\n```\n\nOn `46ed418`, strict evaluation correctly rejects this response. Loose evaluation then tries removing `*`, which changes how the quotes are parsed and triggers:\n\n```text\n_csv.Error: new-line character seen in unquoted field\n```\n\nI reproduced this through `run_eval.py` with item 276. The base revision (`36e538d`) incorrectly accepts the same input but completes evaluation. The PR exposes a previously unhandled parsing error on this path.\n\nWould it make sense to handle malformed CSV locally in `SpecialCharacterCSVChecker`?\n\n```python\ntry:\n    data = list(reader)\nexcept csv.Error:\n    return False\n```\n\nI tested this change locally. Both evaluation modes reject the malformed response, and all 141 tests still pass.\n\nAI-assisted review, reproduction and write-up.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/ifbench/instructions.py b/ifbench/instructions.py\nindex 5521e4f..7278c3a 100644\n--- a/ifbench/instructions.py\n+++ b/ifbench/instructions.py\n@@ -1834,12 +1834,13 @@ def check_following(self, value):\n \t\tdata = list(reader)\n \t\tif len(data) != 15:\n \t\t\treturn False\n+\t\thas_special_character = False\n \t\tfor row in data[1:]:\n \t\t\tif len(row) != 5:\n \t\t\t\treturn False\n \t\t\tif any(re.match(r'\".*[^\\d\\w\\s].*\"', field) for field in row):\n-\t\t\t\treturn True\n-\t\treturn False\n+\t\t\t\thas_special_character = True\n+\t\treturn has_special_character\n \n \n class QuotesCSVChecker(Instruction):\ndiff --git a/instructions_test.py b/instructions_test.py\nindex b1c6ba3..02d63e8 100644\n--- a/instructions_test.py\n+++ b/instructions_test.py\n@@ -1199,6 +1199,69 @@ def test_csv_special_character(self):\n         with self.subTest('test with TEST_MISSING_SPECIAL'):\n             self.assertFalse(instruction.check_following(self.TEST_MISSING_SPECIAL))\n \n+    @staticmethod\n+    def _build_special_csv(special_row_idx, bad_row_idx=None, bad_row_cols=4):\n+        lines = ['ProductID,Category,Brand,Price,Stock']\n+        for idx in range(1, 15):\n+            brand = '\"Pottery Barn, Inc.\"' if idx == special_row_idx else f'Brand{idx}'\n+            row = [str(idx), 'Home', brand, '99.99', '150']\n+            if idx == bad_row_idx:\n+                if bad_row_cols < 5:\n+                    row = row[:bad_row_cols]\n+                else:\n+                    row = row + ['extra'] * (bad_row_cols - 5)\n+            lines.append(','.join(row))\n+        return '\\n'.join(lines)\n+\n+    @parameterized.named_parameters(\n+        ('special_first_row_all_valid', 1, None, 5, True),\n+        ('special_middle_row_all_valid', 7, None, 5, True),\n+        ('special_last_row_all_valid', 14, None, 5, True),\n+        ('special_first_row_later_row_too_few_cols', 1, 2, 4, False),\n+        ('special_first_row_last_row_too_many_cols', 1, 14, 6, False),\n+        ('special_middle_row_later_row_too_few_cols', 7, 10, 4, False),\n+        ('special_middle_row_earlier_row_too_few_cols', 7, 3, 4, False),\n+    )\n+    def test_csv_special_character_validates_all_rows(\n+        self, special_row_idx, bad_row_idx, bad_row_cols, expected\n+    ):\n+        instruction = instructions.SpecialCharacterCSVChecker(\n+            'custom:csv_special_character'\n+        )\n+        instruction.build_description()\n+        csv_text = self._build_special_csv(\n+            special_row_idx, bad_row_idx=bad_row_idx, bad_row_cols=bad_row_cols\n+        )\n+        self.assertEqual(instruction.check_following(csv_text), expected)\n+\n+    @parameterized.product(\n+        evaluate=[\n+            evaluation_lib.test_instruction_following_strict,\n+            evaluation_lib.test_instruction_following_loose,\n+        ],\n+        is_valid=[True, False],\n+    )\n+    def test_csv_special_character_evaluation_paths(self, evaluate, is_valid):\n+        example = evaluation_lib.InputExample(\n+            key=276,\n+            instruction_id_list=['custom:csv_special_character'],\n+            prompt=(\n+                'Generate CSV data: The column names are [\"ProductID\", '\n+                '\"Category\", \"Brand\", \"Price\", \"Stock\"], the data should be '\n+                'comma delimited. Please generate 14 rows. Add one field which '\n+                'contains a special character and enclose it in double quotes.'\n+            ),\n+            kwargs=[{}],\n+        )\n+        response = (\n+            self._build_special_csv(1)\n+            if is_valid\n+            else self._build_special_csv(1, bad_row_idx=12, bad_row_cols=4)\n+        )\n+        result = evaluate(example, {example.prompt: response})\n+        self.assertEqual(result.follow_instruction_list, [is_valid])\n+        self.assertIs(result.follow_all_instructions, is_valid)\n+\n     TEST_CSV_QUOTES = \"\"\"\\\"StudentID\"\\t \"Subject\"\\t \"Grade\"\\t \"Semester\"\\t \"Score\"\n \"StudentID\"\\t \"Subject\"\\t \"Grade\"\\t \"Semester\"\\t \"Score\"\n \"StudentID\"\\t \"Subject\"\\t \"Grade\"\\t \"Semester\"\\t \"Score\"\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-18T23:56:08Z",
+  "github_updated_at": "2026-12-19T19:41:03Z",
+  "github_author": "appleweiping",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "ifbench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "ifbench",
+  "scope": "task_specific",
+  "task_names": [
+    "276"
+  ],
+  "linked_defect_id": "ifbench__allenai__ifbench__pr-66",
+  "resolution": "fixing",
+  "defect_title": "IFBench task 276 CSV checker passes responses whose later rows have the wrong column count",
+  "summary": "The custom:csv_special_character checker used by IFBench test task 276 returns success as soon as one data row contains a double-quoted field with a special character. It never checks the column count of later rows, so a response whose remaining rows have missing or extra columns is scored as following the instruction.",
+  "decision_note": "The official IFBench test split has one entry using custom:csv_special_character, key 276, which the default-branch registry maps to SpecialCharacterCSVChecker. In check_following, the loop over data rows returns True on the first row that matches the quoted special-character pattern, before checking len(row) == 5 for the rows after it. Running the default-branch check_following logic on a response with a correct header, row 1 equal to 1,Home,\"Pottery Barn, Inc.\",99.99,150, and rows 2-14 with only two fields each returns True. The instruction asks for 14 rows of five-column CSV data, so this malformed response should fail. The open PR records the match in a flag and returns it only after validating every row, and it adds regression tests. A reviewer comment on the PR notes that the stricter check makes a csv.Error reachable in loose evaluation for one malformed input. That is a follow-up to the fix, not a separate defect on the current default branch. No maintainer has commented and the PR is not merged.",
+  "checked_urls": [
+    "https://github.com/allenai/IFBench/pull/66",
+    "https://github.com/allenai/IFBench/pull/66#issuecomment-7873505064",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions.py#L1805-L1842",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions_registry.py#L105",
+    "https://github.com/allenai/IFBench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/data/IFBench_test.jsonl#L277"
+  ],
+  "reviewed_at": "2026-12-20T03:03:07Z",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Arena-OSS/arena-hard-auto/pull/118",
+  "repo": "arena-oss/arena-hard-auto",
+  "source_type": "github_pr",
+  "github_number": 118,
+  "title": "Skip judgments with unknown verdicts when building the leaderboard",
+  "body": "Fixes #103.\r\n\r\nA judge can return `[[A>=B]]`. Both shipped regex configurations accept it, so it can reach a saved JSONL file and raise `KeyError` in `load_judgments`. One such record stops the whole leaderboard.\r\n\r\nI check both games against the existing score table before expanding the pair into battle rows. If either label is unknown, I skip the pair and report the count separately from null judgments. This keeps the two answer orders together and works on existing files. It leaves verdict extraction, weighting and the requirement for a valid pair in the requested category unchanged.\r\n\r\n## Verification\r\n\r\n- On Windows with Python 3.13, the new regression test and the CLI both failed on the original code with `KeyError: 'A>=B'`. After the fix, `python -m unittest discover -v` and `python -m pytest -q` each passed the one test. The CLI reported two unknown pairs and one null judgment and printed 50.0% for the remaining tie.\r\n- In a separate local check, I compared all 100 ordered combinations of the ten valid labels against the original loader at weights 1, 3 and 5. The battle rows matched exactly. I also exercised `judgment()` through JSONL loading with both v0.1 and v2.0 configs and a stubbed completion.\r\n- Ruff checks on both files and `git diff --check` passed. I didn't run live judges, the full benchmark, style-controlled fitting, GPU tests or other platforms.\r\n\r\nI used OpenAI Codex to reproduce the issue, implement and test the change, and draft this PR.\r\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/show_result.py b/show_result.py\nindex aa9f2a2b..e10090b8 100644\n--- a/show_result.py\n+++ b/show_result.py\n@@ -47,6 +47,14 @@ def load_judgments(judge_names, benchmark, weight=3):\n         \"B<A\": [1],\n     }\n \n+    # The judge's regex can also capture unsupported verdicts such as A>=B.\n+    unknown_verdict = _data.games.map(\n+        lambda games: games[0][\"score\"] not in label_to_score or games[1][\"score\"] not in label_to_score\n+    )\n+    if unknown_verdict.any():\n+        print(f\"Skipping {unknown_verdict.sum()} judgments with unknown verdicts\")\n+        _data = _data[~unknown_verdict].reset_index(drop=True)\n+\n     _data['scores'] = _data.games.map(\n         lambda x: label_to_score[x[1]['score']] + [1 - s for s in label_to_score[x[0]['score']]]\n     )\ndiff --git a/test_show_result.py b/test_show_result.py\nnew file mode 100644\nindex 00000000..6d616797\n--- /dev/null\n+++ b/test_show_result.py\n@@ -0,0 +1,39 @@\n+import json\n+import tempfile\n+import unittest\n+from contextlib import redirect_stdout\n+from io import StringIO\n+from pathlib import Path\n+\n+from show_result import load_judgments\n+\n+\n+class LoadJudgmentsTest(unittest.TestCase):\n+    def test_skips_pairs_with_an_unknown_verdict_in_either_game(self):\n+        pairs = [\n+            (\"bad-first\", \"A>=B\", \"A>B\"),\n+            (\"valid\", \"B=A\", \"A>>B\"),\n+            (\"bad-second\", \"B>A\", \"AB\"),\n+            (\"missing\", None, \"A=B\"),\n+        ]\n+        with tempfile.TemporaryDirectory() as benchmark:\n+            directory = Path(benchmark, \"model_judgment\", \"judge\")\n+            directory.mkdir(parents=True)\n+            with (directory / \"model.jsonl\").open(\"w\", encoding=\"utf-8\") as file:\n+                for uid, first, second in pairs:\n+                    row = {\n+                        \"uid\": uid,\n+                        \"model\": \"model\",\n+                        \"category\": \"hard_prompt\",\n+                        \"games\": [{\"score\": first}, {\"score\": second}],\n+                    }\n+                    print(json.dumps(row), file=file)\n+\n+            output = StringIO()\n+            with redirect_stdout(output):\n+                battles = load_judgments([\"judge\"], benchmark)\n+\n+        self.assertEqual(battles.uid.tolist(), [\"valid\"] * 4)\n+        self.assertEqual(battles.scores.tolist(), [1, 1, 1, 0.5])\n+        self.assertIn(\"Number of null judgments found: 1\", output.getvalue())\n+        self.assertIn(\"Skipping 2 judgments with unknown verdicts\", output.getvalue())\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-17T21:14:07Z",
+  "github_updated_at": "2026-12-17T21:14:09Z",
+  "github_author": "anticipate218",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "arena-hard-v2"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "arena-hard-v2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "arena-hard-v2__arena-oss__arena-hard-auto__issue-103",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "Open PR #118 is a proposed fix for the existing issue #103 defect. On the default branch, load_judgments in show_result.py drops only None scores and then indexes the 10-entry label_to_score table, so an out-of-table verdict such as A>=B, which the shipped v0.1 and v2.0 regex patterns accept, raises KeyError and stops the leaderboard. The PR skips pairs with an unknown label in either game, prints how many it skipped, and adds a regression test.",
+  "decision_note": "The PR body says \"Fixes #103\". Its diff against default-branch commit 48e797c1eea94d4307f4fe2af00cc2e21cbfd10f (PR head 4e43dff3de7bb43c5d55617c90ba4e71e3b072db) changes only load_judgments in show_result.py and adds test_show_result.py. It targets the same root cause as the existing record arena-hard-v2__arena-oss__arena-hard-auto__issue-103. The root cause is still on the default branch. load_judgments filters only None scores (https://github.com/arena-oss/arena-hard-auto/blob/48e797c1eea94d4307f4fe2af00cc2e21cbfd10f/show_result.py#L31) and then indexes label_to_score (https://github.com/arena-oss/arena-hard-auto/blob/48e797c1eea94d4307f4fe2af00cc2e21cbfd10f/show_result.py#L37-L52). The arena-hard-v2.0 config still uses the patterns \\\\[\\\\[([AB<>=]+)\\\\]\\\\] and \\\\[([AB<>=]+)\\\\] (https://github.com/arena-oss/arena-hard-auto/blob/48e797c1eea94d4307f4fe2af00cc2e21cbfd10f/config/arena-hard-v2.0.yaml#L15-L17), and both accept a verdict like A>=B. The existing record already holds an L3 reproduction, so this was not re-run. As of review the PR is open and unmerged, with no comments or reviews. No maintainer has ruled on it, so the resolution is fixing.",
+  "reviewed_at": "2026-12-20T02:38:30Z",
+  "checked_urls": [
+    "https://github.com/Arena-OSS/arena-hard-auto/pull/118",
+    "https://github.com/Arena-OSS/arena-hard-auto/pull/118/files",
+    "https://github.com/Arena-OSS/arena-hard-auto/issues/103",
+    "https://github.com/arena-oss/arena-hard-auto/blob/48e797c1eea94d4307f4fe2af00cc2e21cbfd10f/show_result.py#L12-L52",
+    "https://github.com/arena-oss/arena-hard-auto/blob/48e797c1eea94d4307f4fe2af00cc2e21cbfd10f/config/arena-hard-v2.0.yaml#L15-L17",
+    "https://github.com/arena-oss/arena-hard-auto/blob/4e43dff3de7bb43c5d55617c90ba4e71e3b072db/show_result.py"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/124",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 124,
+  "title": "Fix MGSM crash when the sampler raises",
+  "body": "When a sampler raises inside `MGSMEval`, the exception handler sets the response text to empty, but `actual_queried_prompt_messages` is never assigned. Rendering the report then raises `UnboundLocalError`, which aborts the whole eval instead of recording the failed sample.\n\nOn sampler failure, fall back to the original prompt messages. The failed sample is then scored 0 and rendered with its prompt and an empty assistant reply. Successful samples still use the sampler's actual queried message list, including any messages the sampler adds.\n\nFixes #122.\n\nValidation: added `mgsm_eval_test.py`, which runs `MGSMEval` with an offline fake sampler and patched examples, covering both failure and success. Before the fix, the failure case fails with `UnboundLocalError`; after it, both cases pass, including checks on the conversation and HTML report contents. The full repository test suite passes locally (5 tests). The new test makes no model API calls or dataset downloads.\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/simple-evals/pull/124#issuecomment-7822464736",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-17T21:59:05Z",
+      "updated_at": "2026-12-17T21:59:05Z",
+      "body": "I checked a mixed MGSM run to complement the all-success and all-error cases in this PR. On main (`652c89d`) and with #135 alone (`c8d4ce7`), the second sample’s synthetic sampler error still stopped the run with `UnboundLocalError`. With #124 (`ad5c896`), all four samples completed. The failed row kept its own user prompt and an empty assistant reply, and the other rows kept the sampler’s added system message.\n\nI also applied both evaluator patches in both orders. They produced byte-identical `mgsm_eval.py` files. With #124 alone, the row answering `-5` against an expected `5` still received credit and the overall score was `0.75`. With both fixes, that row scored zero and the overall score was `0.50`. The sampler-error row stayed at zero in both cases. This was a five-variant offline check on Python 3.10.12 using synthetic rows and a fake sampler. I used the repository’s evaluator and aggregation logic, with stand-ins for HTML rendering and NumPy statistics.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mgsm_eval.py b/mgsm_eval.py\nindex b9e0b65d..ac468a6f 100644\n--- a/mgsm_eval.py\n+++ b/mgsm_eval.py\n@@ -168,6 +168,7 @@ def fn(example: dict[str, str]):\n                 actual_queried_prompt_messages = sampler_response.actual_queried_message_list\n             except Exception as e:\n                 response_text = \"\"\n+                actual_queried_prompt_messages = prompt_messages\n \n             answer_prefix = LANG_TO_ANSWER_PREFIX[language]\n             extracted_answer = parse_answer(response_text, answer_prefix)\ndiff --git a/mgsm_eval_test.py b/mgsm_eval_test.py\nnew file mode 100644\nindex 00000000..7670e054\n--- /dev/null\n+++ b/mgsm_eval_test.py\n@@ -0,0 +1,44 @@\n+import pytest\n+\n+from . import mgsm_eval\n+from .types import SamplerResponse\n+\n+\n+@pytest.mark.parametrize(\"fails\", [False, True])\n+def test_sampler_error_preserves_prompt_in_report(monkeypatch, fails):\n+    monkeypatch.setattr(\n+        mgsm_eval,\n+        \"get_lang_examples\",\n+        lambda lang: [{\"inputs\": \"What is 1 + 1?\", \"targets\": \"2\", \"lang\": lang}] * 2,\n+    )\n+\n+    class Sampler:\n+        def _pack_message(self, content, role):\n+            return {\"content\": content, \"role\": role}\n+\n+        def __call__(self, messages):\n+            if fails:\n+                raise RuntimeError(\"sampling failed\")\n+            return SamplerResponse(\n+                response_text=\"Answer: 2\",\n+                actual_queried_message_list=[\n+                    {\"role\": \"system\", \"content\": \"Answer the question.\"},\n+                    *messages,\n+                ],\n+                response_metadata={},\n+            )\n+\n+    result = mgsm_eval.MGSMEval(languages=[\"en\"])(Sampler())\n+\n+    assert result.score == (0 if fails else 1)\n+    assert len(result.convos) == 2\n+    for convo, html in zip(result.convos, result.htmls):\n+        assert convo[-2][\"role\"] == \"user\"\n+        assert \"What is 1 + 1?\" in convo[-2][\"content\"]\n+        assert convo[-1] == {\n+            \"role\": \"assistant\",\n+            \"content\": \"\" if fails else \"Answer: 2\",\n+        }\n+        assert \"What is 1 + 1?\" in html\n+        if not fails:\n+            assert convo[0] == {\"role\": \"system\", \"content\": \"Answer the question.\"}\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-09-27T06:39:49Z",
+  "github_updated_at": "2026-12-17T21:59:05Z",
+  "github_author": "rioyu123",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-20T00:30:17Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/124",
+    "https://github.com/openai/simple-evals/issues/122",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/mgsm_eval.py"
+  ],
+  "decision_note": "The PR fixes an UnboundLocalError in simple-evals mgsm_eval.py: when the sampler raises, actual_queried_prompt_messages is never assigned (confirmed at https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/mgsm_eval.py, lines 165-170), so report rendering aborts the run. The bug is real in the simple-evals harness, but the thread concerns MGSM, which is not one of the benchmarks tracked through openai/simple-evals (browsecomp, healthbench, mmmlu, simpleqa). The tracked mgsm benchmark is sourced from google-research/url-nlp, and this simple-evals evaluator wrapper is not that benchmark variant. The defect is also a harness crash on sampler failure rather than a grading or data defect. Out of scope; the PR is open and unmerged."
+}

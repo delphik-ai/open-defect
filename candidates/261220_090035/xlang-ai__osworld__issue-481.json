@@ -1,0 +1,82 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/481",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 481,
+  "title": "Evaluator crashes with ValueError on relative dates crossing year boundaries",
+  "body": "## Description\n\nThe evaluator crashes with an unhandled `ValueError` when processing relative date expressions that produce month values outside the valid range (1–12).\n\n**Task ID:** `da46d875-6b82-4681-9284-653b0c7ae241`\n\n**Error:**\n```\nERROR: Exception in EnvProcess-Restart-30: month must be in 1..12\nProcessing single time: 'first monday eight months later'\n```\n\n## Steps to Reproduce\n\n1. Run task `da46d875-6b82-4681-9284-653b0c7ae241` from `evaluation_examples/test_nogdrive.json`\n2. Task instruction includes: \"Book an appointment on the first Monday eight months later\"\n3. When the base date is April 2026, \"eight months later\" lands in December 2026\n4. Evaluator performs additional date arithmetic, producing a month value > 12\n5. Unhandled `ValueError` is raised\n\n## Expected Behavior\n\nThe evaluator should catch the `ValueError` gracefully, log it with a clear message, and mark the task as failed with an appropriate reason — rather than crashing and leaving the task with no recorded result.\n\n## Actual Behavior\n\nThe evaluator crashes with `ValueError: month must be in 1..12`. No `result.txt` is written. The task is left in an undefined state, indistinguishable from \"never attempted\".\n\n## Impact\n\n- Agent completed the task successfully\n- Task scored as failed due to evaluator crash (false negative)\n- Task absent from result statistics\n\n## Environment\n\n- OSWorld: latest `main`\n- Python: 3.11\n- Test file: `evaluation_examples/test_nogdrive.json`\n\n## Suggested Fix\n\nWrap the relative date arithmetic in a `try/except` block. On failure, log the error and mark the task as failed gracefully rather than propagating the exception.\n\n## Related Issues\n\nThis is part of a broader pattern of unhandled exceptions in the evaluator leaving tasks without a recorded result:\n\n- #279 — tasks exceeding `max_steps` also go unrecorded in statistics (same symptom, different trigger)\n- #339 — `NoneType` error in a different component, same class of missing exception handling",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/481#issuecomment-4213665314",
+      "user": "roeex5",
+      "author_association": "NONE",
+      "created_at": "2026-04-09T11:08:58Z",
+      "updated_at": "2026-04-09T11:08:58Z",
+      "body": "Similar evaluator crash bugs found in the same benchmark run: #482 (NoneType on LibreOffice Writer formatting) and #483 (PIL error on GIF validation). All three share the same root pattern: unhandled exceptions in the evaluator leave tasks with no recorded result.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/481#issuecomment-7735118768",
+      "user": "Kulraj69",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-15T12:35:49Z",
+      "updated_at": "2026-12-15T12:35:49Z",
+      "body": "I checked this against current `main` (824274d), and the specific failure cannot recur, but there is a related hole worth closing.\n\n**The task is retired.** `chrome/da46d875-6b82-4681-9284-653b0c7ae241` was retired on 2026-11-02 (see `evaluation_examples/retired/README.md`, reason in #607), so the evaluator config that crashed is no longer in an active manifest.\n\n**The active configs are clean.** I ran every config in `evaluation_examples/examples` that carries a `relativeTime` rule (12 of them) through `get_rule_relativeTime` with a fixed VM datetime of 2026-04-15: all 12 complete without an exception, including the ones using `first monday four months later` and `first monday eight months later`, whose month arithmetic is correct across all twelve base months.\n\n**The hole that is left.** `relativeTime_to_IntDay` marks 22 phrases as `\"special\"`. The single-time path (`\"to\" not in relativeTime`) has branches for six of them; the from/to path has branches for the rest. So using a range-only phrase as a single time does not produce a clear error, it produces:\n\n```\nUnboundLocalError: cannot access local variable 'absoluteDay'\n```\n\nwhich names neither the phrase nor the config. That is the same class of failure as the report: an unhandled exception out of the getter, with no useful message.\n\nShape I would propose, and I can open a PR if you want it:\n\n1. In both branches, after the if/elif chain, raise a `ValueError` that names the phrase and says what it needs, for example `Relative time 'next week Saturday' needs both a 'from' and a 'to' time`. A special phrase that reaches the end of the chain is a bug in the mapping, and the message should say so rather than leaving a local unbound.\n2. A test that iterates `relativeTime_to_IntDay` and asserts that every phrase marked `\"special\"` either returns a datetime or raises that named error. Adding a phrase to the mapping without a branch then fails in CI instead of at evaluation time on someone's task.\n3. The broader request in the report, catching this at the run loop and recording the task as failed instead of leaving no result, is a separate change in the runner rather than the getter, and it affects every getter. I would rather hear whether you want that than guess at its scope here.\n\nWhich of those do you want? (1) and (2) are small and I have them ready to write.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/481#issuecomment-7876920257",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T23:47:08Z",
+      "updated_at": "2026-12-19T23:47:08Z",
+      "body": "Thanks for tracing the two paths. The [original task has been retired](https://github.com/xlang-ai/OSWorld/blob/ecd798ee4e88f66c1ed6e9fe73b885b05aaf3a42/evaluation_examples/retired/README.md#L9). I checked the 12 active Chrome rules against all 12 starting months in 2026 without a date exception. I also reproduced the separate `UnboundLocalError` when using `next week Saturday` as a single time.\n\nA focused PR for items 1 and 2 would be welcome. Please report the offending phrase and the required input shape, cover both single-time and range cases, and keep a year-boundary regression. Let's keep runner-wide error handling separate so a configuration error doesn't silently become an agent score.",
+      "maintainer": true
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-04-09T11:07:04Z",
+  "github_updated_at": "2026-12-19T23:47:08Z",
+  "github_author": "roeex5",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-481",
+  "task_names": [
+    "chrome/da46d875-6b82-4681-9284-653b0c7ae241"
+  ],
+  "resolution": "fixed",
+  "summary": "Re-check of the canonical thread for the existing record. The Chrome MBTA appointment grader computed the target month with (now.month + 4) % 12 and (now.month + 8) % 12, so a base month that lands on December produced month 0 and a ValueError before result.txt was written. PR #498 (merge commit 075bbf8) changed both to (now.month + N - 1) % 12 + 1, and PR #677 later retired the task. A new maintainer comment confirms the task is retired and that the 12 active relativeTime rules raise no date exception across all starting months.",
+  "decision_note": "This thread is already the canonical source of osworld__xlang-ai__osworld__issue-481, so it stays linked as duplicate_evidence. Merged PR #498, merged by maintainer Timothyxxx, replaces the zero-based month modulo with a 1..12 wrap in desktop_env/evaluators/getters/misc.py (commit 075bbf8e4dbc41e0a46c6f84a472306ee4d02f56). Commit 0c2f18a4a07c92f25dd0c212882db5e51db09183 (PR #677) moves the task to evaluation_examples/retired and drops it from test_all.json and test_nogdrive.json. The maintainer comment of 2026-12-19 confirms the retirement and that no active rule raises a date exception. It also reproduces a separate UnboundLocalError when a range-only special phrase such as \"next week Saturday\" is used as a single time. That is a different root cause in the getter, and no active config is shown to hit it. It is not folded into this record. Resolution remains fixed.",
+  "reviewed_at": "2026-12-20T00:15:33Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/481",
+    "https://github.com/xlang-ai/OSWorld/issues/481#issuecomment-7735118768",
+    "https://github.com/xlang-ai/OSWorld/issues/481#issuecomment-7876920257",
+    "https://github.com/xlang-ai/OSWorld/pull/498",
+    "https://github.com/xlang-ai/OSWorld/commit/075bbf8e4dbc41e0a46c6f84a472306ee4d02f56",
+    "https://github.com/xlang-ai/OSWorld/pull/677",
+    "https://github.com/xlang-ai/OSWorld/commit/0c2f18a4a07c92f25dd0c212882db5e51db09183",
+    "https://github.com/xlang-ai/OSWorld/blob/ecd798ee4e88f66c1ed6e9fe73b885b05aaf3a42/evaluation_examples/retired/README.md",
+    "https://github.com/xlang-ai/OSWorld/blob/ecd798ee4e88f66c1ed6e9fe73b885b05aaf3a42/desktop_env/evaluators/getters/misc.py"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/commit/075bbf8e4dbc41e0a46c6f84a472306ee4d02f56",
+    "at": "2026-05-01T20:00:31Z",
+    "login": "Timothyxxx",
+    "quote": null
+  }
+}

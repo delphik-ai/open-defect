@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/830",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 830,
+  "title": "fix(docker): retain VM state after cleanup failure",
+  "body": "## Why\n\nDocker snapshot reset stops and removes the old VM before starting its replacement. A transient daemon error was logged and suppressed, so reset could move on, discard the old container handle, and leave the old VM or its volumes behind.\n\n## What changed\n\nKeep the Docker handle and port state when stop or removal fails. Let the error propagate so reset can stop and cleanup can be retried. Clear state after successful removal or if Docker confirms the container is already gone.\n\n## Verification\n\n- The new test forces a transient error on removal through `revert_to_snapshot()`, checks that the error is observable and the handle survives, then retries successfully. It fails on the base.\n- The already-gone case still clears local state.\n- `tests/test_docker_provider_capabilities.py` passed on Linux (35 tests). These tests exercise the provider and Docker SDK against scripted responses without booting a desktop VM.\n- OpenAI Codex assisted with implementation, verification, and this description.\r\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/desktop_env/providers/docker/provider.py b/desktop_env/providers/docker/provider.py\nindex ac2278922..4a35f5f1a 100644\n--- a/desktop_env/providers/docker/provider.py\n+++ b/desktop_env/providers/docker/provider.py\n@@ -218,17 +218,20 @@ def revert_to_snapshot(self, path_to_vm: str, snapshot_name: str):\n     def stop_emulator(self, path_to_vm: str, region=None, *args, **kwargs):\n         # Note: region parameter is ignored for Docker provider\n         # but kept for interface consistency with other providers\n-        if self.container:\n-            logger.info(\"Stopping VM...\")\n-            try:\n-                self.container.stop()\n-                self.container.remove(v=True)\n-                time.sleep(WAIT_TIME)\n-            except Exception as e:\n-                logger.error(f\"Error stopping container: {e}\")\n-            finally:\n-                self.container = None\n-                self.server_port = None\n-                self.vnc_port = None\n-                self.chromium_port = None\n-                self.vlc_port = None\n+        if self.container is None:\n+            return\n+\n+        logger.info(\"Stopping VM...\")\n+        try:\n+            self.container.stop()\n+            self.container.remove(v=True)\n+        except docker.errors.NotFound:\n+            pass\n+        else:\n+            time.sleep(WAIT_TIME)\n+\n+        self.container = None\n+        self.server_port = None\n+        self.vnc_port = None\n+        self.chromium_port = None\n+        self.vlc_port = None\ndiff --git a/tests/test_docker_provider_capabilities.py b/tests/test_docker_provider_capabilities.py\nindex 96aaab0af..fc53f52e6 100644\n--- a/tests/test_docker_provider_capabilities.py\n+++ b/tests/test_docker_provider_capabilities.py\n@@ -274,3 +274,39 @@ def test_user_network_fallback_preserves_extra_ports_and_provider_environment(tm\n     assert value.environment == {**original, 'KVM': 'N'} or value.environment == original\n     assert second.kwargs['environment'] == {**value.environment, 'NETWORK': 'user',\n                                             'USER_PORTS': '1234,5000,8080,9222'}\n+\n+\n+\n+def test_snapshot_revert_retains_vm_on_transient_remove_failure(tmp_path, monkeypatch):\n+    monkeypatch.setattr('desktop_env.providers.docker.provider.time.sleep', lambda _: None)\n+    value = provider(tmp_path)\n+    value.start_emulator('/tmp/System.qcow2', True, 'Ubuntu')\n+    container = value.container\n+    container.remove.side_effect = [\n+        api_error('temporary daemon failure', endpoint='old-vm', status=503),\n+        None,\n+    ]\n+\n+    with pytest.raises(docker.errors.APIError, match='temporary daemon failure'):\n+        value.revert_to_snapshot('/tmp/System.qcow2', 'init_state')\n+\n+    assert value.container is container\n+    value.revert_to_snapshot('/tmp/System.qcow2', 'init_state')\n+\n+    assert container.remove.call_count == 2\n+    assert value.container is None\n+    assert value.server_port is None\n+\n+\n+def test_close_clears_state_when_container_is_already_gone(tmp_path, monkeypatch):\n+    monkeypatch.setattr('desktop_env.providers.docker.provider.time.sleep', lambda _: None)\n+    value = provider(tmp_path)\n+    value.start_emulator('/tmp/System.qcow2', True, 'Ubuntu')\n+    value.container.stop.side_effect = api_error(\n+        'No such container', endpoint='old-vm/stop', status=404, error_type=docker.errors.NotFound\n+    )\n+\n+    value.stop_emulator('/tmp/System.qcow2')\n+\n+    assert value.container is None\n+    assert value.server_port is None\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-15T23:09:55Z",
+  "github_updated_at": "2026-12-19T22:57:00Z",
+  "github_author": "ningsiyuan1024",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-19T22:57:00Z",
+  "github_merged_at": "2026-12-19T22:57:00Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-830",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "When Docker fails to stop or remove the old VM during snapshot reset, the shared OSWorld Docker provider suppresses the error and clears the container handle and ports. Reset can start a replacement while the old container or its volumes remain, and the provider loses the handle needed to retry cleanup. PR #830, merged on 2026-12-19, now propagates the error and keeps the handle until removal succeeds or Docker reports the container is gone.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/commit/b6557b77a1f18f4e2f4bca5d584e71f40b3299eb",
+    "at": "2026-12-19T22:57:00Z",
+    "login": "Timothyxxx",
+    "quote": null
+  },
+  "decision_note": "This PR is the canonical source of the existing record osworld__xlang-ai__osworld__pr-830, so it stays linked as duplicate_evidence. New since that record: maintainer Timothyxxx merged PR #830 into xlang-ai/OSWorld main on 2026-12-19 (merge commit b6557b77, PR head e6ff336c). The merge is a maintainer judgment that the suppressed cleanup error is a defect. On the default branch, stop_emulator now returns early when no container is tracked. It lets stop or remove errors other than docker.errors.NotFound propagate with the handle and ports intact, and clears state only after successful removal or when Docker reports the container is already gone (https://github.com/xlang-ai/OSWorld/blob/ecd798ee4e88f66c1ed6e9fe73b885b05aaf3a42/desktop_env/providers/docker/provider.py#L215-L240). Resolution is therefore fixed. The existing record has an L3 reproduction of the released behavior with the PR regression tests. This re-check read the merged diff and the default-branch source and needed no new reproduction.",
+  "reviewed_at": "2026-12-20T01:26:16Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/830",
+    "https://github.com/xlang-ai/OSWorld/commit/b6557b77a1f18f4e2f4bca5d584e71f40b3299eb",
+    "https://github.com/xlang-ai/OSWorld/commit/e6ff336cbe8be672bfc48c1293ae9ee72684916f",
+    "https://github.com/xlang-ai/OSWorld/blob/ecd798ee4e88f66c1ed6e9fe73b885b05aaf3a42/desktop_env/providers/docker/provider.py#L215-L240",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/docker/provider.py#L215-L234",
+    "https://github.com/xlang-ai/OSWorld/blob/e6ff336cbe8be672bfc48c1293ae9ee72684916f/tests/test_docker_provider_capabilities.py#L280-L312"
+  ]
+}

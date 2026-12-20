@@ -1,0 +1,60 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/allenai/IFBench/pull/65",
+  "repo": "allenai/ifbench",
+  "source_type": "github_pr",
+  "github_number": 65,
+  "title": "Fix HTML tag slicing and pairing in ItalicsThesisChecker",
+  "body": "﻿## Problem\n\n`ItalicsThesisChecker.check_following` (`format:thesis`) hardcoded slice offsets `[3:end_thesis]` and `[end_thesis + 4:]` (the lengths of `<i>` and `</i>`), even when `<em>` and `</em>` (lengths 4 and 5) matched:\n\n- Empty or whitespace-only `<em></em>` theses retained the trailing `>` of `<em>` in `thesis`, so `thesis.strip() == ''` evaluated to `False` and `<em></em>\\nParagraph` falsely passed.\n- Responses with only an `<em>...</em>` thesis and no following body text retained the trailing `>` of `</em>` in `text`, so `<em>Thesis.</em>` falsely passed (unlike `<i>Thesis.</i>`).\n- Searching `<i>` before `<em>` across the full string skipped an opening `<em>...</em>` thesis whenever `<i>...</i>` appeared later in the body text, and decoupled open/close searches accepted mismatched `<i>...</em>` and `<em>...</i>` pairs.\n\n## Fix\n\n- Find the earliest `<i>` or `<em>` opening tag, look up its paired closing tag (`</i>` or `</em>`) after the opening tag, and slice both `thesis` and `text` using `len(open_tag)` and `len(close_tag)`.\n- Add unit tests and strict/loose `evaluation_lib` tests covering `<em>` and `<i>` empty theses, missing body text, mismatched tag pairs, and `<em>` theses followed by inline `<i>` tags.\n\n## Verification\n\n```\npytest instructions_test.py -q\n146 passed, 177 subtests passed\n```\r\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/ifbench/instructions.py b/ifbench/instructions.py\nindex 5521e4f..f434549 100644\n--- a/ifbench/instructions.py\n+++ b/ifbench/instructions.py\n@@ -1432,21 +1432,22 @@ def get_instruction_args_keys(self):\n \tdef check_following(self, value):\n \t\t\"\"\"Checks if there is at least one line in italics as indicated\n \t\tby HTML that is followed by unitalicized text.\"\"\"\n-\t\tindex = value.find('<i>')\n-\t\tif index == -1:\n-\t\t\tindex = value.find('<em>')\n-\t\t\tif index == -1:\n-\t\t\t\treturn False\n-\t\tvalue = value[index:]\n-\t\tend_thesis = value.find('</i>')\n+\t\tcandidates = []\n+\t\tfor open_tag, close_tag in (('<i>', '</i>'), ('<em>', '</em>')):\n+\t\t\tstart = value.find(open_tag)\n+\t\t\tif start != -1:\n+\t\t\t\tcandidates.append((start, open_tag, close_tag))\n+\t\tif not candidates:\n+\t\t\treturn False\n+\t\tstart, open_tag, close_tag = min(candidates, key=lambda item: item[0])\n+\t\tthesis_start = start + len(open_tag)\n+\t\tend_thesis = value.find(close_tag, thesis_start)\n \t\tif end_thesis == -1:\n-\t\t\tend_thesis = value.find('</em>')\n-\t\t\tif end_thesis == -1:\n-\t\t\t\treturn False\n-\t\tthesis = value[3:end_thesis]\n+\t\t\treturn False\n+\t\tthesis = value[thesis_start:end_thesis]\n \t\tif thesis.strip() == '':\n \t\t\treturn False\n-\t\ttext = value[end_thesis + 4:]\n+\t\ttext = value[end_thesis + len(close_tag):]\n \t\treturn text.strip() != ''\n \n \ndiff --git a/instructions_test.py b/instructions_test.py\nindex b1c6ba3..d1af00e 100644\n--- a/instructions_test.py\n+++ b/instructions_test.py\n@@ -678,6 +678,51 @@ def test_thesis(self):\n         with self.subTest('test with TEST_THESIS_EM'):\n             self.assertTrue(instruction.check_following(self.TEST_THESIS_EM))\n \n+    @parameterized.named_parameters(\n+        ('empty_em_thesis', '<em></em>\\nA paragraph.', False),\n+        ('whitespace_em_thesis', '<em>   \\n\\t </em>\\nA paragraph.', False),\n+        ('empty_i_thesis', '<i></i>\\nA paragraph.', False),\n+        ('whitespace_i_thesis', '<i>   </i>\\nA paragraph.', False),\n+        ('em_without_body', '<em>A thesis statement.</em>', False),\n+        ('em_with_whitespace_only_body', '<em>A thesis statement.</em>   \\n\\t', False),\n+        ('i_without_body', '<i>A thesis statement.</i>', False),\n+        ('mismatched_i_open_em_close', '<i>A thesis statement.</em>\\nA paragraph.', False),\n+        ('mismatched_em_open_i_close', '<em>A thesis statement.</i>\\nA paragraph.', False),\n+        ('unclosed_em', '<em>A thesis statement.\\nA paragraph.', False),\n+        ('unclosed_i', '<i>A thesis statement.\\nA paragraph.', False),\n+        ('em_thesis_followed_by_later_i_tag',\n+         '<em>Main thesis statement.</em>\\nBody discussing <i>Animal Farm</i>', True),\n+        ('i_thesis_followed_by_later_em_tag',\n+         '<i>Main thesis statement.</i>\\nBody with <em>emphasis</em>', True),\n+    )\n+    def test_thesis_html_tag_slicing_and_pairing(self, value, expected):\n+        instruction = instructions.ItalicsThesisChecker('format:thesis')\n+        instruction.build_description()\n+        self.assertEqual(instruction.check_following(value), expected)\n+\n+    @parameterized.product(\n+        evaluate=[\n+            evaluation_lib.test_instruction_following_strict,\n+            evaluation_lib.test_instruction_following_loose,\n+        ],\n+        response_and_expected=[\n+            ('<em>Thesis statement.</em>\\nSupporting paragraph.', True),\n+            ('<em></em>\\nSupporting paragraph.', False),\n+            ('<em>Thesis statement.</em>', False),\n+        ],\n+    )\n+    def test_thesis_evaluation_paths(self, evaluate, response_and_expected):\n+        response, expected = response_and_expected\n+        example = evaluation_lib.InputExample(\n+            key=138,\n+            instruction_id_list=['format:thesis'],\n+            prompt='Each section must begin with a thesis statement in italics, use HTML to indicate the italics.',\n+            kwargs=[{}],\n+        )\n+        result = evaluate(example, {example.prompt: response})\n+        self.assertEqual(result.follow_instruction_list, [expected])\n+        self.assertIs(result.follow_all_instructions, expected)\n+\n     TEST_SUBBULLET = \"\"\"Some sentence.\\n  * A bullet.\\n     - A sub-bullet.\\n     - Another sub-bullet.\"\"\"\n     TEST_SUBBULLET_FALSE = \"\"\"Some sentence.\\n  * A bullet.\\n  * Another bullet.\\n    - Only one bullet has a sub bullet.\\n    -There are two.\"\"\"\n     def test_subbullet(self):\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-18T23:51:22Z",
+  "github_updated_at": "2026-12-18T23:51:22Z",
+  "github_author": "appleweiping",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "ifbench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "audit_level": "L2",
+  "benchmark_name": "ifbench",
+  "scope": "task_specific",
+  "linked_defect_id": "ifbench__allenai__ifbench__pr-65",
+  "task_names": [
+    "138",
+    "139",
+    "140",
+    "141",
+    "142",
+    "143",
+    "188",
+    "189",
+    "190"
+  ],
+  "resolution": "fixing",
+  "defect_title": "IFBench format:thesis checker mis-slices <em> tags and mis-pairs italics tags",
+  "summary": "The format:thesis verifier (ItalicsThesisChecker) always slices with the lengths of <i> and </i>, even when <em>/</em> matched, and searches <i> before <em> across the whole response with unpaired closing-tag lookup. Empty <em></em> theses and <em> theses with no following text pass, mismatched <i>...</em> pairs pass, and a valid <em> thesis is rejected when the body ends with an <i>...</i> span.",
+  "decision_note": "The current default branch (commit 36e538d) still has the original check_following in ItalicsThesisChecker, registered as format:thesis. It finds <i> first and falls back to <em>, then finds </i> and falls back to </em>, and slices with fixed offsets 3 and 4. Running that function body unchanged on the PR cases gives: \"<em></em>\\nA paragraph.\" -> True (thesis slice is \">\"), \"<em>Thesis.</em>\" -> True (trailing \">\" counts as body), while \"<i>Thesis.</i>\" -> False; \"<i>Thesis.</em>\\nBody\" -> True; \"<em>Main thesis.</em>\\nBody discussing <i>Animal Farm</i>\" -> False (the later <i> is taken as the thesis and nothing follows it). So the checker both passes non-compliant responses and rejects a compliant one. To re-check, extract check_following from ifbench/instructions.py at that commit and call it on these strings. format:thesis appears in the instruction_id_list of nine entries of data/IFBench_test.jsonl (and the ifbench/data copy): keys 138-143 and 188-190. No other record covers this checker. The PR is open and unmerged with no maintainer comments.",
+  "reviewed_at": "2026-12-20T03:03:00Z",
+  "checked_urls": [
+    "https://github.com/allenai/IFBench/pull/65",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions.py#L1416-L1450",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/instructions_registry.py#L94",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/data/IFBench_test.jsonl#L139-L144",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/data/IFBench_test.jsonl#L189-L191",
+    "https://github.com/allenai/ifbench/blob/36e538d6c7fd293a810c662db36f2e359f87855d/ifbench/data/IFBench_test.jsonl#L139-L144"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}
