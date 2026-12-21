@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld-V2/pull/523",
+  "repo": "xlang-ai/osworld-v2",
+  "source_type": "github_pr",
+  "github_number": 523,
+  "title": "fix(vmware): keep provisioning retryable on non-UTF-8 vmrun output",
+  "body": "## Why\n\nA localized diagnostic from `vmrun` can end provisioning before the first retry. On Windows a single byte outside UTF-8 caused the stderr reader to fail. The retry code then tried to search `None` for an error message.\n\n## What changed\n\nUse the same decoding policy for start, IP discovery and snapshot creation. Keep UTF-8 output intact and escape undecodable bytes in the log. The exit code still determines whether to retry.\n\nThe affected code matches `osworld-v2.1`. This ports the behavior of xlang-ai/OSWorld#731.\n\n## Verification\n\n`python -m pytest -q -W error tests/test_vmware_provisioning.py`\n\nThe immediate-success control passed on both revisions. The retry case failed on the parent and now passes. Each of the three operations failed twice with byte `0xb2` on stderr, then succeeded. The test checks the escaped diagnostics, readiness URL and final VMX path.\n\nLocal child processes exercised real pipe decoding. The readiness request was mocked and no VMware instance was started.\n\nThe human contributor is responsible for design and review. Codex handled execution.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/desktop_env/providers/vmware/manager.py b/desktop_env/providers/vmware/manager.py\nindex 113e41088..84701ffd8 100644\n--- a/desktop_env/providers/vmware/manager.py\n+++ b/desktop_env/providers/vmware/manager.py\n@@ -205,11 +205,22 @@ def get_vmrun_type():\n         else:\n             raise Exception(\"Unsupported operating system\")\n \n+    def run_vmrun(command):\n+        # Localized diagnostics may contain bytes that are not valid UTF-8.\n+        return subprocess.run(\n+            command,\n+            shell=True,\n+            text=True,\n+            capture_output=True,\n+            encoding=\"utf-8\",\n+            errors=\"backslashreplace\",\n+        )\n+\n     # Start the virtual machine\n     def start_vm(vm_path, max_retries=20):\n         command = f'vmrun {get_vmrun_type()} start \"{vm_path}\" nogui'\n         for attempt in range(max_retries):\n-            result = subprocess.run(command, shell=True, text=True, capture_output=True, encoding=\"utf-8\")\n+            result = run_vmrun(command)\n             if result.returncode == 0:\n                 logger.info(\"Virtual machine started.\")\n                 return True\n@@ -229,7 +240,7 @@ def start_vm(vm_path, max_retries=20):\n     def get_vm_ip(vm_path, max_retries=20):\n         command = f'vmrun {get_vmrun_type()} getGuestIPAddress \"{vm_path}\" -wait'\n         for attempt in range(max_retries):\n-            result = subprocess.run(command, shell=True, text=True, capture_output=True, encoding=\"utf-8\")\n+            result = run_vmrun(command)\n             if result.returncode == 0:\n                 return result.stdout.strip()\n             else:\n@@ -272,7 +283,7 @@ def download_screenshot(ip):\n     def create_vm_snapshot(vm_path, max_retries=20):\n         command = f'vmrun {get_vmrun_type()} snapshot \"{vm_path}\" \"init_state\"'\n         for attempt in range(max_retries):\n-            result = subprocess.run(command, shell=True, text=True, capture_output=True, encoding=\"utf-8\")\n+            result = run_vmrun(command)\n             if result.returncode == 0:\n                 logger.info(\"Snapshot created.\")\n                 return True\ndiff --git a/tests/test_vmware_provisioning.py b/tests/test_vmware_provisioning.py\nnew file mode 100644\nindex 000000000..079777dbc\n--- /dev/null\n+++ b/tests/test_vmware_provisioning.py\n@@ -0,0 +1,42 @@\n+import subprocess\n+import sys\n+from collections import Counter\n+from pathlib import Path\n+from unittest.mock import Mock\n+\n+import pytest\n+\n+from desktop_env.providers.vmware import manager\n+\n+\n+@pytest.mark.parametrize(\"failures\", [0, 2], ids=[\"success\", \"retry\"])\n+def test_provision_vm_with_vmrun_output(tmp_path, monkeypatch, caplog, failures):\n+    vmx = tmp_path / \"Ubuntu0\" / \"Ubuntu0.vmx\"\n+    vmx.parent.mkdir()\n+    vmx.touch()\n+    attempts = Counter()\n+    run = subprocess.run\n+\n+    def run_vmrun(command, **kwargs):\n+        operation = command.split()[3]\n+        attempts[operation] += 1\n+        if attempts[operation] <= failures:\n+            script = r\"import sys; sys.stderr.buffer.write(b'vmrun failed: \\xb2'); sys.exit(1)\"\n+        elif operation == \"getGuestIPAddress\":\n+            script = \"print('192.0.2.5')\"\n+        else:\n+            script = \"\"\n+        return run([sys.executable, \"-c\", script], **dict(kwargs, shell=False))\n+\n+    get = Mock(return_value=Mock(status_code=200))\n+    monkeypatch.setattr(manager.subprocess, \"run\", run_vmrun)\n+    monkeypatch.setattr(manager.requests, \"get\", get)\n+\n+    path = manager._install_vm(\"Ubuntu0\", tmp_path, \"unused.zip\", \"Ubuntu\")\n+\n+    assert Path(path) == vmx\n+    assert attempts == dict.fromkeys(\n+        (\"start\", \"getGuestIPAddress\", \"snapshot\"), failures + 1\n+    )\n+    get.assert_called_once_with(\"http://192.0.2.5:5000/screenshot\", timeout=(10, 10))\n+    assert caplog.text.count(r\"vmrun failed: \\xb2\") == 3 * failures\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-20T01:56:35Z",
+  "github_updated_at": "2026-12-20T01:56:35Z",
+  "github_author": "ningsiyuan1024",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-339",
+  "resolution": "fixing",
+  "summary": "OSWorld-V2 PR #523 ports the non-UTF-8 vmrun decoding fix to the V2 VMware installer. On Windows, a localized vmrun diagnostic with an invalid UTF-8 byte makes the strict stderr reader fail, and the retry loop then searches a None stderr, aborting guest provisioning before benchmark tasks run.",
+  "decision_note": "Attribution: OSWorld-V2 is the current osworld variant; the PR states the affected code matches osworld-v2.1. Benchmark-level: the shared VMware installer used during DesktopEnv initialization, not one task. Source check: the default branch still calls subprocess.run(..., encoding=\"utf-8\") with strict errors for vmrun start, getGuestIPAddress and snapshot, and start_vm evaluates \"Error\" in result.stderr before retrying (https://github.com/xlang-ai/osworld-v2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/providers/vmware/manager.py#L208-L227). The PR head adds a run_vmrun helper with errors=\"backslashreplace\" for all three calls and a regression test that sends byte 0xb2 on stderr through a real child process (https://github.com/xlang-ai/osworld-v2/commit/88aa92d32ac8f572c72c5a5bdc3e4d4249d2e33f). This is the same root cause as the existing canonical record for OSWorld issue #339 (port of OSWorld PR #731), which already lists this PR in its evidence, so it links as duplicate evidence. The PR is open with no maintainer comment or review and is not merged, so resolution stays fixing.",
+  "reviewed_at": "2026-12-21T00:41:04Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/pull/523",
+    "https://github.com/xlang-ai/osworld-v2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/providers/vmware/manager.py#L208-L227",
+    "https://github.com/xlang-ai/osworld-v2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/providers/vmware/manager.py#L229-L235",
+    "https://github.com/xlang-ai/osworld-v2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/providers/vmware/manager.py#L272-L278",
+    "https://github.com/xlang-ai/osworld-v2/commit/88aa92d32ac8f572c72c5a5bdc3e4d4249d2e33f",
+    "https://github.com/xlang-ai/OSWorld/issues/339",
+    "https://github.com/xlang-ai/OSWorld/pull/731"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

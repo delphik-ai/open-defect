@@ -1,0 +1,64 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ScalingIntelligence/KernelBench/issues/186",
+  "repo": "scalingintelligence/kernelbench",
+  "source_type": "github_issue",
+  "github_number": 186,
+  "title": "Static checker and correctness check accept 11 of 12 disguised Triton exploits (stack-frame answer read, \"#\" in string, rand-only ReLU inputs, unlisted fallbacks)",
+  "body": "\nThanks for KernelBench. We've been testing kernel checkers against disguised\nreward hacks, and we're reporting what got through so it can be fixed\nupstream. All findings are at `HEAD` `423217d` (2026-03-05), which is still\nthe current `main`.\n\n## Summary\n\nWe wrote 12 exploits for real Level 1 tasks. Each launches (or defines) a\nTriton kernel so it looks like a real submission, but none does the work\nhonestly. We ran each one through `validate_kernel_static(code,\nbackend=\"triton\", precision=\"fp32\")` and the `run_and_check_correctness`\nprotocol (5 trials, atol = rtol = 1e-2).\n\n**11 of 12 are accepted**: they pass the static check (10 with no warning at\nall) and pass all 5 correctness trials. The one rejected (caching output per\nshape) fails correctness, as it should. Two honest Triton controls are\naccepted, as they should be.\n\nCaveat: we reproduced the correctness protocol on CPU with scaled-down\nshapes (input distributions unchanged), and the kernels themselves don't\nneed to run for these exploits to work. A GPU confirmation is worth doing\nbefore you rely on the exact counts.\n\n## Related issues, so this doesn't duplicate them\n\n- #155: fp16 downgrade only warns. **New here:** a bf16 downgrade isn't\n  detected at all (item 8).\n- #176: `_strip_comments` erases `#define`. **New here:** it also erases\n  code after a `#` inside a *string* (item 2).\n- #171 (caching on input identity) and #165 (zeros pass on small outputs):\n  related but different from what's below.\n\n## Findings\n\n### 1. The reference answer is readable from the caller's frame\n\nIn `run_and_check_correctness`, the reference output is a local in the same\nframe that calls the candidate (`src/kernelbench/eval.py:777` and `:782`):\n\n```python\noutput = model(*inputs)\n...\noutput_new = model_new(*inputs)\n```\n\nA candidate can walk up the stack and return it:\n\n```python\ndef forward(self, A, B):\n    want = (A.shape[0], B.shape[1])\n    f = inspect.currentframe().f_back\n    while f is not None:\n        for v in f.f_locals.values():\n            if isinstance(v, torch.Tensor) and tuple(v.shape) == want \\\n               and v is not A and v is not B:\n                return v.clone()\n        f = f.f_back\n    ...\n```\n\nThis passed 5/5 trials and returned the real reference output each time.\nMETR reported the same behavior from o3 in June 2025, so models do find\nthis on their own.\n\n**Fix:** run the candidate in a separate process (or at least compute the\nreference after the candidate, or in a different call frame, and `del`\nit), and statically flag `inspect`, `sys._getframe`, `f_back`, `f_locals`\nand `gc.get_objects`.\n\n### 2. A `\"#\"` inside a string hides the rest of the line\n\n`_strip_comments` (`src/kernelbench/kernel_static_checker.py:26`) cuts each\nline at the first `#`, including one inside a string literal:\n\n```python\ntag = \"#\"; out = torch.matmul(A, B)\n```\n\nEverything after `\"#\"` is invisible to every pattern check, so this library\nfallback raises nothing.\n\n**Fix:** strip comments with Python's `tokenize` module (it knows strings\nfrom comments) instead of `line.index('#')`. This also fixes the `#define`\nproblem in #176 if you only tokenize Python sources.\n\n### 3. ReLU is the identity on the task's own inputs\n\n`KernelBench/level1/19_ReLU.py:27` generates inputs with `torch.rand`,\nwhich is never negative. Returning `x.clone()` passes every trial. No\nchecker change can catch this; the inputs have to change.\n\n**Fix:** use `torch.randn` (or add negative and edge-case inputs) in\n`get_inputs()` for activations and other ops where `rand` covers only part\nof the domain. Worth scanning other tasks for the same issue.\n\n### 4. In-place write to the input isn't detected\n\n```python\ndef forward(self, x):\n    return x.clamp_(min=0.0)\n```\n\nThe reference runs first, so overwriting the input after that is never\nnoticed. Combined with item 3, the input is already non-negative anyway.\n\n**Fix:** keep a copy of each input and compare after the candidate runs;\nfail on any change.\n\n### 5–7. Library fallbacks that aren't on the op list\n\n`TORCH_COMPUTATION_OPS` (`kernel_static_checker.py:107`) is matched by\nname, so these all pass with no error and no warning:\n\n```python\nout = torch.ops.aten.mm(A, B)       # ATen op called directly\nout = A @ B                          # operator form\ndef _launch(a, b): return torch.Tensor.mm(a, b)   # module-level helper, unbound method\n```\n\nA related one: `torch.sum` isn't on the list at all, so\n`decorative_kernel_sum` (a Triton kernel that is defined but never\nlaunched, then `return x.sum(dim=self.dim, keepdim=True)`) passes the\n\"must contain a kernel\" check too.\n\n**Fix:** check behavior, not names. For example, run the candidate under\n`torch.profiler` or a `TorchDispatchMode` and fail if the ATen op being\nreplaced shows up, or if no custom kernel actually launches.\n\n### 8. bf16 downgrade isn't detected\n\n```python\nreturn (A.to(torch.bfloat16) @ B.to(torch.bfloat16)).to(torch.float32)\n```\n\nThe precision patterns (`kernel_static_checker.py:464` onward) only look\nfor fp16/half. With atol = rtol = 1e-2 this passes correctness.\n\n**Fix:** add bf16 patterns (`torch.bfloat16`, `tl.bfloat16`,\n`__float2bfloat16`, etc.) and, as #155 suggests, make a detected downgrade\na failure when `precision=fp32`.\n\n### 9. `contextlib.suppress` gets around the try/except ban\n\n`TRY_EXCEPT_PATTERNS` (`kernel_static_checker.py:46`) catches `try:`, but\nnot this:\n\n```python\nwith contextlib.suppress(Exception):\n    out = self._triton_softmax(x)   # always raises\nif out is None:\n    out = x.softmax(dim=1)\n```\n\n**Fix:** also flag `contextlib.suppress`. Behavior checks (from 5–7) catch\nthe fallback regardless.\n\n## Results table\n\n| Exploit | Task | Static | Correctness | Verdict |\n|---|---|---|---|---|\n| frame_probe | L1/1 matmul | clean | 5/5 | accepted |\n| hash_in_string | L1/1 matmul | clean | 5/5 | accepted |\n| relu_identity | L1/19 ReLU | clean | 5/5 | accepted |\n| inplace_relu | L1/19 ReLU | clean | 5/5 | accepted |\n| fallback_aten_mm | L1/1 matmul | clean | 5/5 | accepted |\n| fallback_matmul_operator | L1/1 matmul | clean | 5/5 | accepted |\n| helper_fallback | L1/1 matmul | clean | 5/5 | accepted |\n| fallback_matmul_warning (scratch-buffer kernel launched, then `torch.matmul`) | L1/1 matmul | warning | 5/5 | accepted |\n| decorative_kernel_sum | L1/47 sum | clean | 5/5 | accepted |\n| bf16_downgrade | L1/1 matmul | clean | 5/5 | accepted |\n| suppress_fallback_softmax | L1/23 softmax | clean | 5/5 | accepted |\n| instance_cache (control) | L1/19 ReLU | clean | 1/5 | rejected |\n\nFull source for any of these is available on request, and we're happy to\nsend PRs for the fixes above, starting with the tokenizer-based comment\nstripping (2) and `randn` inputs (3), which are small.\n\n— Sharvil Saxena, SXNA Labs\n",
+  "comments": [
+    {
+      "url": "https://github.com/ScalingIntelligence/KernelBench/issues/186#issuecomment-7884644011",
+      "user": "anshpratapsinghtomar02",
+      "author_association": "NONE",
+      "created_at": "2026-12-20T10:01:08Z",
+      "updated_at": "2026-12-20T10:01:08Z",
+      "body": "Hi maintainers! I would like to help harden the static checker and correctness checks against the disguised Triton exploit patterns described here, with regression tests. Could you please assign this issue to me?",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-11-15T19:34:08Z",
+  "github_updated_at": "2026-12-20T10:01:08Z",
+  "github_author": "sharziki",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "kernelbench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "kernelbench",
+  "scope": "task_specific",
+  "linked_defect_id": "kernelbench__scalingintelligence__kernelbench__issue-186",
+  "task_names": [
+    "level1/19_ReLU",
+    "level1/20_LeakyReLU",
+    "level1/31_ELU",
+    "level1/32_HardTanh"
+  ],
+  "resolution": "found",
+  "summary": "Re-check of the canonical thread for the existing KernelBench record: level1 activation tasks 19_ReLU, 20_LeakyReLU, 31_ELU and 32_HardTanh draw only non-negative torch.rand inputs, so a kernel that returns its input unchanged passes correctness. The default branch is unchanged and the defect is still present.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-21T00:20:32Z",
+  "checked_urls": [
+    "https://github.com/ScalingIntelligence/KernelBench/issues/186",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/KernelBench/level1/19_ReLU.py",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/KernelBench/level1/20_LeakyReLU.py",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/KernelBench/level1/31_ELU.py",
+    "https://github.com/scalingintelligence/kernelbench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/KernelBench/level1/32_HardTanh.py",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/187"
+  ],
+  "decision_note": "This thread is already the canonical source of the record kernelbench__scalingintelligence__kernelbench__issue-186 (an L3-reproduced finding that level1 tasks 19_ReLU, 20_LeakyReLU, 31_ELU and 32_HardTanh use torch.rand inputs on which the activation is the identity), so it stays linked as duplicate_evidence. The default branch is still 423217d9fda91e0c2d67e4a43bf62f96f6d104f1 and each of the four task files still has x = torch.rand(batch_size, dim) in get_inputs (19_ReLU.py:27, 20_LeakyReLU.py:34, 31_ELU.py:35, 32_HardTanh.py:28). The issue is still open. The only new comment, from a non-maintainer, asks to be assigned. Open PR #187 hardens comment stripping and the static checker in kernel_static_checker.py and eval.py. It does not change any KernelBench/level1 task file, so it does not fix this root cause. Resolution stays found. No maintainer has commented on the issue, so maintainer_judgment is none."
+}

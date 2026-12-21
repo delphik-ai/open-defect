@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ScalingIntelligence/KernelBench/pull/189",
+  "repo": "scalingintelligence/kernelbench",
+  "source_type": "github_pr",
+  "github_number": 189,
+  "title": "fix(eval): avoid false-positive lock detection on 'lock' substrings (#181)",
+  "body": "Fixes #181.\n\nIn `eval_kernel_against_ref`, checking `\"lock\" in str(e)` falsely matched ordinary CUDA/Triton compile errors containing substrings such as `block_size`, `blockIdx`, or `deadlock`, causing the function to return `None` instead of recording the compile failure (and crashing `eval_from_generations.py`).\n\nThis PR replaces the raw substring check with a targeted word-boundary / lock-file pattern helper (`_is_compile_lock_error`) and adds unit tests covering both non-lock compile errors and real lock-contention messages.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/src/kernelbench/eval.py b/src/kernelbench/eval.py\nindex 3557dc948f8611..f1eec2263d8e9f 100644\n--- a/src/kernelbench/eval.py\n+++ b/src/kernelbench/eval.py\n@@ -8,6 +8,7 @@\n import linecache\n import os, subprocess\n import random\n+import re\n import sys\n import tempfile\n import traceback\n@@ -32,6 +33,18 @@\n KERNEL_BENCH_PATH = os.path.join(REPO_TOP_PATH, \"KernelBench\")\n \n \n+_LOCK_ERROR_RE = re.compile(\n+    r\"(?:\\block(?:ed)?\\b|\\blockfile\\b|lock\\s+file|fcntl|file\\s+lock|resource\\s+temporarily\\s+unavailable)\",\n+    re.IGNORECASE,\n+)\n+\n+\n+def _is_compile_lock_error(error: Exception) -> bool:\n+    \"\"\"Return True if an exception indicates a concurrent compilation lock/file error.\"\"\"\n+    msg = str(error)\n+    return bool(_LOCK_ERROR_RE.search(msg)) or \"No such file or directory\" in msg\n+\n+\n def get_error_name(e: Exception) -> str:\n     \"\"\"\n     Get the error name, for logging purposes\n@@ -527,7 +540,7 @@ def eval_kernel_against_ref(\n         )\n         # TODO: add metadata for compilation error (how to we get the compilation error message?)\n \n-        if \"lock\" in str(e) or \"No such file or directory\" in str(e):\n+        if _is_compile_lock_error(e):\n             # this is a lock file error, likely due to concurrent compilation\n             # this does not necessarily mean the compilation failed, but we should retry\n             print(\n@@ -909,4 +922,4 @@ def convert_to_serializable(obj):\n # if __name__ == \"__main__\":\n # fetch_kernel_from_database(\"kernelbench_prompt_v2_level_2\", 1, 1, \"http://localhost:9091\")\n # print(fetch_ref_arch_from_level_problem_id(\"2\", 1, with_name=True))\n-# Note: fetch_baseline_time is available in kernelbench.timing module\n\\ No newline at end of file\n+# Note: fetch_baseline_time is available in kernelbench.timing module\ndiff --git a/src/kernelbench/unit_tests/test_eval_lock_detection.py b/src/kernelbench/unit_tests/test_eval_lock_detection.py\nnew file mode 100644\nindex 00000000000000..9f8043bded775f\n--- /dev/null\n+++ b/src/kernelbench/unit_tests/test_eval_lock_detection.py\n@@ -0,0 +1,34 @@\n+import pytest\n+\n+from kernelbench.eval import _is_compile_lock_error\n+\n+\n+@pytest.mark.parametrize(\n+    \"msg\",\n+    [\n+        \"error: 'block_size' was not declared in this scope\",\n+        \"error: invalid blockIdx.x access\",\n+        \"error: undeclared identifier 'blockDim'\",\n+        \"deadlock detected in kernel launch\",\n+        \"clock() call failed during compilation\",\n+        \"operation blocked on stream\",\n+    ],\n+)\n+def test_non_lock_compile_errors_do_not_match(msg):\n+    assert not _is_compile_lock_error(RuntimeError(msg))\n+\n+\n+@pytest.mark.parametrize(\n+    \"msg\",\n+    [\n+        \"Failed to acquire lock file /tmp/torch_extensions/lock\",\n+        \"PermissionError: file lock unavailable\",\n+        \"fcntl.flock failed: Resource temporarily unavailable\",\n+        \"Error acquiring lockfile during build\",\n+        \"FileNotFoundError: [Errno 2] No such file or directory: '/tmp/build/lock'\",\n+        \"Build directory is locked by another process\",\n+        \"Could not acquire lock: timeout\",\n+    ],\n+)\n+def test_real_lock_and_missing_file_errors_match(msg):\n+    assert _is_compile_lock_error(RuntimeError(msg))\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-20T04:02:23Z",
+  "github_updated_at": "2026-12-20T04:02:23Z",
+  "github_author": "anshpratapsinghtomar02",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "kernelbench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "reviewed_at": "2026-12-21T00:51:14Z",
+  "benchmark_name": "kernelbench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "linked_defect_id": "kernelbench__scalingintelligence__kernelbench__issue-181",
+  "resolution": "fixing",
+  "summary": "Open fix PR for issue #181: eval_kernel_against_ref treats any compile error whose text contains the substring \"lock\" (e.g. block_size, blockIdx) as a retryable lock race and returns None, which crashes the batch evaluator. The PR replaces the substring test with a word-boundary/lock-file regex and adds unit tests, but keeps the \"No such file or directory\" match, so a missing-header compile error still returns None.",
+  "decision_note": "KernelBench is a single-benchmark repository with no tagged releases; the default branch (head 423217d9fda91e0c2d67e4a43bf62f96f6d104f1) is the current version. The default branch still has `if \"lock\" in str(e) or \"No such file or directory\" in str(e):` in the compile branch of eval_kernel_against_ref (https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/eval.py#L530), which returns None instead of KernelExecResult(compiled=False). This is the root cause already recorded and reproduced (L3) in the canonical defect from issue #181. PR #189 (\"Fixes #181\", head 6edf0596dacdd343ae4a9595eda78ab3dd4b769c, https://github.com/ScalingIntelligence/KernelBench/pull/189/commits/6edf0596dacdd343ae4a9595eda78ab3dd4b769c) adds _is_compile_lock_error with a regex that requires word boundaries around lock/locked/lockfile, plus fcntl and resource-temporarily-unavailable patterns, and unit tests showing block_size, blockIdx, blockDim, deadlock and clock no longer match. The helper still returns True for any \"No such file or directory\" message, so the missing-header half of the #181 claim is not addressed by this PR. The PR is open, has no comments or reviews, and comes from a non-member, so there is no maintainer judgment and the resolution stays fixing. It is linked as follow-up fix evidence alongside the earlier open fix PR #182.",
+  "checked_urls": [
+    "https://github.com/ScalingIntelligence/KernelBench/pull/189",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/189/commits/6edf0596dacdd343ae4a9595eda78ab3dd4b769c",
+    "https://github.com/ScalingIntelligence/KernelBench/issues/181",
+    "https://github.com/ScalingIntelligence/KernelBench/pull/182",
+    "https://github.com/ScalingIntelligence/KernelBench/blob/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/src/kernelbench/eval.py#L523-L547"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

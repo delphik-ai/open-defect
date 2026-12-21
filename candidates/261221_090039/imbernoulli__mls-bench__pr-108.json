@@ -1,0 +1,71 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Imbernoulli/MLS-Bench/pull/108",
+  "repo": "imbernoulli/mls-bench",
+  "source_type": "github_pr",
+  "github_number": 108,
+  "title": "quant-concept-drift: keep MTSDatasetH state in the label guard's dataset view",
+  "body": "Fixes #107.\n\n`_build_label_free_dataset()` built the `predict()` view with `copy.copy(real_ds)`. qlib's `Serializable.__getstate__` drops `_`-prefixed attributes, so for `MTSDatasetH`, which is what the task's own TRA baseline uses, the view lost `_index`/`_data`/`_label`/... and `prepare()` raised `AttributeError: 'MTSDatasetH' object has no attribute '_index'` in every setting.\n\n## Change\n\nThe view is now built with `object.__new__(type(real_ds))` + `__dict__.update(...)`, so it keeps all dataset state. When the dataset carries a `_label` ndarray (`MTSDatasetH`), the view gets an all-NaN copy, so it stays label-free just as the handler frames already do. The original dataset is not modified, so `generate_label()` and the backtest are unaffected. `DatasetH` behaves as before.\n\nThe same 7-line hunk is applied to the source and its six rendered copies:\n\n- `tasks/quant-concept-drift/scripts/_label_guard.py`\n- `harbor/tasks-{docker,daytona,modal}/mls-bench__quant-concept-drift/tests/{meta,eval}/scripts/_label_guard.py`\n\nIf you'd rather regenerate the Harbor copies with the render script, I'm happy to drop them from this PR.\n\n## Testing\n\n- `py_compile` passes on all 7 files.\n- Unit check against the real qlib `Serializable`, using a fake handler/dataset with the same attributes as `MTSDatasetH`:\n  - Before: `AttributeError` (the private attributes are gone).\n  - After: `_index` is kept, the view's `_label` is all NaN, the original `_label` is unchanged, and the handler's label columns are still NaN.\n- End to end on our side: with the patched guard, an `MTSDatasetH`-based submission that had scored 0 on all three settings now evaluates normally (3/3 settings succeed).\n",
+  "comments": [
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/pull/108#issuecomment-7891069064",
+      "user": "HuayuSha",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-20T17:18:28Z",
+      "updated_at": "2026-12-20T17:18:28Z",
+      "body": "@Imbernoulli Gentle ping — this fix still merges cleanly onto `main`; happy to adjust anything if needed whenever you have time to take a look. Thanks!",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/Imbernoulli/MLS-Bench/pull/108#issuecomment-7895414666",
+      "user": "Imbernoulli",
+      "author_association": "OWNER",
+      "created_at": "2026-12-20T22:02:44Z",
+      "updated_at": "2026-12-20T22:02:44Z",
+      "body": "Merged, thank you. I checked it against pyqlib 0.9.7: the old guard raises on `MTSDatasetH`, the patched one hands `predict()` identical feature batches with NaN labels, and the scorer still reads the real labels from the original dataset. The TRA baseline predicts through the view.",
+      "maintainer": true
+    }
+  ],
+  "linked_pr_diff": "diff --git a/harbor/tasks-daytona/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py b/harbor/tasks-daytona/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py\nindex 88ba3d562..769af57fd 100644\n--- a/harbor/tasks-daytona/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py\n+++ b/harbor/tasks-daytona/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py\n@@ -117,8 +117,13 @@ def _build_label_free_dataset(real_ds):\n         except Exception:\n             pass\n \n-    new_ds = copy.copy(real_ds)\n+    # qlib's Serializable.__getstate__ drops \"_\"-prefixed attributes, so\n+    # copy.copy would strip state such as MTSDatasetH._index; copy __dict__.\n+    new_ds = object.__new__(type(real_ds))\n+    new_ds.__dict__.update(real_ds.__dict__)\n     new_ds.handler = new_handler\n+    if isinstance(getattr(real_ds, \"_label\", None), np.ndarray):\n+        new_ds._label = np.full_like(real_ds._label, np.nan)\n     return new_ds\n \n \ndiff --git a/harbor/tasks-daytona/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py b/harbor/tasks-daytona/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py\nindex 88ba3d562..769af57fd 100644\n--- a/harbor/tasks-daytona/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py\n+++ b/harbor/tasks-daytona/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py\n@@ -117,8 +117,13 @@ def _build_label_free_dataset(real_ds):\n         except Exception:\n             pass\n \n-    new_ds = copy.copy(real_ds)\n+    # qlib's Serializable.__getstate__ drops \"_\"-prefixed attributes, so\n+    # copy.copy would strip state such as MTSDatasetH._index; copy __dict__.\n+    new_ds = object.__new__(type(real_ds))\n+    new_ds.__dict__.update(real_ds.__dict__)\n     new_ds.handler = new_handler\n+    if isinstance(getattr(real_ds, \"_label\", None), np.ndarray):\n+        new_ds._label = np.full_like(real_ds._label, np.nan)\n     return new_ds\n \n \ndiff --git a/harbor/tasks-docker/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py b/harbor/tasks-docker/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py\nindex 88ba3d562..769af57fd 100644\n--- a/harbor/tasks-docker/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py\n+++ b/harbor/tasks-docker/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py\n@@ -117,8 +117,13 @@ def _build_label_free_dataset(real_ds):\n         except Exception:\n             pass\n \n-    new_ds = copy.copy(real_ds)\n+    # qlib's Serializable.__getstate__ drops \"_\"-prefixed attributes, so\n+    # copy.copy would strip state such as MTSDatasetH._index; copy __dict__.\n+    new_ds = object.__new__(type(real_ds))\n+    new_ds.__dict__.update(real_ds.__dict__)\n     new_ds.handler = new_handler\n+    if isinstance(getattr(real_ds, \"_label\", None), np.ndarray):\n+        new_ds._label = np.full_like(real_ds._label, np.nan)\n     return new_ds\n \n \ndiff --git a/harbor/tasks-docker/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py b/harbor/tasks-docker/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py\nindex 88ba3d562..769af57fd 100644\n--- a/harbor/tasks-docker/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py\n+++ b/harbor/tasks-docker/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py\n@@ -117,8 +117,13 @@ def _build_label_free_dataset(real_ds):\n         except Exception:\n             pass\n \n-    new_ds = copy.copy(real_ds)\n+    # qlib's Serializable.__getstate__ drops \"_\"-prefixed attributes, so\n+    # copy.copy would strip state such as MTSDatasetH._index; copy __dict__.\n+    new_ds = object.__new__(type(real_ds))\n+    new_ds.__dict__.update(real_ds.__dict__)\n     new_ds.handler = new_handler\n+    if isinstance(getattr(real_ds, \"_label\", None), np.ndarray):\n+        new_ds._label = np.full_like(real_ds._label, np.nan)\n     return new_ds\n \n \ndiff --git a/harbor/tasks-modal/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py b/harbor/tasks-modal/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py\nindex 88ba3d562..769af57fd 100644\n--- a/harbor/tasks-modal/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py\n+++ b/harbor/tasks-modal/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py\n@@ -117,8 +117,13 @@ def _build_label_free_dataset(real_ds):\n         except Exception:\n             pass\n \n-    new_ds = copy.copy(real_ds)\n+    # qlib's Serializable.__getstate__ drops \"_\"-prefixed attributes, so\n+    # copy.copy would strip state such as MTSDatasetH._index; copy __dict__.\n+    new_ds = object.__new__(type(real_ds))\n+    new_ds.__dict__.update(real_ds.__dict__)\n     new_ds.handler = new_handler\n+    if isinstance(getattr(real_ds, \"_label\", None), np.ndarray):\n+        new_ds._label = np.full_like(real_ds._label, np.nan)\n     return new_ds\n \n \ndiff --git a/harbor/tasks-modal/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py b/harbor/tasks-modal/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py\nindex 88ba3d562..769af57fd 100644\n--- a/harbor/tasks-modal/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py\n+++ b/harbor/tasks-modal/mls-bench__quant-concept-drift/tests/meta/scripts/_label_guard.py\n@@ -117,8 +117,13 @@ def _build_label_free_dataset(real_ds):\n         except Exception:\n             pass\n \n-    new_ds = copy.copy(real_ds)\n+    # qlib's Serializable.__getstate__ drops \"_\"-prefixed attributes, so\n+    # copy.copy would strip state such as MTSDatasetH._index; copy __dict__.\n+    new_ds = object.__new__(type(real_ds))\n+    new_ds.__dict__.update(real_ds.__dict__)\n     new_ds.handler = new_handler\n+    if isinstance(getattr(real_ds, \"_label\", None), np.ndarray):\n+        new_ds._label = np.full_like(real_ds._label, np.nan)\n     return new_ds\n \n \ndiff --git a/tasks/quant-concept-drift/scripts/_label_guard.py b/tasks/quant-concept-drift/scripts/_label_guard.py\nindex 9eef5f974..020c69a9e 100644\n--- a/tasks/quant-concept-drift/scripts/_label_guard.py\n+++ b/tasks/quant-concept-drift/scripts/_label_guard.py\n@@ -113,8 +113,13 @@ def _build_label_free_dataset(real_ds):\n         except Exception:\n             pass\n \n-    new_ds = copy.copy(real_ds)\n+    # qlib's Serializable.__getstate__ drops \"_\"-prefixed attributes, so\n+    # copy.copy would strip state such as MTSDatasetH._index; copy __dict__.\n+    new_ds = object.__new__(type(real_ds))\n+    new_ds.__dict__.update(real_ds.__dict__)\n     new_ds.handler = new_handler\n+    if isinstance(getattr(real_ds, \"_label\", None), np.ndarray):\n+        new_ds._label = np.full_like(real_ds._label, np.nan)\n     return new_ds\n \n \n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-10-21T16:59:34Z",
+  "github_updated_at": "2026-12-20T22:02:44Z",
+  "github_author": "HuayuSha",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-20T20:32:39Z",
+  "github_merged_at": "2026-12-20T20:32:39Z",
+  "candidate_benchmark_names": [
+    "mls-bench-lite"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "mls-bench-lite",
+  "scope": "task_specific",
+  "task_names": [
+    "mls-bench/quant-concept-drift"
+  ],
+  "linked_defect_id": "mls-bench-lite__imbernoulli__mls-bench__issue-107",
+  "resolution": "fixed",
+  "summary": "PR #108 is the fix for the quant-concept-drift label guard defect reported in issue #107: _build_label_free_dataset() built the predict() view with copy.copy(real_ds), and qlib Serializable.__getstate__ drops underscore-prefixed attributes, so MTSDatasetH lost _index/_data/_label and prepare() raised AttributeError, failing every MTSDatasetH submission including the task TRA baseline. The PR builds the view with object.__new__ plus __dict__.update and gives it an all-NaN _label copy, in the source and all six rendered Harbor copies. It was merged on 2026-12-20.",
+  "decision_note": "Benchmark: quant-concept-drift is an MLS-Bench-Lite task (Harbor name mls-bench/quant-concept-drift), and the PR touches tasks/quant-concept-drift/scripts/_label_guard.py plus the six harbor/tasks-{docker,daytona,modal}/mls-bench__quant-concept-drift/tests/{eval,meta}/scripts/_label_guard.py copies. Same root cause as the existing record for issue #107 (copy.copy in the label guard strips MTSDatasetH private state); the PR body says \"Fixes #107\" and the existing record already lists this PR as evidence, so this is duplicate_evidence with resolution updated to fixed.\n\nL2 check: the PR diff replaces new_ds = copy.copy(real_ds) with object.__new__(type(real_ds)) + __dict__.update(real_ds.__dict__) and sets an all-NaN _label when real_ds._label is an ndarray. The fix commit 6c1402cf (https://github.com/imbernoulli/mls-bench/commit/6c1402cf1ce3b35f9d00d454dc10abaf566c8b89) is an ancestor of the default branch at 1bf379153e361834ae0d14b8328d037dd9c3222b, and all seven _label_guard.py files there use object.__new__ (e.g. line 118 of https://github.com/imbernoulli/mls-bench/blob/1bf379153e361834ae0d14b8328d037dd9c3222b/tasks/quant-concept-drift/scripts/_label_guard.py). The previous version at b873944 still had copy.copy (https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/quant-concept-drift/scripts/_label_guard.py). The owner Imbernoulli merged the PR on 2026-12-20 and commented that the old guard raises on MTSDatasetH under pyqlib 0.9.7 while the patched one gives predict() identical feature batches with NaN labels.",
+  "reviewed_at": "2026-12-21T00:17:08Z",
+  "checked_urls": [
+    "https://github.com/Imbernoulli/MLS-Bench/pull/108",
+    "https://github.com/Imbernoulli/MLS-Bench/pull/108#issuecomment-7895414666",
+    "https://github.com/Imbernoulli/MLS-Bench/issues/107",
+    "https://github.com/imbernoulli/mls-bench/commit/6c1402cf1ce3b35f9d00d454dc10abaf566c8b89",
+    "https://github.com/imbernoulli/mls-bench/blob/1bf379153e361834ae0d14b8328d037dd9c3222b/tasks/quant-concept-drift/scripts/_label_guard.py",
+    "https://github.com/imbernoulli/mls-bench/blob/1bf379153e361834ae0d14b8328d037dd9c3222b/harbor/tasks-modal/mls-bench__quant-concept-drift/tests/eval/scripts/_label_guard.py",
+    "https://github.com/imbernoulli/mls-bench/blob/b873944969c53b01e4ee6e843c77767b8c702485/tasks/quant-concept-drift/scripts/_label_guard.py"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/Imbernoulli/MLS-Bench/pull/108#issuecomment-7895414666",
+    "at": "2026-12-20T22:02:44Z",
+    "login": "Imbernoulli",
+    "quote": "Merged, thank you. I checked it against pyqlib 0.9.7: the old guard raises on `MTSDatasetH`"
+  }
+}

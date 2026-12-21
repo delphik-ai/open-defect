@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/logic-star-ai/swt-bench/issues/57",
+  "repo": "logic-star-ai/swt-bench",
+  "source_type": "github_issue",
+  "github_number": 57,
+  "title": "Cached gold/base test outputs are reused after the environment changes (cache path has no environment or run ID)",
+  "body": "### Describe the bug\n\nThe `gold_pre`, `gold_post`, `base_pre` and `base_post` outputs are cached across runs ([`run_evaluation.py#L177`](https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/run_evaluation.py#L177)), at a path built from the patch ID, the instance ID and a hash of the test directives only ([`#L189`](https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/run_evaluation.py#L189)):\n\n```\nrun_instance_swt_logs/<gold_pre|gold_post|base_pre|base_post>/<instance_id>/<sha256 of test directives>/\n```\n\nIf `test_output.txt` already exists there, the run is skipped ([`#L215`](https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/run_evaluation.py#L215)), and the report reads the same paths ([`#L412`](https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/run_evaluation.py#L412)). Nothing about the environment (env or instance image hash) is part of the path. So after the environment changes, for example a changed install spec, which gives a new env hash and new images, later runs are graded against outputs produced in the old environment, with no warning.\n\nIt is also hard to spot: [`#L209-L213`](https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/run_evaluation.py#L209-L213) rewrite `exec_spec.json` with the current spec before the cache check, so the folder describes the new environment while `test_output.txt` comes from the old one.\n\nNote: `get_log_dir` is `get_log_dir(run_id, patch_id, instance_id)` ([`utils.py#L53`](https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/utils.py#L53)), but line 189 passes `(patch_id, instance_id, directive_hash)`. I'm not sure whether leaving out the run ID is intentional (to reuse gold/base outputs across runs) or not.\n\n**Question:** which fix would you prefer?\n1. Add the run ID to the path (no reuse across runs).\n2. Add the instance image key, which already contains the env hash, to the path, so outputs are reused only when the image is identical.\n3. Keep the path, store the image key next to the cached output, and re-run when it differs.\n4. At minimum, log a warning whenever a cached output is used.\n\nI'd lean towards 2, but I'm happy to implement whichever you prefer once you've had a look.\n\n### Steps/Code to Reproduce\n\nOn `be12d4c` (plus local changes to install specs only):\n1. Run gold for an instance: `python -m src.main --dataset_name princeton-nlp/SWE-bench_Lite --split dev --predictions_path gold --max_workers 1 --run_id r1 --instance_ids <id>`\n2. Change that instance's environment, e.g. a package version in its install spec in `src/constants.py`. The env hash changes, so new images are built.\n3. Run the same command with `--run_id r2`.\n4. `ls -l --time-style=full-iso run_instance_swt_logs/{gold_pre,gold_post,base_pre,base_post}/<id>/*/test_output.txt`\n\n### Expected Results\n\nIn step 3, the four gold/base outputs are regenerated in the new environment (or at least a warning says cached outputs from a different environment are being used).\n\n### Actual Results\n\nThe four outputs keep their timestamps from step 1, and run r2 is graded against them.\n\nThis happened in my runs. After pinning package versions for 11 SWE-bench Lite dev instances (pvlib ×5, pydicom ×5, pyvista-4315), their env hashes changed (e.g. pvlib-1072: `88a97955…` → `f97a5a4b…`, [hash table](https://github.com/vnktadithya/Repro-Agent/blob/96e324795320caf550a99588dea69e9da740ba31/kill_criteria/evidence/pins-2026-12-03/hashes_pinned.txt)). The next two runs still used the cached gold/base outputs written on Dec 1 by the old, broken environments, none of which have a pytest summary line ([table](https://github.com/vnktadithya/Repro-Agent/blob/96e324795320caf550a99588dea69e9da740ba31/kill_criteria/evidence/gold-2026-12-04/cache_diag.txt)). Both runs exited 0 and reported all instances resolved. After I moved those folders aside and re-ran, all 44 outputs were regenerated in the new environments ([table](https://github.com/vnktadithya/Repro-Agent/blob/96e324795320caf550a99588dea69e9da740ba31/kill_criteria/evidence/gold-2026-12-04/cache_diag_after.txt)):\n\n```\n                          gold_pre       gold_post      base_pre       base_post\nbefore: pvlib-1072        12-01 14:38 N  12-01 14:39 N  12-01 14:39 N  12-01 14:40 N\nafter:  pvlib-1072        12-04 05:21 S  12-04 05:21 S  12-04 05:21 S  12-04 05:22 S\n```\n(mtime UTC; S/N = pytest summary line present / absent)\n\n### System Information\n\n- swt-bench 1.0.1 (pyproject version), commit be12d4c\n- Reproduced on a clean clone: Linux, Python 3.13\n- First seen on: WSL2 Ubuntu 24.04.5 LTS, Python 3.12.3",
+  "comments": [
+    {
+      "url": "https://github.com/logic-star-ai/swt-bench/issues/57#issuecomment-7877512345",
+      "user": "vnktadithya",
+      "author_association": "NONE",
+      "created_at": "2026-12-20T00:30:45Z",
+      "updated_at": "2026-12-20T00:30:45Z",
+      "body": "@nielstron when you get a chance, could you say which of the four options in the description you'd prefer for the cache key? Whether reusing gold/base outputs across runs is intended decides between them. I'll wait for your call before opening a PR.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-20T00:28:00Z",
+  "github_updated_at": "2026-12-20T00:30:45Z",
+  "github_author": "vnktadithya",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swtbench-verified"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "swtbench-verified",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swtbench-verified__logic-star-ai__swt-bench__issue-57",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "SWT-Bench reuses cached gold/base test outputs after the evaluation environment changes",
+  "summary": "SWT-Bench caches the `gold_pre`, `gold_post`, `base_pre` and `base_post` test outputs across runs under `run_instance_swt_logs/<patch_id>/<instance_id>/<sha256 of test directives>/` and skips test execution whenever `test_output.txt` exists there. The path omits the run ID and the environment or instance image key. When an install spec changes, as it did between releases 1.0.1 and 1.1.0 or when dependencies are pinned locally, later runs use gold/base outputs from the old images without a warning. Meanwhile, SWT-Bench rewrites `exec_spec.json` in the same directory to describe the new image. The defect is present in every release and on master at `be12d4c`. There is no fix yet.",
+  "decision_note": "At commit be12d4c8e7a5315a6bd60b0cad72736e96a4af3e on master, the harness marks `gold_pre`, `gold_post`, `base_pre` and `base_post` as cached and builds their log directory with `get_log_dir(patch_id, instance_id, sha256(test directives))`. The path omits the run ID and the environment or instance image key. https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/run_evaluation.py#L177-L190\n\nThe evaluation rewrites `exec_spec.json` with the current spec, then returns the existing `test_output.txt` without starting a container. The report reads from the same paths. https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/run_evaluation.py#L209-L216 https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/run_evaluation.py#L404-L413\n\nThe `caching_log_dir` flags deliberately enable caching. The instance image key combines the environment and instance hashes, but the cache path omits it and the harness still considers old outputs eligible for reuse after an environment change. https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/exec_spec.py#L136-L160\n\nBetween releases 1.0.1 and 1.1.0, the install specs changed the scikit-learn package pins, the Flask setuptools pin and the Sphinx tox pins. These changes produce new environment hashes and images. Upgrading while keeping `run_instance_swt_logs/` makes grading use the old images' gold/base outputs for those instances, even though `exec_spec.json` describes the new image. The gold/base outputs determine which tests count as fail-to-pass, so stale outputs can change resolved and coverage results without a warning. https://github.com/logic-star-ai/swt-bench/compare/1.0.1...1.1.0\n\nThe reproduction script stubs `docker.from_env` and `start_container`, writes `test_output.txt` at the `gold_post` path computed as on line 189 for an `ExecSpec`-like object with instance image key `exec.eval.x86_64.OLDENV.abc`, then calls `run_eval_exec_spec` for the same instance with key `exec.eval.x86_64.NEWENV.abc`. The reproduction needs neither a task image nor a Docker daemon for the evaluation itself.\n\n```bash\ndocker run --rm python:3.12 bash -c \"mkdir -p /s /w && cd /s && curl -sSL https://codeload.github.com/logic-star-ai/swt-bench/tar.gz/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e | tar xz --strip-components=1 && pip install -q docker tqdm unidiff python-dotenv fire editdistance GitPython requests datasets tabulate && python repro.py\"\n```\n\nBoth calls returned the same `gold_post/scikit-learn__scikit-learn-13142/1e37cee0.../test_output.txt` with the `OLDENV` output. The harness rewrote `exec_spec.json` with the `NEWENV` key and started 0 containers. This demonstrates cache reuse. An end-to-end Docker run across two install-spec versions and the size of any effect on published scores remain open. The reporter's linked evidence for SWE-bench Lite dev with local spec pins shows stale outputs carried forward and runs reported as resolved. The reporter is waiting for a maintainer to choose among four fixes. There is no maintainer reply or fix PR. https://github.com/logic-star-ai/swt-bench/issues/57\n\nThe harness is shared across SWT-Bench splits, including SWT-Bench Verified. No other record covers result caching. Issue 55 concerns image cleanup and has no other record. https://github.com/logic-star-ai/swt-bench/issues/55",
+  "reviewed_at": "2026-12-21T01:14:00Z",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "checked_urls": [
+    "https://github.com/logic-star-ai/swt-bench/issues/57",
+    "https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/run_evaluation.py#L177-L190",
+    "https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/run_evaluation.py#L209-L216",
+    "https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/run_evaluation.py#L404-L413",
+    "https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/utils.py#L53-L55",
+    "https://github.com/logic-star-ai/swt-bench/blob/be12d4c8e7a5315a6bd60b0cad72736e96a4af3e/src/exec_spec.py#L136-L160",
+    "https://github.com/logic-star-ai/swt-bench/compare/1.0.1...1.1.0",
+    "https://github.com/logic-star-ai/swt-bench/issues/55"
+  ]
+}

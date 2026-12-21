@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Tencent-Hunyuan/CL-bench/issues/30",
+  "repo": "tencent-hunyuan/cl-bench",
+  "source_type": "github_issue",
+  "github_number": 30,
+  "title": "Solving Rate is computed over graded rows only: failed judge calls are dropped, though labelled \"counted as score 0\"",
+  "body": "**Problem.** In `eval.py` (at f7764d2), when every judge retry fails, `process_single_item` (L203–212) builds a row with `\"grading_rationale\": \"API call failed (counted as score 0)\"` and `\"score\": 0`, but returns it with an error. Both the single- and multi-worker loops (L336–360) then write only rows without an error, so the failed task never reaches the output file. `calculate_statistics` (L376 onward) computes\n\n```python\ntotal = len(data)              # rows in the graded file\nsolving_rate = score_1 / total\n```\n\nso the rate is over graded rows, not over the dataset, and the \"counted as score 0\" label is not what happens. The only trace is the `Failed: N` count in the console log; the `*_graded.jsonl` that leaderboard submissions are based on carries no record of the missing tasks.\n\n**Reproduction** with the repo's own `calculate_statistics` on a run of 100 tasks where 40 are solved, 40 unsolved and 20 judge calls failed:\n\n```\nTotal samples: 80\nScore 1: 40\nSolving Rate: 0.5000 (40/80)\n```\n\nCounting the 20 failures as 0, as the label says, gives 40/100 = 0.40. If failures are not random, the excluded tasks are not a random sample either; moderation rejections of the judge prompt (#26) depend on task content, so two models can end up scored on different task subsets.\n\n**Suggested fix.**\n1. Write the failed row too (keep `score: 0` or use `score: null` with an `error` field), so the graded file has one row per task.\n2. In `calculate_statistics`, divide by the number of tasks in the input file, and print the number of ungraded tasks next to the Solving Rate (and refuse to print a rate, or flag it, when any task is ungraded).\n3. For leaderboard submissions, check that the graded file covers every task id.\n\nJudge failures that silently leave the denominator are one of the failure classes I keep finding in LLM-judge benchmarks (here the label even says the opposite of what the code does). Happy to open a PR with these changes and a test for the case above.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-20T01:03:39Z",
+  "github_updated_at": "2026-12-20T01:03:39Z",
+  "github_author": "Lakshmi-Chakradhar-Vijayarao",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "cl-bench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "cl-bench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "cl-bench__tencent-hunyuan__cl-bench__issue-30",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "Official CL-bench eval.py omits tasks with failed judge calls from the Solving Rate denominator despite assigning them a score of 0",
+  "summary": "In the official eval.py, when all judge retries fail (API error or unparseable judge output), process_single_item builds a row labelled \"counted as score 0\" but returns it with an error, and both worker loops write only error-free rows to the graded JSONL. calculate_statistics then divides score-1 rows by the number of rows in the graded file, so the reported Solving Rate is computed over graded tasks only and failed tasks silently leave the denominator, inflating the score (e.g. 40 solved, 40 unsolved, 20 judge failures reports 0.50 instead of 0.40).",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "decision_note": "This defect affects the official CL-bench scoring script on the default branch at commit f7764d2. After the last retry, `process_single_item` returns `(idx, result, \"API call failed\")` with score 0 (https://github.com/tencent-hunyuan/cl-bench/blob/f7764d281614a052a35255fb0f2abe8d636d5b3c/eval.py#L197-L212). The JSON parse failure path does the same (https://github.com/tencent-hunyuan/cl-bench/blob/f7764d281614a052a35255fb0f2abe8d636d5b3c/eval.py#L239-L248). The single- and multi-worker loops call `append_jsonl` only when `error` is falsy (https://github.com/tencent-hunyuan/cl-bench/blob/f7764d281614a052a35255fb0f2abe8d636d5b3c/eval.py#L336-L360). `calculate_statistics` uses the number of entries in the graded file as the denominator (https://github.com/tencent-hunyuan/cl-bench/blob/f7764d281614a052a35255fb0f2abe8d636d5b3c/eval.py#L377-L394).\n\nThe reproduction runs the unmodified `eval.py` from f7764d2 through its own `main()` without network access using `python repro.py`. The script stubs `openai` and `tqdm` and replaces `call_judge_api` with a stub returning `{\"Overall Score\": 1}` for 40 tasks, `{\"Overall Score\": 0}` for 40, and `None` for 20 failed calls on a 100-task input. The driver invokes the evaluator as follows.\n\n```python\nimport eval; eval.call_judge_api = stub; sys.argv = [\"eval.py\", \"--input\", \"in.jsonl\", \"--output\", \"out.jsonl\"]; eval.main()\n```\n\nThe script printed `Success: 80, Failed: 20`, `Total samples: 80` and `Solving Rate: 0.5000 (40/80)`. The graded file contains 80 entries. Counting failures as 0, as the grading rationale says, gives 0.40. One execution of the same script did not return within 10 minutes. The script has no dependencies beyond the stubbed modules and can be run in a clean container.\n\n```bash\ndocker run --rm --network none -v $PWD:/work -w /work python:3.11-slim python repro.py\n```\n\nRerunning `eval.py` retries the missing task IDs. The printed Solving Rate and the graded file never flag the missing tasks. Issue #26 concerns moderation rejection of the judge prompt, which can trigger the failures dropped from the denominator. Commit f7764d2 fixed that moderation issue. No other CL-bench thread reports this denominator defect. Issue #30 remains open, with no maintainer reply, fix PR or fix commit.",
+  "reviewed_at": "2026-12-21T00:55:48Z",
+  "checked_urls": [
+    "https://github.com/Tencent-Hunyuan/CL-bench/issues/30",
+    "https://github.com/tencent-hunyuan/cl-bench/blob/f7764d281614a052a35255fb0f2abe8d636d5b3c/eval.py#L197-L212",
+    "https://github.com/tencent-hunyuan/cl-bench/blob/f7764d281614a052a35255fb0f2abe8d636d5b3c/eval.py#L336-L360",
+    "https://github.com/tencent-hunyuan/cl-bench/blob/f7764d281614a052a35255fb0f2abe8d636d5b3c/eval.py#L377-L394",
+    "https://github.com/Tencent-Hunyuan/CL-bench/issues/26",
+    "https://github.com/tencent-hunyuan/cl-bench/commit/f7764d281614a052a35255fb0f2abe8d636d5b3c"
+  ]
+}
