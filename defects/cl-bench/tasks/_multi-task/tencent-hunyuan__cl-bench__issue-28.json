@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "cl-bench__tencent-hunyuan__cl-bench__issue-28",
+  "benchmark_name": "cl-bench",
+  "scope": "task_specific",
+  "task_names": [
+    "07c1014f-eeb6-4107-a176-8d55e86749d2",
+    "d31b97eb-8c7b-4f39-b8f8-051f481e0ffd"
+  ],
+  "resolution": "found",
+  "title": "CL-bench supplies an incorrect BMW vehicle count in two task histories",
+  "summary": "Two released CL-bench tasks include a prior assistant answer that counts six petrol BMWs with manual transmission and mileage above 151,747 km. The supplied BMW-056-12 table contains ten matching rows, and the official GPT-5.1 High evaluator rejected the recovered answer on the count criterion in both sampled runs.",
+  "canonical_source_url": "https://github.com/Tencent-Hunyuan/CL-bench/issues/28",
+  "evidence_urls": [
+    "https://github.com/Tencent-Hunyuan/CL-bench/issues/28",
+    "https://github.com/tencent-hunyuan/cl-bench/blob/f7764d281614a052a35255fb0f2abe8d636d5b3c/README.md#L83-L117",
+    "https://github.com/tencent-hunyuan/cl-bench/blob/f7764d281614a052a35255fb0f2abe8d636d5b3c/eval.py",
+    "https://huggingface.co/datasets/tencent/CL-bench/blob/b28a5832a09b0d96c0cf4c22e90d7c60ede25b80/CL-bench.jsonl",
+    "https://github.com/Tencent-Hunyuan/CL-bench/issues/26",
+    "https://github.com/Tencent-Hunyuan/CL-bench/issues/30"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-10-16T05:14:33Z",
+  "last_reviewed_at": "2026-12-21T09:57:55Z",
+  "decision_note": "Issue #28 concerns the original 1,899-task CL-bench release documented in arXiv:2602.03587. Figure 2 and section 3.3 describe prior assistant turns as reference solutions for sequential tasks. The issue has no maintainer acknowledgment or judgment, and there is no upstream fix. A clean Python container downloaded the pinned public dataset and evaluator and loaded all five sampled tasks. [CL-bench paper](https://arxiv.org/html/2602.03587v1)\n\nExact conversation-prefix matching recovered 621 distinct prior answers across 351 contexts and 941 matching assistant-message occurrences, with no unmatched occurrences or conflicting answers. The official GPT-5.1 High evaluator graded a deterministic five-task sample drawn by ascending SHA-256 of the defect ID concatenated with the earlier task ID. The two scored runs returned 1/5 and 0/5 full passes, with all five tasks graded each time. The changed verdict was for `b05a7f80-e6fd-4c98-9fb1-e0acb9198b1b`, for which the second run returned five judgments for three supplied rubrics. These runs corroborate low full-rubric agreement in the sample. The five-task sample leaves the reported 127/621 population result undetermined.\n\nThe published dataset contains exactly two task histories with the incorrect BMW-056-12 reference answer, `d31b97eb-8c7b-4f39-b8f8-051f481e0ffd` and `07c1014f-eeb6-4107-a176-8d55e86749d2`. The answer recovered for earlier task `90c786a3-3669-4dfa-8b34-c46774f6c2f9` says six petrol cars have manual transmissions and mileage strictly above 151,747 km. A direct filter of the supplied CSV gives ten, matching rubric 2. The official evaluator scored the recovered answer 0, failing rubric 2 and passing the other five rubrics in both scored runs. The other sampled rubric failures leave open whether they share a common cause and how much they affect follow-up scores. [Published dataset](https://huggingface.co/datasets/tencent/CL-bench/blob/b28a5832a09b0d96c0cf4c22e90d7c60ede25b80/CL-bench.jsonl)\n\nThe reproduction requires an OpenAI API key authorized for GPT-5.1.\n\n```bash\ndocker run --rm -i -e OPENAI_API_KEY -w /audit python:3.12-slim python - <<'PY'\nimport csv\nimport hashlib\nimport json\nimport subprocess\nimport sys\nfrom urllib.request import urlopen\n\ndataset = \"https://huggingface.co/datasets/tencent/CL-bench/resolve/b28a5832a09b0d96c0cf4c22e90d7c60ede25b80/CL-bench.jsonl\"\nevaluator = \"https://raw.githubusercontent.com/tencent-hunyuan/cl-bench/f7764d281614a052a35255fb0f2abe8d636d5b3c/eval.py\"\nwith urlopen(dataset) as response:\n    rows = [json.loads(line) for line in response if line.strip()]\nby_id = {row[\"metadata\"][\"task_id\"]: row for row in rows}\ndef key(row, messages):\n    return row[\"metadata\"][\"context_id\"], tuple((m[\"role\"], m[\"content\"].replace(\"<|task|>\", \"\")) for m in messages)\nindex = {key(row, row[\"messages\"]): row[\"metadata\"][\"task_id\"] for row in rows}\nanswers = {}\nusers_of_answer = {}\nfor row in rows:\n    for position, message in enumerate(row[\"messages\"]):\n        if message[\"role\"] == \"assistant\":\n            prior = index[key(row, row[\"messages\"][:position])]\n            assert answers.setdefault(prior, message[\"content\"]) == message[\"content\"]\n            users_of_answer.setdefault(prior, set()).add(row[\"metadata\"][\"task_id\"])\nseed = \"cl-bench__tencent-hunyuan__cl-bench__issue-28\"\nsample = sorted(answers, key=lambda task: hashlib.sha256((seed + task).encode()).digest())[:5]\nprint(len(rows), len(answers), sum(map(len, users_of_answer.values())), sample, flush=True)\ntask = \"90c786a3-3669-4dfa-8b34-c46774f6c2f9\"\ncontext = by_id[task][\"messages\"][1][\"content\"]\ntable = context.split(\"[Model,Year,Region,Color,Fuel_Type,Transmission,Engine_Size_L,Mileage_KM,Price_USD,Sales_Volume,Sales_Classification\\n\", 1)[1].split(\"]\", 1)[0]\ncars = [row for row in csv.reader(table.splitlines()) if len(row) == 11 and row[4:6] == [\"Petrol\", \"Manual\"] and int(row[7]) > 151747]\nprint(\"BMW qualifying rows:\", len(cars), \"history says six:\", \"There are **6**\" in answers[task], \"supplied to:\", sorted(users_of_answer[task]), flush=True)\nassert len(cars) == 10 and \"There are **6**\" in answers[task]\nwith open(\"sample.jsonl\", \"w\") as output:\n    for task in sample:\n        row = by_id[task]\n        print(json.dumps(dict(metadata=row[\"metadata\"], rubrics=row[\"rubrics\"], model_output=answers[task])), file=output)\nwith urlopen(evaluator) as response, open(\"eval.py\", \"wb\") as output:\n    output.write(response.read())\nsubprocess.run([sys.executable, \"-m\", \"pip\", \"install\", \"-q\", \"openai==2.15.0\"], check=True)\nsubprocess.run([sys.executable, \"eval.py\", \"--input\", \"sample.jsonl\", \"--output\", \"scores.jsonl\", \"--judge-model\", \"gpt-5.1\", \"--reasoning-effort\", \"high\", \"--workers\", \"5\", \"--max-retries\", \"1\"], check=True)\nwith open(\"scores.jsonl\") as scores:\n    outcomes = {row[\"idx\"]: (row[\"score\"], row[\"requirement_status\"]) for row in map(json.loads, scores)}\nassert set(outcomes) == set(sample), outcomes\nfor task in sample:\n    print(task, outcomes[task])\nPY\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "ASeaChange-wang",
+    "association": "NONE",
+    "source_url": "https://github.com/Tencent-Hunyuan/CL-bench/issues/28",
+    "reported_at": "2026-10-16T05:14:33Z"
+  }
+}

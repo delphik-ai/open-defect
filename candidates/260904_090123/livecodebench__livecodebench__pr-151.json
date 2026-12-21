@@ -18,13 +18,40 @@
   "candidate_benchmark_names": [
     "livecodebench"
   ],
-  "terminal_status": "unverified",
+  "terminal_status": "confirmed",
   "audit_level": "L3",
-  "decision_note": "L3 required because the PR makes a high-fanout claim that every Llama-3-style evaluation can fail for users without access to a gated Hugging Face tokenizer, and there is no maintainer acknowledgement, merged fix, regression test on main, or other social proof. Source-read confirmed current LiveCodeBench main hardcodes AutoTokenizer.from_pretrained(\"meta-llama/Meta-Llama-3-8B-Instruct\") for LMStyle.LLaMa3, and the PR diff adds an override. L3 reproduction was attempted with a temporary /tmp venv command to install transformers and call AutoTokenizer.from_pretrained for that repo, but python3 -m venv hung in ensurepip for over three minutes and was interrupted before the claimed HTTP 403 behavior could be observed. Without valid L3 reproduction, this candidate cannot be counted as confirmed.",
-  "reviewed_at": "2026-09-04T00:08:30Z",
+  "decision_note": "The public LiveCodeBench `release_v6` source already contained the same hardcoded tokenizer load as the default branch. The documented local-model option changes the model and tokenizer used by vLLM. The shared code-generation formatter separately calls `AutoTokenizer.from_pretrained` for `meta-llama/Meta-Llama-3-8B-Instruct` before rendering a prompt. [Release formatter](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/prompts/code_generation.py#L253-L276) · [Default-branch formatter](https://github.com/LiveCodeBench/LiveCodeBench/blob/a12f7ebe45f58037ce8e8308e2ad87e587ecd445/lcb_runner/prompts/code_generation.py#L253-L276)\n\nIn a clean CPU container, the registered Llama 3.1 Instruct style was tested on one synthetic prompt with no dataset task IDs. The public Llama 3.1 tokenizer loaded and rendered successfully. Without Hugging Face credentials, the release formatter raised `GatedRepoError` with HTTP 401 for the hardcoded repository's `config.json` before model inference. PR #151 reports HTTP 403 for users without repository access, and the anonymous test reproduced the same gated-repository failure. The open PR's formatter rendered the assistant prompt with `LCB_LLAMA3_TOKENIZER` pointing to the local control tokenizer.\n\nThe following command reproduces the prompt-formatting results.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.11-slim sh -s <<'SH'\nset -eu\nexport HF_HOME=\"$(mktemp -d)\" HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_HUB_DISABLE_XET=1\nunset HF_TOKEN HUGGING_FACE_HUB_TOKEN LCB_LLAMA3_TOKENIZER\npython -m pip install -q transformers==4.51.3 huggingface-hub==0.30.2 datasets==3.5.0 jinja2==3.1.6\nfor rev in 28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24 ddee1a53c1b6fdb3650cb88beac5578538beeac8; do\n  mkdir \"$rev\"\n  python -c \"from urllib.request import urlretrieve; urlretrieve('https://codeload.github.com/LiveCodeBench/LiveCodeBench/tar.gz/$rev', 'source.tar.gz')\"\n  tar xzf source.tar.gz --strip-components=1 -C \"$rev\"\ndone\ncd 28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24\npython - <<'PY'\nimport os\nimport runpy\nfrom http import HTTPStatus\nfrom types import SimpleNamespace\nfrom urllib.request import urlopen\nfrom huggingface_hub.errors import GatedRepoError\nfrom lcb_runner.lm_styles import LanguageModelStore\nformat_prompt_generation = runpy.run_path('lcb_runner/prompts/code_generation.py')['format_prompt_generation']\nfrom transformers import AutoTokenizer\n\nmodel = 'meta-llama/Llama-3.1-8B-Instruct'\nstyle = LanguageModelStore[model].model_style\nquestion = SimpleNamespace(question_content='Print the input integer.', starter_code='')\nrepo = 'NousResearch/Meta-Llama-3.1-8B-Instruct'\nfor name in ('tokenizer.json', 'tokenizer_config.json', 'special_tokens_map.json'):\n    with urlopen(f'https://huggingface.co/{repo}/resolve/d10aef7999a2b5ba950ab3974312feeedbfe0b77/{name}', timeout=60) as response:\n        os.makedirs('control-tokenizer', exist_ok=True)\n        with open(f'control-tokenizer/{name}', 'wb') as f:\n            f.write(response.read())\ncontrol = AutoTokenizer.from_pretrained('control-tokenizer', use_fast=False)\nassert control.apply_chat_template([{'role': 'user', 'content': 'Template check'}], tokenize=False, add_generation_prompt=True)\nprint('Public Llama 3.1 tokenizer loaded and rendered', flush=True)\ntry:\n    format_prompt_generation(question, style)\nexcept OSError as error:\n    cause = error\n    while cause is not None and not isinstance(cause, GatedRepoError):\n        cause = cause.__cause__ or cause.__context__\n    assert isinstance(cause, GatedRepoError), str(error)\n    assert cause.response.status_code in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN)\n    assert 'meta-llama/Meta-Llama-3-8B-Instruct' in cause.response.url\n    print('Upstream formatter:', type(cause).__name__, cause.response.status_code, cause.response.url, flush=True)\nelse:\n    raise AssertionError('Expected gated tokenizer failure')\nos.environ['LCB_LLAMA3_TOKENIZER'] = 'control-tokenizer'\npatched = runpy.run_path('../ddee1a53c1b6fdb3650cb88beac5578538beeac8/lcb_runner/prompts/code_generation.py')['format_prompt_generation']\nprompt = patched(question, style)\nassert 'Print the input integer.' in prompt and '<|start_header_id|>assistant<|end_header_id|>' in prompt\nprint('PR formatter rendered the assistant prompt with the local tokenizer')\nPY\nSH\n```",
+  "reviewed_at": "2026-12-21T09:54:18Z",
   "checked_urls": [
     "https://github.com/LiveCodeBench/LiveCodeBench/pull/151",
-    "https://github.com/LiveCodeBench/LiveCodeBench/blob/main/lcb_runner/prompts/code_generation.py",
-    "https://github.com/LiveCodeBench/LiveCodeBench/blob/main/lcb_runner/lm_styles.py"
-  ]
+    "https://github.com/LiveCodeBench/LiveCodeBench/commit/ddee1a53c1b6fdb3650cb88beac5578538beeac8",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/a12f7ebe45f58037ce8e8308e2ad87e587ecd445/README.md",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/a12f7ebe45f58037ce8e8308e2ad87e587ecd445/lcb_runner/prompts/code_generation.py#L253-L276",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/README.md#L65-L76",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/prompts/code_generation.py#L253-L276",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/runner/scenario_router.py#L50-L61",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/runner/base_runner.py#L173-L180",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/runner/vllm_runner.py#L12-L23",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/lm_styles.py#L112-L119",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/uv.lock",
+    "https://huggingface.co/datasets/livecodebench/code_generation_lite/commit/37b11cddce9cc3493ef7550ad422633ffe9f6a7f",
+    "https://huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct/resolve/main/config.json",
+    "https://huggingface.co/NousResearch/Meta-Llama-3.1-8B-Instruct/tree/d10aef7999a2b5ba950ab3974312feeedbfe0b77"
+  ],
+  "github_author_maintainer": false,
+  "benchmark_name": "livecodebench",
+  "scope": "benchmark_level",
+  "linked_defect_id": "livecodebench__livecodebench__livecodebench__pr-151",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "LiveCodeBench Llama 3 code generation fails without access to a hardcoded tokenizer",
+  "summary": "LiveCodeBench's shared Llama 3 code-generation formatter tries to download a gated Meta Llama 3 tokenizer even when the evaluator uses a local checkpoint. Without access to that separate repository, prompt construction fails before inference.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
 }

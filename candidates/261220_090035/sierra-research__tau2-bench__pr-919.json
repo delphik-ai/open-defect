@@ -30,17 +30,35 @@
     "tau-bench"
   ],
   "github_author_maintainer": false,
-  "terminal_status": "unverified",
+  "terminal_status": "confirmed",
+  "benchmark_name": "tau-bench",
   "audit_level": "L3",
-  "decision_note": "Benchmark: tau-bench (the v2.0.0 release ships the voice full-duplex harness, and its default OpenAI Realtime path streams caller audio in 20 ms packets because send_audio_instant defaults to False). PR #919 is an open, unreviewed fix by an outside contributor for issue #924. The only comment is Cursor Bugbot output. There is no maintainer comment, review, merge or upstream test, so there is no social proof.\n\nSource check (L2): `DiscreteTimeAdapter._send_audio_chunked` awaits each packet write and then sleeps a full 20 ms interval. This code is identical at v2.0.0 (https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/adapter.py) and at current main (https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/voice/audio_native/adapter.py#L349-L372). The OpenAI `_execute_tick` gathers this sender with a receive call bounded by the nominal tick deadline (https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/voice/audio_native/openai/discrete_time_adapter.py#L218-L238). So the packet period is at least 20 ms plus write and wake-up time, and the sender can outlast the receive window. That arithmetic is true by construction. The fake-clock script in #924 injects a 3 ms write and a 1 ms wake-up delay and only restates it, so running it would not establish more.\n\nWhat is not shown is that this is a benchmark defect: that it changes a reward, a scored trajectory or a reported metric. With real sockets, the per-packet overhead is environment-dependent, and the issue states that live task-success impact is unmeasured. Events that arrive after the receive window are left for the next tick rather than shown as dropped. The harness also has no strict wall-clock guarantee between ticks (user-simulator and tool work already run between ticks). This is a high-fanout harness claim with no social proof, so L3 is required. A meaningful L3 needs live OpenAI Realtime runs (API credentials and cost) comparing interaction timing and rewards at v2.0.0 against PR #919 head (90dc0a5f5e2ab3ad009ab4ad0ce3052aafe513e5). That was not possible in this session, so the defect claim stays unverified.",
-  "reviewed_at": "2026-12-20T02:58:36Z",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__pr-919",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "OpenAI Realtime audio writes delay packet starts past the voice tick deadline",
+  "summary": "In the τ-bench v2.0.0 full-duplex voice harness, the default OpenAI Realtime sender sleeps a full 20 ms after each packet write, adding write and scheduler delay to the packet interval. The receiver stops at the nominal tick deadline even if sending is still underway, so an event that arrives during the same audio exchange can be left out of that tick.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "decision_note": "The affected code ships in the public τ-bench v2.0.0 voice harness and is shared by tasks using the standard non-instant OpenAI Realtime adapter. The released sender waits for each write and then sleeps a full packet interval (https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/adapter.py#L349-L372). The released receiver uses the remaining nominal tick budget independently of sender completion (https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/openai/discrete_time_adapter.py#L218-L242). The same scheduling logic is present on the default branch. PR #919 is open with no human maintainer judgment. No other record covers this scheduling error.\n\nThe two public packet-deadline cases and the exchange regression ran in a clean Linux AMD64 Python 3.12 container. The fixtures exercised the shared adapter with 160-byte and 960-byte packets and a simulated provider. No dataset tasks ran.\n\nAll three cases failed on v2.0.0 and passed on the pinned PR revision. With 3 ms of simulated write time and 1 ms of wake-up delay, both release cases preserved byte order but started packets 24 ms apart. The tenth packet started at 216 ms, beyond the nominal 200 ms tick. In the exchange case all ten packets were sent, but the released first tick returned no events when a cancellation arrived after the receive deadline while the sender was still active. The PR revision met the packet timing tolerance and recorded the cancellation in the same tick. This reproduced the pacing and tick event collection failures offline. The tests did not measure live model behavior or task rewards.\n\n```sh\ndocker run --rm -i --cpus 2 --memory 4096m python:3.12-bookworm sh -s <<'SH'\nset -eu\nexport GIT_LFS_SKIP_SMUDGE=1 LITELLM_LOCAL_MODEL_COST_MAP=True\napt-get update -qq\napt-get install -y -qq portaudio19-dev >/dev/null\npython -m pip -q install uv==0.9.18\ngit init -q tau2-bench\ncd tau2-bench\ngit remote add origin https://github.com/sierra-research/tau2-bench.git\nrelease=989d3285ae669e49503324bdb9981bf14fccedeb\npatch=90dc0a5f5e2ab3ad009ab4ad0ce3052aafe513e5\ngit fetch -q --depth=1 origin \"$release\" \"$patch\"\nfor rev in \"$release\" \"$patch\"; do\n  git checkout -q --detach \"$rev\"\n  for test in test_packet_pacing.py test_packet_exchange.py; do\n    path=tests/test_voice/test_audio_native/$test\n    git show \"$patch:$path\" > \"$path\"\n  done\n  printf '\\nRevision %s\\n' \"$rev\"\n  uv sync --frozen --extra voice --extra dev --no-default-groups --quiet\n  status=0\n  uv run --no-sync python -m pytest -vv -n 0 tests/test_voice/test_audio_native/test_packet_pacing.py tests/test_voice/test_audio_native/test_packet_exchange.py -k 'test_packet_deadlines_include_send_time or test_receive_until_sender_done' || status=$?\n  if [ \"$rev\" = \"$release\" ]; then\n    test \"$status\" -eq 1\n    rm tests/test_voice/test_audio_native/test_packet_pacing.py tests/test_voice/test_audio_native/test_packet_exchange.py\n  else\n    test \"$status\" -eq 0\n  fi\ndone\nSH\n```",
   "checked_urls": [
     "https://github.com/sierra-research/tau2-bench/pull/919",
     "https://github.com/sierra-research/tau2-bench/issues/924",
-    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/adapter.py",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/adapter.py#L349-L372",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/voice/audio_native/openai/discrete_time_adapter.py#L218-L242",
     "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/voice/audio_native/adapter.py#L349-L372",
-    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/voice/audio_native/openai/discrete_time_adapter.py#L218-L238",
-    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/config.py#L140",
-    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0"
-  ]
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/voice/audio_native/openai/discrete_time_adapter.py#L218-L242",
+    "https://github.com/sierra-research/tau2-bench/commit/90dc0a5f5e2ab3ad009ab4ad0ce3052aafe513e5",
+    "https://github.com/sierra-research/tau2-bench/blob/90dc0a5f5e2ab3ad009ab4ad0ce3052aafe513e5/tests/test_voice/test_audio_native/test_packet_pacing.py",
+    "https://github.com/sierra-research/tau2-bench/blob/90dc0a5f5e2ab3ad009ab4ad0ce3052aafe513e5/tests/test_voice/test_audio_native/test_packet_exchange.py"
+  ],
+  "reviewed_at": "2026-12-21T10:03:03Z"
 }
