@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "zebralogic__wildeval__zeroeval__pr-31",
+  "benchmark_name": "zebralogic",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "ZebraLogic scores incomplete prediction files as benchmark results",
+  "summary": "The ZebraLogic scorer uses the number of submitted rows as the puzzle accuracy denominator and includes the score in its results table. Omitting an unsolved puzzle can increase the reported accuracy.",
+  "canonical_source_url": "https://github.com/WildEval/ZeroEval/pull/31",
+  "evidence_urls": [
+    "https://github.com/WildEval/ZeroEval/pull/31",
+    "https://github.com/wildeval/zeroeval/pull/31",
+    "https://github.com/wildeval/zeroeval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/src/task_configs.py#L13-L14",
+    "https://github.com/wildeval/zeroeval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/src/evaluation/zebra_grid_eval.py#L25-L49",
+    "https://github.com/wildeval/zeroeval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/src/evaluation/zebra_grid_eval.py#L281-L294",
+    "https://github.com/wildeval/zeroeval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/src/evaluation/zebra_grid_eval.py#L355-L371",
+    "https://github.com/wildeval/zeroeval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/result_dirs/zebra-grid.summary.json",
+    "https://github.com/wildeval/zeroeval/blob/fc18dba994b4c0def7f902e6d77060809f5ec1a4/src/tasks/tasks_meta.py#L77-L85",
+    "https://github.com/wildeval/zeroeval/blob/fc18dba994b4c0def7f902e6d77060809f5ec1a4/src/evaluation/zebra_grid_eval.py#L39-L54",
+    "https://github.com/wildeval/zeroeval/blob/fc18dba994b4c0def7f902e6d77060809f5ec1a4/src/evaluation/zebra_grid_eval.py#L369-L377",
+    "https://github.com/wildeval/zeroeval/blob/fc18dba994b4c0def7f902e6d77060809f5ec1a4/src/llm_engines/vllm_async.py",
+    "https://huggingface.co/datasets/allenai/ZebraLogicBench"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-03-11T12:21:31Z",
+  "last_reviewed_at": "2026-12-22T00:33:16Z",
+  "decision_note": "PR #31 describes an additional inference engine. Its diff also adds a row-count check to the ZebraLogic scorer. Both revisions map zebra-grid to the allenai/ZebraLogicBench grid_mode test split, and the public default-branch summary shows 1,000 puzzles. The default-branch evaluator accepts a shorter file and computes puzzle accuracy over the supplied rows. The open PR checks for 1,000 rows and skips shorter files in the single-run results path. GitHub shows the PR is open and has no comments or reviews. In a clean container, synthetic rows spanning the scorer's size groups exercised the upstream `eval_model` function without private answer keys or benchmark task IDs. The complete 1,000-row control scored 99.90% on both revisions. Removing the single unsolved row increased the public scorer's result to 100.00% over 999 rows. The PR version raised NotEnoughExamplesError for the same file. The test covers omitted rows and does not check for duplicate IDs in a file of the expected length.\n\n```bash\ndocker run --rm --platform linux/amd64 -i python:3.11-slim python - <<'PY'\nimport ast\nimport json\nimport sys\nfrom types import ModuleType, SimpleNamespace\nfrom urllib.request import urlopen\n\nbase = \"https://raw.githubusercontent.com/WildEval/ZeroEval/\"\nmain = \"8c1485edf12c6efb5f69135a562927c5ad484059\"\npr = \"fc18dba994b4c0def7f902e6d77060809f5ec1a4\"\n\ndef source(revision, path):\n    return urlopen(base + revision + \"/src/\" + path).read()\n\ndef module(name):\n    mod = ModuleType(name)\n    sys.modules[name] = mod\n    return mod\n\ndef unused(*args, **kwargs):\n    raise AssertionError(\"External dependency called\")\n\nmodule(\"tabulate\").tabulate = unused\nmodule(\"datasets\").load_dataset = unused\nmodule(\"src\")\ntasks = module(\"src.tasks\")\ntree = ast.parse(source(pr, \"tasks/tasks_meta.py\"))\nzebra = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == \"ZebraGridTask\")\nexpected = next(ast.literal_eval(node.value) for node in zebra.body if isinstance(node, ast.Assign) and node.targets[0].id == \"total_num_examples\")\ntasks.TASKS_COLLECTION = {\"zebra-grid\": SimpleNamespace(total_num_examples=expected)}\n\ndef grader(revision):\n    module(\"evaluation\").__path__ = []\n    utils = module(\"evaluation.eval_utils\")\n    sys.modules[\"eval_utils\"] = utils\n    exec(source(revision, \"evaluation/eval_utils.py\"), utils.__dict__)\n    mod = module(\"evaluation.zebra_grid_eval\")\n    exec(source(revision, \"evaluation/zebra_grid_eval.py\"), mod.__dict__)\n    return mod\n\nanswers = {}\nrows = []\nsizes = [(3, 2), (3, 4), (4, 5), (5, 5)]\nfor index in range(expected):\n    houses, columns = sizes[index % len(sizes)]\n    fields = [f\"Category {i}\" for i in range(columns)]\n    grid = {\n        f\"House {house + 1}\": {field: f\"Value {house}-{col}\" for col, field in enumerate(fields)}\n        for house in range(houses)\n    }\n    key = str(index)\n    answers[key] = {\n        \"header\": [\"House\", *fields],\n        \"rows\": [[house, *cells.values()] for house, cells in grid.items()],\n    }\n    if index == expected - 1:\n        grid = {}\n    rows.append({\"id\": key, \"size\": f\"{houses}*{columns}\", \"output\": [json.dumps({\"solution\": grid})]})\n\nfor label, revision in [(\"main\", main), (\"pr\", pr)]:\n    mod = grader(revision)\n    mod.private_solutions = answers\n    for case, data in [(\"complete\", rows), (\"partial\", rows[:-1])]:\n        mod.file_cache[case] = data\n        try:\n            score, _ = mod.eval_model(\"fixture%test\", case, mode=\"single\")\n        except Exception as error:\n            assert (label, case, type(error).__name__) == (\"pr\", \"partial\", \"NotEnoughExamplesError\"), repr(error)\n            print(label, case, type(error).__name__, str(error))\n        else:\n            assert (score[\"Puzzle Acc\"], len(data)) == ((\"99.90\", 1000) if case == \"complete\" else (\"100.00\", 999))\n            assert label == \"main\" or case == \"complete\"\n            print(label, case, \"Puzzle Acc\", score[\"Puzzle Acc\"], \"rows\", len(data))\nPY\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Sirorezka",
+    "association": "NONE",
+    "source_url": "https://github.com/WildEval/ZeroEval/pull/31",
+    "reported_at": "2026-03-11T12:21:31Z"
+  },
+  "issue_threads_open": null
+}

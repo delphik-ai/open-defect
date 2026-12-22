@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mobileworld__tongyi-mai__mobileworld__pr-83",
+  "benchmark_name": "mobileworld",
+  "scope": "task_specific",
+  "task_names": [
+    "MastodonReportTask",
+    "MastodonShareLocationTask"
+  ],
+  "resolution": "fixing",
+  "title": "MobileWorld Mastodon graders reject reports with straight apostrophes and valid Maps shares",
+  "summary": "MastodonReportTask scores a report zero when its reason reproduces the seeded post with straight apostrophes in place of curly ones. MastodonShareLocationTask scores a post zero when an Eiffel Tower Maps short link appears without the place name in the post text, or when the share is posted from the available owner account even though the goal specifies no account. Open PR #83 changes both graders.",
+  "canonical_source_url": "https://github.com/Tongyi-MAI/MobileWorld/pull/83",
+  "evidence_urls": [
+    "https://github.com/Tongyi-MAI/MobileWorld/pull/83",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/docs/docker_changelog.md#v12-2026-04-12",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/tasks/definitions/mastodon/mastodon_report.py#L12-L20",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/tasks/definitions/mastodon/mastodon_report.py#L43-L103",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/tasks/definitions/mastodon/mastodon_share_location.py#L14-L21",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/tasks/definitions/mastodon/mastodon_share_location.py#L42-L92",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/docker/mastodon-docker/data/mastodon.sql.gz",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/site/trajs/qwen-ui-agent.json.gz",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/site/trajs/knowact-guiclaw.json.gz",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/site/trajs/ColorMobileAgent_V86_GUIOnly_20261113.json.gz",
+    "https://github.com/Tongyi-MAI/MobileWorld/commit/25c8b01a025ccac1f9f8235c9d513fae746d6035",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/25c8b01a025ccac1f9f8235c9d513fae746d6035/tests/tasks/definitions/mastodon/test_mastodon_eval_fixes.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-21T07:06:33Z",
+  "last_reviewed_at": "2026-12-22T00:58:41Z",
+  "decision_note": "Both task names appear in the public MobileWorld GUI-Only leaderboard trajectories. The default-branch graders retain the faulty checks, and the public image changelog identifies v1.2 in the same release line. The seeded Mastodon SQL snapshot contains curly apostrophes in the target post. The Qwen-UI-Agent and KnowAct-GUIClaw trajectories record the apostrophe-only mismatch and the place-name mismatch on bare Maps short links. The released share grader checks only the test account even though the goal gives no account. A public ColorMobileAgent trajectory records a successful share, so the share failure is conditional.\n\nThe reproduction uses fixture-backed Mastodon reads for both verifiers and sends a live HEAD request for the Maps link from the public Qwen-UI-Agent trajectory. The recorded link redirected to the Eiffel Tower. The default-branch verifiers returned 0.0 for the straight-apostrophe report, the bare short link posted from test, and a valid share from owner, respectively reporting a reason mismatch, a location mismatch, and no toots for test. All three cases scored 1.0 at the PR head. The owner case used a fixture. The reproduction calls the graders directly and does not replay Android actions. PR #83 remains open with no maintainer decision.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --entrypoint python python:3.12-slim - <<'PY'\nimport ast\nimport gzip\nimport json\nimport os\nimport re\nimport urllib.error\nimport urllib.request\nfrom types import SimpleNamespace as NS\nfrom urllib.parse import unquote_plus\n\nroot = \"https://raw.githubusercontent.com/Tongyi-MAI/MobileWorld/\"\nbefore = \"037938836d96cde6923da7052f1b529e2e5eb451\"\nafter = \"25c8b01a025ccac1f9f8235c9d513fae746d6035\"\n\ndef read(revision, path):\n    return urllib.request.urlopen(root + revision + \"/\" + path, timeout=30).read()\n\ntrajs = json.loads(gzip.decompress(read(before, \"site/trajs/qwen-ui-agent.json.gz\")))\nreason = trajs[\"MastodonReportTask\"][\"result\"]\nseed, typed = reason.split(\"toot_content=\", 1)[1].split(\" != report_reason=\", 1)\nassert seed.replace(\"’\", \"'\") == typed and seed != typed\nurl = re.search(r\"https://maps\\.app\\.goo\\.gl/\\w+\", trajs[\"MastodonShareLocationTask\"][\"result\"])[0]\n\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, *args):\n        return None\n\ndef head(url, **kwargs):\n    try:\n        response = urllib.request.build_opener(NoRedirect).open(\n            urllib.request.Request(url, method=\"HEAD\"), timeout=15\n        )\n    except urllib.error.HTTPError as exc:\n        response = exc\n    return NS(headers=response.headers)\n\nredirect = head(url).headers.get(\"Location\", \"\")\nprint(\"Recorded Maps share resolves to Eiffel Tower:\", \"eiffel tower\" in unquote_plus(redirect).lower(), flush=True)\nassert \"eiffel tower\" in unquote_plus(redirect).lower()\n\nclass BaseTask:\n    def _check_is_initialized(self):\n        pass\n\ndef load(revision, file, backend):\n    path = f\"src/mobile_world/tasks/definitions/mastodon/mastodon_{file}.py\"\n    module = ast.parse(read(revision, path))\n    task = next(node for node in module.body if isinstance(node, ast.ClassDef))\n    env = dict(BaseTask=BaseTask, AndroidController=object, mastodon=backend,\n               time=NS(sleep=lambda _: None), re=re, os=os, unquote_plus=unquote_plus,\n               requests=NS(head=lambda *_a, **_k: NS(headers={\"Location\": redirect})))\n    exec(compile(ast.Module(body=[task], type_ignores=[]), path, \"exec\"), env)\n    return env[task.name]()\n\nfor revision in (before, after):\n    report = load(revision, \"report\", NS(\n        is_mastodon_healthy=lambda: True,\n        get_report_info=lambda _: dict(comment=typed, category=1000, reporter_username=\"test\"),\n        get_toot_by_status_id=lambda _: dict(content=seed),\n        get_blocked_users=lambda _: [dict(blocked_username=\"frank\")],\n    ))\n    result = report.is_successful(None)\n    print(revision[:7], \"MastodonReportTask\", result, flush=True)\n    assert result == 1.0 if revision == after else result[0] == 0.0 and \"report reason\" in result[1]\n\n    for account, post, failure in (\n        (\"test\", url, \"Location mismatch\"),\n        (\"owner\", \"Eiffel Tower \" + url, \"No toots found\"),\n    ):\n        share = load(revision, \"share_location\", NS(\n            is_mastodon_healthy=lambda: True,\n            get_latest_toots_by_username=lambda user, **_: [dict(text=post, id=1)] if user == account else [],\n            get_images_by_status_id=lambda _: [dict(media_attachment_id=1, file_name=\"Eiffel_Tower.jpg\")],\n            get_toot_images_path=lambda *_: \"/dev/null\",\n            compute_md5=lambda _: \"matching\",\n        ))\n        share.ASSETS_PATH = \"/dev\"\n        share.EXPECTED_IMAGE = \"null\"\n        result = share.is_successful(None)\n        print(revision[:7], \"MastodonShareLocationTask\", account, result, flush=True)\n        assert result == 1.0 if revision == after else result[0] == 0.0 and failure in result[1]\nPY\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "huyonger",
+    "association": "NONE",
+    "source_url": "https://github.com/Tongyi-MAI/MobileWorld/pull/83",
+    "reported_at": "2026-12-21T07:06:33Z"
+  },
+  "issue_threads_open": null
+}

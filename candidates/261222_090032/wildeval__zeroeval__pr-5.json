@@ -1,0 +1,65 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/WildEval/ZeroEval/pull/5",
+  "repo": "wildeval/zeroeval",
+  "source_type": "github_pr",
+  "github_number": 5,
+  "title": "add lora adapter support for vllm inference",
+  "body": "Currently lora_adapter models are not supported the evaluation inference. I added codes to automatically infer whether the provided model_name_or_path is a lora model or a full tuned model (`adapter_config.json` vs `config.json`). Now lora adapter hugging face model id or local lora path shall be good for evaluation.",
+  "comments": [
+    {
+      "url": "https://github.com/WildEval/ZeroEval/pull/5#issuecomment-2264681424",
+      "user": "yuchenlin",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-08-02T06:47:20Z",
+      "updated_at": "2024-08-02T06:47:20Z",
+      "body": "hey dongfu, thanks for the PR. would  you plz do a simple test of `bash zero_eval_local.sh -d mmlu-redux -m meta-llama/Meta-Llama-3-8B-Instruct -p Meta-Llama-3-8B-Instruct -s 1` to see if it can be normally loaded? thanks",
+      "maintainer": true
+    },
+    {
+      "url": "https://github.com/WildEval/ZeroEval/pull/5#issuecomment-2264779020",
+      "user": "jdf-prog",
+      "author_association": "NONE",
+      "created_at": "2024-08-02T07:46:05Z",
+      "updated_at": "2024-08-02T07:46:05Z",
+      "body": "![image](https://github.com/user-attachments/assets/a93ff9b5-8a1f-4b5d-93b0-6f41c83b731d)\r\nYes, I have tested and it works well.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/WildEval/ZeroEval/pull/5#issuecomment-2265930787",
+      "user": "yuchenlin",
+      "author_association": "COLLABORATOR",
+      "created_at": "2024-08-02T18:31:19Z",
+      "updated_at": "2024-08-02T18:31:19Z",
+      "body": "thank you!",
+      "maintainer": true
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/unified_infer.py b/src/unified_infer.py\nindex 1c7464a..40f21ad 100644\n--- a/src/unified_infer.py\n+++ b/src/unified_infer.py\n@@ -53,7 +53,32 @@ def parse_args():\n     parser.add_argument('--run_name', type=str, default=\"\")\n     return parser.parse_args()\n \n-\n+def infer_maybe_lora(model_name):\n+    if os.path.exists(model_name):\n+        if os.path.exists(f\"{model_name}/adapter_config.json\"):\n+            adapter_config_path = f\"{model_name}/adapter_config.json\"\n+            adapter_path = model_name\n+            lora_model = True\n+        else:\n+            lora_model = False\n+    else:\n+        # try hugging face\n+        from huggingface_hub import hf_hub_download, snapshot_download\n+        try:\n+            adapter_config_path = hf_hub_download(repo_id=model_name, filename=\"adapter_config.json\")\n+            adapter_path = snapshot_download(repo_id=model_name)\n+            lora_model = True\n+        except Exception as e:\n+            lora_model = False\n+    if lora_model:\n+        with open(adapter_config_path) as f:\n+            adapter_config = json.load(f)\n+        base_model_name_or_path = adapter_config[\"base_model_name_or_path\"]\n+        lora_model = adapter_path\n+    else:\n+        base_model_name_or_path = model_name\n+        lora_model = None\n+    return base_model_name_or_path, lora_model\n \n def sanitize_args(args):\n     if args.download_dir == \"default\":\n@@ -73,10 +98,17 @@ def sanitize_args(args):\n     if args.engine == \"vllm\":\n         from vllm import LLM, SamplingParams \n         max_model_len = None if args.max_model_len == -1 else args.max_model_len\n-        llm = LLM(model=args.model_name, tokenizer=args.tokenizer_name, tensor_parallel_size=args.tensor_parallel_size,\n+        base_model_name_or_path, lora_model_name_or_path = infer_maybe_lora(args.model_name)\n+        if lora_model_name_or_path:\n+            from vllm.lora.request import LoRARequest\n+            lora_request = LoRARequest(lora_model_name_or_path.split(\"/\")[-1], 1, lora_model_name_or_path)\n+        else:\n+            lora_request = None\n+        llm = LLM(model=base_model_name_or_path, tokenizer=args.tokenizer_name, tensor_parallel_size=args.tensor_parallel_size,\n                         download_dir=args.download_dir, dtype=args.dtype, tokenizer_mode=args.tokenizer_mode,\n                         max_model_len=max_model_len, trust_remote_code=True, \n                         gpu_memory_utilization=args.gpu_memory_utilization,  \n+                        enable_lora=lora_request is not None\n                         )\n     elif args.engine == \"hf\":\n         llm = DecoderOnlyModelManager(args.model_name, args.model_name, cache_dir=args.download_dir,\n@@ -183,7 +215,7 @@ def sanitize_args(args):\n                                          stop=stop_words, stop_token_ids=stop_token_ids, include_stop_str_in_output=include_stop_str_in_output, n=args.num_outputs)\n         for cur_id in tqdm(range(0, len(todo_inputs), args.batch_size), desc=f\"Generating {args.model_name} from {args.start_index} to {args.end_index}\"):\n             batch_inputs = todo_inputs[cur_id:cur_id+args.batch_size]\n-            batch_outputs = llm.generate(batch_inputs, sampling_params, use_tqdm=False)\n+            batch_outputs = llm.generate(batch_inputs, sampling_params, use_tqdm=False, lora_request=lora_request)\n             outputs.extend([[o.text for o in x.outputs] for x in batch_outputs]) # TODO: enbale multiple generation\n             save_outputs(args, id_strs, outputs, chat_history, metadata, model_inputs, filepath)\n         save_outputs(args, id_strs, outputs, chat_history, metadata, model_inputs, filepath)\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2024-08-01T23:12:14Z",
+  "github_updated_at": "2024-08-02T18:31:52Z",
+  "github_author": "jdf-prog",
+  "github_author_association": "NONE",
+  "github_closed_at": "2024-08-02T18:31:12Z",
+  "github_merged_at": "2024-08-02T18:31:12Z",
+  "candidate_benchmark_names": [
+    "zebralogic"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "ZeroEval routes ZebraLogic grid-mode evaluation through the shared inference runner. PR #5 adds support for standalone LoRA adapters as a new vLLM model input by resolving the base checkpoint and passing a LoRA request at generation time. The prior usage documentation describes checkpoint-based inference, and the PR discussion records a compatibility check with a full Llama 3 checkpoint on MMLU-Redux. The evidence shows an expansion of supported model inputs and identifies no failure of the documented ZebraLogic workflow.",
+  "reviewed_at": "2026-12-22T00:17:43Z",
+  "checked_urls": [
+    "https://github.com/WildEval/ZeroEval/pull/5",
+    "https://github.com/WildEval/ZeroEval/pull/5#issuecomment-2264681424",
+    "https://github.com/WildEval/ZeroEval/pull/5#issuecomment-2264779020",
+    "https://github.com/WildEval/ZeroEval/blob/a72bef54aa037adb0b56d5ee3fe82cbddac73462/README.md#L26-L62",
+    "https://github.com/WildEval/ZeroEval/blob/a72bef54aa037adb0b56d5ee3fe82cbddac73462/zero_eval_local.sh",
+    "https://github.com/WildEval/ZeroEval/blob/a72bef54aa037adb0b56d5ee3fe82cbddac73462/src/task_configs.py#L9-L15",
+    "https://github.com/WildEval/ZeroEval/blob/a72bef54aa037adb0b56d5ee3fe82cbddac73462/src/unified_infer.py#L63-L106",
+    "https://github.com/WildEval/ZeroEval/commit/a98e2e59c658659e49d26aece1601a1e8613cb5d"
+  ]
+}

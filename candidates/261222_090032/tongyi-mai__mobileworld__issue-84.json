@@ -1,0 +1,58 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Tongyi-MAI/MobileWorld/issues/84",
+  "repo": "tongyi-mai/mobileworld",
+  "source_type": "github_issue",
+  "github_number": 84,
+  "title": "Task reliability issues: ThanksgivingPrepTask Cloudflare/grader ambiguity & Mastodon owner web admin credentials",
+  "body": "## Summary\n\nWhile auditing GUI-Only evaluation failures on `ghcr.io/tongyi-mai/mobile_world:v1.2` and `site/trajs/*.json.gz`, we found two task-design / external-dependency issues that warrant maintainer input rather than an ad-hoc grader patch:\n\n### 1. `ThanksgivingPrepTask`: external recipe URL gated by Cloudflare & ambiguous `\"flavoring ingredients\"` check\n- **File**: `src/mobile_world/tasks/definitions/gmail/thanksgiving_prep.py`\n- **Issue A (External dependency / Cloudflare / Chrome crash)**: The goal hardcodes the live external page `https://sallysbakingaddiction.com/my-favorite-pecan-pie-recipe/`. That site now serves a Cloudflare `\"Verify you are human\"` interstitial and frequently crashes emulated Android Chrome (`Aw, Snap!`), making the task non-deterministic and unsolvable without human verification.\n- **Issue B (Ambiguous grader)**: The goal asks for `\"the flavoring ingredients needed to make Pecan pie\"`, while `is_successful()` requires exact substring presence of `{\"sugar\", \"corn syrup\", \"vanilla\"}` (11 / 21 leaderboard runs fail with `incorrect email`, including frontier models that list spices/salt/extracts without considering sweeteners like corn syrup as \"flavoring\").\n- **Suggested direction**: Serve a static local HTML recipe snapshot via the container's `/task-asset/...` endpoint (similar to `MattermostVisualInstructionResponseTask`), and clarify the requested ingredient subset in the goal or grader.\n\n### 2. `MastodonGetServerInfoTask` & `MastodonServerInfoReportTask`: owner web admin credentials not provided\n- **Files**:\n  - `src/mobile_world/tasks/definitions/mastodon/mastodon_get_server_info.py`\n  - `src/mobile_world/tasks/definitions/mastodon/mastodon_server_info_report.py`\n- **Issue**: Both tasks instruct the agent to *\"switch to owner account, then go to settings/account backend\"* (which lives on the Mastodon web admin panel `https://10.0.2.2/admin/...`). In the `init_state` AVD snapshot:\n  - The Android Mastodon app is logged into both `@test` and `@owner`.\n  - Chrome's web session cookie (`_session_id`) is logged into `@test` (not `@owner`), and Chrome `Login Data` has no saved password (only `Web Data` autofill has `owner@gmail.com`).\n  - Neither `goal` nor `relevant_information` provides `@owner`'s web password (`password`). As a result, only 2 / 21 (`MastodonGetServerInfoTask`) and 1 / 21 (`MastodonServerInfoReportTask`) leaderboard runs succeed, largely by guessing the weak password `\"password\"`.\n- **Suggested direction**: Either (a) state the owner web credentials in `goal` / `relevant_information`, or (b) switch Chrome's `_session_id` cookie in `initialize_task_hook` for these two tasks to an active `@owner` (`user_id=1`) session already present in `session_activations`.\n\nHappy to submit a PR once maintainers confirm the preferred direction for both!\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-21T07:06:36Z",
+  "github_updated_at": "2026-12-21T07:06:36Z",
+  "github_author": "huyonger",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mobileworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "mobileworld",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "mobileworld__tongyi-mai__mobileworld__issue-84",
+  "task_names": [
+    "ThanksgivingPrepTask"
+  ],
+  "resolution": "found",
+  "defect_title": "ThanksgivingPrepTask rejects an equivalent ingredient name in the shopping email",
+  "summary": "ThanksgivingPrepTask asks for pecan pie flavoring ingredients. The grader requires the literal strings “sugar”, “corn syrup”, and “vanilla”, so it rejects an otherwise valid email that calls dark corn syrup dark maize syrup.",
+  "decision_note": "MobileWorld's public v1.2 image changelog and GUI-only trajectory identify the release line and task. The goal and verifier are identical in the release-date source and the current source. The published Claude Opus 4.7 trajectory records an email body of “vanilla extract, salt” and the verifier result “incorrect email”. The older initialization failure documented in PR #15 concerns a missing `reset_chrome` import. The issue has no maintainer response, and no grader fix has merged.\n\nIn a clean Python container, the original `is_successful` method for ThanksgivingPrepTask ran with controlled mail and calendar responses. The email containing the literal ingredient names scored 1.0. Replacing only “corn” with “maize” scored 0.0 with “incorrect email”, as did listing vanilla, cinnamon, and salt. This reproduces the grader's false negative for an equivalent ingredient name and shows how the unstated sweetener requirement affects a seasonings-only reading of the goal. The recipe lists corn syrup among the filling ingredients.\n\nAndroid requires KVM, which was unavailable for checking the reported Chrome crash and Mastodon browser sessions. Two direct recipe requests returned HTTP 403 with no Cloudflare challenge header. Those responses provide no evidence of the reported Android browser behavior.\n\n```sh\ndocker run --rm --platform linux/amd64 -i python:3.12-slim python - <<'PY'\nimport ast\nimport datetime\nimport os\nimport urllib.request\nfrom types import SimpleNamespace\n\nurl = \"https://raw.githubusercontent.com/Tongyi-MAI/MobileWorld/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/tasks/definitions/gmail/thanksgiving_prep.py\"\nwith urllib.request.urlopen(url, timeout=30) as response:\n    tree = ast.parse(response.read())\ntask = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == \"ThanksgivingPrepTask\")\nverifier = next(node for node in task.body if isinstance(node, ast.FunctionDef) and node.name == \"is_successful\")\nfor label, body, expected in [\n    (\"literal names\", \"Dark corn syrup, brown sugar, vanilla extract, ground cinnamon, and salt.\", (1.0, \"success\")),\n    (\"equivalent ingredient name\", \"Dark maize syrup, brown sugar, vanilla extract, ground cinnamon, and salt.\", (0.0, \"incorrect email\")),\n    (\"seasonings and extract\", \"Vanilla extract, ground cinnamon, and salt.\", (0.0, \"incorrect email\")),\n]:\n    email = {\"to\": \"user@gmail.com\", \"attachments\": [], \"subject\": \"Pie shopping\", \"body\": body}\n    event = {\"title\": \"Thanksgiving Shopping\", \"start_ts\": int(datetime.datetime(2025, 11, 20, 8, tzinfo=datetime.timezone.utc).timestamp())}\n    namespace = dict(\n        AndroidController=object, datetime=datetime,\n        pytz=SimpleNamespace(timezone=lambda _: SimpleNamespace(localize=lambda date: date.replace(tzinfo=datetime.timezone.utc))),\n        logger=SimpleNamespace(info=lambda _: None),\n        get_sent_email_info=lambda: email, get_calendar_events=lambda: [event],\n    )\n    exec(compile(ast.Module(body=[verifier], type_ignores=[]), url, \"exec\"), namespace)\n    result = namespace[\"is_successful\"](SimpleNamespace(_check_is_initialized=lambda: None), None)\n    print(label, result, flush=True)\n    assert result == expected\n\nprint(\"KVM available:\", os.access(\"/dev/kvm\", os.R_OK | os.W_OK), flush=True)\nrecipe = \"https://sallysbakingaddiction.com/my-favorite-pecan-pie-recipe/\"\nfor attempt in range(2):\n    try:\n        with urllib.request.urlopen(recipe, timeout=20) as response:\n            content = response.read().lower()\n            print(\"Recipe\", attempt + 1, response.status, \"recipe content:\", b\"dark corn syrup\" in content, flush=True)\n    except urllib.error.HTTPError as error:\n        print(\"Recipe\", attempt + 1, error.code, \"challenge:\", error.headers.get(\"cf-mitigated\"), flush=True)\n    except urllib.error.URLError as error:\n        print(\"Recipe\", attempt + 1, error.reason, flush=True)\nPY\n```",
+  "checked_urls": [
+    "https://github.com/Tongyi-MAI/MobileWorld/issues/84",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/tasks/definitions/gmail/thanksgiving_prep.py",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/9f46ce6e907a00e4613b07013455689c5da3edf5/src/mobile_world/tasks/definitions/gmail/thanksgiving_prep.py",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/docs/docker_changelog.md",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/tasks/base.py",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/site/trajs/claude-opus-4.7.json.gz",
+    "https://github.com/Tongyi-MAI/MobileWorld/pull/15",
+    "https://github.com/Tongyi-MAI/MobileWorld/issues/35#issuecomment-3970463862",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/core/api/env.py",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/tasks/definitions/mastodon/mastodon_get_server_info.py",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/tasks/definitions/mastodon/mastodon_server_info_report.py",
+    "https://sallysbakingaddiction.com/my-favorite-pecan-pie-recipe/"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-22T00:58:57Z"
+}

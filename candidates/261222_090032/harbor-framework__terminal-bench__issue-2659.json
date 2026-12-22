@@ -1,0 +1,57 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/2659",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 2659,
+  "title": "kv-live-surgery: the single-core load generator caps the measured speedup",
+  "body": "The kv-live-surgery verifier requires measured_rate / baseline_rate >= 5. On fast hosts, the load generator can become the bottleneck: the original server's baseline throughput increases with host performance, but the generator's throughput ceiling does not scale proportionally, causing the measured speedup to shrink.\n\nIn my tests, the reference solution passed all other gates but achieved only 4–5x on fast hosts (sometimes failing) versus 6–8x on slower hosts. The generator is single-threaded (#[tokio::main(flavor = \"current_thread\")]) and limited to one CPU ([docker-compose.yaml](https://github.com/harbor-framework/terminal-bench/blob/v4.0.0/tasks/kv-live-surgery/environment/docker-compose.yaml)). Per-command allocations and frequent flushing further limit its throughput.\n\nPossible fixes:\n\nOptimize the generator by reusing buffers and flushing less frequently. This roughly doubled its throughput ceiling in my tests.\n\nDetect generator saturation and report a measurement error instead of failing the trial.\n\nThis is separate from the MAX_WAIT issues in #1886/#1962 and is not addressed by the RewardKit migration in #2288. Happy to share more details.",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2659#issuecomment-7904500756",
+      "user": "bosprimigenious",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-21T07:06:36Z",
+      "updated_at": "2026-12-21T07:06:36Z",
+      "body": "The generator is still a current_thread runtime, and the loadgen service is still pinned to 1 CPU. The score is measured_rate divided by baseline_rate, with the bar at 5.\n\nThe compose comment says the generator ceiling stays far above 5 times the slow-server baseline. That margin is host-dependent if a faster host raises the slow server toward the generator ceiling while the fast server is already above it. The ratio then falls even though the swapped server is faster.\n\nReporting a measurement error when the generator is saturated is safer than lowering the 5x bar. I have not measured either rate.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-11-06T10:18:31Z",
+  "github_updated_at": "2026-12-21T07:06:36Z",
+  "github_author": "qiyanghe1998",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "unverified",
+  "audit_level": "L3",
+  "decision_note": "The Terminal-Bench 3–4 release line includes kv-live-surgery in v4.0.0 and v4.1.0. Both releases use the same current-thread Rust load generator with a one-CPU Compose budget and score the measured request rate divided by the pre-swap baseline against a 5.0x cutoff. The later lint metadata change leaves that measurement path intact. The report gives speedup ranges for different hosts without specifying the hardware or publishing paired rate and saturation measurements.\n\nThe Modal preflight passed after adding the installed Modal CLI to PATH. An amd64 direct container run covered the only affected task, kv-live-surgery. It ran the v4.1.0 reference solution and released load generator on loopback, pinned the generator to one CPU and the server to two others, and applied the released verifier's six gates to the recorded results. The baseline was 52,046 requests/s and the post-swap rate was 1,081,139 requests/s (20.77x). The generator used 97.4–99.4% of one CPU in five steady five-second samples. All six gates passed (reward 1), with no drops or assertion failures and a maximum probe RTT of 428 ms. The run observed near-saturation but did not reproduce the reported throughput-only failure below 5x. It tested one host and did not establish the reported host-to-host effect.\n\nReproduction command (Linux amd64, three available logical CPUs):\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 3 --memory 6g --cap-add SYS_PTRACE rust:1-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730 bash -s <<'TB2659_REPRO'\nset -euo pipefail\nexport DEBIAN_FRONTEND=noninteractive\napt-get update -qq\napt-get install -y -qq --no-install-recommends gcc libc6-dev ca-certificates curl python3 iproute2 procps util-linux >/dev/null\nmkdir -p /app /audit /results\ncurl --retry 3 -fsSL https://codeload.github.com/harbor-framework/terminal-bench/tar.gz/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440 | tar -xz -C /audit --strip-components=2 terminal-bench-4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/kv-live-surgery\nln -s /audit/kv-live-surgery/solution /solution\ncd /audit/kv-live-surgery\ngcc -O2 -g0 -static -pthread -o /app/kv-server environment/kv_server.c\nstrip --strip-all /app/kv-server\ncp environment/entrypoint.sh /app/entrypoint.sh\ncargo build --manifest-path environment/loadgen/loadgen-rs/Cargo.toml --release --locked -q\nloadgen=\"$PWD/environment/loadgen/loadgen-rs/target/release/loadgen\"\nmapfile -t cpus < <(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0))[:3], sep=\"\\n\")')\nif (( ${#cpus[@]} >= 3 )); then\n  server_affinity=(taskset -c \"${cpus[1]},${cpus[2]}\")\n  loadgen_affinity=(taskset -c \"${cpus[0]}\")\nelse\n  server_affinity=()\n  loadgen_affinity=()\nfi\nprintf 'Server affinity: %s | loadgen affinity: %s\\n' \"${server_affinity[*]}\" \"${loadgen_affinity[*]}\"\n\"${server_affinity[@]}\" bash /app/entrypoint.sh &\nready_file=$(awk -F'\"' '/test:.*\"-f\"/ { print $8 }' environment/docker-compose.yaml)\nfor ((i=0;i<60;i++)); do\n  test -f \"$ready_file\" && break\n  sleep 1\ndone\ntest -f \"$ready_file\"\nexport KV_HOST=127.0.0.1 KV_PORT=9000 MEASURE_DURATION=30 BASELINE_DURATION=15 MAX_WAIT=3540 PRELOAD_SEED=42 NUM_PRELOAD=5000 MAX_KEYS=10000 HEALTH_PORT=9001 WATCHDOG_DEADLINE_MS=1000 WATCHDOG_BEAT_MS=100\n\"${loadgen_affinity[@]}\" \"$loadgen\" &\nloadgen_pid=$!\nfor ((i=0;i<150;i++)); do\n  \"$loadgen\" --healthcheck >/dev/null 2>&1 && break\n  kill -0 \"$loadgen_pid\"\n  sleep 1\ndone\n\"$loadgen\" --healthcheck\npython3 -u - \"$loadgen_pid\" <<'PY' &\nimport os, pathlib, sys, time\npid = sys.argv[1]\nhz = os.sysconf(\"SC_CLK_TCK\")\ndef cpu_time():\n    fields = pathlib.Path(f\"/proc/{pid}/stat\").read_text().rsplit(\")\", 1)[1].split()\n    return (int(fields[11]) + int(fields[12])) / hz\nstamp, cpu = time.monotonic(), cpu_time()\nwhile not pathlib.Path(\"/results/results.json\").is_file():\n    time.sleep(5)\n    now, current = time.monotonic(), cpu_time()\n    print(f\"loadgen cpu {(current-cpu)/(now-stamp):.1%}\")\n    stamp, cpu = now, current\nPY\nsampler=$!\ntimeout 155 bash solution/solve.sh\ntest -s /results/results.json\nwait \"$sampler\"\ncat /results/results.json\nPYTHONDONTWRITEBYTECODE=1 python3 -c 'import sys; sys.path.insert(0,\"tests\"); import test_score; gates=test_score.evaluate(); print(*gates, sep=\"\\n\"); print(\"reward\", int(all(passed for _,passed,_ in gates)))'\nTB2659_REPRO\n```",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/2659",
+    "https://github.com/harbor-framework/terminal-bench/issues/2659#issuecomment-7904500756",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.0.0",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/dataset.toml#L134-L136",
+    "https://github.com/harbor-framework/terminal-bench/blob/452bf305c6daa62fc59061d22133a7cbc7c1572e/tasks/kv-live-surgery/environment/docker-compose.yaml#L16-L35",
+    "https://github.com/harbor-framework/terminal-bench/blob/452bf305c6daa62fc59061d22133a7cbc7c1572e/tasks/kv-live-surgery/tests/test_score.py#L287-L300",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/kv-live-surgery/environment/docker-compose.yaml#L16-L35",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/kv-live-surgery/environment/loadgen/Dockerfile",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/kv-live-surgery/environment/loadgen/loadgen-rs/src/main.rs#L942-L973",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/kv-live-surgery/environment/loadgen/loadgen-rs/src/main.rs#L1059-L1090",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/kv-live-surgery/environment/loadgen/loadgen-rs/src/main.rs#L1153-L1166",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/kv-live-surgery/tests/test_score.py#L170-L204",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/kv-live-surgery/tests/test_score.py#L284-L296",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/kv-live-surgery/tests/checks.py#L17-L42",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/kv-live-surgery/solution/solve.sh",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/kv-live-surgery/README.md#L45-L47",
+    "https://github.com/harbor-framework/terminal-bench/commit/c409b20f068611ecf31a665e9e7dbf894ecb8f00"
+  ],
+  "reviewed_at": "2026-12-22T00:43:42Z"
+}

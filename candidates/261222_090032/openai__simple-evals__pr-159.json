@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/159",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 159,
+  "title": "Fix German and French number punctuation in MGSM scoring",
+  "body": "## Summary\n\n- Normalize German and French decimal and grouping separators using the example’s language.\n- Validate no-break groups as a whole so malformed French input cannot earn credit for its numeric suffix.\n- Preserve last-candidate selection, existing sign handling, and the current parser path for all other languages.\n\nRefs #132.\n\n## Verification\n\n- An independent in-memory Python harness passed all 28 synthetic cases against the extracted parser and scorer, including both malformed French grouping cases. Four baseline-versus-revised controls changed from awarding incorrect credit to rejecting the answer.\n- At `b898500aa97a1e3856f308901b8bf6887b2a7ba1`, all five source files matched their GitHub blob IDs. The committed `mgsm_locale_test.py` collected normally in pytest’s importlib mode and passed all 28 tests in a disposable Python 3.12.16 environment with pytest 9.2.0.\n\nThe full repository suite, hosted CI, dataset evaluation, and model calls remain unverified.",
+  "comments": [
+    {
+      "url": "https://github.com/openai/simple-evals/pull/159#issuecomment-7924489990",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-21T19:50:07Z",
+      "updated_at": "2026-12-21T19:50:07Z",
+      "body": "I checked the #135 interaction in an in-memory combination of the two patches. Each patch alone extracted `7` from `Antwort: 2-7`. Combined, they extracted `-7`. The grouped negative control, `Antwort: -1.234`, correctly extracted `-1234`. If #135 lands first, I’ll check both cases on the rebase.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mgsm_eval.py b/mgsm_eval.py\nindex b9e0b65d..e91e95e1 100644\n--- a/mgsm_eval.py\n+++ b/mgsm_eval.py\n@@ -80,12 +80,30 @@\n }\n \n \n-def parse_answer(answer: str, answer_prefix: str) -> str:\n+def parse_answer(answer: str, answer_prefix: str, language: str = \"en\") -> str:\n     if answer_prefix not in answer:\n         return \"\"\n \n     answer_text = answer.split(answer_prefix)[-1].strip()\n \n+    group_separator = {\"de\": r\"\\.\", \"fr\": r\"[ \\u00a0\\u202f]\"}.get(language)\n+    if group_separator:\n+        integer = r\"\\d+\"\n+        if language == \"fr\":\n+            grouped = rf\"\\d{{1,3}}(?:{group_separator}\\d{{3}}(?!\\d))+\"\n+            integer = rf\"(?:{grouped}|\\d+)\"\n+        # Keep malformed explicit no-break groups together for validation.\n+        separators = r\"[.,\\u00a0\\u202f]\" if language == \"fr\" else r\"[.,]\"\n+        tokens = re.findall(rf\"-?[.,]?{integer}(?:{separators}+\\d+)*\", answer_text)\n+        if not tokens:\n+            return \"\"\n+        # Match the legacy last-candidate rule after the final answer prefix.\n+        token = tokens[-1]\n+        number = rf\"-?(?:\\d+|\\d{{1,3}}(?:{group_separator}\\d{{3}})+)(?:,\\d+)?\"\n+        if not re.fullmatch(number, token):\n+            return \"\"\n+        answer_text = re.sub(group_separator, \"\", token).replace(\",\", \".\")\n+\n     # find all the numbers (including decimals) in the string\n     numbers = re.findall(r\"\\d+\\.?\\d*\", answer_text.replace(\",\", \"\"))\n \n@@ -170,7 +188,7 @@ def fn(example: dict[str, str]):\n                 response_text = \"\"\n \n             answer_prefix = LANG_TO_ANSWER_PREFIX[language]\n-            extracted_answer = parse_answer(response_text, answer_prefix)\n+            extracted_answer = parse_answer(response_text, answer_prefix, language)\n \n             score = score_mgsm(correct_answer, extracted_answer)\n             html = common.jinja_env.from_string(HTML_JINJA).render(\ndiff --git a/mgsm_locale_test.py b/mgsm_locale_test.py\nnew file mode 100644\nindex 00000000..7b6a1c61\n--- /dev/null\n+++ b/mgsm_locale_test.py\n@@ -0,0 +1,55 @@\n+import pytest\n+\n+from .mgsm_eval import ALL_LANGUAGES, LANG_TO_ANSWER_PREFIX, parse_answer, score_mgsm\n+\n+\n+@pytest.mark.parametrize(\n+    \"language, answer, extracted, target, correct\",\n+    [\n+        (\"de\", \"2,5\", \"2.5\", \"2.5\", True),\n+        (\"de\", \"2,5\", \"2.5\", \"25\", False),\n+        (\"de\", \"1,234\", \"1.234\", \"1234\", False),\n+        (\"de\", \"1.234\", \"1234\", \"1234\", True),\n+        (\"de\", \"1.23\", \"\", \"123\", False),\n+        (\"fr\", \"1 234\", \"1234\", \"1234\", True),\n+        (\"fr\", \"1\\u00a0234\", \"1234\", \"1234\", True),\n+        (\"fr\", \"1\\u202f234\", \"1234\", \"1234\", True),\n+        (\"fr\", \"1\\u202f234,5\", \"1234.5\", \"1234.5\", True),\n+        (\"fr\", \"1\\u202f234\", \"1234\", \"234\", False),\n+        (\"fr\", \"1\\u202f23\", \"\", \"23\", False),\n+        (\"fr\", \"1\\u202f2345\", \"\", \"2345\", False),\n+        (\"fr\", \"1.234\", \"\", \"234\", False),\n+        (\"en\", \"1,234\", \"1234\", \"1234\", True),\n+    ],\n+)\n+def test_mgsm_locale_punctuation(language, answer, extracted, target, correct):\n+    prefix = LANG_TO_ANSWER_PREFIX[language]\n+    prediction = parse_answer(f\"{prefix}: {answer}\", prefix, language)\n+    assert prediction == extracted\n+    assert score_mgsm(target, prediction) is correct\n+\n+\n+@pytest.mark.parametrize(\n+    \"language, answer, expected\",\n+    [\n+        (\"de\", \"2,5 oder 1.234\", \"1234\"),\n+        (\"fr\", \"2 7\", \"7\"),\n+        (\"en\", \"2 7\", \"7\"),\n+    ],\n+)\n+def test_mgsm_selects_last_numeric_candidate(language, answer, expected):\n+    prefix = LANG_TO_ANSWER_PREFIX[language]\n+    assert parse_answer(f\"{prefix}: {answer}\", prefix, language) == expected\n+\n+\n+@pytest.mark.parametrize(\"language\", [\"de\", \"fr\"])\n+def test_mgsm_locale_parser_preserves_base_sign_handling(language):\n+    prefix = LANG_TO_ANSWER_PREFIX[language]\n+    answer = f\"{prefix}: -42\"\n+    assert parse_answer(answer, prefix, language) == parse_answer(answer, prefix)\n+\n+\n+@pytest.mark.parametrize(\"language\", [lang for lang in ALL_LANGUAGES if lang not in (\"de\", \"fr\")])\n+def test_mgsm_plain_integer_in_other_languages(language):\n+    prefix = LANG_TO_ANSWER_PREFIX[language]\n+    assert parse_answer(f\"{prefix}: 42\", prefix, language) == \"42\"\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-21T17:50:33Z",
+  "github_updated_at": "2026-12-21T19:50:07Z",
+  "github_author": "TheOutlandsDev",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #159 addresses German and French numeric punctuation from issue #132 in the Simple Evals MGSM implementation. The patch passes the MGSM example language to its numeric parser and adds MGSM parser and scoring tests. The upstream runner dispatches this evaluator through its dedicated MGSM entry. This implementation is outside the BrowseComp, HealthBench, MMMLU, and SimpleQA variants covered for openai/simple-evals.",
+  "reviewed_at": "2026-12-22T01:01:19Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/159",
+    "https://github.com/openai/simple-evals/issues/132",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py#L369-L372",
+    "https://github.com/openai/simple-evals/blob/b898500aa97a1e3856f308901b8bf6887b2a7ba1/mgsm_eval.py#L83-L112",
+    "https://github.com/openai/simple-evals/blob/b898500aa97a1e3856f308901b8bf6887b2a7ba1/mgsm_eval.py#L190-L193",
+    "https://github.com/openai/simple-evals/blob/b898500aa97a1e3856f308901b8bf6887b2a7ba1/mgsm_locale_test.py#L6-L29"
+  ]
+}

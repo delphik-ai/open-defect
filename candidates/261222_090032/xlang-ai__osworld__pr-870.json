@@ -1,0 +1,81 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/870",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 870,
+  "title": "fix(mobileagent_v3): avoid json.loads on dict in exception handler and remove unimplemented set_cell_values (#857)",
+  "body": "### Summary\nFixes #857.\n\n- Replace `json.loads({\"action\": \"invalid\"})` with `{\"action\": \"invalid\"}` in `env.step` exception handling (`mm_agents/mobileagent_v3/mobile_agent.py`, matching line 396) so recovery does not crash with `TypeError`.\n- Remove the unimplemented `set_cell_values` entries from `ATOMIC_ACTION_SIGNITURES_COMPUTER` and `ATOMIC_ACTION_SIGNITURES_COMPUTER_2stage` (`mm_agents/mobileagent_v3/mobile_agent_modules.py`) and raise `ValueError` on unsupported action types instead of emitting an empty `action_code`.\n- Added unit tests in `tests/test_mobileagent_v3_actions.py`.\n\n### Verification\n- `pytest -q tests/test_mobileagent_v3_actions.py` (passed)",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/870#issuecomment-7913544303",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-21T13:26:30Z",
+      "updated_at": "2026-12-21T13:26:30Z",
+      "body": "I confirmed the invalid-action and exception paths on `d22e1f9b`. The new test leaves dependency stubs installed for later tests. In an environment without oss2, `importlib.util.find_spec(\"oss2\")` after this test raises `ValueError: oss2.__spec__ is None`. With OpenAI missing, running this suite before #865 also leaves an openai stub without `RateLimitError`.\n\nCould you scope the stubs and the imported agent modules to the test and restore the original module state afterward? Please run the MobileAgent and Qwen tests in both orders with the optional dependencies absent and check that a later module lookup still behaves normally.",
+      "maintainer": true
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/870#issuecomment-7915369950",
+      "user": "WarriorXu0302",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-21T14:26:22Z",
+      "updated_at": "2026-12-21T14:26:22Z",
+      "body": "Thanks for confirming the action and exception paths and catching the `sys.modules` stub leak!\n\nI have updated `tests/test_mobileagent_v3_actions.py` to scope all temporary dependency stubs (with valid `ModuleSpec`s) and imported `mm_agents.mobileagent_v3` modules to the test, restoring the original `sys.modules` state afterward. I also added an assertion verifying that `importlib.util.find_spec(\"oss2\")` behaves normally after teardown when `oss2` is absent, and verified running the MobileAgent and Qwen suites in both orders without optional dependencies installed.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/870#issuecomment-7928607169",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-21T22:22:46Z",
+      "updated_at": "2026-12-21T22:22:46Z",
+      "body": "The optional-dependency tests now pass alongside #865 in both orders on `3c9f1a8e`. With real OpenCV 4.8.1 and NumPy 1.26.4 installed, running `python -m pytest -q tests/test_mobileagent_v3_actions.py` in a fresh process still fails on the second test. Reimporting cv2 raises `AttributeError: module 'cv2.gapi.wip.draw' has no attribute 'Text'`.\n\nThe first test imports the native extension, then the fixture removes all newly imported modules. Preloading cv2 and numpy before pytest avoids the failure. Could you restore only the modules and parent-package attributes that the fixture replaces, leaving real dependencies cached? Please check both a fresh OpenCV-enabled process and the missing-dependency case.",
+      "maintainer": true
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mm_agents/mobileagent_v3/mobile_agent.py b/mm_agents/mobileagent_v3/mobile_agent.py\nindex 23d7ac93f..d9fe7a80b 100644\n--- a/mm_agents/mobileagent_v3/mobile_agent.py\n+++ b/mm_agents/mobileagent_v3/mobile_agent.py\n@@ -104,6 +104,8 @@ def convert_fc_action_to_json_action_grounding(\n             action_code = f\"import pyautogui; \"\n             action_code += f\"pyautogui.moveTo({x1}, {y1}); \"\n             action_code += f\"pyautogui.dragTo({x2}, {y2}, duration=1.); pyautogui.mouseUp(); \"\n+        else:\n+            raise ValueError(f\"Unsupported action type: {action_type}\")\n         \n         return JSONAction(\n                     action_type=action_type,\n@@ -184,6 +186,8 @@ def convert_fc_action_to_json_action(\n             action_code = f\"import pyautogui; \"\n             action_code += f\"pyautogui.moveTo({x1}, {y1}); \"\n             action_code += f\"pyautogui.dragTo({x2}, {y2}, duration=1.); pyautogui.mouseUp(); \"\n+        else:\n+            raise ValueError(f\"Unsupported action type: {action_type}\")\n         \n         return JSONAction(\n                     action_type=action_type,\n@@ -419,7 +423,7 @@ def step(self, instruction: str, env, args):\n         except Exception as e:\n             print('Failed to execute action.')\n             print(str(e))\n-            self.info_pool.last_action = json.loads({\"action\": \"invalid\"})\n+            self.info_pool.last_action = {\"action\": \"invalid\"}\n             self.info_pool.action_history.append({\"action\": \"invalid\"})\n             self.info_pool.summary_history.append(action_description)\n             self.info_pool.action_outcomes.append(\"C\") # no change\ndiff --git a/mm_agents/mobileagent_v3/mobile_agent_modules.py b/mm_agents/mobileagent_v3/mobile_agent_modules.py\nindex 27a18feee..9a36f55fc 100644\n--- a/mm_agents/mobileagent_v3/mobile_agent_modules.py\n+++ b/mm_agents/mobileagent_v3/mobile_agent_modules.py\n@@ -477,10 +477,6 @@ def parse_response(self, response: str) -> dict:\n     'drag': {\n         \"arguments\": [\"coordinate\", \"coordinate2\"],\n         \"description\": lambda info: \"drag from the position with coordinate to the position with coordinate2. Usage Example: {\\\"action\\\": \\\"drag\\\", \\\"coordinate\\\": [x1, y1], \\\"coordinate2\\\": [x2, y2]}\"\n-    },\n-    'set_cell_values':{\n-        \"arguments\": [\"cell_values\", \"file_name\", \"sheet_name\"],\n-        \"description\": lambda info: \"set individual cell values (a Dict) in the sheet with sheet_name and in the spreadsheet with file_name. Usage Example: {\\\"action\\\": \\\"set_cell_value\\\", \\\"cell_values\\\": {\\\"A2\\\": \\\"hello\\\"}, \\\"file_name\\\": 'Untitled 1', \\\"sheet_name\\\": 'Sheet1'}\"\n     }\n }\n \n@@ -517,10 +513,6 @@ def parse_response(self, response: str) -> dict:\n     'drag': {\n         \"arguments\": [\"element1_description\", \"element2_description\"],\n         \"description\": lambda info: \"drag from the position of element1 to the position of element2. Usage Example: {\\\"action\\\": \\\"drag\\\", \\\"element1_description\\\": \\\"a detailed description of the element1\\\", \\\"element2_description\\\": \\\"a detailed description of the element2\\\"}\"\n-    },\n-    'set_cell_values':{\n-        \"arguments\": [\"cell_values\", \"file_name\", \"sheet_name\"],\n-        \"description\": lambda info: \"set individual cell values (a Dict) in the sheet with sheet_name and in the spreadsheet with file_name. Usage Example: {\\\"action\\\": \\\"set_cell_value\\\", \\\"cell_values\\\": {\\\"A2\\\": \\\"hello\\\"}, \\\"file_name\\\": 'Untitled 1', \\\"sheet_name\\\": 'Sheet1'}\"\n     }\n }\n \ndiff --git a/tests/test_mobileagent_v3_actions.py b/tests/test_mobileagent_v3_actions.py\nnew file mode 100644\nindex 000000000..a15f75737\n--- /dev/null\n+++ b/tests/test_mobileagent_v3_actions.py\n@@ -0,0 +1,110 @@\n+\"\"\"Offline tests for MobileAgent action conversion and step failures.\"\"\"\n+\n+import importlib\n+import importlib.machinery\n+import importlib.util\n+import sys\n+import types\n+from contextlib import contextmanager\n+from pathlib import Path\n+from unittest.mock import Mock\n+\n+import pytest\n+\n+\n+@contextmanager\n+def _isolated_mobileagent_v3():\n+    # Keep real imports cached. In particular, reloading OpenCV can fail.\n+    root = Path(__file__).resolve().parents[1]\n+    with pytest.MonkeyPatch.context() as mp:\n+        mp.syspath_prepend(str(root))\n+        for name, attrs in (\n+            (\"openai\", {\"OpenAI\": object}),\n+            (\"dashscope\", {\"MultiModalConversation\": object}),\n+            (\"oss2\", {}),\n+        ):\n+            try:\n+                importlib.import_module(name)\n+            except ImportError:\n+                stub = types.ModuleType(name)\n+                stub.__spec__ = importlib.machinery.ModuleSpec(name, loader=None)\n+                vars(stub).update(attrs)\n+                mp.setitem(sys.modules, name, stub)\n+\n+        # Load private copies without assigning them to the parent package.\n+        def load(name):\n+            path = root / \"mm_agents\" / \"mobileagent_v3\" / (name + \".py\")\n+            spec = importlib.util.spec_from_file_location(\"mm_agents.mobileagent_v3.\" + name, path)\n+            module = importlib.util.module_from_spec(spec)\n+            mp.setitem(sys.modules, spec.name, module)\n+            spec.loader.exec_module(module)\n+            return module\n+\n+        modules = load(\"mobile_agent_modules\")\n+        yield load(\"mobile_agent\"), modules\n+\n+\n+def test_mobileagent_v3_rejects_unimplemented_actions():\n+    with _isolated_mobileagent_v3() as (ma, mam):\n+        assert \"set_cell_values\" not in mam.ATOMIC_ACTION_SIGNITURES_COMPUTER\n+        assert \"set_cell_values\" not in mam.ATOMIC_ACTION_SIGNITURES_COMPUTER_2stage\n+        action = '{\"action\": \"set_cell_values\", \"cell_values\": {\"A1\": \"1\"}}'\n+        with pytest.raises(ValueError, match=\"set_cell_values\"):\n+            ma.convert_fc_action_to_json_action(action)\n+        with pytest.raises(ValueError, match=\"set_cell_values\"):\n+            ma.convert_fc_action_to_json_action_grounding(action, None, [])\n+\n+\n+def test_failed_environment_step_records_an_invalid_action():\n+    with _isolated_mobileagent_v3() as (ma, _):\n+        ma.Manager, ma.Executor, ma.Reflector = Mock(), Mock(), Mock()\n+        manager, executor = ma.Manager.return_value, ma.Executor.return_value\n+        manager.predict.return_value = executor.predict.return_value = (\"response\", [])\n+        manager.parse_response.return_value = dict(plan=\"wait\", current_subgoal=\"wait\", thought=\"wait\")\n+        executor.parse_response.return_value = dict(\n+            action='{\"action\":\"wait\",\"time\":1}', thought=\"wait\", description=\"wait\"\n+        )\n+        env = Mock()\n+        env._get_obs.return_value = {\"screenshot\": b\"image\"}\n+        env.step.side_effect = RuntimeError(\"guest unavailable\")\n+        args = types.SimpleNamespace(enable_rag=0, guide_path=\"\", grounding_stage=0, max_trajectory_length=5)\n+        agent = ma.MobileAgentV3({}, {}, {}, {})\n+\n+        _, _, success, reward, done = agent.step(\"wait\", env, args)\n+\n+        env.step.assert_called_once()\n+        assert (success, reward, done) == (False, None, False)\n+        assert agent.info_pool.last_action == {\"action\": \"invalid\"}\n+        assert agent.info_pool.action_history == [agent.info_pool.last_action]\n+        assert agent.info_pool.action_outcomes == [\"C\"]\n+\n+\n+@pytest.mark.parametrize(\"preloaded\", [False, True])\n+def test_optional_imports_and_parent_attributes_are_restored(monkeypatch, preloaded):\n+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))\n+    import mm_agents.mobileagent_v3 as package\n+\n+    names = (\"mobile_agent\", \"mobile_agent_modules\")\n+    originals = {}\n+    for name in names:\n+        key = package.__name__ + \".\" + name\n+        if preloaded:\n+            original = originals[key] = types.ModuleType(key)\n+            monkeypatch.setitem(sys.modules, key, original)\n+            monkeypatch.setattr(package, name, original, raising=False)\n+        else:\n+            monkeypatch.delitem(sys.modules, key, raising=False)\n+            monkeypatch.delattr(package, name, raising=False)\n+\n+    for name in (\"oss2\", \"openai\", \"dashscope\"):\n+        monkeypatch.setitem(sys.modules, name, None)\n+    with _isolated_mobileagent_v3():\n+        assert importlib.util.find_spec(\"oss2\") is not None\n+    assert importlib.util.find_spec(\"oss2\") is None\n+    for name in names:\n+        key = package.__name__ + \".\" + name\n+        if preloaded:\n+            assert getattr(package, name) is sys.modules[key] is originals[key]\n+        else:\n+            assert not hasattr(package, name)\n+            assert key not in sys.modules\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-20T11:45:17Z",
+  "github_updated_at": "2026-12-21T23:13:15Z",
+  "github_author": "WarriorXu0302",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-21T23:13:15Z",
+  "github_merged_at": "2026-12-21T23:13:15Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-857",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "PR #870 fixes the MobileAgent V3 runner's crash during recovery from failed environment steps and removes the advertised spreadsheet cell-edit action that both converters translated to empty code.",
+  "decision_note": "PR #870 fixes both MobileAgent V3 failures reported in issue #857. The desktop-env 1.0.3 GitHub source release includes the shared runner, which defaults to the OSWorld task manifest. In that release, the recovery handler passed a dictionary to json.loads, raising TypeError, and both prompts advertised set_cell_values even though both converters returned empty action code for it. The merged change records the invalid action directly, removes the unsupported action from both prompts, rejects unsupported actions in both converters, and adds regression tests for the two reported paths.",
+  "reviewed_at": "2026-12-22T00:55:35Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/857",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_mobileagent_v3.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/mobileagent_v3/mobile_agent.py#L39-L198",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/mobileagent_v3/mobile_agent.py#L414-L427",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/mobileagent_v3/mobile_agent_modules.py#L448-L585",
+    "https://github.com/xlang-ai/OSWorld/pull/870",
+    "https://github.com/xlang-ai/OSWorld/pull/870#issuecomment-7913544303",
+    "https://github.com/xlang-ai/OSWorld/commit/4005c27ec9915e76ea48c4c62ed5827d746a5c64",
+    "https://github.com/xlang-ai/OSWorld/blob/4005c27ec9915e76ea48c4c62ed5827d746a5c64/tests/test_mobileagent_v3_actions.py#L47-L82"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/870",
+    "at": "2026-12-21T23:13:15Z",
+    "login": "Timothyxxx",
+    "quote": null
+  }
+}

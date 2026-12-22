@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "dpg-bench__tencentqqgylab__ella__issue-56",
+  "benchmark_name": "dpg-bench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "DPG-Bench mixes scores from different categories during distributed evaluation",
+  "summary": "Each DPG-Bench evaluator process iterates over a set of category names in hash-dependent order. The distributed gather matches calls by position, so workers can combine scores from different categories and report incorrect L1 and L2 category scores for identical inputs.",
+  "canonical_source_url": "https://github.com/TencentQQGYLab/ELLA/issues/56",
+  "evidence_urls": [
+    "https://github.com/TencentQQGYLab/ELLA/issues/56",
+    "https://github.com/TencentQQGYLab/ELLA/pull/5",
+    "https://github.com/TencentQQGYLab/ELLA/blob/1cf31cea8230376ea51012b61352e61c402f64ed/README.md#L39-L56",
+    "https://github.com/TencentQQGYLab/ELLA/blob/1cf31cea8230376ea51012b61352e61c402f64ed/dpg_bench/compute_dpg_bench.py#L217-L245",
+    "https://github.com/TencentQQGYLab/ELLA/blob/3c228f1dc6c4d3cad0a47493816151a419f14db3/README.md#L191-L203",
+    "https://github.com/TencentQQGYLab/ELLA/blob/3c228f1dc6c4d3cad0a47493816151a419f14db3/dpg_bench/dist_eval.sh",
+    "https://github.com/TencentQQGYLab/ELLA/blob/3c228f1dc6c4d3cad0a47493816151a419f14db3/dpg_bench/compute_dpg_bench.py#L217-L249",
+    "https://github.com/TencentQQGYLab/ELLA/blob/3c228f1dc6c4d3cad0a47493816151a419f14db3/dpg_bench/dpg_bench.csv#L1-L27",
+    "https://github.com/TencentQQGYLab/ELLA/pull/66",
+    "https://github.com/TencentQQGYLab/ELLA/blob/347ae5a089225786ebe9399758c021d73e1d699d/dpg_bench/compute_dpg_bench.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2024-12-13T14:08:56Z",
+  "last_reviewed_at": "2026-12-22T00:22:24Z",
+  "decision_note": "The published DPG-Bench instructions run the distributed evaluator referenced in issue #56. The evaluator iterated over categories in an unordered loop in the initial release, and the default branch still uses that loop. PR #66 changes row handling, crop scoring, and input sharding while retaining the unordered gather loop.\n\nIn a clean container, the public evaluator's aggregation and reporting code used Accelerate's actual two-rank CPU collectives with fixed scores on each rank for two published categories, `entity - whole` and `attribute - color`. With hash seeds (0, 2), the original code twice reported 50% for both categories at L1 and L2. With aligned category order at seeds (0, 1), it reported the expected 100% for entity and 0% for attribute at both L1 and L2. Sorting the set restored those expected values in both runs with seeds (0, 2). The separately gathered overall score stayed at 50% in every run. This reproduces the reported category-score corruption at the aggregation stage.\n\n```sh\ndocker run --rm -i python:3.11-slim python -u - <<'PY'\nimport os\nimport subprocess\nimport sys\nimport tempfile\nimport textwrap\nfrom pathlib import Path\nfrom urllib.request import urlopen\n\nsubprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'torch==2.5.1',\n                '--index-url', 'https://download.pytorch.org/whl/cpu'], check=True)\nsubprocess.run([sys.executable, '-m', 'pip', 'install', '-q', 'accelerate==1.2.1',\n                'numpy==1.26.4'], check=True)\nurl = ('https://raw.githubusercontent.com/TencentQQGYLab/ELLA/'\n       '3c228f1dc6c4d3cad0a47493816151a419f14db3/dpg_bench/compute_dpg_bench.py')\nsource = urlopen(url, timeout=30).read().decode()\nstart = source.index('    accelerator.wait_for_everyone()')\nend = source.index(\"        with open(args.res_path, 'a')\", start)\naggregation = textwrap.dedent(source[start:end])\nworker = \"\"\"\nimport os\nimport time\nfrom collections import defaultdict\nfrom types import SimpleNamespace\nimport numpy as np\nfrom accelerate import Accelerator\nfrom accelerate.utils import gather_object\n\naccelerator = Accelerator(cpu=True)\nrank = accelerator.process_index\nlocal_category2scores = {'entity - whole': [1.0], 'attribute - color': [0.0]}\nlocal_scores = [0.5]\nmodel_id = 'fixed scores'\nargs = SimpleNamespace(image_root_path='fixture', res_path='results.txt')\n\"\"\"\ncases = [\n    ('original', (0, 2), 50.0, 50.0),\n    ('original repeat', (0, 2), 50.0, 50.0),\n    ('original aligned', (0, 1), 100.0, 0.0),\n    ('sorted', (0, 2), 100.0, 0.0),\n    ('sorted repeat', (0, 2), 100.0, 0.0),\n]\nwith tempfile.TemporaryDirectory() as directory:\n    path = Path(directory) / 'worker.py'\n    for index, (label, seeds, entity, attribute) in enumerate(cases):\n        block = aggregation\n        if label.startswith('sorted'):\n            block = block.replace('set(global_categories)', 'sorted(set(global_categories))')\n        path.write_text(worker + block + '\\n    print(output)\\n')\n        ranks = []\n        for rank, seed in enumerate(seeds):\n            env = dict(os.environ, PYTHONHASHSEED=str(seed), MASTER_ADDR='127.0.0.1',\n                       MASTER_PORT=str(29600 + index), WORLD_SIZE='2', LOCAL_WORLD_SIZE='2',\n                       RANK=str(rank), LOCAL_RANK=str(rank), OMP_NUM_THREADS='1')\n            ranks.append(subprocess.Popen([sys.executable, str(path)], env=env,\n                                          stdout=subprocess.PIPE, text=True))\n        output, _ = ranks[0].communicate(timeout=90)\n        assert ranks[0].returncode == 0 and ranks[1].wait(timeout=90) == 0\n        print(label, seeds, output, flush=True)\n        for line in (f'entity: {entity}', f'attribute: {attribute}',\n                     f'entity - whole: {entity}', f'attribute - color: {attribute}',\n                     'DPG-Bench score: 50.0'):\n            assert line in output, line\nPY\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Bitterdhg",
+    "association": "NONE",
+    "source_url": "https://github.com/TencentQQGYLab/ELLA/issues/56",
+    "reported_at": "2024-12-13T14:08:56Z"
+  },
+  "issue_threads_open": true
+}

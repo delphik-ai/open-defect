@@ -1,0 +1,38 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "zebralogic__wildeval__zeroeval__issue-29",
+  "benchmark_name": "zebralogic",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "ZebraLogic rejects correct JSON answers when reasoning contains an unmatched brace",
+  "summary": "ZeroEval's ZebraLogic grid-mode scorer counts braces inside quoted JSON strings as object delimiters. A literal unmatched closing brace in the reasoning string can cause the scorer to record no answer and award zero credit for an otherwise valid JSON response with every solution cell correct.",
+  "canonical_source_url": "https://github.com/WildEval/ZeroEval/issues/29",
+  "evidence_urls": [
+    "https://github.com/WildEval/ZeroEval/issues/29",
+    "https://github.com/WildEval/ZeroEval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/README.md#L34-L38",
+    "https://github.com/WildEval/ZeroEval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/README.md#L82-L89",
+    "https://github.com/WildEval/ZeroEval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/src/task_configs.py#L8-L14",
+    "https://github.com/WildEval/ZeroEval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/src/templates/ZEBRA_GRID.py#L14-L43",
+    "https://github.com/WildEval/ZeroEval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/src/evaluation/eval_utils.py#L111-L137",
+    "https://github.com/WildEval/ZeroEval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/src/evaluation/zebra_grid_eval.py#L67-L82",
+    "https://github.com/WildEval/ZeroEval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/src/evaluation/zebra_grid_eval.py#L222-L250",
+    "https://github.com/WildEval/ZeroEval/blob/8c1485edf12c6efb5f69135a562927c5ad484059/result_dirs/zebra-grid.summary.md"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2025-09-11T00:49:27Z",
+  "last_reviewed_at": "2026-12-22T00:30:57Z",
+  "decision_note": "The report concerns the 1,000-puzzle ZebraLogic grid_mode test split, which the public ZeroEval README and task configuration identify as zebra-grid. The shared scorer discards responses when its brace-based extractor fails to recover the enclosing solution object. The extractor tracks braces without tracking JSON string boundaries. The reproduction uses the public prompt's worked example as the scoring fixture and synthetic entries to populate the scorer's aggregate size groups. The bare and Markdown-fenced JSON controls both scored 6/6 and were solved. Adding a trailing comma caused the malformed JSON control to score 0/6. Adding a literal closing brace only to the reasoning string also caused a 0/6 score with parsed=false and solved=false, even though standard JSON decoding recovered the unchanged correct grid. This reproduces a false negative caused by response formatting. The report gives an approximate count of formatting failures and supplies no raw outputs that could establish the count or identify the specific triggers. The published default-branch evaluator still contains the mechanism.\n\nTo reproduce the behavior, run the following command.\n\n```bash\ndocker run --rm --platform linux/amd64 -i python:3.11-slim python - <<'PY'\nimport json\nimport sys\nfrom types import ModuleType\nfrom urllib.request import urlopen\n\nbase = \"https://raw.githubusercontent.com/WildEval/ZeroEval/8c1485edf12c6efb5f69135a562927c5ad484059/src/\"\n\ndef upstream(path, name):\n    module = ModuleType(name)\n    sys.modules[name] = module\n    exec(compile(urlopen(base + path).read(), path, \"exec\"), module.__dict__)\n    return module\n\nfor name, attr in [(\"datasets\", \"load_dataset\"), (\"tabulate\", \"tabulate\")]:\n    module = ModuleType(name)\n    def unused(*args, **kwargs):\n        raise AssertionError(\"Unused dependency\")\n    setattr(module, attr, unused)\n    sys.modules[name] = module\n\nutils = upstream(\"evaluation/eval_utils.py\", \"eval_utils\")\ngrader = upstream(\"evaluation/zebra_grid_eval.py\", \"grader\")\ntemplate = urlopen(base + \"templates/ZEBRA_GRID.py\").read().decode()\nexample = json.loads(template.split(\"## Answer to the Example Puzzle\", 1)[1].split(\"# Puzzle to Solve\", 1)[0])\ntable = example[\"solution\"]\ngrader.private_solutions[\"example\"] = {\n    \"header\": [\"House\", \"Name\", \"Drink\"],\n    \"rows\": [[house, cells[\"Name\"], cells[\"Drink\"]] for house, cells in table.items()],\n}\nbare = json.dumps(example, indent=2)\nbrace = json.dumps(dict(example, reasoning=example[\"reasoning\"] + \" I use } as a delimiter.\"), indent=2)\ncases = {\n    \"valid\": bare,\n    \"fenced\": \"```json\\n\" + bare + \"\\n```\",\n    \"trailing_comma\": bare.rstrip()[:-1] + \",}\",\n    \"brace_in_valid_string\": brace,\n}\nassert json.loads(brace)[\"solution\"] == table\nassert utils.extract_last_complete_json(bare)[\"solution\"] == table\n\nfor label, output in cases.items():\n    rows = [{\"id\": \"example\", \"size\": \"3*2\", \"output\": [output]}]\n    for houses, columns in [(3, 4), (4, 5), (5, 5)]:\n        tag = f\"{houses}*{columns}\"\n        fields = [f\"Category {i}\" for i in range(columns - 1)]\n        grid = {\n            f\"House {i}\": {field: f\"Value {i}\" for field in fields}\n            for i in range(1, houses + 1)\n        }\n        grader.private_solutions[tag] = {\n            \"header\": [\"House\", *fields],\n            \"rows\": [[house, *cells.values()] for house, cells in grid.items()],\n        }\n        rows.append({\"id\": tag, \"size\": tag, \"output\": [json.dumps({\"solution\": grid})]})\n    grader.file_cache[label] = rows\n    _, parsed = grader.eval_model(\"fixture%test\", label)\n    row = parsed[0]\n    print(label, row[\"parsed\"], row[\"solved\"], row[\"correct_cells\"], row[\"total_cells\"])\n    expected = label in (\"valid\", \"fenced\")\n    assert (row[\"parsed\"], row[\"solved\"], row[\"correct_cells\"]) == (expected, expected, 6 if expected else 0)\nPY\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Peter0452",
+    "association": "NONE",
+    "source_url": "https://github.com/WildEval/ZeroEval/issues/29",
+    "reported_at": "2025-09-11T00:49:27Z"
+  },
+  "issue_threads_open": true
+}

@@ -1,0 +1,69 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/2922",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 2922,
+  "title": "ks-solver-cpp: verifier bundles x86-64-only wheels, so grading cannot start on linux/arm64",
+  "body": "**ks-solver-cpp: verifier bundles x86-64-only wheels, so grading cannot start on linux/arm64**\n\nThe verifier's Python dependencies are **vendored wheels in the task**, not resolved at build time:\n\n- `tests/wheels/numpy-2.1.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl`\n- `tests/wheels/scipy-1.14.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl`\n\n`tests/Dockerfile` extracts them into `/opt/ks_verifier_site` (`ENV PYTHONPATH=/opt/ks_verifier_site`), and `tests/test.sh` re-extracts them into `/tmp/ks_verifier_site` as a fallback for paths that run `test.sh` without the image's `PYTHONPATH`.\n\nOn arm64 the extracted C extensions cannot load, so the verifier dies before writing a reward:\n\n```\nOriginal error was: No module named 'numpy._core._multiarray_umath'\nImportError: Error importing numpy: you should not try to import numpy from\n    its source directory; please exit the numpy source tree, …\n```\n\nHarbor then reports `RewardFileNotFoundError` — i.e. the trial looks like a broken/unevaluated task rather than an architecture mismatch.\n\n**Expected:** the verifier either resolves wheels for the target architecture at build time (`pip wheel`/`uv sync` inside the image, which is what other tasks do), or ships the `aarch64` wheels alongside the x86-64 ones and selects by `platform.machine()`.\n\n**Measured:** Terminal-Bench `v4.1.0` (`4070d6c`), harbor 0.27.0, Docker 29.8.2 (OrbStack 2.2.5), linux/arm64 host, `--agent oracle -k 1 -r 0`: the oracle solution runs, the verifier errors as above, no reward file. The same task grades normally on x86-64.\n\nRelated, same portability theme: #2051 (multi-arch environment image for `math-eval-grader`), #1793 (CI check for cross-platform tasks), #1805 (`gsea-proteomics` bundling an x86-64 JDK binary). A task-level \"no x86-only binaries vendored\" audit, or a CI arch matrix, would catch all four classes at once.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2922#issuecomment-7904495978",
+      "user": "bosprimigenious",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-21T07:06:22Z",
+      "updated_at": "2026-12-21T07:06:22Z",
+      "body": "The verifier still ships only the x86_64 numpy and scipy wheels. Both tests/Dockerfile and tests/test.sh extract every file matched by *.whl.\n\nAdding aarch64 wheels beside the x86_64 wheels is not enough. The extractor would unpack both, and two wheels for the same package would overwrite each other in whatever order the glob returns. The architecture choice has to happen in both the image build and the test.sh fallback.\n\n#3000 changes the candidate timeout. It does not change these wheels. I have not rerun the arm64 import.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-11-25T01:57:08Z",
+  "github_updated_at": "2026-12-21T07:06:23Z",
+  "github_author": "willturner-maker",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L3",
+  "decision_note": "This issue is the canonical source for the existing record. The v4.1.0 manifest lists ks-solver-cpp, and the released verifier image and test script both extract the bundled x86-64 wheels. Upstream PR #2209 adds AArch64 wheels and selects by machine architecture in both extraction paths. It closed without merging. The verifier and wheels in the audited default-branch commit match the release. Open PR #3000 changes the timeout and when fallback extraction runs. Its fallback still extracts the same x86-64 wheels. The issue's follow-up comment reports the same wheel mismatch.\n\nL3 sampled ks-solver-cpp, the only affected task. Harbor preflight did not apply to the direct verifier reproduction. The released test.sh ran with CPython 3.12 under AArch64 user-mode emulation. Its dependency check raised ModuleNotFoundError for numpy._core._multiarray_umath, the script exited 1, and /logs/verifier/reward.txt was absent. This reproduced the pre-scoring failure reported in the issue.\n\ndocker run --rm -i --platform linux/amd64 debian:bookworm-slim bash -s <<'REPRO'\nset -eu\napt-get update -qq\napt-get install -y -qq curl ca-certificates skopeo umoci qemu-user-static >/dev/null\nskopeo copy --override-os linux --override-arch arm64 docker://docker.io/library/python:3.12-slim-bookworm oci:/arm-oci:py\numoci unpack --image /arm-oci:py /arm-python\nmkdir -p /tests/wheels /app /arm-bin\nbase=https://raw.githubusercontent.com/harbor-framework/terminal-bench/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/ks-solver-cpp/tests\nfor f in test.sh oracle.hpp wheels/numpy-2.1.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl wheels/scipy-1.14.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl; do\n  curl -fsSL --retry 3 \"$base/$f\" -o \"/tests/$f\"\ndone\ncat >/arm-bin/python3 <<'PYTHON'\n#!/bin/sh\nexec qemu-aarch64-static -L /arm-python/rootfs -E LD_LIBRARY_PATH=/arm-python/rootfs/usr/local/lib -E PYTHONHOME=/arm-python/rootfs/usr/local /arm-python/rootfs/usr/local/bin/python3 \"$@\"\nPYTHON\nchmod +x /arm-bin/python3\nexport PATH=\"/arm-bin:$PATH\"\n/arm-bin/python3 -c 'import platform, sys; print(platform.machine(), sys.version); assert platform.machine() == \"aarch64\"'\nstatus=0\nbash /tests/test.sh || status=$?\nprintf 'verifier_exit=%s\\n' \"$status\"\ntest \"$status\" -eq 1\ntest ! -e /logs/verifier/reward.txt\necho reward_absent\nREPRO",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/2922",
+    "https://github.com/harbor-framework/terminal-bench/issues/2922#issuecomment-7904495978",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/dataset.toml#L130-L132",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/ks-solver-cpp/tests/Dockerfile#L11-L20",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/ks-solver-cpp/tests/test.sh#L24-L57",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/ks-solver-cpp/tests/wheels/numpy-2.1.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/ks-solver-cpp/tests/wheels/scipy-1.14.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+    "https://github.com/harbor-framework/terminal-bench/pull/2209",
+    "https://github.com/harbor-framework/terminal-bench/blob/38e9cdef72f6196405ebd90744f68dc6ef1bb763/tasks/ks-solver-cpp/tests/Dockerfile#L19-L20",
+    "https://github.com/harbor-framework/terminal-bench/blob/38e9cdef72f6196405ebd90744f68dc6ef1bb763/tasks/ks-solver-cpp/tests/test.sh#L24-L40",
+    "https://github.com/harbor-framework/terminal-bench/blob/3bfa2d17161485ac92f5c40abc1a585e2b8460a7/tasks/ks-solver-cpp/tests/test.sh#L24-L57",
+    "https://github.com/harbor-framework/terminal-bench/pull/3000",
+    "https://github.com/harbor-framework/terminal-bench/blob/4d42f2be633371f7ec278cc29ccbff5b3ba6fc19/tasks/ks-solver-cpp/tests/test.sh#L24-L47"
+  ],
+  "benchmark_name": "terminal-bench-3-4",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench-3-4__harbor-framework__terminal-bench__issue-2922",
+  "task_names": [
+    "ks-solver-cpp"
+  ],
+  "resolution": "found",
+  "summary": "The Terminal-Bench 4.1.0 verifier for ks-solver-cpp bundles NumPy and SciPy wheels with x86-64 native extensions. On Linux ARM64, the NumPy import aborts the verifier before it can write a reward.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-22T00:43:49Z"
+}

@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/849",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 849,
+  "title": "fix(calc): check the requested merge ranges in the investment summary",
+  "body": "## Why\n\nTask `1d17d234` asks for `C2:D2`, but a vertical merge of `D1:D2` also earned full credit. Both leave D2 inside a merge. The old check couldn't tell which cells were joined.\n\n## What changed\n\nCheck the existing `merged_range` property at each label in Sheet2. This changes one task configuration. The labels and Sheet1 preservation checks still apply.\n\n## Verification\n\nI ran `compare_table` with the task's published FutureValue workbook and reference. The scores on main and this branch were:\n\n| Submission | Main | Branch |\n| --- | ---: | ---: |\n| Reference or requested layout | 1 | 1 |\n| D1:D2 instead of C2:D2 | 1 | 0 |\n| A2:B3 instead of A2:B2 | 1 | 0 |\n| Missing merge or modified source sheet | 0 | 0 |\n\n`python -m pytest -q tests/test_investment_summary_merge_ranges.py` went from two failures and one pass to three passes. The three fixture scores held after a local LibreOffice Calc round trip.\n\nTwo neighboring preservation tests hit Windows file locks during cleanup on both revisions. I didn't run a guest VM.\n\nThe human contributor is responsible for design and review. Codex handled execution.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evaluation_examples/examples/libreoffice_calc/1d17d234-e39d-4ed7-b46f-4417922a4e7c.json b/evaluation_examples/examples/libreoffice_calc/1d17d234-e39d-4ed7-b46f-4417922a4e7c.json\nindex fffc8fdf8..e2f6e0865 100644\n--- a/evaluation_examples/examples/libreoffice_calc/1d17d234-e39d-4ed7-b46f-4417922a4e7c.json\n+++ b/evaluation_examples/examples/libreoffice_calc/1d17d234-e39d-4ed7-b46f-4417922a4e7c.json\n@@ -79,28 +79,10 @@\n             \"value\": {\n               \"method\": \"eq\",\n               \"ref\": \"Investment Summary\"\n-            }\n-          }\n-        },\n-        {\n-          \"type\": \"check_cell\",\n-          \"sheet_idx\": \"RNSheet2\",\n-          \"coordinate\": \"B1\",\n-          \"props\": {\n-            \"merge\": {\n-              \"method\": \"eq\",\n-              \"ref\": true\n-            }\n-          }\n-        },\n-        {\n-          \"type\": \"check_cell\",\n-          \"sheet_idx\": \"RNSheet2\",\n-          \"coordinate\": \"C1\",\n-          \"props\": {\n-            \"merge\": {\n+            },\n+            \"merged_range\": {\n               \"method\": \"eq\",\n-              \"ref\": true\n+              \"ref\": \"A1:C1\"\n             }\n           }\n         },\n@@ -123,17 +105,10 @@\n             \"value\": {\n               \"method\": \"eq\",\n               \"ref\": \"High Interest Rate\"\n-            }\n-          }\n-        },\n-        {\n-          \"type\": \"check_cell\",\n-          \"sheet_idx\": \"RNSheet2\",\n-          \"coordinate\": \"B2\",\n-          \"props\": {\n-            \"merge\": {\n+            },\n+            \"merged_range\": {\n               \"method\": \"eq\",\n-              \"ref\": true\n+              \"ref\": \"A2:B2\"\n             }\n           }\n         },\n@@ -145,17 +120,10 @@\n             \"value\": {\n               \"method\": \"eq\",\n               \"ref\": \"Low Interest Rate\"\n-            }\n-          }\n-        },\n-        {\n-          \"type\": \"check_cell\",\n-          \"sheet_idx\": \"RNSheet2\",\n-          \"coordinate\": \"D2\",\n-          \"props\": {\n-            \"merge\": {\n+            },\n+            \"merged_range\": {\n               \"method\": \"eq\",\n-              \"ref\": true\n+              \"ref\": \"C2:D2\"\n             }\n           }\n         },\ndiff --git a/tests/test_investment_summary_merge_ranges.py b/tests/test_investment_summary_merge_ranges.py\nnew file mode 100644\nindex 000000000..eecc274a3\n--- /dev/null\n+++ b/tests/test_investment_summary_merge_ranges.py\n@@ -0,0 +1,57 @@\n+import json\n+import sys\n+import types\n+from importlib import import_module\n+from pathlib import Path\n+from unittest.mock import patch\n+\n+import pytest\n+from openpyxl import Workbook\n+\n+ROOT = Path(__file__).resolve().parents[1]\n+TASK_ID = \"1d17d234-e39d-4ed7-b46f-4417922a4e7c\"\n+TASK_PATH = ROOT / f\"evaluation_examples/examples/libreoffice_calc/{TASK_ID}.json\"\n+CORRECT_RANGES = (\"A1:C1\", \"A2:B2\", \"C2:D2\")\n+\n+\n+@pytest.fixture(scope=\"module\")\n+def compare_table():\n+    packages = {}\n+    for name in (\"desktop_env\", \"desktop_env.evaluators\", \"desktop_env.evaluators.metrics\"):\n+        if name not in sys.modules:\n+            package = types.ModuleType(name)\n+            package.__path__ = [str(ROOT / name.replace(\".\", \"/\"))]\n+            packages[name] = package\n+    with patch.dict(sys.modules, packages):\n+        return import_module(\"desktop_env.evaluators.metrics.table\").compare_table\n+\n+\n+def save_workbook(path, ranges):\n+    workbook = Workbook()\n+    workbook.active.title = \"Sheet1\"\n+    workbook.active.append([\"Annual rate\", 0.05])\n+    summary = workbook.create_sheet(\"Sheet2\")\n+    summary[\"A1\"] = \"Investment Summary\"\n+    summary[\"A2\"] = \"High Interest Rate\"\n+    summary[\"C2\"] = \"Low Interest Rate\"\n+    for cell_range in ranges:\n+        summary.merge_cells(cell_range)\n+    workbook.save(path)\n+    workbook.close()\n+\n+\n+@pytest.mark.parametrize((\"ranges\", \"expected_score\"), [\n+    (CORRECT_RANGES, 1.0),\n+    ((\"A1:C1\", \"A2:B2\", \"D1:D2\"), 0.0),\n+    ((\"A1:C1\", \"A2:B3\", \"C2:D2\"), 0.0),\n+])\n+def test_investment_summary_requires_the_exact_merge_ranges(\n+    tmp_path, ranges, expected_score, compare_table\n+):\n+    gold = tmp_path / \"gold.xlsx\"\n+    result = tmp_path / \"result.xlsx\"\n+    save_workbook(gold, CORRECT_RANGES)\n+    save_workbook(result, ranges)\n+    evaluator = json.loads(TASK_PATH.read_text(encoding=\"utf-8\"))[\"evaluator\"]\n+    assert evaluator[\"func\"] == \"compare_table\"\n+    assert compare_table(str(result), str(gold), **evaluator[\"options\"]) == expected_score\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-20T02:01:06Z",
+  "github_updated_at": "2026-12-21T13:23:03Z",
+  "github_author": "ningsiyuan1024",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-21T13:23:03Z",
+  "github_merged_at": "2026-12-21T13:23:03Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-849",
+  "task_names": [
+    "libreoffice_calc/1d17d234-e39d-4ed7-b46f-4417922a4e7c"
+  ],
+  "resolution": "fixed",
+  "summary": "The OSWorld Calc investment summary evaluator awarded full credit for incorrect header merges, including D1:D2 in place of C2:D2 and A2:B3 in place of A2:B2. PR #849 fixed the evaluator by requiring the three specified merge ranges.",
+  "decision_note": "The OSWorld task manifest includes this Calc task both in desktop-env-v1.0.3 and on main. The released task uses cell-level merge flags, and compare_table reads those flags through _read_cell_style, which tests whether a cell is a MergedCell. A D1:D2 merge leaves D1 as the regular anchor cell, D2 as a MergedCell, and C2 available for the required label. An A2:B3 merge likewise leaves B2 as a MergedCell and A2 as the label anchor. These layouts satisfy the released checks. The merged change checks the exact ranges A1:C1, A2:B2, and C2:D2 at the label cells and adds regression cases for both incorrect layouts and the requested layout. PR #849 is the existing defect's canonical source and its merge resolves that same root cause.",
+  "reviewed_at": "2026-12-22T00:53:18Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/osworld/pull/849",
+    "https://github.com/xlang-ai/osworld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/osworld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L112",
+    "https://github.com/xlang-ai/osworld/blob/4dcaa8b3745e89bd1572ff86ec951e0c389ab569/evaluation_examples/test_all.json#L112",
+    "https://github.com/xlang-ai/osworld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/libreoffice_calc/1d17d234-e39d-4ed7-b46f-4417922a4e7c.json",
+    "https://github.com/xlang-ai/osworld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/table.py#L880",
+    "https://github.com/xlang-ai/osworld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/utils.py#L493",
+    "https://github.com/xlang-ai/osworld/commit/c44d9df8dd6a9908dc1804c0503a9684f23da6fd",
+    "https://github.com/xlang-ai/osworld/blob/c44d9df8dd6a9908dc1804c0503a9684f23da6fd/evaluation_examples/examples/libreoffice_calc/1d17d234-e39d-4ed7-b46f-4417922a4e7c.json",
+    "https://github.com/xlang-ai/osworld/blob/c44d9df8dd6a9908dc1804c0503a9684f23da6fd/tests/test_investment_summary_merge_ranges.py"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/osworld/commit/c44d9df8dd6a9908dc1804c0503a9684f23da6fd",
+    "at": "2026-12-21T13:23:03Z",
+    "login": "Timothyxxx",
+    "quote": null
+  }
+}

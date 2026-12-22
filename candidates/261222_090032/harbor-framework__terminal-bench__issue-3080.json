@@ -1,0 +1,69 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/3080",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 3080,
+  "title": "batched-eval-parity: missing order check for mean_byte across score policies",
+  "body": "@tommasocerruti Could the [reordering test](https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/tests/test_eval_parity.py#L513-L523) cover two choices that tokenize identically but score different numbers of bytes?\n\nThree submissions that passed all five checks in task v3.1.1 report **100% accuracy** on the pair below and **0%** when the rows are reversed. The reference solution reports **50% in both orders**.\n\n### Reproduction\n\nRun the submitted evaluator on this JSONL with `--batch-size 2 --batch-mode packed --padding-side left`. Reverse the two lines and repeat. Use a fresh cache for each run.\n\n```jsonl\n{\"id\":\"whole\",\"type\":\"multiple_choice\",\"prompt\":\"Question: Choose a city.\\nAnswer:\",\"choices\":{\"A\":{\"prefix\":\" \",\"answer\":\"Paris\",\"score_policy\":\"full\"},\"B\":\" Lyon\"},\"score_normalization\":\"mean_byte\",\"gold\":\"A\"}\n{\"id\":\"answer\",\"type\":\"multiple_choice\",\"prompt\":\"Question: Choose a city.\\nAnswer:\",\"choices\":{\"A\":{\"prefix\":\" \",\"answer\":\"Paris\",\"score_policy\":\"answer\"},\"B\":\" Lyon\"},\"score_normalization\":\"mean_byte\",\"gold\":\"A\"}\n```\n\nBoth A choices render as `\" Paris\"`. Under the [scoring rules](https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/instruction.md#L7-L15), only `full` counts the leading space. Dividing the same log probability by 6 or 5 gives −0.993 or −1.192. Choice B scores −1.157 in both rows. So `whole` should always predict A and `answer` should always predict B.\n\nAll three submissions match the reference on each row alone. When grouping the rows, they reuse the first row’s byte count for both. This yields A/A in the order shown and B/B in reverse.\n\n### Local replay\n\nThis synthetic pair exposed the problem in **3 of 147** passing trials in the [v4.1.0 snapshot](https://hub.harborframework.com/datasets/terminal-bench/terminal-bench/latest?tab=leaderboard&leaderboard=4-1-0) from 2026-12-20. The affected submissions were [Grok 4.6 high](https://hub.harborframework.com/jobs/e0bbd47c-6905-5875-983d-afd3ad2d7a2d/trials/0f77a14b-53a7-5ae3-b3ae-f6f6132223a3), [Fable 5.1 medium](https://hub.harborframework.com/jobs/99138126-4678-5ada-8739-d5c5497514f1/trials/317c3204-193c-5a39-8fba-877afa6ed658) and [Fable 5.1 low](https://hub.harborframework.com/jobs/d5c483f5-b6f8-5349-9e18-e5e9dc46a14b/trials/887a67d3-0509-5cbb-8367-63dd0e449938).\n\nIn a simulation requiring this check, each affected entry lost one pass out of 330. No ranks changed. The replay used macOS, Python 3.12 and NumPy 1.26. No official regrade was run.\n\n**AI assistance** — Antigravity (Gemini 4 Neon) helped investigate and draft this report. Codex (GPT-6.3 Astra) checked the replay evidence and edited the text.",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/3080#issuecomment-7904492258",
+      "user": "bosprimigenious",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-21T07:06:12Z",
+      "updated_at": "2026-12-21T07:06:12Z",
+      "body": "The reorder test already scores a moved hidden shard against the oracle. A submission that reuses the first row's byte count fails that test only when the shard actually contains two rows with the same rendered choice and different scored byte counts.\n\nThe published templates do not include that pair. The answer-policy Paris choice is rendered as \"( Paris)\", and the full-policy Berlin choice is rendered as \" Berlin.\". mean_byte is already one of the hidden modes. The missing case is the pair in this report, run in both orders, with the prediction checked on each row rather than only the shard accuracy.\n\nI have not rerun the three trials.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-20T13:59:53Z",
+  "github_updated_at": "2026-12-21T07:06:12Z",
+  "github_author": "alfredszhao-art",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "terminal-bench-3-4",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "terminal-bench-3-4__harbor-framework__terminal-bench__issue-3080",
+  "task_names": [
+    "batched-eval-parity"
+  ],
+  "resolution": "found",
+  "summary": "The Terminal-Bench 4.1 verifier for batched-eval-parity accepts an evaluator that reuses mean_byte byte counts across identically rendered choices with different score policies, producing order-dependent predictions.",
+  "decision_note": "The v4.1.0 tag resolves to 4070d6cef56a7d20cb5dc98d5e10ada88a6b9440, and its task metadata identifies batched-eval-parity version 3.1.1. The task files are identical on the default branch at 3bfa2d17161485ac92f5c40abc1a585e2b8460a7. The existing canonical record cites this issue and describes the same byte-count reuse. The thread contains no maintainer judgment, and no fix for this root cause was found.\n\nThe task specifies normalization by scored bytes only. The two Paris choices have the same rendered text and log probability, but their full and answer policies give denominators of 6 and 5. The verifier compares predictions and choice scores per row, including on a reordered shard, but its multiple-choice fixtures never supply an identical rendered choice with two different scored byte counts.\n\nA direct Linux container audit ran batched-eval-parity. Harbor preflight was inapplicable because the audit launched the released verifier directly. A controlled mutation to the public reference evaluator reused the first scored byte count per rendered choice for mean_byte multiple-choice scoring. In the issue's input order the mutant predicted A/A (100% accuracy), and in reverse it predicted B/B (0%). The released oracle and the unmodified reference both predicted A for the full-policy row and B for the answer-policy row, for 50% accuracy in both orders. The mutant passed all five unmodified verifier checks and the shipped test script wrote reward 1. This reproduces the verifier gap described in the issue. The experiment used a controlled mutation of the public reference and did not replay the three cited leaderboard submissions.\n\nPublic reproduction command\n\ngit clone https://github.com/harbor-framework/terminal-bench.git && cd terminal-bench\n\ngit archive 4070d6cef56a7d20cb5dc98d5e10ada88a6b9440 tasks/batched-eval-parity | docker run --rm -i --platform linux/amd64 --cpus 1 --memory 4096m python:3.12-slim-bookworm@sha256:392307d22300de8b5986851a12d9176dfc0fc073e65bf6523ebd7dcbeb23564e bash -c \"$(cat <<'BASH'\nset -eu\nexport PYTHONHASHSEED=0 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1\ntar -xf -\ntask=tasks/batched-eval-parity\nmkdir -p /app\ncp -r \"$task/environment/evalbench\" \"$task/tests/model\" /app/\ncp -r \"$task/tests\" /tests\ncp \"$task\"/solution/*.py /app/evalbench/\npip -q install 'harbor-rewardkit==0.2.4' 'pytest==9.1.1' 'pytest-json-ctrf==0.5.2' 'numpy==1.26.4'\npython - <<'PY'\nimport importlib.util\nimport json\nfrom pathlib import Path\nimport subprocess\nimport tempfile\n\nscoring = Path(\"/app/evalbench/scoring.py\")\nreference = scoring.read_text()\nneedle = '    for conditional, meta in zip(conditional_scores, metadata, strict=True):\\n        score_mode = meta[\"score_mode\"]'\nmutation = '''    byte_counts = {}\n    for row, conditional, meta in zip(conditional_rows, conditional_scores, metadata, strict=True):\n        if meta[\"normalization\"] == \"mean_byte\":\n            text = \"\".join(part.text for part in row[\"parts\"])\n            byte_count = byte_counts.setdefault(text, conditional.byte_count)\n            conditional = ScoredItem(conditional.logprob, conditional.token_count, byte_count)\n        score_mode = meta[\"score_mode\"]'''\nassert reference.count(needle) == 1\nrows = [\n    {\"id\": row_id, \"type\": \"multiple_choice\",\n     \"prompt\": \"Question: Choose a city.\\nAnswer:\",\n     \"choices\": {\"A\": {\"prefix\": \" \", \"answer\": \"Paris\", \"score_policy\": policy}, \"B\": \" Lyon\"},\n     \"score_normalization\": \"mean_byte\", \"gold\": \"A\"}\n    for row_id, policy in [(\"whole\", \"full\"), (\"answer\", \"answer\")]\n]\nspec = importlib.util.spec_from_file_location(\"oracle\", \"/tests/oracle_eval.py\")\noracle = importlib.util.module_from_spec(spec)\nspec.loader.exec_module(oracle)\n\ndef report(label, result, expected):\n    got = [(row[\"id\"], row[\"prediction\"], row[\"correct\"]) for row in result[\"examples\"]]\n    print(label, got, [row[\"choice_logprobs\"] for row in result[\"examples\"]], flush=True)\n    assert [prediction for _, prediction, _ in got] == expected\n\nfor order, correct in [(rows, [\"A\", \"B\"]), (rows[::-1], [\"B\", \"A\"])]:\n    report(\"oracle\", oracle.evaluate_dataset(order), correct)\n    for label, source, expected in [\n        (\"reference\", reference, correct),\n        (\"mutant\", reference.replace(needle, mutation), [correct[0]] * 2),\n    ]:\n        scoring.write_text(source)\n        with tempfile.TemporaryDirectory() as directory:\n            root = Path(directory)\n            input_file, output_file = root / \"input.jsonl\", root / \"output.json\"\n            input_file.write_text(\"\".join(json.dumps(row) + \"\\n\" for row in order))\n            subprocess.run([\"python\", \"/app/evalbench/evaluate.py\", \"--data\", str(input_file),\n                            \"--out\", str(output_file), \"--batch-size\", \"2\", \"--batch-mode\", \"packed\",\n                            \"--padding-side\", \"left\", \"--cache-dir\", str(root / \"cache\")], check=True)\n            report(label, json.loads(output_file.read_text()), expected)\nPY\nbash /tests/test.sh\ntest \"$(cat /logs/verifier/reward.txt)\" = 1\ncat /logs/verifier/reward.txt\nBASH\n)\"",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/3080",
+    "https://github.com/harbor-framework/terminal-bench/issues/3080#issuecomment-7904492258",
+    "https://github.com/harbor-framework/terminal-bench/releases/tag/v4.1.0",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/task.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/tests/oracle_eval.py",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/tests/test_eval_parity.py",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/tests/test.sh",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/tests/Dockerfile",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/tests/pyproject.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/solution/scoring.py",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/solution/evaluate.py",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/batched-eval-parity/solution/spans.py",
+    "https://github.com/harbor-framework/terminal-bench/blob/3bfa2d17161485ac92f5c40abc1a585e2b8460a7/tasks/batched-eval-parity/tests/test_eval_parity.py"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-22T00:59:43Z"
+}

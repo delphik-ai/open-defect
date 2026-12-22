@@ -1,0 +1,67 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/826",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 826,
+  "title": "fix(vscode): accept equivalent workspace folder paths in 6ed0a554",
+  "body": "Task `vs_code/6ed0a554` asks to add `/home/user/data1` and `/home/user/data2` to the current workspace. The starter has just `project`. Adding `data2` first and then `data1` leaves the right three roots but scores **0** because the grader compares the JSON array literally. Using the absolute paths from the instruction also scores **0**. [VS Code supports both path forms and reordering](https://code.visualstudio.com/docs/editing/workspaces/multi-root-workspaces).\n\nThis task now opts into comparing sorted root paths relative to the guest workspace directory. Missing, duplicated, extra or wrong-case roots and same-named folders under a different parent still fail. Other settings keep literal comparison. This concerns valid JSON and does not change parsing.\n\nVerified against the shipped rule and temporary workspace files on Python 3.12.10. Three fresh runs of `tests/test_vscode_workspace_folders.py` each went from 3 failed / 10 passed on `824274da` to 13 passed. `python -m pytest -q tests/test_vscode_evaluator_boundaries.py tests/test_vscode_workspace_folders.py` passed all 20 tests. Also checked all seven Linux VS Code settings rules with correct, empty and null-valued settings. No desktop VM or model run.\n\nAI disclosure: AI coding agents identified the issue, implemented the fix and tests, and ran the local checks.\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/826#issuecomment-7913547771",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-21T13:26:37Z",
+      "updated_at": "2026-12-21T13:39:37Z",
+      "body": "I ran the 20 focused checks on `9a2a1394`. The package workflow has passed too. #805 has now landed on main as `b6a3a8d3`, and there is one conflict at the end of `check_json_settings`.\n\nI tested the combined change locally. Please sync with main, keep its `_load_vscode_json(actual)` call and dictionary guard, and use your comparison loop in place of the final `all(...)` return. Keep `_workspace_paths` and the task's `workspace_dir` option. This preserves strict matching for other settings.\n\nPlease add a regression test for a workspace like this one.\n\n```jsonc\n{\n  // Roots can appear in any order.\n  \"folders\": [\n    {\"path\": \"/home/user/data2\"},\n    {\"path\": \"./project\"},\n    {\"path\": \"data1/\",},\n  ],\n}\n```\n\nThis combination of JSONC, reordered folders and absolute and relative paths scores 0 on each branch individually and 1 with both fixes. Seven negative variants still scored 0. The combined settings, workspace and boundary suites passed locally with the added regression cases.",
+      "maintainer": true
+    }
+  ],
+  "linked_pr_diff": "diff --git a/desktop_env/evaluators/metrics/vscode.py b/desktop_env/evaluators/metrics/vscode.py\nindex 40953a8f2..a24069f88 100644\n--- a/desktop_env/evaluators/metrics/vscode.py\n+++ b/desktop_env/evaluators/metrics/vscode.py\n@@ -1,5 +1,6 @@\n import copy\n import json\n+import posixpath\n import re\n from typing import Dict\n \n@@ -54,12 +55,37 @@ def check_json_keybindings(actual: str, expected: str, **options) -> float:\n     return float(isinstance(data, list) and expected[\"expected\"] in data)\n \n \n+def _workspace_paths(folders, workspace_dir):\n+    \"\"\"Resolve roots relative to the guest workspace, not the local result file.\"\"\"\n+    if not isinstance(folders, list):\n+        return None\n+    paths = []\n+    for folder in folders:\n+        if not isinstance(folder, dict) or not isinstance(folder.get(\"path\"), str):\n+            return None\n+        paths.append(posixpath.normpath(posixpath.join(workspace_dir, folder[\"path\"])))\n+    return sorted(paths)\n+\n+\n def check_json_settings(actual: str, expected: str, **options) -> float:\n     \"\"\"Check the requested top-level settings in a VS Code configuration.\"\"\"\n     data = _load_vscode_json(actual)\n     if not isinstance(data, dict):\n         return 0.0\n-    return float(all(key in data and data[key] == value for key, value in expected[\"expected\"].items()))\n+\n+    expect = expected['expected']\n+    workspace_dir = options.get(\"workspace_dir\")\n+\n+    # Check if all expected key-value pairs are in the actual data\n+    for key, value in expect.items():\n+        if key == \"folders\" and workspace_dir:\n+            paths = _workspace_paths(data.get(key), workspace_dir)\n+            if paths is None or paths != _workspace_paths(value, workspace_dir):\n+                return 0.0\n+        elif key not in data or data[key] != value:\n+            return 0.0\n+\n+    return 1.0\n \n \n def compare_text_file(actual: str, expected: str, **options) -> float:\ndiff --git a/evaluation_examples/examples/vs_code/6ed0a554-cbee-4b44-84ea-fd6c042f4fe1.json b/evaluation_examples/examples/vs_code/6ed0a554-cbee-4b44-84ea-fd6c042f4fe1.json\nindex 7ae2c3aa3..3dcf20053 100644\n--- a/evaluation_examples/examples/vs_code/6ed0a554-cbee-4b44-84ea-fd6c042f4fe1.json\n+++ b/evaluation_examples/examples/vs_code/6ed0a554-cbee-4b44-84ea-fd6c042f4fe1.json\n@@ -67,6 +67,9 @@\n   ],\n   \"evaluator\": {\n     \"func\": \"check_json_settings\",\n+    \"options\": {\n+      \"workspace_dir\": \"/home/user\"\n+    },\n     \"expected\": {\n       \"type\": \"rule\",\n       \"rules\": {\ndiff --git a/tests/test_vscode_workspace_folders.py b/tests/test_vscode_workspace_folders.py\nnew file mode 100644\nindex 000000000..6da67063e\n--- /dev/null\n+++ b/tests/test_vscode_workspace_folders.py\n@@ -0,0 +1,63 @@\n+import json\n+import runpy\n+from pathlib import Path\n+\n+import pytest\n+\n+ROOT = Path(__file__).resolve().parents[1]\n+TASK = ROOT / \"evaluation_examples/examples/vs_code/6ed0a554-cbee-4b44-84ea-fd6c042f4fe1.json\"\n+EVALUATOR = json.loads(TASK.read_text(encoding=\"utf-8\"))[\"evaluator\"]\n+METRIC = runpy.run_path(str(ROOT / \"desktop_env/evaluators/metrics/vscode.py\"))[EVALUATOR[\"func\"]]\n+\n+\n+@pytest.mark.parametrize(\n+    \"paths, score\",\n+    [\n+        ([\"project\", \"data1\", \"data2\"], 1),\n+        ([\"project\", \"data2\", \"data1\"], 1),\n+        ([\"project\", \"/home/user/data1\", \"/home/user/data2\"], 1),\n+        ([\"/home/user/data2\", \"./project\", \"data1/\"], 1),\n+        ([\"project\"], 0),\n+        ([\"project\", \"data1\"], 0),\n+        ([\"data1\", \"data2\"], 0),\n+        ([\"project\", \"data1\", \"data1\"], 0),\n+        ([\"project\", \"data1\", \"data2\", \"./data2\"], 0),\n+        ([\"project\", \"data1\", \"/home/user/project/data2\"], 0),\n+        ([\"project\", \"Data1\", \"data2\"], 0),\n+        ([\"project\", \"data1\", None], 0),\n+    ],\n+)\n+def test_workspace_task(tmp_path, paths, score):\n+    workspace = tmp_path / EVALUATOR[\"result\"][\"dest\"]\n+    folders = [{\"path\": path} for path in paths]\n+    workspace.write_text(json.dumps({\"folders\": folders, \"settings\": {}}))\n+    rules = EVALUATOR[\"expected\"][\"rules\"]\n+    assert METRIC(str(workspace), rules, **EVALUATOR.get(\"options\", {})) == score\n+\n+\n+def test_other_settings_still_require_order(tmp_path):\n+    workspace = tmp_path / \"project.code-workspace\"\n+    folders = [{\"path\": \"a\"}, {\"path\": \"b\"}]\n+    workspace.write_text(json.dumps({\"folders\": folders, \"other\": [1, 2]}))\n+    assert METRIC(str(workspace), {\"expected\": {\"folders\": folders[::-1]}}) == 0\n+    rules = {\"expected\": {\"folders\": folders, \"other\": [2, 1]}}\n+    assert METRIC(str(workspace), rules, **EVALUATOR.get(\"options\", {})) == 0\n+\n+\n+@pytest.mark.parametrize((\"first\", \"score\"), [(\"data2\", 1), (\"data3\", 0), (\"data1\", 0)])\n+def test_workspace_jsonc_and_normalized_paths(tmp_path, first, score):\n+    workspace = tmp_path / EVALUATOR[\"result\"][\"dest\"]\n+    workspace.write_text(\n+        \"\"\"// The order of workspace roots can change.\n+        {\n+            \"folders\": [\n+                {\"path\": \"/home/user/FIRST\"},\n+                /* relative to the workspace */\n+                {\"path\": \"./project\"},\n+                {\"path\": \"data1/\",},\n+            ],\n+            \"settings\": {\"url\": \"https://example.org/a//b\",},\n+        }\"\"\".replace(\"FIRST\", first),\n+        encoding=\"utf-8\",\n+    )\n+    assert METRIC(str(workspace), EVALUATOR[\"expected\"][\"rules\"], **EVALUATOR[\"options\"]) == score\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-15T20:23:01Z",
+  "github_updated_at": "2026-12-21T23:24:45Z",
+  "github_author": "isaac-nw-83",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-21T23:24:45Z",
+  "github_merged_at": "2026-12-21T23:24:44Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-826",
+  "task_names": [
+    "vs_code/6ed0a554-cbee-4b44-84ea-fd6c042f4fe1"
+  ],
+  "resolution": "fixed",
+  "summary": "The OSWorld VS Code workspace task scored a correct submission zero when the two requested folders were added in reverse order or written using equivalent absolute paths. The merged fix normalizes the workspace roots and compares them independently of order.",
+  "decision_note": "PR #826 is already the canonical source for this defect. The desktop-env-v1.0.3 task manifest includes the task, whose instruction requires adding two folders. The shipped check_json_settings compares the folders array by literal equality against the ordered relative-path entries, so reordered roots or equivalent absolute paths score zero even with valid JSON. PR #805 fixes JSONC parsing and leaves the literal comparison in place. Timothyxxx merged PR #826, which enables task-specific path normalization and compares sorted roots. The merged regression cases cover reordered roots, equivalent absolute paths, and missing or duplicate roots.",
+  "reviewed_at": "2026-12-22T00:50:26Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/826",
+    "https://github.com/xlang-ai/OSWorld/pull/826#issuecomment-7913547771",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L374-L379",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/vs_code/6ed0a554-cbee-4b44-84ea-fd6c042f4fe1.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/vscode.py#L47-L72",
+    "https://github.com/xlang-ai/OSWorld/commit/b6a3a8d3df54a91c27aad5a4370d7c0314d7e315",
+    "https://github.com/xlang-ai/OSWorld/commit/b4c6ab7006965428f4136629276872535020d19a",
+    "https://github.com/xlang-ai/OSWorld/blob/b4c6ab7006965428f4136629276872535020d19a/evaluation_examples/examples/vs_code/6ed0a554-cbee-4b44-84ea-fd6c042f4fe1.json#L68-L90",
+    "https://github.com/xlang-ai/OSWorld/blob/b4c6ab7006965428f4136629276872535020d19a/desktop_env/evaluators/metrics/vscode.py#L58-L88",
+    "https://github.com/xlang-ai/OSWorld/blob/b4c6ab7006965428f4136629276872535020d19a/desktop_env/desktop_env.py#L598",
+    "https://github.com/xlang-ai/OSWorld/blob/b4c6ab7006965428f4136629276872535020d19a/tests/test_vscode_workspace_folders.py"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/826",
+    "at": "2026-12-21T23:24:44Z",
+    "login": "Timothyxxx",
+    "quote": null
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/812",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 812,
+  "title": "fix(os): grade bedcedc4 on idle-dim only",
+  "body": "**What users hit.** `os/bedcedc4` (\"set 'Dim screen when inactive' to off\") passes when the agent changes the wrong setting. Its evaluator ORs two checks: `idle-dim == false` and `org.gnome.desktop.session idle-delay == uint32 0` (Settings > Power > \"Blank Screen: Never\"). Setup sets `idle-delay` to 300, so the Blank Screen control is in play, and changing only it gives reward 1 while dimming stays on.\n\n**Root cause.** `conj: \"or\"` accepts `idle-delay == 0`, but that setting does not turn dimming off.\n\n**Verification on the OSWorld image** (GNOME Shell 42.9, gnome-settings-daemon 42.1, ap-south-1 copy of `ami-0d23263edb96951d8`). I restarted `gsd-power` with `G_MESSAGES_DEBUG=all` for each setting pair and read what it scheduled:\n\n| idle-delay | idle-dim | gsd-power |\n|---|---|---|\n| 300 | true | dim callback 150 s |\n| 20 | true | dim callback 10 s |\n| 0 | true | dim callback 60 s (fallback) |\n| 0 | false | no dim callback |\n| 300 | false | no dim callback |\n\nWith `idle-delay=0, idle-dim=true` left idle ~75 s, the log shows `Doing a state transition: dim`. Only `idle-dim=false` stops dimming.\n\n**Change.**\n- `bedcedc4-...json`: the evaluator is now a single `exact_match` on `idle-dim == false`. Nothing else in the task changes.\n- `tests/test_bedcedc4_idle_dim.py`: checks the evaluator is one check on `idle-dim` and does not reference `idle-delay`. Both tests fail on current `main` and pass with the change.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evaluation_examples/examples/os/bedcedc4-4d72-425e-ad62-21960b11fe0d.json b/evaluation_examples/examples/os/bedcedc4-4d72-425e-ad62-21960b11fe0d.json\nindex 170ec0af4..81d357a6f 100644\n--- a/evaluation_examples/examples/os/bedcedc4-4d72-425e-ad62-21960b11fe0d.json\n+++ b/evaluation_examples/examples/os/bedcedc4-4d72-425e-ad62-21960b11fe0d.json\n@@ -32,45 +32,22 @@\n     \"os\"\n   ],\n   \"evaluator\": {\n-    \"func\": [\n-      \"exact_match\",\n-      \"exact_match\"\n-    ],\n-    \"conj\": \"or\",\n-    \"result\": [\n-      {\n-        \"type\": \"vm_command_line\",\n-        \"command\": [\n-          \"gsettings\",\n-          \"get\",\n-          \"org.gnome.desktop.session\",\n-          \"idle-delay\"\n-        ]\n-      },\n-      {\n-        \"type\": \"vm_command_line\",\n-        \"command\": [\n-          \"gsettings\",\n-          \"get\",\n-          \"org.gnome.settings-daemon.plugins.power\",\n-          \"idle-dim\"\n-        ]\n-      }\n-  ],\n-    \"expected\": [\n-      {\n-        \"type\": \"rule\",\n-        \"rules\": {\n-          \"expected\": \"uint32 0\\n\"\n-        }\n-      },\n-      {\n-        \"type\": \"rule\",\n-        \"rules\": {\n-          \"expected\": \"false\\n\"\n-        }\n+    \"func\": \"exact_match\",\n+    \"result\": {\n+      \"type\": \"vm_command_line\",\n+      \"command\": [\n+        \"gsettings\",\n+        \"get\",\n+        \"org.gnome.settings-daemon.plugins.power\",\n+        \"idle-dim\"\n+      ]\n+    },\n+    \"expected\": {\n+      \"type\": \"rule\",\n+      \"rules\": {\n+        \"expected\": \"false\\n\"\n       }\n-    ]\n+    }\n   },\n   \"proxy\": false,\n   \"fixed_ip\": false,\ndiff --git a/tests/test_bedcedc4_idle_dim.py b/tests/test_bedcedc4_idle_dim.py\nnew file mode 100644\nindex 000000000..9c1f0610b\n--- /dev/null\n+++ b/tests/test_bedcedc4_idle_dim.py\n@@ -0,0 +1,33 @@\n+\"\"\"bedcedc4 (\"Dim screen when inactive\" off) must be graded on idle-dim only.\n+\n+On the OSWorld Ubuntu image (GNOME 42.9, gnome-settings-daemon 42.1) setting\n+idle-delay to 0 (\"Blank Screen: Never\") does not stop dimming: gsd-power still\n+schedules a dim callback (60 s fallback) while idle-dim is true.\n+\"\"\"\n+import json\n+import unittest\n+from pathlib import Path\n+\n+TASK = (Path(__file__).resolve().parents[1] / \"evaluation_examples\" / \"examples\" / \"os\"\n+        / \"bedcedc4-4d72-425e-ad62-21960b11fe0d.json\")\n+\n+\n+class IdleDimEvaluatorTest(unittest.TestCase):\n+    def setUp(self):\n+        self.evaluator = json.loads(TASK.read_text())[\"evaluator\"]\n+\n+    def test_single_check_on_idle_dim(self):\n+        ev = self.evaluator\n+        self.assertEqual(ev[\"func\"], \"exact_match\")\n+        self.assertNotIn(\"conj\", ev)\n+        self.assertEqual(ev[\"result\"][\"type\"], \"vm_command_line\")\n+        self.assertEqual(ev[\"result\"][\"command\"][-2], \"org.gnome.settings-daemon.plugins.power\")\n+        self.assertEqual(ev[\"result\"][\"command\"][-1], \"idle-dim\")\n+        self.assertEqual(ev[\"expected\"][\"rules\"][\"expected\"], \"false\\n\")\n+\n+    def test_idle_delay_is_not_checked(self):\n+        self.assertNotIn(\"idle-delay\", json.dumps(self.evaluator))\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-15T07:15:34Z",
+  "github_updated_at": "2026-12-21T13:36:16Z",
+  "github_author": "sureshveernala",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-21T13:36:16Z",
+  "github_merged_at": "2026-12-21T13:36:16Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__commit-0e92af600f4b__bedcedc4-4d72-425e-ad62-21960b11fe0d",
+  "task_names": [
+    "os/bedcedc4-4d72-425e-ad62-21960b11fe0d"
+  ],
+  "resolution": "fixed",
+  "summary": "OSWorld awarded full credit for setting Blank Screen to Never while leaving GNOME's Dim Screen switch enabled. PR #812 fixed the evaluator to require that the Dim Screen switch be off.",
+  "decision_note": "The current OSWorld task manifest and the desktop-env-v1.0.3 release list this task under os. The released evaluator accepted either a zero blank-screen timeout or idle-dim=false, and the evaluator returns full credit when either exact-match check passes. GNOME Settings binds the Dim Screen switch to idle-dim and uses idle-delay for the separate blank-screen timeout. The existing defect record already cites PR #812 and documents the same erroneous use of idle-delay in grading. Timothyxxx merged the change removing the timeout check and adding regression tests for the single idle-dim check.",
+  "reviewed_at": "2026-12-22T00:49:15Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/812",
+    "https://github.com/xlang-ai/OSWorld/commit/0e92af600f4ba9fdca5a1d4b6bc9d65dd7befca8",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/4dcaa8b3745e89bd1572ff86ec951e0c389ab569/evaluation_examples/test_all.json#L305",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L305",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/bedcedc4-4d72-425e-ad62-21960b11fe0d.json#L2-L74",
+    "https://github.com/xlang-ai/OSWorld/blob/b6629ac4a51f0a9def9d33992b4445c6f33a37b2/desktop_env/desktop_env.py#L557-L602",
+    "https://github.com/xlang-ai/OSWorld/blob/b6629ac4a51f0a9def9d33992b4445c6f33a37b2/desktop_env/evaluators/metrics/general.py#L69-L76",
+    "https://github.com/GNOME/gnome-control-center/blob/6199d4058e1d958533569995762b80073abebf17/panels/power/cc-power-panel.c#L905-L912",
+    "https://github.com/xlang-ai/OSWorld/commit/80f94fb65b55bd6123f4199c0c3ead7863219b64",
+    "https://github.com/xlang-ai/OSWorld/blob/80f94fb65b55bd6123f4199c0c3ead7863219b64/tests/test_bedcedc4_idle_dim.py"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/812",
+    "at": "2026-12-21T13:36:16Z",
+    "login": "Timothyxxx",
+    "quote": null
+  }
+}

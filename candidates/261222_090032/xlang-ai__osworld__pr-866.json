@@ -1,0 +1,63 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/866",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 866,
+  "title": "fix(o3_agent): reset current_step in O3Agent.reset",
+  "body": "Fixes #858.\n\n### Summary\n- Reset `self.current_step = 1` in `O3Agent.reset()` so sequential tasks on the same agent instance restart at step 1 instead of carrying over previous step counts.\n- Add an offline unit test in `tests/test_o3_agent_reset.py` verifying that `current_step` and the system prompt step counter reset between tasks.\n\n### Verification\n- `python -m pytest -q -W error tests/test_o3_agent_reset.py` (failed before fix with `AssertionError: 3 != 1`, `1 passed` after fix)\n- `python -m pytest -q -W error tests/test_muse_spark_infeasible_keywords.py tests/test_o3_agent_reset.py tests/test_qwen_history.py tests/test_baseline_client_password.py` (`9 passed, 26 subtests passed`)\n- `ruff` and `mypy` diagnostic comparisons against base: no new diagnostics\n- `git diff --check`: passed\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/866#issuecomment-7913542103",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-21T13:26:26Z",
+      "updated_at": "2026-12-21T13:26:26Z",
+      "body": "The direct reset test passes on `eed3e579`. I found an integration gap when exercising the same method through the O3 runner. Both reset attempts in `lib_run_single.run_single_example` pass `vm_ip`, so the existing signature raises `TypeError` before the counter reset can run. Could you accept the optional keyword and test two consecutive tasks through the runner's reset call?\n\nThe test also leaves a mocked module on the parent package. I pre-imported `mm_agents`, loaded the test file, then ran `from mm_agents import o3_agent`. Its `openai` was still a MagicMock after the patch exited. Please restore the package attribute as well as the module cache, or isolate the import in a subprocess.",
+      "maintainer": true
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mm_agents/o3_agent.py b/mm_agents/o3_agent.py\nindex f50730e15..9bfa402c1 100644\n--- a/mm_agents/o3_agent.py\n+++ b/mm_agents/o3_agent.py\n@@ -249,7 +249,7 @@ def call_llm(self, payload, model):\n         else:\n             return response.json()[\"choices\"][0][\"message\"][\"content\"]\n \n-    def reset(self, _logger=None):\n+    def reset(self, _logger=None, vm_ip=None):\n         global logger\n         logger = (_logger if _logger is not None else\n                   logging.getLogger(\"desktopenv.o3_agent\"))\n@@ -259,3 +259,4 @@ def reset(self, _logger=None):\n         self.actions = []\n         self.observations = []\n         self.observation_captions = []\n+        self.current_step = 1\ndiff --git a/tests/test_o3_agent_reset.py b/tests/test_o3_agent_reset.py\nnew file mode 100644\nindex 000000000..a761013f1\n--- /dev/null\n+++ b/tests/test_o3_agent_reset.py\n@@ -0,0 +1,76 @@\n+import sys\n+import unittest\n+from tempfile import TemporaryDirectory\n+from types import ModuleType, SimpleNamespace\n+from unittest.mock import MagicMock, patch\n+\n+with patch.dict(\n+    sys.modules,\n+    {\"openai\": MagicMock(), \"wrapt_timeout_decorator\": ModuleType(\"wrapt_timeout_decorator\")},\n+):\n+    # Keep mocked imports off any existing mm_agents package.\n+    sys.modules.pop(\"mm_agents\", None)\n+    sys.modules.pop(\"mm_agents.o3_agent\", None)\n+    import lib_run_single\n+    from mm_agents import o3_agent\n+\n+\n+class O3AgentResetTest(unittest.TestCase):\n+    @patch.object(o3_agent, \"logger\", None)\n+    def test_reset_restarts_step_count_in_next_task_prompt(self):\n+        agent = o3_agent.O3Agent(max_steps=7)\n+        obs = {\"screenshot\": b\"fake-image\"}\n+\n+        with patch.object(agent, \"call_llm\", return_value=\"WAIT\") as call_llm:\n+            agent.reset()\n+            self.assertEqual(agent.current_step, 1)\n+            agent.predict(\"first task\", obs)\n+            agent.predict(\"first task\", obs)\n+            self.assertEqual(agent.current_step, 3)\n+\n+            agent.reset()\n+            self.assertEqual(agent.current_step, 1)\n+            agent.predict(\"second task\", obs)\n+            self.assertEqual(agent.current_step, 2)\n+\n+        first, second, restarted = [\n+            call.args[0][\"messages\"][0][\"content\"][0][\"text\"]\n+            for call in call_llm.call_args_list\n+        ]\n+        self.assertIn(\"current step is 1 out of 7\", first)\n+        self.assertIn(\"current step is 2 out of 7\", second)\n+        self.assertEqual(restarted, first)\n+\n+    @patch.object(o3_agent, \"logger\", None)\n+    def test_shared_runner_restarts_at_step_one_after_vm_reset(self):\n+        agent = o3_agent.O3Agent(max_steps=7)\n+        env = MagicMock()\n+        obs = {\"screenshot\": b\"fake-image\"}\n+        env._get_obs.return_value = obs\n+        env.step.return_value = (obs, 0.0, True, {})\n+        env.evaluate.return_value = 1.0\n+        args = SimpleNamespace(sleep_after_execution=0)\n+        scores = []\n+        with (\n+            patch.object(lib_run_single, \"setup_logger\") as setup_logger,\n+            patch.object(lib_run_single.time, \"sleep\"),\n+            patch.object(lib_run_single, \"log_task_completion\"),\n+            patch.object(agent, \"call_llm\", return_value=\"WAIT\") as call_llm,\n+        ):\n+            for task, ip in ((\"first\", \"192.0.2.1\"), (\"second\", \"192.0.2.2\")):\n+                env.vm_ip = ip\n+                with TemporaryDirectory() as result_dir:\n+                    lib_run_single.run_single_example(\n+                        agent, env, {\"id\": task}, 1, task, args, result_dir, scores\n+                    )\n+                self.assertIs(o3_agent.logger, setup_logger.return_value)\n+                self.assertEqual(agent.current_step, 2)\n+        self.assertEqual(scores, [1.0, 1.0])\n+        self.assertEqual(call_llm.call_count, 2)\n+        for call in call_llm.call_args_list:\n+            prompt = call.args[0][\"messages\"][0][\"content\"][0][\"text\"]\n+            self.assertIn(\"current step is 1 out of 7\", prompt)\n+\n+\n+if __name__ == \"__main__\":\n+    unittest.main()\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-20T09:19:20Z",
+  "github_updated_at": "2026-12-21T23:16:16Z",
+  "github_author": "kiqicc",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-21T23:16:16Z",
+  "github_merged_at": "2026-12-21T23:16:16Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-858",
+  "task_names": [],
+  "resolution": "found",
+  "summary": "OSWorld PR #866 fixes the O3Agent step counter carrying over between tasks in the original OSWorld runner. The active OSWorld V2.1 release still supplies the stale step number to the model when the same agent is reused.",
+  "decision_note": "The OSWorld V2.1 release runner resets the agent at task start. Its O3Agent initializes current_step to 1 and increments it after each prediction, while reset clears the histories and leaves the counter unchanged. The first prompt of a subsequent task therefore inherits the previous task's counter. PR #866 closes issue #858 and fixes that same reset omission in the original OSWorld repository. Its merged diff restores the counter to 1 and adds regression tests for direct resets and two consecutive runner calls. The OSWorld-V2 release and default branch still contain the affected reset implementation, so the current benchmark's resolution is found.",
+  "reviewed_at": "2026-12-22T00:55:48Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/866",
+    "https://github.com/xlang-ai/OSWorld/pull/866#issuecomment-7913542103",
+    "https://github.com/xlang-ai/OSWorld/issues/858",
+    "https://github.com/xlang-ai/OSWorld/commit/1aad1b35dc290c49a47c99e64c37d6f3f0cfa0b6",
+    "https://github.com/xlang-ai/OSWorld/blob/1aad1b35dc290c49a47c99e64c37d6f3f0cfa0b6/tests/test_o3_agent_reset.py",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/mm_agents/o3_agent.py",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/mm_agents/prompts.py#L1562",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/lib_run_single.py#L1512-L1533",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/mm_agents/o3_agent.py#L252-L261"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/866",
+    "at": "2026-12-21T23:16:16Z",
+    "login": "Timothyxxx",
+    "quote": null
+  }
+}

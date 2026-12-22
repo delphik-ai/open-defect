@@ -1,0 +1,73 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/158",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 158,
+  "title": "fix: return empty result from map_with_progress for empty input",
+  "body": "## Problem\n\n`map_with_progress(f, [])` raises `ValueError: Number of processes must be at least 1` because it constructs `ThreadPool(min(num_threads, len(xs))) == ThreadPool(0)`.\n\nAny eval instantiated with zero examples (for example after filtering) dies before it can report a score, even though mapping over an empty list should simply return `[]`.\n\n## Changes\n\nReturn `[]` early when `xs` is empty. Add `common_test.py` with one test for the empty case and one control test for a non-empty list.\n\n## Tests\n\nRED/GREEN verified on upstream `main` (`652c89d`):\n\n```\n# before fix\n$ pytest common_test.py -q --import-mode=importlib\n1 failed, 1 passed  (ValueError: Number of processes must be at least 1)\n\n# after fix\n$ pytest common_test.py -q --import-mode=importlib\n2 passed\n```\n\nExisting `healthbench_eval_test.py` / `healthbench_meta_eval_test.py` are uncollectable on upstream `main` as well (relative imports without a package root, issue #136), so they were not used here.\n\n## AI disclosure\n\nAI assistance was used in preparing this change; the final diff and description were reviewed before submission.\n\nSigned-off-by via DCO.\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/simple-evals/pull/158#issuecomment-7924959180",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-21T20:06:24Z",
+      "updated_at": "2026-12-21T20:06:24Z",
+      "body": "I checked the caller path on `4215d04` with zero HealthBench examples and a sampler stub that would fail if called. The extracted HealthBench call path still hit the zero-worker `ValueError` with the base mapper. With this PR’s mapper, it returned an empty result, and the CLI’s score serialization produced `{\"score\": null}` with zero sampler calls.\n\nWould it be useful to add a caller-level assertion for the null score alongside the mapper tests? I ran only the extracted functions offline, without loading a dataset or running the full CLI.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/common.py b/common.py\nindex 33a9c2a0..17ec162d 100644\n--- a/common.py\n+++ b/common.py\n@@ -225,6 +225,8 @@ def map_with_progress(\n     \"\"\"\n     Apply f to each element of xs, using a ThreadPool, and show progress.\n     \"\"\"\n+    if not xs:\n+        return []\n     pbar_fn = tqdm if pbar else lambda x, *args, **kwargs: x\n \n     if os.getenv(\"debug\"):\ndiff --git a/common_test.py b/common_test.py\nnew file mode 100644\nindex 00000000..d5679e7f\n--- /dev/null\n+++ b/common_test.py\n@@ -0,0 +1,9 @@\n+from .common import map_with_progress\n+\n+\n+def test_map_with_progress_empty():\n+    assert map_with_progress(lambda x: x, []) == []\n+\n+\n+def test_map_with_progress_non_empty():\n+    assert map_with_progress(lambda x: x + 1, [1, 2, 3], pbar=False) == [2, 3, 4]\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-19T19:34:18Z",
+  "github_updated_at": "2026-12-21T20:06:24Z",
+  "github_author": "PStarH",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "healthbench",
+  "scope": "benchmark_level",
+  "linked_defect_id": "healthbench__openai__simple-evals__pr-158",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "HealthBench crashes when example selection produces an empty list",
+  "summary": "The standard HealthBench evaluator passes an empty example list to the shared mapper when run with `--examples 0`. The mapper creates `ThreadPool(0)` and raises a `ValueError` before aggregation can return an empty result. The open PR adds an early return for empty input.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "decision_note": "The public HealthBench launch commit already passes sampled examples to the shared mapper. On the current public default branch, `--eval=healthbench --examples 0` selects the standard HealthBench variant and passes `num_examples=0` to the evaluator. Its empty selection reaches the non-debug `ThreadPool(min(num_threads, len(xs)))` call before aggregation. The direct Python container started and installed the public dependencies successfully. The evaluator was run with a synthetic one-row fixture sampled down to zero rows and a sampler that fails if called. The baseline raised `ValueError: Number of processes must be at least 1`. The PR head returned an empty result whose metrics and score serialize to `{\"score\": null}` using the CLI expression. Both revisions passed the non-empty mapper control and made zero sampler calls. This reproduces the reported failure and verifies the open PR's fix. Task sample `[]` because the failure occurs before any task runs. The container exercise invokes the evaluator directly and uses the CLI's metrics expression.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.12-slim python - <<'PY'\nimport importlib\nimport io\nimport json\nimport os\nfrom pathlib import Path\nimport subprocess\nimport sys\nimport tarfile\nimport tempfile\nfrom urllib.request import urlopen\n\nsubprocess.check_call([sys.executable, \"-m\", \"pip\", \"install\", \"-q\",\n                       \"blobfile\", \"jinja2\", \"numpy\", \"openai\", \"pandas\", \"requests\", \"tqdm\"])\nos.environ.pop(\"debug\", None)\nrevisions = {\n    \"base\": \"652c89d0ca9df547706735883097e9537d40dc47\",\n    \"pr\": \"4215d0493b8ee68ae13bad68821711fcc3e72e04\",\n}\ncalls = 0\n\ndef sampler(*args, **kwargs):\n    global calls\n    calls += 1\n    raise AssertionError(\"An empty run must not call a sampler\")\n\nwith tempfile.TemporaryDirectory() as work:\n    sys.path.insert(0, work)\n    fixture = Path(work) / \"healthbench.jsonl\"\n    fixture.write_text('{\"rubrics\": []}\\n')\n    for label, sha in revisions.items():\n        with urlopen(f\"https://codeload.github.com/openai/simple-evals/tar.gz/{sha}\") as response:\n            with tarfile.open(fileobj=io.BytesIO(response.read())) as archive:\n                archive.extractall(work, filter=\"data\")\n        module = importlib.import_module(f\"simple-evals-{sha}.healthbench_eval\")\n        evaluator = module.HealthBenchEval(grader_model=sampler, num_examples=0,\n                                           n_threads=1, input_path=str(fixture))\n        assert evaluator.examples == []\n        assert module.common.map_with_progress(lambda x: x + 1, [1], pbar=False) == [2]\n        try:\n            result = evaluator(sampler)\n        except ValueError as exc:\n            assert label == \"base\" and \"Number of processes must be at least 1\" in str(exc)\n            print(f\"{label}: {type(exc).__name__}: {exc}\", flush=True)\n        else:\n            assert label == \"pr\" and result.score is None and result.metrics == {}\n            assert not result.convos and not result.htmls\n            print(f\"{label}: {json.dumps(result.metrics | {'score': result.score})}\", flush=True)\n    assert calls == 0\n    print(f\"Sampler calls: {calls}\", flush=True)\nPY\n```",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/158",
+    "https://github.com/openai/simple-evals/pull/158#issuecomment-7924959180",
+    "https://github.com/openai/simple-evals/commit/5e623c2b400af62a1278e23595f95b0853d7fe8a",
+    "https://github.com/openai/simple-evals/blob/5e623c2b400af62a1278e23595f95b0853d7fe8a/healthbench_eval.py#L346-L352",
+    "https://github.com/openai/simple-evals/blob/5e623c2b400af62a1278e23595f95b0853d7fe8a/healthbench_eval.py#L508-L515",
+    "https://github.com/openai/simple-evals/blob/5e623c2b400af62a1278e23595f95b0853d7fe8a/common.py#L219-L234",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py#L350-L354",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py#L390-L402",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py#L474-L492",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_eval.py#L383-L395",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_eval.py#L241-L271",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_eval.py#L557-L564",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/common.py#L219-L234",
+    "https://github.com/openai/simple-evals/commit/4215d0493b8ee68ae13bad68821711fcc3e72e04",
+    "https://github.com/openai/simple-evals/blob/4215d0493b8ee68ae13bad68821711fcc3e72e04/common.py#L219-L236",
+    "https://github.com/openai/simple-evals/blob/4215d0493b8ee68ae13bad68821711fcc3e72e04/common_test.py"
+  ],
+  "reviewed_at": "2026-12-22T00:53:16Z"
+}

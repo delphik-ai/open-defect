@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/809",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 809,
+  "title": "fix(calc): score the GRF table regardless of worksheet name",
+  "body": "Hi maintainers,\n\nThanks for maintaining OSWorld! I reproduced [#725](https://github.com/xlang-ai/OSWorld/issues/725) with the task's reference workbook. Renaming the first sheet from `Sheet1` to `GRF HKU CS&IT` changed the score from 1 to 0 without changing any cells.\n\n### 1. What causes the problem?\n\nTask `7e287123` specifies the filename, column headers and percentage precision, but leaves the worksheet name up to the agent.\n\nLibreOffice includes the sheet name in the exported CSV filename. For the renamed sheet, it writes `GRF-p5y-GRF HKU CS&IT.csv`. The file getter still requests `GRF-p5y-Sheet1.csv`, so the grader never receives the table.\n\n### 2. How this PR fixes it\n\nFollowing [Akay-74's suggestion](https://github.com/xlang-ai/OSWorld/issues/725#issuecomment-7318093765), this change is limited to the GRF task and its regression tests.\n\n- Change the final CSV export option from `1` to `0` so Calc exports the first sheet as `GRF-p5y.csv`.\n- Fetch that file and keep the existing local name `GRF-p5y-Sheet1.csv` for the grader.\n\nThe shared `sheet_print` comparison and the reference files stay unchanged.\n\n### 3. Testing and validation\n\nI ran LibreOffice locally with the reference workbook and the existing OSWorld file getter and grader. The VM file transfer was simulated locally.\n\n| Case | Before | After |\n|---|---:|---:|\n| Correct table on `Sheet1` | 1 | 1 |\n| Correct table on a renamed first sheet | 0 | 1 |\n| Same table with a second tab active | 0 | 1 |\n| Wrong application count | 0 | 0 |\n| Percentage shown without two decimal places | 0 | 0 |\n\nOne of the four new regression cases failed on `main`. All four passed with the fix. The three related test files passed together (30 tests and 30 subtests).\n\nFixes #725.\n\nThanks for reviewing!",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evaluation_examples/examples/multi_apps/7e287123-70ca-47b9-8521-47db09b69b14.json b/evaluation_examples/examples/multi_apps/7e287123-70ca-47b9-8521-47db09b69b14.json\nindex 3c6231847..0b43047a4 100644\n--- a/evaluation_examples/examples/multi_apps/7e287123-70ca-47b9-8521-47db09b69b14.json\n+++ b/evaluation_examples/examples/multi_apps/7e287123-70ca-47b9-8521-47db09b69b14.json\n@@ -112,7 +112,7 @@\n           \"command\": [\n             \"libreoffice\",\n             \"--convert-to\",\n-            \"csv:Text - txt - csv (StarCalc):44,34,UTF-8,,,,false,true,true,false,false,1\",\n+            \"csv:Text - txt - csv (StarCalc):44,34,UTF-8,,,,false,true,true,false,false,0\",\n             \"--outdir\",\n             \"/home/user/Desktop\",\n             \"/home/user/Desktop/GRF-p5y.xlsx\"\n@@ -125,7 +125,7 @@\n       \"type\": \"vm_file\",\n       \"path\": [\n         \"/home/user/Desktop/GRF-p5y.xlsx\",\n-        \"/home/user/Desktop/GRF-p5y-Sheet1.csv\"\n+        \"/home/user/Desktop/GRF-p5y.csv\"\n       ],\n       \"dest\": [\n         \"GRF-p5y.xlsx\",\ndiff --git a/tests/test_grf_worksheet_name.py b/tests/test_grf_worksheet_name.py\nnew file mode 100644\nindex 000000000..f0ddc5aba\n--- /dev/null\n+++ b/tests/test_grf_worksheet_name.py\n@@ -0,0 +1,57 @@\n+import json\n+import shutil\n+import subprocess\n+from pathlib import Path\n+from types import SimpleNamespace\n+\n+import openpyxl\n+import pytest\n+\n+from test_compare_table_preserve_cells import compare_table\n+from test_cloud_file_integrity import getters\n+\n+\n+TASK = (Path(__file__).resolve().parents[1] / \"evaluation_examples/examples/multi_apps\"\n+        / \"7e287123-70ca-47b9-8521-47db09b69b14.json\")\n+SOFFICE = shutil.which(\"soffice\")\n+\n+\n+@pytest.mark.skipif(SOFFICE is None, reason=\"LibreOffice is required for CSV export\")\n+@pytest.mark.parametrize(\"sheet_name,applied,percent_format,score\", [\n+    (\"Sheet1\", 25, \"0.00%\", 1),\n+    (\"GRF HKU CS&IT\", 25, \"0.00%\", 1),\n+    (\"GRF HKU CS&IT\", 24, \"0.00%\", 0),\n+    (\"GRF HKU CS&IT\", 25, \"0%\", 0),\n+])\n+def test_grf_printed_table(tmp_path, sheet_name, applied, percent_format, score):\n+    evaluator = json.loads(TASK.read_text(encoding=\"utf-8\"))[\"evaluator\"]\n+    cache = tmp_path / \"cache\"\n+    cache.mkdir()\n+    workbook = openpyxl.Workbook()\n+    workbook.active.title = \"Sheet1\"\n+    workbook.active.append([\"Year\", \"#Applied\", \"#Supported\", \"Success Rate\"])\n+    workbook.active.append([2019, 25, 7, \"=C2/B2\"])\n+    workbook.active[\"D2\"].number_format = \"0.00%\"\n+    gold_xlsx, gold_csv = [cache / name for name in evaluator[\"expected\"][\"dest\"]]\n+    workbook.save(gold_xlsx)\n+    gold_csv.write_text(\"Year,#Applied,#Supported,Success Rate\\n2019,25,7,28.00%\\n\")\n+\n+    workbook.active.title = sheet_name\n+    workbook.active[\"B2\"] = applied\n+    workbook.active[\"D2\"].number_format = percent_format\n+    workbook.save(tmp_path / \"GRF-p5y.xlsx\")\n+    workbook.close()\n+\n+    command = evaluator[\"postconfig\"][0][\"parameters\"][\"command\"]\n+    args = [arg.replace(\"/home/user/Desktop\", str(tmp_path)) for arg in command[1:]]\n+    subprocess.run([SOFFICE, \"--headless\",\n+                    f\"-env:UserInstallation={(tmp_path / 'profile').as_uri()}\", *args],\n+                   check=True, timeout=60)\n+\n+    def get_file(guest_path):\n+        path = tmp_path / Path(guest_path).name\n+        return path.read_bytes() if path.is_file() else None\n+\n+    env = SimpleNamespace(cache_dir=cache, controller=SimpleNamespace(get_file=get_file))\n+    result = getters.get_vm_file(env, evaluator[\"result\"])\n+    assert compare_table(result, str(gold_xlsx), **evaluator[\"options\"]) == score\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-15T03:19:56Z",
+  "github_updated_at": "2026-12-21T13:37:31Z",
+  "github_author": "youyuan116",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-21T13:37:31Z",
+  "github_merged_at": "2026-12-21T13:37:31Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-809",
+  "task_names": [
+    "multi_apps/7e287123-70ca-47b9-8521-47db09b69b14"
+  ],
+  "resolution": "fixed",
+  "summary": "The OSWorld-Verified GRF task scored correct workbooks zero when the first worksheet had a custom name because the evaluator fetched only the CSV named for Sheet1. PR #809 fixed the export and file lookup.",
+  "decision_note": "The desktop-env-v1.0.3 task list includes the GRF task. Its instructions specify the workbook name and table format and leave the worksheet name open. In that release, Calc's CSV export uses the worksheet name as a suffix, the getter requests GRF-p5y-Sheet1.csv, and the sheet_print metric returns zero when that file is missing. This is the same failure reported in issue #725 and already tracked under PR #809. Timothyxxx merged PR #809, which exports the first sheet as GRF-p5y.csv, stores it under the existing grader filename, and adds a regression test that exercises the renamed-sheet case through Calc, the getter, and the grader.",
+  "reviewed_at": "2026-12-22T00:48:32Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/809",
+    "https://github.com/xlang-ai/OSWorld/issues/725",
+    "https://github.com/xlang-ai/OSWorld/issues/725#issuecomment-7876921220",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L248",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/multi_apps/7e287123-70ca-47b9-8521-47db09b69b14.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/file.py#L175-L203",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/table.py#L99-L139",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/table.py#L502-L519",
+    "https://github.com/xlang-ai/OSWorld/commit/ba3420c5b3fc72e61f6271f441927a9711a62692",
+    "https://github.com/xlang-ai/OSWorld/blob/ba3420c5b3fc72e61f6271f441927a9711a62692/tests/test_grf_worksheet_name.py"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/commit/ba3420c5b3fc72e61f6271f441927a9711a62692",
+    "at": "2026-12-21T13:37:31Z",
+    "login": "Timothyxxx",
+    "quote": null
+  }
+}

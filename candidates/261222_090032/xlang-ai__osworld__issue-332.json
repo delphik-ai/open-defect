@@ -1,0 +1,75 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/332",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 332,
+  "title": "Issues in multienv with VMware",
+  "body": "@Timothyxxx Thanks for the great repo.\n\nI have an issue when running `run_multienv.py` with VMware. Specifically, when I run multiple envs in parallel, the script seems to only create a single new VM.\nFor example, assuming I have already created `vmware_vm_data/Ubuntu0/` and run `run_multienv.py` with 8 envs, the script only creates `vmware_vm_data/Ubuntu1/`, not `vmware_vm_data/Ubuntu[2-7]/`. I guess this is due to the [logic here](https://github.com/xlang-ai/OSWorld/blob/029885e78c5521e92f9db259bf67159755c49d9d/desktop_env/providers/vmware/manager.py#L449), where `generate_new_vm_name` does not hold lock, so different processes could use the same vm_name?\n\nAlso, are there any suggestions for running many envs with VMware, e.g., more than 10 envs? Thanks!!",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/332#issuecomment-3260220664",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2025-09-06T02:17:52Z",
+      "updated_at": "2025-09-06T02:17:52Z",
+      "body": "Hi thanks for your question!\n\nI haven't taken look in VMware provider for a long time. I remembered I didn't see similar cases before.\n\nTianbao",
+      "maintainer": true
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/332#issuecomment-3342637209",
+      "user": "chuanchinatest",
+      "author_association": "NONE",
+      "created_at": "2025-09-28T09:08:16Z",
+      "updated_at": "2025-09-28T09:08:16Z",
+      "body": "I have also encountered it, hoping to find a solution",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_state_reason": "completed",
+  "github_created_at": "2025-09-05T22:40:07Z",
+  "github_updated_at": "2026-12-21T23:36:48Z",
+  "github_author": "yujianll",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-12-21T23:36:48Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-332",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "Parallel OSWorld VMware workers could select the same unreserved VM name and receive the same VM path, leaving fewer distinct environments than requested. PR #884 fixed allocation by reserving each new VM under the registry lock.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/884",
+    "at": "2026-12-21T23:36:47Z",
+    "login": "Timothyxxx",
+    "quote": null
+  },
+  "decision_note": "Issue #332 is the canonical report for this OSWorld harness defect. The OSWorld-Verified runner shipped in desktop-env 1.0.3 accepts VMware as a provider, starts one process per requested environment, and allocates a VM through the provider manager when no VM path is supplied. The released manager chooses a new name after releasing the registry lock and registers it after installation. PR #884 closed the issue when Timothyxxx merged the fix, which reserves the directory and records the installing PID under the lock.\n\nThe direct Linux/amd64 container run reached the regression assertions. Harbor preflight did not apply. No benchmark tasks were sampled because provisioning happens before task execution. The published regression test uses simulated VMware provisioning. For the comparison, the command removes the third worker's cleanup at the barrier to isolate the name collision. In all three release trials, two workers returned the same Ubuntu0 VM path instead of distinct Ubuntu0 and Ubuntu1 paths, matching the reported allocation collision. All three trials on the merge commit returned distinct paths, and the three unmodified upstream tests passed.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12-slim sh -ec 'python -m pip install --quiet pytest==8.3.4 filelock==3.16.1 psutil==6.1.0 requests==2.32.5 tqdm==4.67.1 && python -' <<'PY'\nimport subprocess\nimport sys\nimport tempfile\nimport urllib.request\nfrom pathlib import Path\n\nrelease = \"9d6f711d234b84cbff1b5199211610baa03b000c\"\nfix = \"e6ec9916486980c1e3ec8ec4a48e1944acb8971e\"\ntest = \"tests/test_vmware_allocation.py\"\ncase = test + \"::test_workers_reserve_distinct_vms_before_extraction\"\nroot = \"https://raw.githubusercontent.com/xlang-ai/OSWorld\"\n\nfor revision in (release, fix):\n    with tempfile.TemporaryDirectory() as work:\n        for path, source in (\n            (\"desktop_env/providers/base.py\", revision),\n            (\"desktop_env/providers/vmware/manager.py\", revision),\n            (test, fix),\n        ):\n            target = Path(work, path)\n            target.parent.mkdir(parents=True, exist_ok=True)\n            with urllib.request.urlopen(f\"{root}/{source}/{path}\", timeout=30) as response:\n                target.write_bytes(response.read())\n        original = Path(work, test).read_text()\n        isolated = \"tests/test_vmware_collision.py\"\n        Path(work, isolated).write_text(original.replace(\n            \"action=lambda: pool[2].check_and_clean(manager.VMS_DIR), \", \"\"\n        ))\n        runs = [case.replace(test, isolated)] * 3\n        if revision == fix:\n            runs.append(test)\n        for selection in runs:\n            run = subprocess.run(\n                [sys.executable, \"-m\", \"pytest\", \"-q\", \"--color=no\", selection],\n                cwd=work, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,\n            )\n            print(revision, run.stdout, flush=True)\n            if revision == release:\n                assert run.returncode == 1\n                assert \"assert {'Ubuntu0'} == {'Ubuntu0', 'Ubuntu1'}\" in run.stdout\n            else:\n                assert run.returncode == 0\nPY\n```",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/332",
+    "https://github.com/xlang-ai/OSWorld/issues/332#issuecomment-3260220664",
+    "https://github.com/xlang-ai/OSWorld/issues/332#issuecomment-3342637209",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L36",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv.py#L84-L96",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv.py#L175-L203",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv.py#L325-L346",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L161-L180",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/vmware/manager.py#L425-L460",
+    "https://github.com/xlang-ai/OSWorld/pull/884",
+    "https://github.com/xlang-ai/OSWorld/commit/e6ec9916486980c1e3ec8ec4a48e1944acb8971e",
+    "https://github.com/xlang-ai/OSWorld/blob/e6ec9916486980c1e3ec8ec4a48e1944acb8971e/tests/test_vmware_allocation.py"
+  ],
+  "reviewed_at": "2026-12-22T00:31:02Z"
+}

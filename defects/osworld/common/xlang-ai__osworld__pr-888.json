@@ -1,0 +1,257 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-888",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "The OSWorld-Verified Seed runner treats malformed GUI responses as task completion",
+  "summary": "The OSWorld-Verified Seed integration could turn a malformed or empty GUI response into DONE, prematurely ending the episode and sending the current desktop state to scoring. Merged PR #888 makes the agent raise when the action cannot be parsed, records the attempt as unscored, and preserves its diagnostics when the runner resumes.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/888",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/888",
+    "https://github.com/xlang-ai/OSWorld/issues/417",
+    "https://github.com/xlang-ai/OSWorld/issues/417#issuecomment-3789199265",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L35-L36",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_seedagent.py#L55-L77",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_seedagent.py#L191-L236",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/seed_agent.py#L683-L707",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/lib_run_single.py#L32-L70",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L502-L511",
+    "https://github.com/xlang-ai/OSWorld/commit/e0b3a8be54b4a223c81774d98f0d95277a25c20b",
+    "https://github.com/xlang-ai/OSWorld/blob/e0b3a8be54b4a223c81774d98f0d95277a25c20b/mm_agents/seed_agent.py#L683-L706",
+    "https://github.com/xlang-ai/OSWorld/blob/e0b3a8be54b4a223c81774d98f0d95277a25c20b/scripts/python/run_multienv_seedagent.py#L226-L241",
+    "https://github.com/xlang-ai/OSWorld/blob/e0b3a8be54b4a223c81774d98f0d95277a25c20b/scripts/python/run_multienv_seedagent.py#L382-L392",
+    "https://github.com/xlang-ai/OSWorld/blob/e0b3a8be54b4a223c81774d98f0d95277a25c20b/lib_run_errors.py#L16-L101",
+    "https://github.com/xlang-ai/OSWorld/blob/e0b3a8be54b4a223c81774d98f0d95277a25c20b/tests/test_seed_agent_actions.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-21T23:22:53Z",
+  "last_reviewed_at": "2026-12-22T01:04:48Z",
+  "decision_note": "The public desktop-env-v1.0.3 tagged source includes the OSWorld-Verified Seed runner. It uses the shared evaluation_examples/test_all.json manifest and passes SeedAgent to run_single_example. The released SeedAgent maps an empty parser result without a tool-call marker to DONE. DesktopEnv.step ends the episode on DONE and run_single_example then evaluates the desktop state and writes result.txt. The affected path is shared across tasks run with Seed. Timothyxxx merged PR #888, which parses only the action content, raises on missing or unparseable actions, and routes the exception through the shared unscored-error and resume helpers. In the standalone Python container, the actual ui-tars 0.5.1 parser and SeedAgent.predict returned DONE on both malformed action bodies from issue #417 and on an empty response at the release commit. The merged revision raised ValueError for all three. An explicit finished tool call returned DONE in both revisions. The replay substitutes recorded responses for model inference and exercises the shared parser path with a synthetic screenshot. The audit used repository source to trace scoring and resume behavior.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2048m python:3.12-bookworm bash -s <<'OD_SEED_REPLAY'\nset -eu\npip -q install ui-tars==0.5.1 pillow requests loguru\npython - <<'PY'\nimport io\nimport sys\nimport types\nfrom urllib.request import urlopen\nfrom PIL import Image\n\nsys.modules[\"volcenginesdkarkruntime\"] = types.SimpleNamespace(Ark=None)\nmalformed = [\"click>point>left_double>Falsepoint>729 122\", \"click>point>point>942 255</point>\", \"\"]\ntoken = \"never_used_51bce0c785ca2f68081bfa7d91973934\"\nfinished = f\"<seed:tool_call_{token}><function_{token}=finished></function_{token}></seed:tool_call_{token}>\"\nscreenshot = io.BytesIO()\nImage.new(\"RGB\", (100, 80)).save(screenshot, format=\"PNG\")\nfor sha, fixed in [(\"9d6f711d234b84cbff1b5199211610baa03b000c\", False), (\"e0b3a8be54b4a223c81774d98f0d95277a25c20b\", True)]:\n    url = f\"https://raw.githubusercontent.com/xlang-ai/OSWorld/{sha}/mm_agents/seed_agent.py\"\n    namespace = {}\n    exec(compile(urlopen(url).read(), url, \"exec\"), namespace)\n    for case, payload in enumerate(malformed + [finished], 1):\n        agent = namespace[\"SeedAgent\"](\"offline\", \"doubao\", 256, 0.9, 0.0, 5, 5)\n        agent.inference_func = lambda _: payload\n        try:\n            _, actions = agent.predict(\"Click\", {\"screenshot\": screenshot.getvalue()})\n            outcome = actions\n        except ValueError as exc:\n            outcome = str(exc)\n        print(sha[:8], case, repr(outcome), flush=True)\n        assert outcome == (\"Seed returned no GUI action. Use the finished tool to signal completion.\" if fixed and case <= 3 else [\"DONE\"]), outcome\nPY\nOD_SEED_REPLAY\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/888",
+  "verdict_at": "2026-12-21T23:44:59Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/888",
+    "reported_at": "2026-12-21T23:22:53Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 888,
+    "merge_commit": "e0b3a8be54b4a223c81774d98f0d95277a25c20b"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 683,
+      "text": "        self.history_responses.append(prediction)"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 684,
+      "text": "        "
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 686,
+      "text": "            parsed_responses = parse_xml_action_v3(prediction, GUI_TOOL_SCHEMAS)"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 687,
+      "text": "            if \"seed:tool_call\" not in prediction and len(parsed_responses) == 0:"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 688,
+      "text": "                return prediction, [\"DONE\"]"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 689,
+      "text": "            if len(parsed_responses) == 0:"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 690,
+      "text": "                raise ValueError(\"Parsing action error\")"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 691,
+      "text": "            "
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 693,
+      "text": "            print(f\"Parsing action error: {prediction}, with error:\\n{e}\")"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 694,
+      "text": "            raise ValueError(\"Parsing action error\")"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 695,
+      "text": "            "
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "mm_agents/seed_agent.py",
+      "line": 696,
+      "text": "        thoughts = prediction.split(\"</think_never_used_51bce0c785ca2f68081bfa7d91973934>\")[0]"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 238,
+      "text": "                    import traceback"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 239,
+      "text": "                    logger.error(f\"Exception in {current_process().name} {domain}/{example_id}: {e}\")"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 240,
+      "text": "                    logger.error(traceback.format_exc())"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 241,
+      "text": "                    try:"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 242,
+      "text": "                        env.controller.end_recording("
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 243,
+      "text": "                            os.path.join(example_result_dir, \"recording.mp4\")"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 244,
+      "text": "                        )"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 245,
+      "text": "                    except Exception as rec_e:"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 246,
+      "text": "                        logger.error(f\"Failed to end recording: {rec_e}\")"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 247,
+      "text": "                    with open(os.path.join(example_result_dir, \"traj.jsonl\"), \"a\") as f:"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 248,
+      "text": "                        f.write("
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 249,
+      "text": "                            json.dumps("
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 250,
+      "text": "                                {\"Error\": f\"{domain}/{example_id} - {e}\"}"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 251,
+      "text": "                            )"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 252,
+      "text": "                        )"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 253,
+      "text": "                        f.write(\"\\n\")"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 403,
+      "text": "                        # empty all files under example_id"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 404,
+      "text": "                        for file in os.listdir(example_path):"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "scripts/python/run_multienv_seedagent.py",
+      "line": 405,
+      "text": "                            os.remove(os.path.join(example_path, file))"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "tests/test_record_example_error.py",
+      "line": 124,
+      "text": "    def test_both_runners_retry_and_archive_nested_artifacts(self):"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "tests/test_record_example_error.py",
+      "line": 125,
+      "text": "        for runner in (\"run.py\", \"scripts/python/run_multienv.py\"):"
+    },
+    {
+      "commit": "7d9a65fda5b3d347a34ada9ed25a9e832353679a",
+      "path": "tests/test_record_example_error.py",
+      "line": 145,
+      "text": "        self.assertEqual(len(list((self.directory / \"attempts\").iterdir())), 2)"
+    }
+  ],
+  "issue_threads_open": true
+}

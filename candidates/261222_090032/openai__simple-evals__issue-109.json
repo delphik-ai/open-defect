@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/issues/109",
+  "repo": "openai/simple-evals",
+  "source_type": "github_issue",
+  "github_number": 109,
+  "title": "Standard deviations for healthbench are wrong",
+  "body": "In the bar graph, you used benchmark_std as error bars. These are calculated as the standard deviation of sample means, which is incorrect.\n\nInstead, they should be the (symmetric) bounds such that ex. 67% or 95% of the means are inside that bound, depending on which error bars you want.",
+  "comments": [
+    {
+      "url": "https://github.com/openai/simple-evals/issues/109#issuecomment-7917775704",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-21T15:47:00Z",
+      "updated_at": "2026-12-21T15:47:00Z",
+      "body": "I traced `bootstrap_std` from [the scoring helper](https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_eval.py#L222-L236) to [the clustered plot and CSV export](https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_scripts/healthbench_analysis.ipynb#L692-L715). It is the standard error estimated from the bootstrap replicates of the clipped mean. The plot passes it as a symmetric error-bar size, and the CSV clips the corresponding endpoints to `[0, 1]`. A percentile interval uses quantiles of the replicates. [Bootstrap reference](https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.bootstrap.html)\n\nIn an offline fixture at `652c89d`, I ran the extracted scoring helper and plot/export loop on the four synthetic scores `[-1, 0, 0, 1]`, using seeded stdlib resampling and a recording plot stub. With the same 1,000 resamples, the plot got an error-bar size of about `0.197`, the CSV bounds were `[0, 0.197]`, and the central 95% percentile bounds were about `[0, 0.506]`.\n\nCould we label the clustered plots “±1 bootstrap standard error” and describe the CSV columns as the corresponding bounds clipped to `[0, 1]`? That would make the current calculation clear without changing the metric.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-05-06T16:36:18Z",
+  "github_updated_at": "2026-12-21T15:47:00Z",
+  "github_author": "za3k",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "rejected",
+  "audit_level": "L3",
+  "decision_note": "The report concerns the shared plotting and CSV output for standard HealthBench. The evaluator computes the standard deviation of 1,000 bootstrapped clipped means, which estimates one bootstrap standard error. The notebook uses that value as a symmetric plot radius and clips the corresponding CSV endpoints to [0, 1]. The checked plotting and export code specifies no percentile coverage. The runnable audit reproduced the numerical difference described in the thread. With synthetic scores [-1, 0, 0, 1], seeds 0 and 1 produced plot radii 0.215360 and 0.211538 and CSV intervals [0, 0.215360] and [0, 0.211538]. The central 95% percentile interval from the same resamples was [0, 0.75] for each seed. The requested percentile bounds and clearer labels are reporting changes outside benchmark defect scope. The thread contains no explicit maintainer judgment. The standalone container run exited successfully. Harbor preflight does not apply to this fixture. The audit sampled no benchmark tasks and exercised the upstream scoring helper, plotting function, and CSV serialization with synthetic inputs.\n\nReproduction command\n\ndocker run --rm -i python:3.11-slim sh -c 'python -m pip install -q numpy==2.2.6 pandas==2.2.3 matplotlib==3.10.3 seaborn==0.13.2 && python -' <<'PY'\nimport ast\nimport json\nimport textwrap\nfrom typing import Literal\nfrom urllib.request import urlopen\nimport matplotlib\nmatplotlib.use(\"Agg\")\nimport matplotlib.pyplot as plt\nimport numpy as np\nimport pandas as pd\nimport seaborn as sns\n\nbase = \"https://raw.githubusercontent.com/openai/simple-evals/652c89d0ca9df547706735883097e9537d40dc47/\"\ndef read(path):\n    return urlopen(base + path).read().decode()\n\ntree = ast.parse(read(\"healthbench_eval.py\"))\nhelper = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == \"_compute_clipped_stats\")\nexec(compile(ast.Module(body=[helper], type_ignores=[]), \"healthbench_eval.py\", \"exec\"))\nnotebook = json.loads(read(\"healthbench_scripts/healthbench_analysis.ipynb\"))\nfor name in [\"get_df_from_results_by_model\", \"clustered_bar_plot\"]:\n    cell = next(\"\".join(cell[\"source\"]) for cell in notebook[\"cells\"] if f\"def {name}(\" in \"\".join(cell[\"source\"]))\n    exec(cell)\n\nCANONICAL_AXIS_NAMES = {\"accuracy\": \"Accuracy\"}\nmodels_to_canonical_name = {\"fixture\": \"Fixture\"}\nplt.show = lambda: None\nscores = [-1, 0, 0, 1]\nmetric = \"axis:accuracy\"\nfor seed in (0, 1):\n    np.random.seed(seed)\n    mean = _compute_clipped_stats(scores, \"mean\")\n    se = _compute_clipped_stats(scores, \"bootstrap_std\")\n    np.random.seed(seed)\n    resamples = [np.random.choice(scores, len(scores)) for _ in range(1000)]\n    replicates = [_compute_clipped_stats(list(sample), \"mean\") for sample in resamples]\n    assert se == np.std(replicates)\n    interval = np.quantile(replicates, [0.025, 0.975])\n    result = clustered_bar_plot({\"fixture\": {metric: mean, metric + \":bootstrap_std\": se, metric + \":n_samples\": len(scores)}}, \"axis\", \"Score\", \"HealthBench scores by axis\")\n    segment = plt.gca().containers[-1].errorbar.lines[2][0].get_segments()[0][:, 1]\n    csv = result.to_csv(index=False).strip()\n    row = result.iloc[0]\n    assert np.allclose(segment, [mean - se, mean + se])\n    assert np.allclose([row.success_rate_lower, row.success_rate_upper], np.clip(segment, 0, 1))\n    assert not np.allclose([row.success_rate_lower, row.success_rate_upper], interval)\n    print(f\"seed={seed} mean={mean:.6f} se={se:.6f} plot={segment.tolist()} percentile95={interval.tolist()}\")\n    print(csv)\n    plt.close()\nPY",
+  "reviewed_at": "2026-12-22T00:33:36Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/issues/109",
+    "https://github.com/openai/simple-evals/issues/109#issuecomment-7917775704",
+    "https://github.com/openai/simple-evals/commit/5e623c2b400af62a1278e23595f95b0853d7fe8a",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_eval.py#L222-L236",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_scripts/healthbench_analysis.ipynb#L682-L727",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_scripts/healthbench_analysis.ipynb#L773-L839"
+  ]
+}

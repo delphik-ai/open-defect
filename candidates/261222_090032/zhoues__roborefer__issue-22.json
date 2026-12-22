@@ -1,0 +1,67 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/Zhoues/RoboRefer/issues/22",
+  "repo": "zhoues/roborefer",
+  "source_type": "github_issue",
+  "github_number": 22,
+  "title": "Qwen Evaluation",
+  "body": "Hello, thank you for your great work! But when evaluating Qwen3-VL-2B-Instruct on RefSpatial-Bench, the model achieves only 8.9% average accuracy(Location, Placement ,Unseen), which is far below the reported results 28.9%.\n\nI followed the same evaluation pipeline as other multimodal models, and used a standard accuracy metric that measures whether the predicted coordinates fall within the ground-truth mask.\n\n### Generate predictions\n\n```\n\ndef query_qwen3_vl_instruct_local(_qwen_model, _qwen_processor, image_paths, prompt, model_name='Qwen/Qwen3-VL-2B-Instruct'):\n    \"\"\"\n    Query the Qwen3-VL model locally using transformers library with the prompt and a list of image paths.\n\n    Parameters:\n    - image_paths: List of Strings, the path to the images.\n    - prompt: String, the prompt.\n    - model_name: String, the model name or path.\n    - retry: Integer, the number of retries.\n    \"\"\"\n    \n    \n    base64_images = [encode_image(image_path) for image_path in image_paths]\n\n    try:\n        # Prepare messages with images\n        content = [{\"type\": \"text\", \"text\": prompt}]\n        for i, image in enumerate(base64_images):\n            content.append({\"type\": \"image\", \"image\": f\"data:image/jpeg;base64,{image}\"})\n        messages = [\n            {\n                \"role\": \"user\",\n                \"content\": content,\n            }\n        ]    \n\n        # Prepare inputs            \n        inputs = _qwen_processor.apply_chat_template(\n            messages,\n            tokenize=True,\n            add_generation_prompt=True,\n            return_dict=True,\n            return_tensors=\"pt\",\n        )\n        inputs.pop(\"token_type_ids\", None)\n            \n        # Move to device\n        inputs = inputs.to(_qwen_model.device)\n\n        # Generate\n        with torch.no_grad():\n            generated_ids = _qwen_model.generate(\n                **inputs,\n                max_new_tokens=8196,\n                temperature=0.2\n            ).to(_qwen_model.device)\n            \n        # Decode output (skip input tokens)\n        generated_ids_trimmed = [\n            out_ids[len(in_ids):] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)\n        ]\n            \n        output_text = _qwen_processor.batch_decode(\n            generated_ids_trimmed, \n            skip_special_tokens=True, \n            clean_up_tokenization_spaces=False\n        )\n            \n        print(f\"Model response: {output_text[0]}\")\n        return output_text[0]\n            \n    except Exception as e:\n        print(f\"Error: {e}\")\n        time.sleep(1)\n    \n    return 'Failed: Query Error'\n\n\n\ndef get_prompt(model_name, object_name, prompt, suffix):\n    if \"Molmo\" in model_name:\n        return f\"Locate several points of {object_name}.\"\n    elif \"RoboBrain\" in model_name:\n        return f\"{prompt} Please provide its 2D coordinates.\"\n    elif \"Gemini\" in model_name:\n        return f\"Locate one point of {object_name}.\"\n    elif \"Qwen\" in model_name:\n        return f\"Locate {object_name} in this image and output the point coordinates in JSON format.\"\n        # return f\"Locate {object_name} in this image.Your answer should be formatted as a list of tuples, i.e. [(x1, y1)], where each tuple contains the x and y coordinates of a point satisfying the conditions above. The coordinates should be between 0 and 1, indicating the normalized pixel locations of the points in the image.\"\n    else:\n        return f\"{prompt} {suffix}\"\n\ndef eval_task(task_name, model_name, model_generate_func, output_save_folder):\n    benchmark_question_file = f\"./RefSpatial-Bench/{task_name}\"\n    # _qwen_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(\n    #         model_name,\n    #         torch_dtype=torch.bfloat16,\n    #         device_map=\"auto\"\n    #     )\n\n    _qwen_model = Qwen3VLForConditionalGeneration.from_pretrained(\n            model_name,\n            torch_dtype=torch.bfloat16,\n            device_map=\"auto\"\n        )\n    \n    _qwen_processor = AutoProcessor.from_pretrained(model_name)\n    with open(f\"{benchmark_question_file}/question.json\", \"r\") as f:\n        questions = json.load(f)\n\n    output_path = f'{output_save_folder}/{model_name}/{task_name}.jsonl'\n    os.makedirs(os.path.dirname(output_path), exist_ok=True)\n\n    if os.path.exists(output_path):\n        print(f'{output_path} already exists')\n        return\n\n    with open(output_path, \"w\") as ans_file:\n        for question in questions:\n            image_paths = [f\"{benchmark_question_file}/{question['rgb_path']}\"]\n            instruction = get_prompt(model_name, question[\"object\"], question[\"prompt\"], question[\"suffix\"])\n            enable_depth = int(\"Depth\" in model_name)\n\n            \n            gpt_answer = model_generate_func(_qwen_model, _qwen_processor, image_paths, instruction)\n\n\n            result = {\n                \"question_id\": question[\"id\"],\n                \"prompt\": question[\"prompt\"],\n                \"object_name\": question[\"object\"],\n                \"suffix\": question[\"suffix\"],\n                \"instruction\": instruction,\n                \"text\": gpt_answer,\n                \"model_id\": model_name,\n                \"rgb_path\": question[\"rgb_path\"],\n                \"mask_path\": question[\"mask_path\"],\n                \"category\": question[\"category\"],\n                \"step\": question[\"step\"]\n            }\n\n            ans_file.write(json.dumps(result) + \"\\n\")\n            ans_file.flush()\n\neval_task(task_name, model_name, query_qwen3_vl_instruct_local, output_save_folder)\n```\n\n\n### Sumarize\n```\n\ndef decode_json_points(text: str,width=640, height=480):\n    \"\"\"Parse coordinate points from text format\"\"\"\n    try:\n        # 清理markdown标记\n        if \"```json\" in text:\n            text = text.split(\"```json\")[1].split(\"```\")[0]\n        \n        # 解析JSON\n        data = json.loads(text)\n        points = []\n        labels = []\n        \n        for item in data:\n            if \"point_2d\" in item:\n                x, y = item[\"point_2d\"]\n                x = int(x / 1000 * width)\n                y = int(y / 1000 * height)\n                points.append([x, y])\n                \n                # 获取label，如果没有则使用默认值\n                # label = item.get(\"label\", f\"point_{len(points)}\")\n                # labels.append(label)\n        \n        #print(points)\n        return np.array(points)\n        \n    except Exception as e:\n        print(f\"Error: {e}\")\n        return []\n\ndef compute_accuracy(\n    answers: List[Dict],\n    task_name: str,\n    parse_func: Callable[[str, int, int], np.ndarray]\n) -> None:\n    accuracy = []\n\n    for answer in tqdm(answers):\n        mask_path = os.path.join(\"./RefSpatial-Bench\", task_name, answer['mask_path'])\n        mask = np.array(Image.open(mask_path)) / 255.\n        if mask.ndim == 3:\n            mask = mask[:, :, 0]\n        mask = (mask > 0).astype(np.uint8)\n\n        try:\n            points = parse_func(answer[\"text\"], mask.shape[1], mask.shape[0])\n        except Exception as e:\n            print(f\"Failed to parse question {answer['question_id']}: {e}\")\n            continue\n\n        acc = 0.0\n        if len(points) > 0:\n            in_range = (points[:, 0] >= 0) & (points[:, 0] < mask.shape[1]) & \\\n                       (points[:, 1] >= 0) & (points[:, 1] < mask.shape[0])\n            acc = np.concatenate([\n                mask[points[in_range, 1], points[in_range, 0]],\n                np.zeros(points.shape[0] - in_range.sum())\n            ]).mean()\n\n        answer[\"accuracy\"] = acc\n        accuracy.append(acc)\n\n    print(f\"Accuracy: {np.mean(accuracy):.4f}, Evaluated: {len(accuracy)}, Total: {len(answers)}\")\n\n\ndef main():\n    parser = argparse.ArgumentParser()\n    parser.add_argument(\"--model_name\", type=str, required=True)\n    parser.add_argument(\"--task_name\", type=str, required=True)\n    args = parser.parse_args()\n\n    answer_file = os.path.join('./outputs', f\"{args.model_name}/{args.task_name}.jsonl\")\n    with open(answer_file, 'r') as f:\n        answers = [json.loads(line) for line in f]\n\n    print(\"Computing accuracy for Qwen models...\")\n    compute_accuracy(answers, args.task_name, lambda text, w, h: decode_json_points(text, w, h))\n      \n\n\nif __name__ == '__main__':\n    main()\n```\n\n",
+  "comments": [
+    {
+      "url": "https://github.com/Zhoues/RoboRefer/issues/22#issuecomment-4259279488",
+      "user": "ethwcc",
+      "author_association": "NONE",
+      "created_at": "2026-04-16T10:24:32Z",
+      "updated_at": "2026-04-16T10:24:32Z",
+      "body": "I encountered the same issue when evaluating with qwen3-vl-4b-Instruct — the average accuracy (12%) across Location, Placement, and Unseen is much lower than the reported value (46.6%). I downloaded the model and data from Hugging Face and tried to reproduce the same results, but I couldn't.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/Zhoues/RoboRefer/issues/22#issuecomment-4264940733",
+      "user": "Zhoues",
+      "author_association": "OWNER",
+      "created_at": "2026-04-17T02:48:39Z",
+      "updated_at": "2026-04-17T02:48:39Z",
+      "body": "@ethwcc Please check the official codebase of Qwen3-VL, which provides the evaluation scripts ",
+      "maintainer": true
+    },
+    {
+      "url": "https://github.com/Zhoues/RoboRefer/issues/22#issuecomment-4335587248",
+      "user": "ethwcc",
+      "author_association": "NONE",
+      "created_at": "2026-04-28T13:17:36Z",
+      "updated_at": "2026-04-28T13:17:36Z",
+      "body": "> [@ethwcc](https://github.com/ethwcc) Please check the official codebase of Qwen3-VL, which provides the evaluation scripts\n\nThank you for your help!\nI used [lmms-eval](https://github.com/EvolvingLMMs-Lab/lmms-eval) to reproduce the results, as recommended in the official Qwen3-VL GitHub repo, but the output is the same as I mentioned before.\nMaybe I set the config incorrectly but I can't find the issue, or perhaps there are some useful tricks that haven't been released by the official team.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_state_reason": "completed",
+  "github_created_at": "2025-11-14T07:15:19Z",
+  "github_updated_at": "2026-07-16T19:44:11Z",
+  "github_author": "PeterLuo2003",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-07-16T19:44:11Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "refspatial-bench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The report concerns the original RefSpatial-Bench and compares Qwen3-VL scores across Location, Placement, and Unseen with numbers published by the Qwen team. The 2B run uses local Transformers inference and a custom point_2d JSON scorer. The 4B follow-up uses lmms-eval with an unspecified task configuration. The RoboRefer README cites the Qwen results and separately documents its own RoboRefer evaluation workflow. The repository owner directs the commenter to the Qwen evaluation code. A later lmms-eval PR adds opt-in Qwen-native JSON tasks and reports 45.49% size-weighted accuracy for Qwen3-VL-4B-Instruct under that configuration. The thread reports a model-score discrepancy and provides no example of a correct answer that the released RoboRefer evaluator rejected, an incorrect answer it accepted, or a failure to run the documented workflow.",
+  "reviewed_at": "2026-12-22T00:31:26Z",
+  "checked_urls": [
+    "https://github.com/Zhoues/RoboRefer/issues/22",
+    "https://github.com/Zhoues/RoboRefer/issues/22#issuecomment-4259279488",
+    "https://github.com/Zhoues/RoboRefer/issues/22#issuecomment-4264940733",
+    "https://github.com/Zhoues/RoboRefer/issues/22#issuecomment-4335587248",
+    "https://github.com/Zhoues/RoboRefer/blob/d97a995ad28376720a4c8beb64915c58ed16c844/README.md#L29-L55",
+    "https://github.com/Zhoues/RoboRefer/blob/d97a995ad28376720a4c8beb64915c58ed16c844/README.md#L242-L282",
+    "https://github.com/Zhoues/RoboRefer/blob/d97a995ad28376720a4c8beb64915c58ed16c844/Evaluation/test_benchmark.py#L6-L40",
+    "https://github.com/Zhoues/RoboRefer/blob/d97a995ad28376720a4c8beb64915c58ed16c844/Evaluation/summarize_acc.py#L101-L122",
+    "https://github.com/EvolvingLMMs-Lab/lmms-eval/pull/1409",
+    "https://github.com/EvolvingLMMs-Lab/lmms-eval/commit/5937b934c66b0d37db350bd2bd2bf87c6cdd1b42"
+  ]
+}
