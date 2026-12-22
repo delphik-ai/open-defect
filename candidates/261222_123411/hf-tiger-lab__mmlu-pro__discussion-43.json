@@ -1,0 +1,58 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/discussions/43",
+  "repo": "hf:TIGER-Lab/MMLU-Pro",
+  "source_type": "hf_discussion",
+  "github_number": 43,
+  "title": "In a small sample, several incorrect answers were identified.",
+  "body": "Upon sampling the first 100 chemistry questions, I encountered question_id 3600 which incorrectly marks `7.37 moles` as the correct answer. There must some missing context here because moles is not a typical measure of solubility and the molarity (mol/L) of naphthalene at 25C is easily calculable (~3.1 M) given the  established mole fraction for naphthalene in benzene at 25C of 0.297.\n\nSubsequently, I filtered out questions sourced from `stemez-PhysicalChemistry` and took another sample only to quickly encounter another incorrect answer, question_id 3725. The nuclear magnetic moment of Carbon-13 (i.e. 13C) is well established, calculated, and measured to be ~0.7024 Nuclear Magnetons or ~ 3.545×10−27J T−1 not 9.1445×10−27J T−1.\n\nWhile pointing out these errors may seen overly pedantic, they stand out because they are among the very few questions which most LLMs currently answer incorrectly.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_created_at": "2026-02-17T19:02:37Z",
+  "github_updated_at": "2026-02-17T19:02:37Z",
+  "github_author": null,
+  "github_author_association": null,
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mmlu-pro"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "mmlu-pro",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "mmlu-pro__hf-tiger-lab__mmlu-pro__discussion-43",
+  "task_names": [
+    "3600",
+    "3725"
+  ],
+  "resolution": "found",
+  "defect_title": "Two MMLU-Pro chemistry questions award credit without a valid answer choice",
+  "summary": "In the public MMLU-Pro test split, question 3600 keys 7.37 moles of naphthalene without specifying the amount of benzene or another basis for an absolute quantity. Question 3725 keys 9.1445 × 10⁻²⁷ J/T for the carbon-13 nuclear magnetic moment. The reference value is approximately 3.548 × 10⁻²⁷ J/T and is absent from the choices. The scorer awards credit to the stored choices G and A, respectively.",
+  "decision_note": "Discussion 43 reports two chemistry questions in the official MMLU-Pro default test split. The January 19, 2026 upload and the latest public revision have the same test Parquet content hash. The current evaluation manifest uses the stored answer as the target for the choice scorer. The public discussion contains only the original report, and the release notes and test file history show no correction for these items.\n\nThe reproduction installed PyArrow in a clean container and exited with code 0. It used the evaluator's answer-letter comparison for both questions. At a fixed saturation mole fraction of 0.297, consistent with the IUPAC-NIST solubility data, 1 and 2 moles of benzene yield about 0.4225 and 0.8450 moles of dissolved naphthalene. A different solvent amount yields the keyed 7.37 moles, so the stem does not determine a unique choice. For 3725, converting the IAEA reference value of 0.702369 nuclear magnetons using CODATA gives about 3.5475 × 10⁻²⁷ J/T. Even the closest choice, 3.1445 × 10⁻²⁷ J/T, is about 11% below the reference. The reproduction confirmed that the released keys award credit only to G for 3600 and A for 3725.\n\nReproduce the scoring check.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12-slim sh -ec 'pip -q install pyarrow==19.0.1 && python -' <<'PY'\nfrom io import BytesIO\nfrom urllib.request import urlopen\nimport pyarrow.parquet as pq\nurl = \"https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/resolve/b189ec765aa7ed75c8acfea42df31fdae71f97be/data/test-00000-of-00001.parquet\"\nwith urlopen(url, timeout=40) as response:\n    rows = pq.ParquetFile(BytesIO(response.read())).read(use_threads=False).to_pylist()\nrows = [row for row in rows if row[\"question_id\"] in (3600, 3725)]\nrows = {row[\"question_id\"]: row for row in rows}\nassert set(rows) == {3600, 3725}\nfor number, row in rows.items():\n    index = ord(row[\"answer\"]) - ord(\"A\")\n    assert index == row[\"answer_index\"]\n    print(number, row[\"question\"], row[\"answer\"], row[\"options\"][index], flush=True)\nrow = rows[3600]\nassert row[\"answer\"] == \"G\" and row[\"options\"][6] == \"7.37 moles of naphthalene\"\nassert \"Estimate the solubility of naphthalene in benzene\" in row[\"question\"]\nassert all(option.endswith(\" moles of naphthalene\") for option in row[\"options\"])\nx = 0.297\nbenzene_amounts = [1, 2, 7.37 * (1 - x) / x]\nsolute_amounts = [n * x / (1 - x) for n in benzene_amounts]\nprint(\"3600, same illustrative saturation mole fraction, different solute amounts:\", solute_amounts, flush=True)\nassert solute_amounts[0] != solute_amounts[1] and abs(solute_amounts[2] - 7.37) < 1e-10\nrow = rows[3725]\nassert row[\"answer\"] == \"A\" and \"13C nucleus\" in row[\"question\"]\nreference = 0.702369 * 5.0507837393e-27\nvalues = [float(option.split(\" x \")[0]) * 10 ** int(option.split(\"10^\")[1].split()[0]) for option in row[\"options\"]]\nprint(\"3725, reference in J/T:\", reference, \"keyed:\", values[0], \"closest:\", min(values, key=lambda n: abs(n - reference)), flush=True)\nassert values[0] == 9.1445e-27 and all(abs(n - reference) / reference > 0.05 for n in values)\nfor number, correct in [(3600, None), (3725, None)]:\n    row = rows[number]\n    accepted = [chr(65 + i) for i in range(len(row[\"options\"])) if chr(65 + i) == row[\"answer\"]]\n    assert accepted == [{3600: \"G\", 3725: \"A\"}[number]]\n    print(number, \"accepted by the released answer key:\", accepted[0], \"scientifically valid unique choice:\", correct)\nPY\n```",
+  "checked_urls": [
+    "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/discussions/43",
+    "https://huggingface.co/api/datasets/TIGER-Lab/MMLU-Pro/discussions/43",
+    "https://huggingface.co/api/datasets/TIGER-Lab/MMLU-Pro/commits/main",
+    "https://huggingface.co/api/datasets/TIGER-Lab/MMLU-Pro/tree/24ac2da5bb7c7b42ea1a984c6b535e35a73d30b3/data",
+    "https://huggingface.co/api/datasets/TIGER-Lab/MMLU-Pro/tree/b189ec765aa7ed75c8acfea42df31fdae71f97be/data",
+    "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/resolve/b189ec765aa7ed75c8acfea42df31fdae71f97be/README.md",
+    "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/resolve/b189ec765aa7ed75c8acfea42df31fdae71f97be/data/test-00000-of-00001.parquet",
+    "https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro/resolve/b189ec765aa7ed75c8acfea42df31fdae71f97be/eval.yaml",
+    "https://github.com/TIGER-AI-Lab/MMLU-Pro/blob/f418b116db00b065c2aea046518d8fcf74d39872/evaluate_from_api.py#L297-L313",
+    "https://srdata.nist.gov/solubility/sol_detail.aspx?sysID=59_119",
+    "https://conferences.iaea.org/event/299/contributions/21542/attachments/11807/17498/IAEA%20April%202022-final.pdf#page=18",
+    "https://physics.nist.gov/cuu/pdf/RevModPhys.97.025002.pdf#page=45"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-22T03:50:17Z"
+}
