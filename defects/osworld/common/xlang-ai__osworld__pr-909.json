@@ -1,0 +1,175 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-909",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld Docker guest provisioning mishandles cached archives and reuses partially extracted disks",
+  "summary": "The OSWorld Docker guest manager shipped in desktop-env 1.0.3 required a remote request before extracting a complete cached Ubuntu or Windows guest archive, treated HTTP 416 as completion even for an incomplete archive, and extracted directly to the disk path later accepted by an existence check. Offline setup could fail despite having a complete archive, and interrupted extraction could leave a partial disk that subsequent runs reused. Merged PR #909 adds offline archive reuse, restarts a download after a stale range is rejected, and stages extraction before publishing the disk atomically.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/909",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/909",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L187-L211",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L176-L193",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/base.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/docker/manager.py#L31-L89",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/docker/manager.py#L115-L140",
+    "https://github.com/xlang-ai/OSWorld/commit/ff9f3433c0c12dc35742c08f00d346ca34f4684f",
+    "https://github.com/xlang-ai/OSWorld/blob/ff9f3433c0c12dc35742c08f00d346ca34f4684f/desktop_env/providers/docker/manager.py#L31-L83",
+    "https://github.com/xlang-ai/OSWorld/blob/ff9f3433c0c12dc35742c08f00d346ca34f4684f/desktop_env/providers/docker/manager.py#L110-L128",
+    "https://github.com/xlang-ai/OSWorld/blob/ff9f3433c0c12dc35742c08f00d346ca34f4684f/tests/test_docker_guest_disk.py",
+    "https://github.com/xlang-ai/OSWorld/pull/92"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T00:16:06Z",
+  "last_reviewed_at": "2026-12-22T03:12:17.512Z",
+  "decision_note": "The public desktop-env 1.0.3 release identifies the OSWorld source revision whose README documents Docker evaluation. DesktopEnv calls the shared Docker VM manager to provision a guest disk when no disk path is provided. A Linux container started and installed the pinned test dependencies successfully. The replay exercised the released and merged guest managers directly with synthetic ZIPs and controlled HTTP responses. It used the shared Ubuntu and Windows provisioning paths without running individual benchmark tasks or booting a VM. The released manager attempted a remote request and failed for both complete cached archives when the endpoint was unreachable, raised BadZipFile after HTTP 416 on a stale partial archive, and returned a partially extracted disk on the next provisioning call after a simulated disk-full error. The merged manager extracted both cached archives with zero HTTP calls, retried HTTP 416 without Range and extracted the disk, and left the destination unpublished after the simulated extraction error so a retry succeeded. These observations match the guest provisioning defect fixed by the maintainer merge. The existing Docker port allocation and startup readiness defect has a separate cause.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2048m python:3.12-bookworm bash -s <<'OD_REPRO'\nset -eu\npython -m pip -q install requests==2.32.5 tqdm==4.67.1 filelock==3.20.0\npython - <<'PY'\nimport sys\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom types import ModuleType\nfrom unittest.mock import MagicMock, patch\nfrom urllib.request import urlopen\nfrom zipfile import BadZipFile, ZipFile\n\nroot = \"https://raw.githubusercontent.com/xlang-ai/OSWorld\"\nreleased = \"9d6f711d234b84cbff1b5199211610baa03b000c\"\nfixed = \"ff9f3433c0c12dc35742c08f00d346ca34f4684f\"\n\ndef load(rev, path, module):\n    url = f\"{root}/{rev}/{path}\"\n    exec(compile(urlopen(url, timeout=30).read(), url, \"exec\"), module.__dict__)\n\nbase = ModuleType(\"desktop_env.providers.base\")\nsys.modules[base.__name__] = base\nload(released, \"desktop_env/providers/base.py\", base)\n\ndef cached_zip(disk):\n    with ZipFile(str(disk) + \".zip\", \"w\") as archive:\n        archive.writestr(disk.name, b\"complete guest disk\")\n\nfor rev in (released, fixed):\n    manager = ModuleType(\"manager\")\n    load(rev, \"desktop_env/providers/docker/manager.py\", manager)\n    for guest, name in ((\"Ubuntu\", \"Ubuntu.qcow2\"), (\"Windows\", \"Windows-10-x64.qcow2\")):\n        with TemporaryDirectory() as directory:\n            manager.VMS_DIR = directory\n            disk = Path(directory) / name\n            cached_zip(disk)\n            with patch.object(manager.requests, \"get\", side_effect=manager.requests.ConnectionError(\"offline\")) as get:\n                try:\n                    result = manager.DockerVMManager().get_vm_path(guest, None)\n                except manager.requests.ConnectionError:\n                    assert rev == released and not disk.exists()\n                    get.assert_called_once()\n                    print(rev[:8], guest, \"offline provisioning failed at remote request\")\n                else:\n                    assert rev == fixed and Path(result) == disk and disk.read_bytes() == b\"complete guest disk\"\n                    get.assert_not_called()\n                    print(rev[:8], guest, \"extracted cached archive with zero HTTP requests\")\n\n    for case in (\"stale archive\", \"interrupted extraction\"):\n        with TemporaryDirectory() as directory:\n            manager.VMS_DIR = directory\n            disk = Path(directory) / \"Ubuntu.qcow2\"\n            archive_path = Path(str(disk) + \".zip\")\n            cached_zip(disk)\n            payload = archive_path.read_bytes()\n            rejected = MagicMock()\n            rejected.__enter__.return_value = rejected\n            rejected.status_code = 416\n            if case == \"stale archive\":\n                archive_path.write_bytes(payload[:10])\n                full = MagicMock()\n                full.__enter__.return_value = full\n                full.status_code = 200\n                full.headers = {\"content-length\": str(len(payload))}\n                full.iter_content.return_value = [payload]\n                with patch.object(manager.requests, \"get\", side_effect=[rejected, full]) as get:\n                    try:\n                        manager.DockerVMManager().get_vm_path(\"Ubuntu\", None)\n                    except BadZipFile:\n                        assert rev == released and get.call_count == 1 and not disk.exists()\n                        print(rev[:8], \"HTTP 416 led to BadZipFile\")\n                    else:\n                        assert rev == fixed and get.call_count == 2 and disk.read_bytes() == b\"complete guest disk\"\n                        assert get.call_args.kwargs[\"headers\"] == {}\n                        print(rev[:8], \"HTTP 416 retried without Range and extracted the disk\")\n            else:\n                import shutil\n                def interrupted(source, target, *args, **kwargs):\n                    target.write(b\"partial\")\n                    raise OSError(\"disk full\")\n                vm = manager.DockerVMManager()\n                with patch.object(manager.requests, \"get\", return_value=rejected), patch.object(shutil, \"copyfileobj\", interrupted):\n                    try:\n                        vm.get_vm_path(\"Ubuntu\", None)\n                    except OSError as error:\n                        assert str(error) == \"disk full\"\n                    else:\n                        raise AssertionError(\"expected the simulated extraction failure\")\n                if rev == released:\n                    assert Path(vm.get_vm_path(\"Ubuntu\", None)).read_bytes() == b\"partial\"\n                    print(rev[:8], \"next provisioning call reused a partial disk\")\n                else:\n                    assert not disk.exists()\n                    with patch.object(manager.requests, \"get\", side_effect=AssertionError(\"unexpected download\")):\n                        assert Path(vm.get_vm_path(\"Ubuntu\", None)).read_bytes() == b\"complete guest disk\"\n                    print(rev[:8], \"partial disk was never published and retry succeeded\")\nPY\nOD_REPRO\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/909",
+  "verdict_at": "2026-12-22T00:17:40Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/909",
+    "reported_at": "2026-12-22T00:16:06Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 909,
+    "merge_commit": "ff9f3433c0c12dc35742c08f00d346ca34f4684f"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/DOCKER_GUIDELINE.md",
+      "line": 66,
+      "text": "### Use a custom Ubuntu guest disk"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 23,
+      "text": "URL = UBUNTU_X86_URL"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 24,
+      "text": "DOWNLOADED_FILE_NAME = URL.split('/')[-1]"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 25,
+      "text": ""
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 31,
+      "text": "def _download_vm(vms_dir: str):"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 32,
+      "text": "    global URL, DOWNLOADED_FILE_NAME"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 33,
+      "text": "    # Download the virtual machine image"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 35,
+      "text": "    downloaded_size = 0"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 36,
+      "text": ""
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 37,
+      "text": "    # Check for HF_ENDPOINT environment variable and replace domain if set to hf-mirror.com"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 38,
+      "text": "    hf_endpoint = os.environ.get('HF_ENDPOINT')"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 39,
+      "text": "    if hf_endpoint and 'hf-mirror.com' in hf_endpoint:"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 40,
+      "text": "        URL = URL.replace('huggingface.co', 'hf-mirror.com')"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 41,
+      "text": "        logger.info(f\"Using HF mirror: {URL}\")"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 42,
+      "text": ""
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 43,
+      "text": "    downloaded_file_name = DOWNLOADED_FILE_NAME"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 44,
+      "text": ""
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 45,
+      "text": "    os.makedirs(vms_dir, exist_ok=True)"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 46,
+      "text": ""
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 47,
+      "text": "    while True:"
+    },
+    {
+      "commit": "a390de7f0d5262f041623f507934a53e56ce1bd9",
+      "path": "desktop_env/providers/docker/manager.py",
+      "line": 48,
+      "text": "        downloaded_file_path = os.path.join(vms_dir, downloaded_file_name)"
+    }
+  ],
+  "issue_threads_open": null
+}

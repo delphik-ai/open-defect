@@ -1,0 +1,70 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/910",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 910,
+  "title": "fix(runner): use the configured AWS region and matching AMI for resets",
+  "body": "Refs #170 and #370. The single-environment runner did not pass the AWS region or an AMI as its reset snapshot. Route both through the configured guest image mapping, reject unsupported region and resolution pairs before starting a guest and keep other providers independent of AWS.\n\nTested using mocked allocation and reset paths in `tests/test_aws_guest_images.py` and the single-runner tests. The local provider and runner suite passed 125 tests and 51 subtests. No EC2 resources were created. This selects a configured image and does not change Xorg settings inside a running guest.",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/910#issuecomment-7931408221",
+      "user": "chatgpt-codex-connector[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-12-22T00:16:51Z",
+      "updated_at": "2026-12-22T00:17:24Z",
+      "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"843a09ad1dc81a07dc2cf6fa4aee06178548f838\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-22T00:17:23.881302Z\">2026-12-22T00:17:23.881302Z</relative-time> | `843a09a` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/desktop_env/providers/aws/AWS_GUIDELINE.md b/desktop_env/providers/aws/AWS_GUIDELINE.md\nindex e4711e265..244f80fdd 100644\n--- a/desktop_env/providers/aws/AWS_GUIDELINE.md\n+++ b/desktop_env/providers/aws/AWS_GUIDELINE.md\n@@ -72,6 +72,12 @@ for example `IMAGE_ID_MAP[\"us-east-1\"][(1920, 1080)]`. It currently lists\n that mapping for resets. Match the runner's `--region` to the subnet,\n security group and `AWS_REGION`.\n \n+The [single-environment runner](../../../run.py) uses `AWS_REGION` for\n+`--provider_name aws`. Its `--screen_width` and `--screen_height` must match\n+a configured image. It uses that AMI on subsequent resets as well. Run\n+only with disposable guests. The AWS provider terminates instances on\n+reset and close, including an instance supplied via `--path_to_vm`.\n+\n Use [describe-images](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-images.html)\n with the same AWS account and region as the runner to check image visibility.\n For example, the current `us-east-1` default can be checked with\ndiff --git a/run.py b/run.py\nindex 2b8417b3f..0be645208 100644\n--- a/run.py\n+++ b/run.py\n@@ -169,17 +169,34 @@ def test(args: argparse.Namespace, test_all_meta: dict) -> None:\n                 )\n             config_files[domain, example_id] = path\n \n+    screen_size = (args.screen_width, args.screen_height)\n+    provider_options = {}\n+    if args.provider_name == \"aws\":\n+        # Import lazily so the manager loads .env only for AWS runs. A reset\n+        # launches a new EC2 instance and needs the same AMI as the first boot.\n+        from desktop_env.providers.aws.manager import IMAGE_ID_MAP\n+\n+        region = os.environ[\"AWS_REGION\"]\n+        images = IMAGE_ID_MAP.get(region, {})\n+        if screen_size not in images:\n+            raise ValueError(\n+                f\"No AWS guest AMI for {region} at {screen_size}. \"\n+                f\"Configured regions: {list(IMAGE_ID_MAP)}. Sizes in {region}: {list(images)}\"\n+            )\n+        provider_options = {\"region\": region, \"snapshot_name\": images[screen_size]}\n+\n     env = DesktopEnv(\n         provider_name=args.provider_name,\n         path_to_vm=args.path_to_vm,\n         action_space=args.action_space,\n-        screen_size=(args.screen_width, args.screen_height),\n+        screen_size=screen_size,\n         headless=args.headless,\n         os_type=args.os_type,\n         require_a11y_tree=args.observation_type\n         in [\"a11y_tree\", \"screenshot_a11y_tree\", \"som\"],\n         vm_secret_mounts=args.vm_secret_mount,\n         client_password=args.client_password,\n+        **provider_options,\n     )\n \n     try:\ndiff --git a/tests/test_baseline_client_password.py b/tests/test_baseline_client_password.py\nindex abca19de5..0dc3ac61d 100644\n--- a/tests/test_baseline_client_password.py\n+++ b/tests/test_baseline_client_password.py\n@@ -43,6 +43,7 @@ class BaselineClientPasswordTest(unittest.TestCase):\n     def setUp(self):\n         self.env_patch = patch.dict(os.environ, {\n             \"OSWORLD_VM_SECRET_MOUNTS\": \"\", \"OSWORLD_RECORDING_UPDATE\": \"off\",\n+            \"AWS_REGION\": \"us-east-1\",\n         })\n         self.env_patch.start()\n         self.addCleanup(self.env_patch.stop)\ndiff --git a/tests/test_windows_task_runner.py b/tests/test_windows_task_runner.py\nindex 0decc5f11..2e53d68b0 100644\n--- a/tests/test_windows_task_runner.py\n+++ b/tests/test_windows_task_runner.py\n@@ -89,3 +89,32 @@ def test_results_logger_on_hosts_without_fcntl(tmp_path, monkeypatch):\n         logger[\"append_task_result\"](str(index), \"excel\", 1.0, str(tmp_path), args)\n     entries = json.loads((tmp_path / \"summary\" / \"results.json\").read_text())\n     assert [entry[\"task_id\"] for entry in entries] == [\"0\", \"1\"]\n+\n+\n+def test_single_runner_uses_regional_aws_image_for_resets(runner, monkeypatch):\n+    monkeypatch.setenv(\"AWS_REGION\", \"us-west-2\")\n+    images = {\n+        \"us-east-1\": {(1920, 1080): \"ami-east\"},\n+        \"us-west-2\": {(1920, 1080): \"ami-west\", (1280, 720): \"ami-west-small\"},\n+    }\n+    monkeypatch.setitem(sys.modules, \"desktop_env.providers.aws.manager\", SimpleNamespace(IMAGE_ID_MAP=images))\n+    runner.invoke(\n+        {\"chrome\": [\"bb5e4c0d-f964-439c-97b6-bdb9747de3f4\"]},\n+        \"--provider_name\", \"aws\", \"--screen_width\", \"1280\", \"--screen_height\", \"720\",\n+    )\n+    assert runner.env.call_args.kwargs[\"region\"] == \"us-west-2\"\n+    assert runner.env.call_args.kwargs[\"screen_size\"] == (1280, 720)\n+    assert runner.env.call_args.kwargs[\"snapshot_name\"] == \"ami-west-small\"\n+\n+\n+@pytest.mark.parametrize(\"region\", [\"us-west-2\", \"unconfigured\"])\n+def test_single_runner_rejects_unknown_aws_image_before_allocating(runner, monkeypatch, region):\n+    monkeypatch.setenv(\"AWS_REGION\", region)\n+    images = {\"us-west-2\": {(1920, 1080): \"ami-west\"}}\n+    monkeypatch.setitem(sys.modules, \"desktop_env.providers.aws.manager\", SimpleNamespace(IMAGE_ID_MAP=images))\n+    with pytest.raises(ValueError, match=f\"No AWS guest AMI for {region}\"):\n+        runner.invoke(\n+            {\"chrome\": [\"bb5e4c0d-f964-439c-97b6-bdb9747de3f4\"]},\n+            \"--provider_name\", \"aws\", \"--screen_width\", \"800\", \"--screen_height\", \"600\",\n+        )\n+    runner.env.assert_not_called()\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-22T00:16:42Z",
+  "github_updated_at": "2026-12-22T00:33:12Z",
+  "github_author": "Timothyxxx",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2026-12-22T00:33:12Z",
+  "github_merged_at": "2026-12-22T00:33:12Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": true,
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-910",
+  "task_names": [],
+  "resolution": "fixed",
+  "defect_title": "OSWorld's single-environment AWS runner omits the configured region and guest AMI",
+  "summary": "The released OSWorld single-environment runner omitted AWS_REGION and a reset AMI when constructing DesktopEnv. Automatic allocation passed an unset region to the AMI lookup, and resetting an already provisioned guest sent the default init_state label as the EC2 ImageId. PR #910 fixed both paths by passing the configured region and the AMI for the requested screen size.",
+  "decision_note": "The desktop-env 1.0.3 release includes AWS support in run.py, which uses the shared OSWorld evaluation manifest. Its DesktopEnv call leaves region at None and snapshot_name at init_state. For automatic provisioning, DesktopEnv passes None explicitly to the AWS manager, whose image lookup rejects it. When an existing AWS guest reaches a reset, the provider submits init_state as RunInstances.ImageId. Merged PR #910 passes AWS_REGION and the AMI from the region and screen-size mapping. Its mocked runner tests assert the selected region and AMI and check that unsupported pairs fail before allocation. Issue #170 concerns the provisioner's earlier omission of screen size during AMI selection. Issue #370 concerns access to a specific AMI in the regional map. PR #910 addresses the single-runner call that omitted the region and reset image.",
+  "reviewed_at": "2026-12-22T03:11:09Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/910",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/run.py#L79-L116",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/run.py#L161-L179",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L90-L98",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L175-L182",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L324-L333",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L369-L376",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/aws/manager.py#L41-L65",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/aws/manager.py#L235-L238",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/aws/provider.py#L157-L194",
+    "https://github.com/xlang-ai/OSWorld/commit/d57727708e4c90356f0795a4faba2c41ea50db82",
+    "https://github.com/xlang-ai/OSWorld/blob/d57727708e4c90356f0795a4faba2c41ea50db82/run.py#L172-L200",
+    "https://github.com/xlang-ai/OSWorld/blob/d57727708e4c90356f0795a4faba2c41ea50db82/tests/test_windows_task_runner.py#L94-L120",
+    "https://github.com/xlang-ai/OSWorld/issues/170",
+    "https://github.com/xlang-ai/OSWorld/issues/370"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/910",
+    "at": "2026-12-22T00:33:12Z",
+    "login": "Timothyxxx",
+    "quote": null
+  }
+}

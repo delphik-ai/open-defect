@@ -1,0 +1,71 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/932",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 932,
+  "title": "fix(controller): allow longer reads for slow accessibility trees",
+  "body": "Refs #185, #241 and #298.\n\nOn the official OSWorld Ubuntu QCOW2 under QEMU, four requests with the original EntireSummerSales.xlsx open averaged 56.1 seconds. With a larger viewport one response arrived after 60.985 seconds and another took 55.714 seconds. The default controller would already have timed out on the first one. Retrying a slow traversal can add load while the guest is still processing the previous request.\n\nSet `OSWORLD_A11Y_READ_TIMEOUT=120` on the host before creating the controller to change only the read timeout for `/accessibility`. The default, connect timeout, retry count and other endpoints are unchanged. Empty values use the existing request timeout. Invalid, infinite and nonpositive values are rejected.\n\nA delayed loopback handler reproduced the timeout before the change. With the override it completes with one request. The transport, controller, pause lifecycle and Calc tests passed 70 tests and 35 subtests, including checks for the default and endpoint isolation.\n\nThis gives a slow guest more time to respond. It does not accelerate AT-SPI or explain every long-running VM failure.",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/932#issuecomment-7933209678",
+      "user": "chatgpt-codex-connector[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-12-22T01:35:40Z",
+      "updated_at": "2026-12-22T01:36:17Z",
+      "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"33f1b14446a0e10b0ea9c54c2a0150711a567c7c\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-22T01:36:17.274366Z\">2026-12-22T01:36:17.274366Z</relative-time> | `33f1b14` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/README.md b/README.md\nindex 783559354..f728197d2 100644\n--- a/README.md\n+++ b/README.md\n@@ -175,6 +175,19 @@ boots but the host cannot reach the guest, check the\n [network and guest server](desktop_env/providers/virtualbox/INSTALL_VITUALBOX.md)\n before trying the action again.\n \n+### Slow accessibility trees\n+\n+If a large Calc workbook regularly takes more than 60 seconds to return\n+`/accessibility`, a retry can start while the guest is still building the\n+first tree. Set `OSWORLD_A11Y_READ_TIMEOUT=120` on the host before creating\n+the environment to allow up to 120 seconds without data for each tree read.\n+Use a positive finite number of seconds. Leave it unset to keep the default.\n+Connection timeouts and other endpoints are unchanged.\n+\n+This gives slow requests more time and can delay detection of a stalled\n+request. It does not speed up the traversal. For older Ubuntu images, also\n+check that the guest has the current Calc viewport fixes before measuring.\n+\n ### PyAutoGUI action timing\n \n The default action subprocess explicitly sets `pyautogui.PAUSE = 0.1` to preserve\ndiff --git a/desktop_env/controllers/python.py b/desktop_env/controllers/python.py\nindex 8371cb525..27653df6d 100644\n--- a/desktop_env/controllers/python.py\n+++ b/desktop_env/controllers/python.py\n@@ -1,6 +1,7 @@\n import json\n import logging\n import math\n+import os\n import random\n import socket\n from typing import Any, Dict, Optional\n@@ -170,6 +171,19 @@ def __init__(self, vm_ip: str,\n         # around it never gets a second attempt. /execute, /run_python,\n         # /run_bash_script and /screenshot already carry their own budgets.\n         self.request_timeout = 60\n+        # A large Calc tree can take longer than other state reads. Let that\n+        # request finish before another traversal is started on the guest.\n+        self.a11y_read_timeout = None\n+        override = os.getenv(\"OSWORLD_A11Y_READ_TIMEOUT\", \"\").strip()\n+        if override:\n+            message = \"OSWORLD_A11Y_READ_TIMEOUT must be a positive finite number of seconds\"\n+            try:\n+                seconds = float(override)\n+            except ValueError as exc:\n+                raise ValueError(message) from exc\n+            if not math.isfinite(seconds) or seconds <= 0:\n+                raise ValueError(message)\n+            self.a11y_read_timeout = seconds\n         logger.info(\"Action subprocess PyAutoGUI pause: %s\",\n                     \"custom prefix\" if self.pyautogui_pause is None else self.pyautogui_pause)\n \n@@ -224,9 +238,12 @@ def get_accessibility_tree(self) -> Optional[str]:\n         Gets the accessibility tree from the server. None -> no accessibility tree or unexpected error.\n         \"\"\"\n \n+        timeout = self.request_timeout\n+        if self.a11y_read_timeout is not None:\n+            timeout = (self.request_timeout, self.a11y_read_timeout)\n         for _ in range(self.retry_times):\n             try:\n-                response: requests.Response = requests.get(self.http_server + \"/accessibility\", timeout=self.request_timeout)\n+                response: requests.Response = requests.get(self.http_server + \"/accessibility\", timeout=timeout)\n                 if response.status_code == 200:\n                     logger.info(\"Got accessibility tree successfully\")\n                     return response.json()[\"AT\"]\ndiff --git a/tests/test_command_no_replay_http.py b/tests/test_command_no_replay_http.py\nindex 9da37f27e..bef60bdaf 100644\n--- a/tests/test_command_no_replay_http.py\n+++ b/tests/test_command_no_replay_http.py\n@@ -1,5 +1,6 @@\n \"\"\"A real HTTP server applies a command before losing or rejecting its reply.\"\"\"\n import json\n+import os\n from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n from pathlib import Path\n import socket\n@@ -8,12 +9,64 @@\n import sys\n import tempfile\n import threading\n+import time\n import unittest\n from unittest.mock import patch\n \n from test_killed_command_handling import controller_module, PythonController, RELEASE_ALL_INPUT\n \n \n+class AccessibilityTimeoutTest(unittest.TestCase):\n+    def test_slow_tree_can_finish_in_one_request(self):\n+        requests_seen = []\n+\n+        class Handler(BaseHTTPRequestHandler):\n+            def log_message(self, *args):\n+                pass\n+\n+            def do_GET(self):\n+                requests_seen.append(self.path)\n+                time.sleep(0.2)\n+                data = b'{\"AT\":\"<desktop-frame/>\"}'\n+                self.send_response(200)\n+                self.send_header(\"Content-Length\", str(len(data)))\n+                self.end_headers()\n+                self.wfile.write(data)\n+\n+        with ThreadingHTTPServer((\"127.0.0.1\", 0), Handler) as server:\n+            thread = threading.Thread(target=server.serve_forever, daemon=True)\n+            thread.start()\n+            try:\n+                with patch.dict(os.environ, OSWORLD_A11Y_READ_TIMEOUT=\"3.5\"):\n+                    ctl = PythonController(\"127.0.0.1\", server.server_port)\n+                ctl.request_timeout = 0.05\n+                ctl.retry_interval = 0\n+                self.assertEqual(ctl.get_accessibility_tree(), \"<desktop-frame/>\")\n+                self.assertEqual(requests_seen, [\"/accessibility\"])\n+            finally:\n+                server.shutdown()\n+                thread.join(timeout=2)\n+\n+    def test_timeout_is_scoped_to_tree_reads_and_preserves_connect_timeout(self):\n+        for value, expected in [(\"\", 11), (\"120\", (11, 120))]:\n+            with self.subTest(value=value), patch.dict(os.environ, OSWORLD_A11Y_READ_TIMEOUT=value):\n+                ctl = PythonController(\"127.0.0.1\", 5000)\n+                ctl.request_timeout = 11\n+                with patch.object(controller_module.requests, \"get\") as get:\n+                    get.return_value.status_code = 200\n+                    get.return_value.json.return_value = {\"AT\": \"tree\", \"output\": \"text\"}\n+                    ctl.get_accessibility_tree()\n+                    self.assertEqual(get.call_args.kwargs[\"timeout\"], expected)\n+                    ctl.get_terminal_output()\n+                    self.assertEqual(get.call_args.kwargs[\"timeout\"], 11)\n+\n+    def test_invalid_override_is_rejected(self):\n+        for value in (\"0\", \"-2\", \"nan\", \"inf\", \"oops\"):\n+            with self.subTest(value=value), patch.dict(os.environ, OSWORLD_A11Y_READ_TIMEOUT=value):\n+                with self.assertRaisesRegex(ValueError, \"OSWORLD_A11Y_READ_TIMEOUT\"):\n+                    PythonController(\"127.0.0.1\", 5000)\n+\n+\n class CommandTransportHTTPTest(unittest.TestCase):\n     def _run_case(self, failure):\n         with tempfile.TemporaryDirectory() as tmp:\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-22T01:35:32Z",
+  "github_updated_at": "2026-12-22T01:36:38Z",
+  "github_author": "Timothyxxx",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2026-12-22T01:36:38Z",
+  "github_merged_at": "2026-12-22T01:36:38Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": true,
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-932",
+  "task_names": [],
+  "resolution": "fixed",
+  "defect_title": "OSWorld's 60-second read timeout discards slow accessibility trees",
+  "summary": "The released OSWorld-Verified controller applied a 60-second read timeout to accessibility observations. A guest that takes longer to build a valid tree can lose its response to a timeout, and the controller can return no tree after exhausting its retries. Merged PR #932 lets operators extend the read timeout for this endpoint with OSWORLD_A11Y_READ_TIMEOUT. Unconfigured runs retain the 60-second default.",
+  "decision_note": "The desktop-env 1.0.3 release identifies the OSWorld-Verified line and includes the Calc pivot-table task that opens EntireSummerSales.xlsx. The Linux guest constructs the tree before sending its response. The released controller uses a 60-second timeout, retries a failed read, and returns None if all attempts fail. DesktopEnv uses this shared controller path for accessibility-enabled observations across tasks. PR #932 reports a 60.985-second response with the task workbook open on the official Ubuntu QCOW2 under QEMU. The merged change and its delayed HTTP regression test show that extending only the accessibility read budget lets a slow tree arrive on the first request. The fix is opt-in. Issue #185 documents a guest-side Calc viewport scan, while PR #600 documents indefinite blocking when a guest never replies. PR #932 addresses the host timing out on a response that the guest can finish.",
+  "reviewed_at": "2026-12-22T03:13:50Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/932",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L35-L40",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L99",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/libreoffice_calc/1de60575-bb6e-4c3d-9e6a-2fa699f9f197.json#L6-L23",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/python.py#L114-L129",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/python.py#L177-L197",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L409-L420",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/server/main.py#L904-L920",
+    "https://github.com/xlang-ai/OSWorld/issues/185",
+    "https://github.com/xlang-ai/OSWorld/pull/896",
+    "https://github.com/xlang-ai/OSWorld/pull/600",
+    "https://github.com/xlang-ai/OSWorld/commit/cdd2256c098e216e75a428a7558fc98d2ccbb199",
+    "https://github.com/xlang-ai/OSWorld/blob/cdd2256c098e216e75a428a7558fc98d2ccbb199/desktop_env/controllers/python.py#L173-L186",
+    "https://github.com/xlang-ai/OSWorld/blob/cdd2256c098e216e75a428a7558fc98d2ccbb199/desktop_env/controllers/python.py#L236-L259",
+    "https://github.com/xlang-ai/OSWorld/blob/cdd2256c098e216e75a428a7558fc98d2ccbb199/tests/test_command_no_replay_http.py#L19-L61",
+    "https://github.com/xlang-ai/OSWorld/blob/cdd2256c098e216e75a428a7558fc98d2ccbb199/README.md#L178-L189"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/932",
+    "at": "2026-12-22T01:36:38Z",
+    "login": "Timothyxxx",
+    "quote": null
+  }
+}

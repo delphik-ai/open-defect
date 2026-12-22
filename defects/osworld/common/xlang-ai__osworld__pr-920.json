@@ -1,0 +1,144 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-920",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld Chrome setup repeats DevTools discovery and can fail after Chrome is ready",
+  "summary": "The released OSWorld-Verified harness verifies Chrome at /json/version, then gives Playwright the HTTP endpoint and triggers a second lookup at /json/version/. If the forwarded service rejects that path, Chrome setup fails after readiness succeeds. PR #920 attaches directly to the discovered browser WebSocket on the configured forwarded port.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/920",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/920",
+    "https://github.com/xlang-ai/OSWorld/commit/2a152dd36fd8e99ce42fb9f3db8a16167470dac7",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L36",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/setup.py#L240-L282",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/setup.py#L886-L902",
+    "https://github.com/xlang-ai/OSWorld/blob/2a152dd36fd8e99ce42fb9f3db8a16167470dac7/desktop_env/controllers/setup.py#L227-L322",
+    "https://github.com/xlang-ai/OSWorld/blob/2a152dd36fd8e99ce42fb9f3db8a16167470dac7/tests/test_chrome_setup_compat.py#L79-L99",
+    "https://github.com/xlang-ai/OSWorld/issues/495",
+    "https://github.com/xlang-ai/OSWorld/issues/495#issuecomment-4647905021",
+    "https://github.com/xlang-ai/OSWorld/issues/495#issuecomment-7876954979"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T00:27:57Z",
+  "last_reviewed_at": "2026-12-22T03:14:16Z",
+  "decision_note": "The desktop-env 1.0.3 release documents OSWorld-Verified and ships the shared Chrome setup controller (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L36, https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/setup.py#L240-L282, https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/setup.py#L886-L902). The controller reads /json/version and verifies the browser GUID, then hands Playwright the HTTP base URL. Playwright requests /json/version/ again, which can fail even after the original discovery succeeds. Merged PR #920 passes the discovered browser WebSocket path on the configured forwarded host and port. Its regression test checks the exact attachment URL and a single discovery request for both readiness paths (https://github.com/xlang-ai/OSWorld/blob/2a152dd36fd8e99ce42fb9f3db8a16167470dac7/tests/test_chrome_setup_compat.py#L79-L99). The behavior is in the shared Chrome setup harness. Issue #495 also discusses host proxy handling, where the proxy rejects the `Host` header (https://github.com/xlang-ai/OSWorld/issues/495).\n\nIn a clean Playwright container, a controlled loopback forwarder returned live Chromium metadata at /json/version, advertised an internal guest authority, and returned HTTP 400 at /json/version/. The release controller made both discovery requests and failed with Playwright's HTTP 400. The merged controller requested /json/version once and attached to Chromium 140.0.7339.16 on the forwarded WebSocket. The test isolated the extra discovery request after a successful readiness check by supplying a matching readiness marker and calling the shared connection helper directly. It used no benchmark tasks or guest VM.\n\n```sh\ndocker run --rm -i --platform linux/amd64 mcr.microsoft.com/playwright/python:v1.55.0-noble bash -lc 'pip -q install playwright==1.55.0 requests==2.32.5 aiohttp==3.12.15 && python -' <<'PY_REPRO'\nimport ast\nimport asyncio\nimport os\nimport re\nimport socket\nimport time\nfrom urllib.parse import urlsplit, urlunsplit\n\nimport requests\nfrom aiohttp import ClientSession, WSMsgType, web\nfrom playwright.async_api import async_playwright\n\nRELEASE = \"9d6f711d234b84cbff1b5199211610baa03b000c\"\nFIX = \"2a152dd36fd8e99ce42fb9f3db8a16167470dac7\"\n\ndef load_controller(revision, marker):\n    url = f\"https://raw.githubusercontent.com/xlang-ai/OSWorld/{revision}/desktop_env/controllers/setup.py\"\n    response = requests.get(url, timeout=20)\n    response.raise_for_status()\n    tree = ast.parse(response.text)\n    names = {\"_chrome_ws_endpoint\", \"_wait_for_chrome_ws_ready\", \"_connect_chrome_over_cdp\"}\n    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]\n    ns = dict(requests=requests, re=re, time=time, urlsplit=urlsplit, urlunsplit=urlunsplit,\n              CHROME_CDP_READY_TIMEOUT_S=5, _read_chrome_stderr_ws_guid=lambda *a, **kw: marker)\n    exec(compile(ast.Module(body=nodes, type_ignores=[]), url, \"exec\"), ns)\n    return ns[\"_connect_chrome_over_cdp\"]\n\nasync def main():\n    for key in list(os.environ):\n        if key.lower() in {\"http_proxy\", \"https_proxy\", \"all_proxy\", \"no_proxy\"}:\n            os.environ.pop(key)\n    async with async_playwright() as playwright:\n        with socket.socket() as sock:\n            sock.bind((\"127.0.0.1\", 0))\n            guest_port = sock.getsockname()[1]\n        guest = await playwright.chromium.launch(channel=\"chromium\", args=[f\"--remote-debugging-port={guest_port}\"])\n        async with ClientSession() as session:\n            async with session.get(f\"http://127.0.0.1:{guest_port}/json/version\") as response:\n                metadata = await response.json()\n            target = urlsplit(metadata[\"webSocketDebuggerUrl\"])\n            history = []\n\n            async def version(request):\n                history.append(request.path)\n                if request.path.endswith(\"/\"):\n                    return web.Response(status=400)\n                return web.json_response({\"webSocketDebuggerUrl\": f\"ws://guest.invalid:{guest_port}{target.path}\"})\n\n            async def forward(request):\n                history.append(request.path)\n                downstream = web.WebSocketResponse()\n                async with session.ws_connect(metadata[\"webSocketDebuggerUrl\"]) as upstream:\n                    await downstream.prepare(request)\n\n                    async def pipe(source, dest):\n                        async for msg in source:\n                            if msg.type == WSMsgType.TEXT:\n                                await dest.send_str(msg.data)\n\n                    pending = [asyncio.create_task(pipe(downstream, upstream)),\n                               asyncio.create_task(pipe(upstream, downstream))]\n                    _, remaining = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)\n                    for task in remaining:\n                        task.cancel()\n                    await asyncio.gather(*pending, return_exceptions=True)\n                return downstream\n\n            app = web.Application()\n            app.router.add_get(\"/json/version\", version)\n            app.router.add_get(\"/json/version/\", version)\n            app.router.add_get(target.path, forward)\n            runner = web.AppRunner(app)\n            await runner.setup()\n            try:\n                site = web.TCPSite(runner, \"127.0.0.1\", 0)\n                await site.start()\n                host, port = runner.addresses[0]\n                endpoint = f\"http://{host}:{port}\"\n\n                from playwright.sync_api import sync_playwright\n\n                def check(revision, expect_failure):\n                    connect = load_controller(revision, target.path.rsplit(\"/\", 1)[1])\n                    with sync_playwright() as client:\n                        try:\n                            browser = connect(client, endpoint, \"http://unused.invalid\")\n                        except Exception as error:\n                            if not expect_failure:\n                                raise\n                            assert \"Unexpected status 400\" in str(error) and \"/json/version/\" in str(error), error\n                            print(str(error).splitlines()[0], flush=True)\n                        else:\n                            assert not expect_failure\n                            print(\"Attached to Chromium via forwarded WebSocket:\", browser.version, flush=True)\n                            browser.close()\n\n                await asyncio.to_thread(check, RELEASE, True)\n                assert history == [\"/json/version\", \"/json/version/\"], history\n                print(\"Release requests:\", history, flush=True)\n                history.clear()\n                await asyncio.to_thread(check, FIX, False)\n                assert history == [\"/json/version\", target.path], history\n                print(\"Fix requests:\", [history[0], \"/devtools/browser/<id>\"], flush=True)\n            finally:\n                await runner.cleanup()\n        await guest.close()\n\nasyncio.run(main())\nPY_REPRO\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/920",
+  "verdict_at": "2026-12-22T00:29:56Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/920",
+    "reported_at": "2026-12-22T00:27:57Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 920,
+    "merge_commit": "2a152dd36fd8e99ce42fb9f3db8a16167470dac7"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 227,
+      "text": "def _probe_chrome_ws_ready(remote_debugging_url: str, ws_url: str, timeout: float) -> bool:"
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 228,
+      "text": "    \"\"\"Require a real CDP reply, not just an advertised websocket URL.\"\"\""
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 231,
+      "text": "    # Guests may advertise localhost or an internal port. Connect through the"
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 232,
+      "text": "    # same reachable authority as /json/version (including provider tunnels)."
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 233,
+      "text": "    target = urlunsplit((\"wss\" if endpoint.scheme == \"https\" else \"ws\","
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 234,
+      "text": "                        endpoint.netloc, advertised.path, advertised.query, \"\"))"
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 263,
+      "text": "def _wait_for_chrome_ws_ready(http_server: str, remote_debugging_url: str) -> None:"
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 264,
+      "text": "    \"\"\"Wait for a matching stderr marker or a successful, bounded CDP probe."
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 283,
+      "text": "                         if parsed.scheme in {\"ws\", \"wss\"}"
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 288,
+      "text": "                return"
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 294,
+      "text": "                    return"
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 308,
+      "text": "    _wait_for_chrome_ws_ready(http_server, remote_debugging_url)"
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 309,
+      "text": "    return playwright.chromium.connect_over_cdp(remote_debugging_url)"
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 931,
+      "text": "        logger.debug(\"PLAYWRIGHT ENV: %s\", repr(os.environ))"
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "tests/test_chrome_setup_compat.py",
+      "line": 30,
+      "text": "             \"_probe_chrome_ws_ready\", \"_wait_for_chrome_ws_ready\"}"
+    },
+    {
+      "commit": "84f7bc5d164c985097b37e3c6eb60c9701e7d560",
+      "path": "tests/test_chrome_setup_compat.py",
+      "line": 92,
+      "text": "        for url in (\"\", \"http://guest/devtools/browser/live\", \"ws://guest/devtools/page/live\", \"ws://guest/devtools/browser/\"):"
+    }
+  ],
+  "issue_threads_open": true
+}

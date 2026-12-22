@@ -1,0 +1,78 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/912",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 912,
+  "title": "fix(os): score only the dimensions of the newly opened terminal",
+  "body": "Refs #518. Task 13584542 could pass on terminal history containing the expected size even if the actual geometry was different.\n\nOpen a new GNOME Terminal window with an interactive Bash session, wait for that process to finish and capture just its stty output. This preserves shell startup settings and ignores stale terminal text. The change checks a new session, not a full guest reboot.\n\nRan `python -m pytest -q tests/test_os_task_matching.py tests/test_timezone_initial_state.py` (15 tests and 22 subtests passed). The pseudo-terminal tests reject stale 43×132 text on a 24×80 terminal and accept dimensions set through the shell startup file.",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/912#issuecomment-7931444128",
+      "user": "chatgpt-codex-connector[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-12-22T00:18:23Z",
+      "updated_at": "2026-12-22T00:19:11Z",
+      "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"75a800d01504443ec374d830ea1f32285b893a05\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-22T00:19:10.652227Z\">2026-12-22T00:19:10.652227Z</relative-time> | `75a800d` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/912#issuecomment-7931798547",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-22T00:33:33Z",
+      "updated_at": "2026-12-22T00:33:33Z",
+      "body": "The new capture removes the stale-history false positive. I found a remaining difference between the measured session and a usable terminal on `75a800d0`. `bash -ic` reads `.bashrc` but never reaches the first prompt, so it skips `PROMPT_COMMAND`.\n\nI used a fresh 24×80 pseudo-terminal and a temporary home directory for each run. With only `PROMPT_COMMAND='stty rows 43 cols 132'` in `.bashrc`, `stty size` at the first interactive prompt returns `43 132`, but the evaluator captures `24 80`. With `stty rows 43 cols 132` followed by `PROMPT_COMMAND='stty rows 24 cols 80'`, the evaluator awards credit while the user sees `24 80`.\n\nCould you measure the new terminal after its normal first prompt, with a bounded timeout, and add both cases alongside the stale-output test? Please also test a read-only `PROMPT_COMMAND` so the measurement cannot hang. I would keep #518 open until persistence has been verified after a guest reboot.",
+      "maintainer": true
+    }
+  ],
+  "linked_pr_diff": "diff --git a/evaluation_examples/examples/os/13584542-872b-42d8-b299-866967b5c3ef.json b/evaluation_examples/examples/os/13584542-872b-42d8-b299-866967b5c3ef.json\nindex 084b7f545..1407794fb 100644\n--- a/evaluation_examples/examples/os/13584542-872b-42d8-b299-866967b5c3ef.json\n+++ b/evaluation_examples/examples/os/13584542-872b-42d8-b299-866967b5c3ef.json\n@@ -20,27 +20,14 @@\n     \"os\"\n   ],\n   \"evaluator\": {\n-    \"postconfig\": [\n-      {\n-        \"type\": \"sleep\",\n-        \"parameters\": {\n-          \"seconds\": 1\n-        }\n-      },\n-      {\n-        \"type\": \"execute\",\n-        \"parameters\": {\n-          \"command\": [\n-            \"python\",\n-            \"-c\",\n-            \"import pyautogui; import time; time.sleep(0.5); pyautogui.hotkey('ctrl', 'alt', 't'); time.sleep(0.5); pyautogui.write('stty size'); time.sleep(0.5); pyautogui.press('enter')\"\n-          ]\n-        }\n-      }\n-    ],\n     \"func\": \"check_line_include_exclude\",\n     \"result\": {\n-      \"type\": \"vm_terminal_output\"\n+      \"type\": \"vm_command_line\",\n+      \"command\": [\n+        \"bash\",\n+        \"-c\",\n+        \"set -eu\\ncapture=$(mktemp)\\ntrap 'rm -f \\\"$capture\\\"' EXIT\\nexport DBUS_SESSION_BUS_ADDRESS=\\\"${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}\\\"\\ngnome-terminal --wait -- bash -ic 'sleep 0.5; command stty size > \\\"$1\\\"' _ \\\"$capture\\\" >/dev/null\\ncat \\\"$capture\\\"\\n\"\n+      ]\n     },\n     \"expected\": {\n       \"type\": \"rule\",\ndiff --git a/tests/test_os_task_matching.py b/tests/test_os_task_matching.py\nindex a1e77d1be..12b3610f8 100644\n--- a/tests/test_os_task_matching.py\n+++ b/tests/test_os_task_matching.py\n@@ -1,9 +1,11 @@\n \"\"\"Exercise task rules against terminal output and real directory operations.\"\"\"\n import ast\n import json\n+import os\n from pathlib import Path\n import re\n import subprocess\n+import sys\n import tempfile\n import unittest\n \n@@ -46,6 +48,34 @@ def test_terminal_size_requires_an_entire_line(self):\n             with self.subTest(output=output):\n                 self.assertEqual(self._score(task, output), 0.0)\n \n+    @unittest.skipUnless(hasattr(os, \"openpty\"), \"Linux terminal task needs a PTY\")\n+    def test_terminal_size_uses_new_interactive_shell_without_scrollback(self):\n+        task = \"13584542-872b-42d8-b299-866967b5c3ef\"\n+        result = json.loads((TASKS / (task + \".json\")).read_text())[\"evaluator\"][\"result\"]\n+        self.assertEqual(result[\"type\"], \"vm_command_line\")\n+        # Stand in for GNOME Terminal only. Run the actual interactive shell\n+        # and stty on a fresh pseudo-terminal with a known initial geometry.\n+        with tempfile.TemporaryDirectory() as tmp:\n+            home = Path(tmp)\n+            terminal = home / \"gnome-terminal\"\n+            terminal.write_text(\"#!\" + sys.executable + \"\\n\" + r\"\"\"\n+import fcntl, os, struct, subprocess, sys, termios\n+assert sys.argv[1:3] == [\"--wait\", \"--\"]\n+master, slave = os.openpty()\n+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack(\"HHHH\", 24, 80, 0, 0))\n+print(\"43 132\", flush=True)\n+sys.exit(subprocess.call(sys.argv[3:], stdin=slave, stdout=slave, stderr=slave))\n+\"\"\")\n+            terminal.chmod(0o700)\n+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ[\"PATH\"], HOME=tmp, TMPDIR=tmp)\n+            for profile, size, score in [(\"echo '43 132'\", \"24 80\", 0.0),\n+                                         (\"stty rows 43 cols 132\", \"43 132\", 1.0)]:\n+                with self.subTest(profile=profile):\n+                    (home / \".bashrc\").write_text(profile + \"\\n\")\n+                    output = subprocess.check_output(result[\"command\"], env=env, text=True, timeout=10)\n+                    self.assertEqual(output.strip(), size)\n+                    self.assertEqual(self._score(task, output), score)\n+\n     def test_alternation_and_whitespace_cannot_escape_line_boundaries(self):\n         check = GENERAL[\"check_line_include_exclude\"]\n         self.assertEqual(check(\"54 trailing\", {\"include\": [\"54|total\"]}), 0.0)\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-22T00:18:11Z",
+  "github_updated_at": "2026-12-22T00:33:34Z",
+  "github_author": "Timothyxxx",
+  "github_author_association": "MEMBER",
+  "github_closed_at": "2026-12-22T00:33:21Z",
+  "github_merged_at": "2026-12-22T00:33:21Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": true,
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L2",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-912",
+  "task_names": [
+    "os/13584542-872b-42d8-b299-866967b5c3ef"
+  ],
+  "resolution": "fixed",
+  "defect_title": "Stale terminal output can pass the OSWorld terminal-size task",
+  "summary": "The released terminal-size task could award credit for an earlier 43 132 line in the focused terminal even when the current size was 24 rows by 80 columns. PR #912 restricted scoring to the dimensions measured in a newly opened terminal.",
+  "decision_note": "The desktop-env 1.0.3 release lists the OSWorld task in test_all.json. Its evaluator types stty size, retrieves the focused terminal text from the guest, and grants credit if any complete line matches 43 132. A stale exact line therefore still scores 1 when the latest measurement reports 24 80. The substring-matching defect recorded from issue #518 was fixed by whole-line matching. The released getter still supplied all terminal text, leaving this separate false positive. Merged PR #912 isolates the new terminal measurement and adds a PTY regression that checks stale output scores 0 and a correctly sized terminal scores 1. Timothyxxx explicitly confirmed removal of the stale-history false positive. The same comment identifies a first-prompt measurement defect in the new getter, which PR #930 addresses while keeping terminal text out of the score.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/912#issuecomment-7931798547",
+    "at": "2026-12-22T00:33:33Z",
+    "login": "Timothyxxx",
+    "quote": "The new capture removes the stale-history false positive."
+  },
+  "reviewed_at": "2026-12-22T03:11:31Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/912",
+    "https://github.com/xlang-ai/OSWorld/pull/912#issuecomment-7931798547",
+    "https://github.com/xlang-ai/OSWorld/issues/518",
+    "https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-7876984791",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L317",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/13584542-872b-42d8-b299-866967b5c3ef.json#L22-L54",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/general.py#L41-L42",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/server/main.py#L349-L366",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/general.py#L44-L66",
+    "https://github.com/xlang-ai/OSWorld/commit/51384e1becdbfc1d027dd5a4746a17147badb1fe",
+    "https://github.com/xlang-ai/OSWorld/blob/51384e1becdbfc1d027dd5a4746a17147badb1fe/tests/test_os_task_matching.py#L51-L77",
+    "https://github.com/xlang-ai/OSWorld/commit/4e84ca8f0a740914afa6ae9436110e7de74820f0"
+  ]
+}

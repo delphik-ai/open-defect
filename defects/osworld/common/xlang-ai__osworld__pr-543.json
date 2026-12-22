@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-543",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "OSWorld’s parallel runner silently drops the final task when its worker dies",
+  "summary": "The released OSWorld parallel runner treats an empty work queue as completion even while a worker owns an unscored task. If that worker exits after dequeuing the final task, the supervisor joins it without retrying the task and reports an average over only the scores it received. Open PR #543 tracks claimed tasks and requeues them when their worker dies.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/543",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/543",
+    "https://github.com/xlang-ai/OSWorld/pull/543#issuecomment-7876674949",
+    "https://github.com/xlang-ai/OSWorld/pull/543#issuecomment-7932057492",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L190-L201",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv.py#L216-L221",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv.py#L347-L387",
+    "https://github.com/xlang-ai/OSWorld/blob/cdd2256c098e216e75a428a7558fc98d2ccbb199/scripts/python/run_multienv.py#L348-L388",
+    "https://github.com/xlang-ai/OSWorld/blob/8055326b81059a203160aaadbc6dc73b6549740f/scripts/python/run_multienv.py#L288-L298",
+    "https://github.com/xlang-ai/OSWorld/blob/8055326b81059a203160aaadbc6dc73b6549740f/scripts/python/run_multienv.py#L438-L519",
+    "https://github.com/xlang-ai/OSWorld/blob/8055326b81059a203160aaadbc6dc73b6549740f/tests/test_daytona_capacity_and_queue.py#L319"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-07-20T20:54:40Z",
+  "last_reviewed_at": "2026-12-22T03:02:47Z",
+  "decision_note": "The desktop-env-v1.0.3 tag documents `scripts/python/run_multienv.py` as the OSWorld-Verified parallel runner and ships the task index (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/README.md#L190-L201, https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json). The worker dequeues a task at lines 216–221. The supervisor logs completion when `queue.empty()` is true at lines 364–366, then joins workers without checking their exit codes or whether every task received a result (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv.py#L216-L221, https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv.py#L347-L387). The same supervisor logic is present on the default branch at commit `cdd2256c098e216e75a428a7558fc98d2ccbb199` (https://github.com/xlang-ai/OSWorld/blob/cdd2256c098e216e75a428a7558fc98d2ccbb199/scripts/python/run_multienv.py#L348-L388). Open PR #543 records which worker owns each task and waits for completion by task ID. Its supervisor requeues recorded work when a worker dies, and its regression test covers that path (https://github.com/xlang-ai/OSWorld/blob/8055326b81059a203160aaadbc6dc73b6549740f/scripts/python/run_multienv.py#L288-L298, https://github.com/xlang-ai/OSWorld/blob/8055326b81059a203160aaadbc6dc73b6549740f/scripts/python/run_multienv.py#L438-L519, https://github.com/xlang-ai/OSWorld/blob/8055326b81059a203160aaadbc6dc73b6549740f/tests/test_daytona_capacity_and_queue.py#L319). The PR review comments address the Windows replacement sandbox failure and the Ubuntu screen-size regression. The queue-completion defect affects the shared runner.\n\nIn a clean Python 3.12 container, the reproduction runs the pinned upstream supervisor with a real multiprocessing manager and workers, a controlled worker exit, and a synthetic score in place of desktop execution. It uses one released task ID, `chrome/bb5e4c0d-f964-439c-97b6-bdb9747de3f4`, to exercise the shared scheduling path. The release and default branch each logged `All tasks finished.`, returned an average of 0 with no score recorded, and had a single worker exit with code 7. The PR logged that it requeued the task, started a replacement worker, and returned the fixture score of 1.0.\n\n```bash\ndocker run --rm -i python:3.12-slim python - <<'PY_REPRO'\nimport argparse, ast, logging, multiprocessing as mp, os, signal, time\nfrom types import SimpleNamespace\nfrom typing import List\nfrom urllib.request import urlopen\n\nlogging.basicConfig(level=logging.INFO)\nctx = mp.get_context(\"fork\")\ntask = {\"chrome\": [\"bb5e4c0d-f964-439c-97b6-bdb9747de3f4\"]}\nfor rev in (\"9d6f711d234b84cbff1b5199211610baa03b000c\", \"cdd2256c098e216e75a428a7558fc98d2ccbb199\", \"8055326b81059a203160aaadbc6dc73b6549740f\"):\n    with urlopen(f\"https://raw.githubusercontent.com/xlang-ai/OSWorld/{rev}/scripts/python/run_multienv.py\", timeout=15) as response:\n        tree = ast.parse(response.read())\n    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in {\"distribute_tasks\", \"test\"}]\n    claimed, first = ctx.Event(), ctx.Event()\n    def worker(queue, args, scores_or_owners, completed=None, total=None):\n        item = queue.get(timeout=3)\n        if not first.is_set():\n            first.set()\n            if completed is not None:\n                scores_or_owners[item] = mp.current_process().name\n            claimed.set()\n            time.sleep(0.25)\n            os._exit(7)\n        completed[item] = 1.0\n    class Process(ctx.Process):\n        def start(self):\n            super().start()\n            assert claimed.wait(3)\n    def timeout(signum, frame):\n        raise TimeoutError(\"Supervisor did not finish\")\n    signal.signal(signal.SIGALRM, timeout)\n    signal.alarm(10)\n    ns = dict(argparse=argparse, List=List, logger=logging.getLogger(rev[:8]), Manager=ctx.Manager, Process=Process, run_env_tasks=worker, time=SimpleNamespace(sleep=lambda _: time.sleep(0.05)), os=os, signal=signal)\n    try:\n        exec(compile(tree, rev, \"exec\"), ns)\n        ns[\"test\"](argparse.Namespace(num_envs=1), task)\n        print(rev, \"worker exit codes:\", [p.exitcode for p in ns[\"processes\"]], flush=True)\n    finally:\n        signal.alarm(0)\nPY_REPRO\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "mu-hashmi",
+    "association": "CONTRIBUTOR",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/543",
+    "reported_at": "2026-07-20T20:54:40Z"
+  },
+  "issue_threads_open": null
+}

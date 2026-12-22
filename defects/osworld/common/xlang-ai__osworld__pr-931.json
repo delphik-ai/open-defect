@@ -1,0 +1,126 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-931",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld guest updates time out while systemd is still stopping the service",
+  "summary": "OSWorld's Ubuntu guest updater waited only 15 seconds for systemd to stop the server. A desktop process in the same service could keep the stop pending for 90 seconds, causing both the update and the recovery start to time out before task setup. The timeout shipped in desktop-env 1.0.3's recording updater and carried over to the unified installer. PR #931 gives the stop command 120 seconds and extends the worker and host verification budgets.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/931",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/931",
+    "https://github.com/xlang-ai/OSWorld/pull/900",
+    "https://github.com/xlang-ai/OSWorld/pull/929",
+    "https://github.com/xlang-ai/OSWorld/issues/185",
+    "https://github.com/xlang-ai/OSWorld/issues/369",
+    "https://github.com/xlang-ai/OSWorld/issues/408",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/docker/manager.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/recording_update/host.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/recording_update/guest.py",
+    "https://github.com/xlang-ai/OSWorld/blob/b9681557573b1d4f848c7b628521e8214a7a19bd/desktop_env/server/main.py",
+    "https://github.com/xlang-ai/OSWorld/blob/8982ebba0088a0664e62af6ecef4459eeaa1853c/desktop_env/server_update/guest.py",
+    "https://github.com/xlang-ai/OSWorld/commit/24685029074bcd97f29bdd0ecfa0d6a0f90fb826",
+    "https://github.com/xlang-ai/OSWorld/blob/24685029074bcd97f29bdd0ecfa0d6a0f90fb826/desktop_env/server_update/guest.py",
+    "https://github.com/xlang-ai/OSWorld/blob/24685029074bcd97f29bdd0ecfa0d6a0f90fb826/desktop_env/server_update/host.py",
+    "https://github.com/xlang-ai/OSWorld/blob/24685029074bcd97f29bdd0ecfa0d6a0f90fb826/tests/test_server_update.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T01:26:36Z",
+  "last_reviewed_at": "2026-12-22T03:14:21Z",
+  "decision_note": "The desktop-env 1.0.3 release uses the recording updater by default on supported Ubuntu guests at boot and after snapshot restore. Its guest helper shipped the same 15-second stop timeout that the unified updater inherited in #900. PR #931 reports a real QEMU run on the official OSWorld Ubuntu QCOW2 with EntireSummerSales.xlsx open. The 90-second systemd stop kept the recovery start blocked and produced rollback_failed. The maintainer repeated the full server update after the fix and verified the target build and a 1920 x 1080 screenshot. The merged fix also covers recording-only updates. It sets a 120-second stop timeout, a 360-second worker budget and a 390-second minimum host verification window. This is a shared environment startup failure and is separate from the Calc accessibility and undefined Bash helper failures in the linked threads.\n\nA probe in a clean container completed successfully. It exercised the shared updater directly without sampling any benchmark tasks and used the upstream Ubuntu guest server source to model the 90-second stop reported in the VM. Both the released recording updater and the unified pre-fix updater logged 15-second stop and recovery-start timeouts and persisted rollback_failed. The merged updater waited with a 120-second stop budget, installed the recording payload and persisted succeeded. The probe stubs systemctl and the health check. The full VM observation comes from the public PR.\n\n```bash\ndocker run --rm -i --cpus 1 --memory 2048m python:3.12-slim python - <<'PY'\nimport json\nfrom pathlib import Path\nimport subprocess\nimport tempfile\nfrom unittest.mock import patch\nfrom urllib.request import urlopen\n\ndef source(revision, path):\n    url = f\"https://raw.githubusercontent.com/xlang-ai/OSWorld/{revision}/{path}\"\n    with urlopen(url, timeout=30) as response:\n        return response.read()\n\noriginal = source(\"b9681557573b1d4f848c7b628521e8214a7a19bd\", \"desktop_env/server/main.py\")\ncases = [\n    (\"9d6f711d234b84cbff1b5199211610baa03b000c\", \"recording_update\", \"rollback_failed\"),\n    (\"8982ebba0088a0664e62af6ecef4459eeaa1853c\", \"server_update\", \"rollback_failed\"),\n    (\"24685029074bcd97f29bdd0ecfa0d6a0f90fb826\", \"server_update\", \"succeeded\"),\n]\nfor revision, updater, expected in cases:\n    guest = {\"__name__\": \"guest_probe\", \"__package__\": None}\n    if updater == \"server_update\":\n        exec(source(revision, \"desktop_env/server/server_build.py\"), guest)\n    exec(source(revision, f\"desktop_env/{updater}/guest.py\"), guest)\n    calls = []\n    elapsed = [0]\n\n    def systemctl(command, *, timeout, **kwargs):\n        action = command[1]\n        calls.append((action, timeout))\n        if action == \"stop\":\n            elapsed[0] = min(90, timeout)\n            if elapsed[0] < 90:\n                raise subprocess.TimeoutExpired(command, timeout)\n        elif action == \"start\" and elapsed[0] < 90:\n            elapsed[0] += timeout\n            raise subprocess.TimeoutExpired(command, timeout)\n\n    with tempfile.TemporaryDirectory() as directory:\n        stage = Path(directory) / \"stage\"\n        stage.mkdir()\n        main = Path(directory) / \"main.py\"\n        main.write_bytes(original)\n        code = b\"# recording payload\\n\"\n        routes = b\"# replacement recording routes\\n\"\n        (stage / \"screen_recording.py\").write_bytes(code)\n        (stage / \"routes.txt\").write_bytes(routes)\n        manifest = dict(kind=\"recording\", main_path=str(main), service=\"osworld.service\",\n                        guest_port=5000, source_sha256=guest[\"digest\"](original),\n                        build_id=guest[\"digest\"](code + b\"\\0\" + routes))\n        (stage / \"manifest.json\").write_text(json.dumps(manifest))\n        with patch.object(subprocess, \"run\", side_effect=systemctl):\n            try:\n                guest[\"apply_update\"](stage, health=lambda *args, **kwargs: True)\n            except subprocess.TimeoutExpired:\n                assert expected == \"rollback_failed\"\n        status = json.loads((stage / \"status.json\").read_text())\n        print(revision[:8], status, calls)\n        assert status[\"state\"] == expected\n        assert (main.read_bytes() != original) == (expected == \"succeeded\")\n        if expected == \"rollback_failed\":\n            assert calls[0] == (\"stop\", 15) and calls[-1] == (\"start\", 15)\n            assert \"timed out\" in status[\"error\"] and \"timed out\" in status[\"recovery_error\"]\n        else:\n            assert calls == [(\"stop\", 120), (\"start\", 15)]\nPY\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/931",
+  "verdict_at": "2026-12-22T01:30:33Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/931",
+    "reported_at": "2026-12-22T01:26:36Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 931,
+    "merge_commit": "24685029074bcd97f29bdd0ecfa0d6a0f90fb826"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "desktop_env/server_update/guest.py",
+      "line": 7,
+      "text": "import fcntl"
+    },
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "desktop_env/server_update/guest.py",
+      "line": 171,
+      "text": "    subprocess.run([SYSTEMCTL, action, unit], check=True, capture_output=True, timeout=15)"
+    },
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "desktop_env/server_update/guest.py",
+      "line": 174,
+      "text": "def healthy(port, build_id, timeout=30, kind='server'):"
+    },
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "desktop_env/server_update/guest.py",
+      "line": 283,
+      "text": "                if not health(manifest['guest_port'], manifest.get('previous_build'), timeout=20):"
+    },
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "desktop_env/server_update/guest.py",
+      "line": 301,
+      "text": "               '--property=TimeoutStartSec=150', manifest['python'],"
+    },
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "desktop_env/server_update/host.py",
+      "line": 19,
+      "text": "# guest.launch gives the systemd worker 150s, including rollback. Allow"
+    },
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "desktop_env/server_update/host.py",
+      "line": 20,
+      "text": "# another 30s for the restored service and transaction status to be visible."
+    },
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "desktop_env/server_update/host.py",
+      "line": 21,
+      "text": "_MIN_VERIFICATION_SECONDS = 180"
+    },
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "tests/test_server_update.py",
+      "line": 321,
+      "text": "        return launches and clock.now >= launches[0] + 10"
+    },
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "tests/test_server_update.py",
+      "line": 365,
+      "text": "        assert stops == [launch_at + 180]"
+    },
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "tests/test_server_update.py",
+      "line": 371,
+      "text": "            assert stops == [launch_at + 10]"
+    },
+    {
+      "commit": "757eea1d0c9ba5b440ae42cd87f9ed6266af7cee",
+      "path": "tests/test_server_update.py",
+      "line": 378,
+      "text": "        assert clock.now == launch_at + 10"
+    }
+  ],
+  "issue_threads_open": true
+}

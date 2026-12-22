@@ -4,7 +4,7 @@
   "benchmark_name": "tau-bench",
   "scope": "benchmark_level",
   "task_names": [],
-  "resolution": "found",
+  "resolution": "fixing",
   "title": "τ-bench ACTION grading credits tool calls that fail or never execute",
   "summary": "In released τ-bench v2.0.0, the shared half- and full-duplex ACTION graders can award 1.0 for a tool call issued by the wrong participant, a call that returns an error, or a call rejected before execution. Both graders match attempted calls against reference actions without checking who was expected to call the tool or whether the call succeeded.",
   "canonical_source_url": "https://github.com/sierra-research/tau2-bench/issues/867",
@@ -27,11 +27,12 @@
     "https://github.com/sierra-research/tau2-bench/pull/665",
     "https://github.com/sierra-research/tau2-bench/commit/058141d72888567876458aeb18f9ee12d204f957",
     "https://github.com/sierra-research/tau2-bench/pull/873",
-    "https://github.com/sierra-research/tau2-bench/commit/e260f95b767c35be745a4cde83c571aa5ed984ff"
+    "https://github.com/sierra-research/tau2-bench/commit/e260f95b767c35be745a4cde83c571aa5ed984ff",
+    "https://github.com/sierra-research/tau2-bench/pull/944"
   ],
   "audit_level": "L3",
   "first_reported_at": "2026-12-14T12:27:53Z",
-  "last_reviewed_at": "2026-12-15T09:02:43Z",
+  "last_reviewed_at": "2026-12-22T03:14:31Z",
   "decision_note": "The v2.0.0 text-v1 and voice-v2 manifests both pin telecom_50, and the bundled English Telecom tasks include nine selected tasks that score an assistant transfer under ACTION. Both evaluator modes collect attempted calls and discard the paired outcomes. Action.compare_with_tool_call compares the tool name and selected arguments and omits requestor. These transfer actions use compare_args=[], so the name alone suffices. The combined evaluator multiplies the ACTION grade into the overall reward when ACTION is selected. PR #569 concerns argument comparison and PR #665 concerns reusing one call for multiple expectations. The released and current ACTION evaluator code is identical. Open PR #873 addresses the separate Airline and Telecom tool reports in items 2–4.\n\nIn a clean container, both ACTION graders ran on all nine ACTION tasks in the frozen English Telecom cell and on five tasks sampled by SHA-256 from the 32 ACTION tasks in the bundled legacy task file. Legacy sample: `[service_issue]lock_sim_card_pin|overdue_bill_suspension|unseat_sim_card[PERSONA:None]`, `[service_issue]airplane_mode_on|contract_end_suspension|lock_sim_card_pin|unseat_sim_card[PERSONA:Hard]`, `[service_issue]airplane_mode_on|lock_sim_card_pin[PERSONA:Easy]`, `[service_issue]break_apn_settings|contract_end_suspension|lock_sim_card_pin[PERSONA:Hard]`, `[service_issue]lock_sim_card_pin|unseat_sim_card[PERSONA:Hard]`. The live Telecom environment returned error=True for both the caller's transfer request and the assistant's transfer without a summary. A paired ToolMessage with error=True and execution_status='rejected' modeled the upstream rejection record. Both graders awarded ACTION 1.0 in every case, including the valid-call control. An empty trajectory scored ACTION 0.0 in both modes. Other reward components can still change the overall task score.\n\nRun the following command to reproduce the ACTION scores.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12 bash -ec 'git clone -q --depth 1 --filter=blob:none --sparse --branch v2.0.0 https://github.com/sierra-research/tau2-bench.git && cd tau2-bench && test \"$(git rev-parse HEAD)\" = 989d3285ae669e49503324bdb9981bf14fccedeb && git sparse-checkout set src data/tau2/domains/telecom data/tau2/multilingual/en data/tau2/task_subsets && pip -q install -e . && python -' <<'PY'\nfrom hashlib import sha256\nfrom pathlib import Path\nimport json\nfrom loguru import logger\nfrom tau2.data_model.message import AssistantMessage, Tick, ToolCall, ToolMessage, UserMessage\nfrom tau2.data_model.tasks import Task\nfrom tau2.domains.telecom.environment import get_environment\nfrom tau2.evaluator.evaluator_action import ActionEvaluator, FullDuplexActionEvaluator\n\nlogger.remove()\ndata = Path(\"data/tau2\")\ndef load(path):\n    return json.loads((data / path).read_text())\ndef gated(rows):\n    return [Task.model_validate(row) for row in rows\n            if \"ACTION\" in row[\"evaluation_criteria\"][\"reward_basis\"]]\n\nseed = \"tau-bench__sierra-research__tau2-bench__issue-867\"\nlegacy = gated(load(\"domains/telecom/tasks.json\"))\nsample = sorted(legacy, key=lambda task: sha256((seed + task.id).encode()).digest())[:5]\nsubset = set(load(\"task_subsets/telecom_50.json\")[\"task_ids\"])\nreleased = [task for task in gated(load(\"multilingual/en/telecom_tasks_en.json\")) if task.id in subset]\nassert len(legacy) == 32 and released\nenv = get_environment()\nfor cohort, tasks in [(\"released English cell\", released), (\"legacy SHA-256 sample\", sample)]:\n    for task in tasks:\n        action, = task.evaluation_criteria.actions\n        assert action.name == \"transfer_to_human_agents\" and action.requestor == \"assistant\"\n        outcomes = []\n        for case in (\"wrong_requestor\", \"missing_summary\", \"rejected\", \"valid\"):\n            user = case == \"wrong_requestor\"\n            role = \"user\" if user else \"assistant\"\n            args = {} if case == \"missing_summary\" else action.arguments\n            call = ToolCall(id=case, name=action.name, arguments=args, requestor=role)\n            result = (ToolMessage(id=call.id, role=\"tool\", requestor=role, error=True,\n                                  execution_status=\"rejected\")\n                      if case == \"rejected\" else env.get_response(call))\n            assert result.error == (case != \"valid\"), result\n            message = (UserMessage if user else AssistantMessage)(role=role, tool_calls=[call])\n            tick = Tick(tick_id=1, timestamp=message.timestamp,\n                        **{(\"user\" if user else \"agent\") + \"_tool_calls\": [call],\n                           (\"user\" if user else \"agent\") + \"_tool_results\": [result]})\n            half = ActionEvaluator.calculate_reward(task, [message, result]).reward\n            full = FullDuplexActionEvaluator.calculate_reward(task, [tick]).reward\n            assert (half, full) == (1.0, 1.0), (task.id, case, half, full)\n            outcomes.append((case, result.error, result.execution_status, half, full))\n        assert ActionEvaluator.calculate_reward(task, []).reward == 0.0\n        assert FullDuplexActionEvaluator.calculate_reward(task, []).reward == 0.0\n        print(cohort, task.id, outcomes)\nPY\n```",
   "verdict": "defect",
   "verdict_by": "delphik",
@@ -44,5 +45,12 @@
     "source_url": "https://github.com/sierra-research/tau2-bench/issues/867",
     "reported_at": "2026-12-14T12:27:53Z"
   },
-  "issue_threads_open": true
+  "issue_threads_open": true,
+  "corroborated_by": [
+    {
+      "login": "ningsiyuan1024",
+      "source_url": "https://github.com/sierra-research/tau2-bench/pull/944",
+      "reported_at": "2026-12-22T02:01:54Z"
+    }
+  ]
 }
