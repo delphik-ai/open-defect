@@ -1,0 +1,183 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-969",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld's Seed runner gives the model a malformed definition of the infeasible tool",
+  "summary": "The Seed agent shipped with OSWorld lists its tools in the prompt as JSON, but the entry for `infeasible` has an unclosed brace and a different structure from the other tools. That tool is how the model is told to report an impossible task, and infeasible tasks score only when the run ends in FAIL. Merged PR #969 corrects the definition and adds a test that parses every tool entry.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/969",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/969",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/seed_agent.py#L627",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/seed_agent.py#L606-L618",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/seed_agent.py#L721-L723",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_seedagent.py#L75-L77",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_seedagent.py#L191-L253",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/lib_run_single.py#L15-L70",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L533-L555",
+    "https://github.com/xlang-ai/OSWorld/commit/8c3d89088cf02cbb88dbee89748537065352794a",
+    "https://github.com/xlang-ai/OSWorld/blob/8c3d89088cf02cbb88dbee89748537065352794a/mm_agents/seed_agent.py#L620",
+    "https://github.com/xlang-ai/OSWorld/blob/8c3d89088cf02cbb88dbee89748537065352794a/tests/test_seed_agent_actions.py#L65-L73",
+    "https://github.com/xlang-ai/OSWorld/pull/888",
+    "https://github.com/xlang-ai/OSWorld/issues/417"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T10:29:12Z",
+  "last_reviewed_at": "2026-12-23T01:20:36Z",
+  "decision_note": "The desktop-env-v1.0.3 source release ships the Seed runner, which defaults to evaluation_examples/test_all.json and passes SeedAgent to the shared run_single_example. SeedAgent.predict sends its tool list as text in a system message, one JSON object per line. In that release the `infeasible` line opens a nested \"function\" object that the other tools do not have and never closes it, so the line is not valid JSON and the tool has no top-level name. The agent maps an `infeasible` call to FAIL, and DesktopEnv.evaluate gives a task with the infeasible evaluator 1 only when the last action is FAIL. The release has 26 task files that use this evaluator, so the fault is in the shared runner rather than in one task.\n\nMaintainer Timothyxxx wrote and merged PR #969 (commit 8c3d8908), which rewrites the line in the same form as the other tools and adds a test that parses every definition. The fix is on the default branch and postdates the 1.0.3 release.\n\nThe PR also stops a failed prediction from leaving its screenshot in the agent's history. In the release, predict() did leave the screenshot behind, but the released runner lets the exception end the task, and agent.reset() clears the history before the next one, so no released path retries with the damaged history.\n\nPR #888 is a different cause in the same agent (unparseable responses returned as DONE). Issue #417, which this PR references, reports malformed click output and does not mention the infeasible tool.\n\nReproduction: SeedAgent.predict was run in a python:3.12-bookworm container at the release commit, the parent of the fix and the fix commit, with inference replaced by a function that records the messages and raises. At the release commit and the parent, 10 of the 11 tool definitions parsed and `infeasible` failed with \"Expecting ',' delimiter: line 1 column 386\". At the fix commit all 11 parsed. After the failed call, history_images held 1 entry at the first two commits and 0 at the fix. This matches the claim about the prompt. No live model was called, so how often the malformed definition changes a model's answer was not measured. The scoring step was read from source.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2048m python:3.12-bookworm bash -s <<'OD_SEED_TOOLS'\nset -eu\npip -q install ui-tars==0.5.1 pillow requests loguru\npython - <<'PY'\nimport io, json, sys, types\nfrom urllib.request import urlopen\nfrom PIL import Image\nsys.modules[\"volcenginesdkarkruntime\"] = types.SimpleNamespace(Ark=None)\nbuf = io.BytesIO(); Image.new(\"RGB\", (100, 80)).save(buf, format=\"PNG\")\nfor sha in [\"9d6f711d234b84cbff1b5199211610baa03b000c\", \"f73df7ea255209945bb9a5dfde7493b0cc5452c7\", \"8c3d89088cf02cbb88dbee89748537065352794a\"]:\n    url = f\"https://raw.githubusercontent.com/xlang-ai/OSWorld/{sha}/mm_agents/seed_agent.py\"\n    ns = {\"__name__\": \"seed_agent\"}\n    exec(compile(urlopen(url).read(), url, \"exec\"), ns)\n    agent = ns[\"SeedAgent\"](\"offline\", \"doubao\", 256, 0.9, 0.0, 5, 5)\n    seen = []\n    def infer(messages):\n        seen.append(messages); raise TimeoutError(\"offline\")\n    agent.inference_func = infer\n    try: agent.predict(\"task\", {\"screenshot\": buf.getvalue()})\n    except Exception as exc: err = repr(exc)\n    print(sha[:8], \"calls\", len(seen), err, \"history_images\", len(agent.history_images), \"history_responses\", len(agent.history_responses))\n    for line in seen[0][1][\"content\"].splitlines():\n        if not line.startswith('{\"type\": \"function\"'): continue\n        try:\n            d = json.loads(line); print(\"  valid  \", d.get(\"name\"))\n        except json.JSONDecodeError as exc:\n            print(\"  INVALID\", line[:62], \"|\", exc)\nPY\nOD_SEED_TOOLS\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/969",
+  "verdict_at": "2026-12-22T10:30:57Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/969",
+    "reported_at": "2026-12-22T10:29:12Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 969,
+    "merge_commit": "8c3d89088cf02cbb88dbee89748537065352794a"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": ".github/workflows/uitars-check.yml",
+      "line": 42,
+      "text": "      - name: Check UI-TARS predictions and infeasible task scoring offline"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": ".github/workflows/uitars-check.yml",
+      "line": 45,
+      "text": "          python -m pytest -q tests/test_uitars15_v2_parser.py tests/test_uitars15_v1_and_uitars_agent.py tests/test_legacy_uitars_runner.py tests/test_4783cc41_infeasible_guard.py"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 609,
+      "text": "        self.history_images.append(screenshot)"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 610,
+      "text": "        "
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 611,
+      "text": "        self.observations.append("
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 612,
+      "text": "            {\"screenshot\": screenshot, \"accessibility_tree\": None}"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 613,
+      "text": "        )"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 614,
+      "text": "        "
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 615,
+      "text": "        if len(self.history_images) > self.history_n:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 616,
+      "text": "            self.history_images = self.history_images[-self.history_n:]"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 617,
+      "text": "        "
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 618,
+      "text": "        images = self.history_images"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 619,
+      "text": "        "
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 627,
+      "text": "                \"content\": '''## Function Definition\\n\\n- You have access to the following functions:\\n{\"type\": \"function\", \"name\": \"call_user\", \"parameters\": {\"type\": \"object\", \"properties\": {\"content\": {\"type\": \"string\", \"description\": \"Message or information displayed to the user to request their"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 695,
+      "text": "        self.history_responses.append(prediction)"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 696,
+      "text": "        self.thoughts.append(thoughts)"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 705,
+      "text": "                self.actions.append(actions)"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 706,
+      "text": "                return prediction, [\"DONE\"]"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 707,
+      "text": "            "
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 708,
+      "text": "            elif parsed_response[\"action_type\"] == WAIT_WORD:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 709,
+      "text": "                self.actions.append(actions)"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/seed_agent.py",
+      "line": 710,
+      "text": "                return prediction, [\"WAIT\"]"
+    }
+  ],
+  "issue_threads_open": true
+}

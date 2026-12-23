@@ -1,0 +1,104 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-951",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld's Linux guest server crashes with a segmentation fault when a screenshot request cannot open the X display",
+  "summary": "The OSWorld Linux guest server did not check whether the X display had opened before reading the cursor for a screenshot. If the open failed, for example at the X server's client limit, the native call crashed the whole server process instead of returning an error for that request. The same code also never freed the cursor image, leaking a small amount of memory per screenshot. Merged PR #951 checks the display and frees each image.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/951",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/951",
+    "https://github.com/xlang-ai/OSWorld/commit/2b793c068dd2356193d4970debef603920a4707f",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/server/pyxcursor.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/server/main.py",
+    "https://github.com/xlang-ai/OSWorld/blob/36a6adf44f0255eb0cf2a591470ce06bfc52c8b2/desktop_env/server/pyxcursor.py",
+    "https://github.com/xlang-ai/OSWorld/blob/2b793c068dd2356193d4970debef603920a4707f/desktop_env/server/pyxcursor.py",
+    "https://github.com/xlang-ai/OSWorld/blob/2b793c068dd2356193d4970debef603920a4707f/docs/guest-image-status.md",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/issues/411",
+    "https://github.com/xlang-ai/OSWorld/issues/298",
+    "https://github.com/xlang-ai/OSWorld/issues/596",
+    "https://github.com/xlang-ai/OSWorld/pull/500",
+    "https://github.com/xlang-ai/OSWorld/pull/988"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T08:41:19Z",
+  "last_reviewed_at": "2026-12-23T01:20:15Z",
+  "decision_note": "The Linux guest server is shared by every OSWorld task. In the desktop-env 1.0.3 release, the /screenshot handler opens an Xcursor per request (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/server/main.py#L322). Xcursor stores the result of XOpenDisplay without checking it and passes it to XFixesGetCursorImage (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/server/pyxcursor.py#L83, #L127). When the display cannot be opened, the pointer is NULL and the native call segfaults, which no Python exception handler can catch. The returned cursor image is also never released with XFree. Maintainer Timothyxxx wrote and merged PR #951 (commit 2b793c068dd2356193d4970debef603920a4707f), which raises an error for a failed or closed display and frees each image.\n\nReproduction in a clean container with a real Xvfb server. The observed results match the claim:\n- Display cannot be opened: the release exits 139 (SIGSEGV); the fix raises RuntimeError(\"Cannot open X11 display\").\n- X server client limit reached (limit set to 64): the release and the pre-#500 code (36a6adf44f0255eb0cf2a591470ce06bfc52c8b2) both exit 139; the fix raises the same RuntimeError.\n- 20000 cursor reads on one connection, 10x16 cursor: resident memory grew 26260 KiB with the release, about 1.3 KiB per read, and 0 KiB with the fix.\n\n```bash\ndocker run --rm -i ubuntu:22.04 bash -s <<'SH'\napt-get update -qq && apt-get install -y -qq --no-install-recommends xvfb libxfixes3 python3-numpy curl ca-certificates >/dev/null 2>&1\nXvfb :7 -maxclients 64 -noreset >/dev/null 2>&1 &\nsleep 3; export DISPLAY=:7\nfor c in 9d6f711d234b84cbff1b5199211610baa03b000c 2b793c068dd2356193d4970debef603920a4707f; do\n  mkdir /$c; cd /$c; curl -fsSLO https://raw.githubusercontent.com/xlang-ai/OSWorld/$c/desktop_env/server/pyxcursor.py\n  python3 -c 'from pyxcursor import Xcursor; Xcursor(b\":99\").getCursorImageArrayFast()'; echo \"$c no display: exit $?\"\n  python3 - <<'PY'\nfrom pyxcursor import Xcursor\nrss = lambda: int(open(\"/proc/self/statm\").read().split()[1]) * 4\nc = Xcursor()\nfor i in range(20200):\n    if i == 200: start = rss()\n    c.getCursorImageArrayFast()\nprint(\"RSS growth KiB over 20000 frames:\", rss() - start)\nkeep = []\nfor i in range(1, 100):\n    print(\"connection\", i, flush=True)\n    keep.append(Xcursor()); keep[-1].getCursorImageArrayFast()\nPY\n  echo \"client limit: exit $?\"\ndone\nkill %1\nSH\n```\n\nImpact: the defect is the crash. The memory leak is small, even over thousands of screenshots, and is only a part of the same cursor-handling fix. The crash needs a failed display open. That condition was forced here; how often it occurs in real runs of the release was not measured, and the full guest VM was not booted.\n\nThis is separate from issue #596, where each screenshot left an X11 connection open. PR #500 fixed that by closing the display, and the unchecked display and unfreed image remained in the 1.0.3 release after it. The two can combine: in the older published guest image, exhausting the client limit makes XOpenDisplay fail, which can then reach this crash. The PR references #411 and #298 but says the original outage may have other causes. #411 matches the connection leak in #596, and #298 gives no diagnostic signature.\n\nThe fix is on the default branch. No release tag contains it yet, and existing guest images need the full server update (server_update=\"auto\") to receive it.",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/951",
+  "verdict_at": "2026-12-22T08:52:03Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/951",
+    "reported_at": "2026-12-22T08:41:19Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 951,
+    "merge_commit": "2b793c068dd2356193d4970debef603920a4707f"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": ".github/workflows/controller-transport-check.yml",
+      "line": 65,
+      "text": "        run: python -m pytest -q tests/test_server_update.py tests/test_server_update_integration.py tests/test_recording_update.py"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/server/pyxcursor.py",
+      "line": 83,
+      "text": "            self.display = self.xlib.XOpenDisplay(display)  # (display) or (None)"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/server/pyxcursor.py",
+      "line": 126,
+      "text": "        # Call the function. Read data of cursor/mouse-pointer."
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/server/pyxcursor.py",
+      "line": 128,
+      "text": ""
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/server/pyxcursor.py",
+      "line": 129,
+      "text": "        if not (cursor_data and cursor_data[0]):"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/server/pyxcursor.py",
+      "line": 130,
+      "text": "            raise Exception(\"Cannot read XFixesGetCursorImage()\")"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/server/pyxcursor.py",
+      "line": 131,
+      "text": ""
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/server/pyxcursor.py",
+      "line": 132,
+      "text": "        # Note: cursor_data is a pointer, take cursor_data[0]"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/server/pyxcursor.py",
+      "line": 133,
+      "text": "        return cursor_data[0]"
+    }
+  ],
+  "issue_threads_open": true
+}

@@ -1,0 +1,183 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-947",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld task setup reuses truncated input downloads and aborts on a single interrupted guest upload",
+  "summary": "The shared OSWorld download step, as released with desktop-env 1.0.3, wrote each task input directly to its cache path and accepted any existing cache file as complete. If a run was killed during a download, the next run uploaded the truncated file to the guest and reported setup as successful. The step also sent each file to the guest only once, so one connection reset failed the task setup. Merged PR #947 publishes only complete downloads to the cache and retries the upload.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/947",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/947",
+    "https://github.com/xlang-ai/OSWorld/commit/b4c10aaaaa7bec9afca18bd81636b62159fe956c",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/setup.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L344-L405",
+    "https://github.com/xlang-ai/OSWorld/blob/873a90e232bfbdf109617c7b9aed989b669a88e4/desktop_env/controllers/setup.py",
+    "https://github.com/xlang-ai/OSWorld/blob/b4c10aaaaa7bec9afca18bd81636b62159fe956c/desktop_env/controllers/setup.py",
+    "https://github.com/xlang-ai/OSWorld/blob/b4c10aaaaa7bec9afca18bd81636b62159fe956c/tests/test_setup_download.py",
+    "https://github.com/xlang-ai/OSWorld/issues/61",
+    "https://github.com/xlang-ai/OSWorld/issues/175",
+    "https://github.com/xlang-ai/OSWorld/issues/298",
+    "https://github.com/xlang-ai/OSWorld/pull/894",
+    "https://github.com/xlang-ai/OSWorld/pull/909",
+    "https://github.com/xlang-ai/OSWorld-V2/pull/517"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T08:34:51Z",
+  "last_reviewed_at": "2026-12-23T01:07:57Z",
+  "decision_note": "The desktop-env 1.0.3 release is built from commit 9d6f711d. Its SetupController._download_setup streams into the final cache path, checks only that the path exists on the next run, and makes a single upload request. The method is shared: 264 task JSON files under evaluation_examples/examples in that revision contain a download step. The method is identical at the parent of the fix, 873a90e2. PR #947, written and merged by a repository member as commit b4c10aaa, is on the default branch and later than the latest release.\n\nReproduction: the script below runs the unmodified _download_setup and _upload_file_setup methods from the release, the parent of the fix and the fix against a local HTTP server that acts as both file host and guest.\n- Released and parent source, first upload reset: setup raised ConnectionError after one upload.\n- Released and parent source, process killed with SIGKILL during a 4194304-byte download and setup run again: setup succeeded without a new download, and the guest received a truncated file (1048576 bytes for the release, 974848 for the parent).\n- Fixed source: the reset upload succeeded on the second attempt from the cached file, and the restarted setup downloaded again and delivered all 4194304 bytes.\nThis matches the claim. Each case was run once; the truncated size depends on when the process is killed. No guest VM or benchmark task was run, so an effect on a task score was not observed.\n\nRelated reports have other causes: PR #894 covers the separate Chrome history setup of one task, PR #909 covers Docker guest disk provisioning, and OSWorld-V2 PR #517 covers DesktopEnv.reset not retrying after a setup step raises. The PR also references issues #61, #175 and #298; it is not established that those reports share this cause, and the PR says it does not resolve an unreachable guest network or a permanent certificate failure.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2048m python:3.11-bookworm bash -s <<'OD_REPRO'\nset -eu\npython -m pip -q install --root-user-action=ignore requests==2.31.0 requests-toolbelt==1.0.0\ncat > /tmp/repro.py <<'PY'\nimport ast, logging, os, signal, socket, struct, subprocess, sys, tempfile, threading, time, uuid\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\nfrom typing import Dict, List, Optional\nfrom urllib.request import urlopen\nimport requests\nfrom requests_toolbelt.multipart.decoder import MultipartDecoder\nfrom requests_toolbelt.multipart.encoder import MultipartEncoder\n\ndef controller(src, cache, port):\n    # The two unmodified methods, without the imports the guest-less check does not need.\n    names = {\"_download_setup\", \"_upload_file_setup\"}\n    methods = [n for n in ast.walk(ast.parse(open(src).read())) if isinstance(n, ast.FunctionDef) and n.name in names]\n    scope = dict(os=os, requests=requests, tempfile=tempfile, uuid=uuid, time=time, List=List, Dict=Dict,\n                 Optional=Optional, MultipartEncoder=MultipartEncoder, logger=logging.getLogger(\"x\"))\n    logging.disable(logging.CRITICAL)\n    exec(compile(ast.Module(methods, type_ignores=[]), src, \"exec\"), scope)\n    c = type(\"C\", (), {n: scope[n] for n in names})()\n    c.cache_dir, c.http_server = cache, f\"http://127.0.0.1:{port}\"\n    return c\n\ndef run(src, cache, port):\n    controller(src, cache, port)._download_setup([{\"url\": f\"http://127.0.0.1:{port}/input.docx\", \"path\": \"/home/user/input.docx\"}])\n\nif len(sys.argv) > 1:\n    run(sys.argv[1], sys.argv[2], int(sys.argv[3])); sys.exit()\n\nDATA = os.urandom(4 * 1024 * 1024)\nstate = {}\nclass H(BaseHTTPRequestHandler):\n    def log_message(self, *a): pass\n    def do_GET(self):\n        state[\"gets\"] += 1\n        self.send_response(200); self.send_header(\"Content-Length\", str(len(DATA))); self.end_headers()\n        if state[\"stall\"]:\n            self.wfile.write(DATA[:1024 * 1024]); self.wfile.flush(); state[\"go\"].wait(30); return\n        self.wfile.write(DATA)\n    def do_POST(self):\n        body = self.rfile.read(int(self.headers[\"Content-Length\"]))\n        state[\"uploads\"].append(MultipartDecoder(body, self.headers[\"Content-Type\"]).parts[1].content)\n        if state[\"reset\"]:\n            state[\"reset\"] = False\n            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(\"ii\", 1, 0))\n            self.close_connection = True; self.connection.close(); return\n        self.send_response(200); self.send_header(\"Content-Length\", \"0\"); self.end_headers()\nclass S(ThreadingHTTPServer):\n    def handle_error(self, *a): pass\nserver = S((\"127.0.0.1\", 0), H); port = server.server_port\nthreading.Thread(target=server.serve_forever, daemon=True).start()\n\nfor label, rev in ((\"released\", \"9d6f711d234b84cbff1b5199211610baa03b000c\"),\n                   (\"parent\", \"873a90e232bfbdf109617c7b9aed989b669a88e4\"),\n                   (\"fixed\", \"b4c10aaaaa7bec9afca18bd81636b62159fe956c\")):\n    src = f\"/tmp/{label}.py\"\n    open(src, \"wb\").write(urlopen(f\"https://raw.githubusercontent.com/xlang-ai/OSWorld/{rev}/desktop_env/controllers/setup.py\").read())\n    # 1: guest resets the connection on the first upload only\n    state.update(gets=0, uploads=[], stall=False, reset=True)\n    with tempfile.TemporaryDirectory() as cache:\n        try: run(src, cache, port); out = \"setup succeeded\"\n        except Exception as e: out = f\"setup raised {type(e).__name__}\"\n        print(label, \"upload reset once:\", out, \"| uploads\", len(state[\"uploads\"]), \"| downloads\", state[\"gets\"], \"| last upload complete\", state[\"uploads\"][-1] == DATA)\n    # 2: worker is killed during the download, then the task is started again\n    state.update(gets=0, uploads=[], stall=True, reset=False, go=threading.Event())\n    with tempfile.TemporaryDirectory() as cache:\n        p = subprocess.Popen([sys.executable, __file__, src, cache, str(port)])\n        deadline = time.time() + 30\n        while time.time() < deadline and not any(os.path.getsize(os.path.join(d, f)) > 500000 for d, _, fs in os.walk(cache) for f in fs): time.sleep(.05)\n        p.send_signal(signal.SIGKILL); p.wait(); state[\"go\"].set(); state[\"stall\"] = False\n        try: run(src, cache, port); out = \"setup succeeded\"\n        except Exception as e: out = f\"setup raised {type(e).__name__}\"\n        print(label, \"restart after killed download:\", out, \"| downloads\", state[\"gets\"], \"| guest received\", len(state[\"uploads\"][-1]), \"of\", len(DATA), \"bytes\")\nPY\npython /tmp/repro.py\nOD_REPRO\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/947",
+  "verdict_at": "2026-12-22T08:40:58Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/947",
+    "reported_at": "2026-12-22T08:34:51Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 947,
+    "merge_commit": "b4c10aaaaa7bec9afca18bd81636b62159fe956c"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": ".github/workflows/controller-transport-check.yml",
+      "line": 53,
+      "text": "        run: python -m pip install --disable-pip-version-check 'requests~=2.31.0' 'flask~=3.0.0' pytest"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": ".github/workflows/controller-transport-check.yml",
+      "line": 58,
+      "text": "          python -m pytest -q tests/test_killed_command_handling.py tests/test_command_no_replay_http.py"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 431,
+      "text": "        for f in files:"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 432,
+      "text": "            url: str = f[\"url\"]"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 433,
+      "text": "            path: str = f[\"path\"]"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 434,
+      "text": "            cache_path: str = os.path.join(self.cache_dir, \"{:}_{:}\".format("
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 435,
+      "text": "                uuid.uuid5(uuid.NAMESPACE_URL, url),"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 436,
+      "text": "                os.path.basename(path)))"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 438,
+      "text": "                raise Exception(f\"Setup Download - Invalid URL ({url}) or path ({path}).\")"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 441,
+      "text": "                logger.info(f\"Cache file not found, downloading from {url} to {cache_path}\")"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 443,
+      "text": "                downloaded = False"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 444,
+      "text": "                e = None"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 445,
+      "text": "                for i in range(max_retries):"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 446,
+      "text": "                    try:"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 447,
+      "text": "                        logger.info(f\"Download attempt {i+1}/{max_retries} for {url}\")"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 448,
+      "text": "                        response = requests.get(url, stream=True, timeout=300)  # Add 5 minute timeout"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 449,
+      "text": "                        response.raise_for_status()"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 450,
+      "text": "                        "
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 451,
+      "text": "                        # Get file size if available"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 452,
+      "text": "                        total_size = int(response.headers.get('content-length', 0))"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 453,
+      "text": "                        if total_size > 0:"
+    },
+    {
+      "commit": "6020ebc589e00b1449cb4292d175e32747cfcb6b",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 454,
+      "text": "                            logger.info(f\"File size: {total_size / (1024*1024):.2f} MB\")"
+    }
+  ],
+  "issue_threads_open": true
+}

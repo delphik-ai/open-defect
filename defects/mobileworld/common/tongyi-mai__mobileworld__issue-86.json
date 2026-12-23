@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mobileworld__tongyi-mai__mobileworld__issue-86",
+  "benchmark_name": "mobileworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "MobileWorld's results tool drops unfinished tasks from per-category success rates and divides the overall rate by a fixed 201",
+  "summary": "calculate_task_stats, which computes the success rates shown by `mw logs results`, the log viewer and the static export, uses wrong denominators. Each category rate (GUI-only, user interaction, MCP) divides by finished tasks only, so tasks that stall or crash are not counted as failures: a GUI-only run with 60 passes and 57 unfinished tasks shows 100%. The overall rate always divides by 201, even when the run covers only the 161 tasks without MCP or the 117 GUI-only tasks, so a perfect 161-task run shows 80.1%.",
+  "canonical_source_url": "https://github.com/Tongyi-MAI/MobileWorld/issues/86",
+  "evidence_urls": [
+    "https://github.com/Tongyi-MAI/MobileWorld/issues/86",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/core/log_viewer/utils.py#L473-L549",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/core/subcommands/logs.py",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/core/log_viewer/static_export.py",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/core/eval_server/worker.py",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/src/mobile_world/core/runner.py",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/README.md",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/site/leaderboard.json#L394-L408",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/site/index.html#L802",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/037938836d96cde6923da7052f1b529e2e5eb451/site/trajs/claude-opus-4.7.json.gz",
+    "https://github.com/Tongyi-MAI/MobileWorld/commit/05391d96eb5a5c6d9ba022335e07d5a55e5f5983",
+    "https://github.com/Tongyi-MAI/MobileWorld/pull/76"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T14:19:31Z",
+  "last_reviewed_at": "2026-12-23T01:31:31Z",
+  "decision_note": "The code is the same on main (03793883) as in the first public commit (05391d96). Categories divide by standard_finished, mcp_finished and user_interaction_finished; the overall rate divides by total_task_no = 201. Tasks with no trajectory steps are skipped entirely. Runs of fewer than 201 tasks are a documented mode: `mw eval` includes MCP and user-interaction tasks only when their flags are given.\n\nReproduction with the unmodified code and its own task registry (117 GUI-only, 44 user-interaction, 40 MCP). The logs were synthetic, except for one published trajectory file; no emulator or model was run. Observed with `mw logs results`:\n- 161 tasks without MCP, all passed: overall 80.1%, both categories 100%.\n- 117 GUI-only tasks, 60 passed and 57 stale: GUI-only 100%, overall 29.9%.\n- Published Claude-Opus-4.7 trajectories: GUI-only 57.9% (66 of 114 finished), while the leaderboard lists 56.4% (66 of 117).\nThis matches what the issue says about the function.\n\nTwo parts of the issue do not hold as written:\n- Leaderboard: the issue asks whether the site's category columns inherit the finished-only denominator. For Claude-Opus-4.7, GPT-5.5, MemGUI-8B-SFT and ForgeOwl-8B, whose published files have fewer than 117 finished GUI-only tasks, the listed score matches passes divided by 117, not the function's output. That also suggests assigned tasks are the intended denominator. MCP scores could not be checked, since no MCP trajectories are published there.\n- Eval server: worker.py calls the function with a suite_family argument it does not accept. The call raises TypeError, and the server falls back to the eval_report JSON, so these rates do not reach it on main.\n\nPR #76 covers a different root cause (ENV_FAIL is rejected by the action schema, so the task gets no result). No open pull request changes this code, and no maintainer has replied.\n\nTo reproduce, save the second block below as repro.sh and run the first:\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12-bookworm bash -s < repro.sh\n```\n\n```bash\ngit clone -q https://github.com/Tongyi-MAI/MobileWorld /mw; cd /mw; git checkout -q 03793883; pip install -q uv 2>/dev/null; uv sync -q --frozen\ncat >/r.py <<'PY'\nimport gzip, json, os, time\nfrom mobile_world.core.log_viewer import utils as u\nR = u.get_registry(); N = R.list_tasks(); tag = lambda t: set(u.get_task_tags(t))\ndef put(root, t, res, traj=[{\"step\": 1, \"action\": {\"action_type\": \"click\"}}]):\n    d = f\"/l/{root}/{t}\"; os.makedirs(d); json.dump({\"0\": {\"traj\": traj}}, open(d + \"/traj.json\", \"w\"))\n    if res: open(d + \"/result.txt\", \"w\").write(res)\n    else: open(d + \"/t.log\", \"w\").close(); os.utime(d + \"/t.log\", (time.time() - 3600,) * 2)\nnomcp = [t for t in N if \"agent-mcp\" not in tag(t)]; gui = [t for t in nomcp if \"agent-user-interaction\" not in tag(t)]\nfor t in nomcp: put(\"nomcp_161_pass\", t, \"score: 1.0\")\nfor i, t in enumerate(gui): put(\"gui_60_pass_57_stale\", t, \"score: 1.0\" if i < 60 else None)\nb = json.load(gzip.open(\"site/trajs/claude-opus-4.7.json.gz\"))\nfor t, e in b.items():\n    if t != \"_meta\": put(\"opus-4.7\", t, e[\"result\"], e[\"traj\"])\nPY\n.venv/bin/python /r.py 2>/dev/null; COLUMNS=170 .venv/bin/mw logs results /l/* 2>/dev/null\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Lakshmi-Chakradhar-Vijayarao",
+    "association": "NONE",
+    "source_url": "https://github.com/Tongyi-MAI/MobileWorld/issues/86",
+    "reported_at": "2026-12-22T14:19:31Z"
+  },
+  "issue_threads_open": true
+}

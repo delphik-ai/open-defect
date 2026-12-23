@@ -1,0 +1,73 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/163",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 163,
+  "title": "Preserve language and sampler names in the multilingual MMLU summary",
+  "body": "Fixes #162.\n\nKeep the evaluation and sampler names together as the results dictionary key. This gives the standalone multilingual runner one row per sampler and one column per language evaluation. The file stem still controls only the artifact names.\n\nThis follows the approach proposed in #138 for the separate simple_evals.py runner. Neither patch depends on the other.\n\n### Verification\n- The new offline regression failed on 652c89d because the French score was assigned to FR-FR_o3-mini_high. All four tests passed after the change.\n- A separate run using real pandas and tabulate changed the summary from 105 × 1 to 7 × 15. All 210 generated HTML and JSON files matched the baseline byte for byte, including filenames.\n- Samplers, dataset loading, scoring and HTML rendering were stubbed. No live inference or benchmark downloads were used.\n\nOpenAI Codex assisted with investigation, code, testing and this description.\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/simple-evals/pull/163#issuecomment-7966123453",
+      "user": "chatgpt-codex-connector[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-12-22T20:15:07Z",
+      "updated_at": "2026-12-22T20:16:57Z",
+      "body": "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {\"code_review\":{\"commit_sha\":\"3d0d8ac82aef49948c0f1bd7bb34680990683901\",\"has_any_findings\":false,\"has_unresolved_findings\":false,\"status\":\"completed\"},\"security_review\":{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}} -->\n\n<details>\n<summary><strong>Codex Review Summary</strong>: ✅ Completed</summary>\n\nThis comment shows the latest Codex review activity on this pull request.\n\n| Review | Status | Commit | Review trigger |\n| --- | --- | --- | --- |\n| 📝 **Code Review** | ✅ **Completed** <relative-time datetime=\"2026-12-22T20:16:56.243278Z\">2026-12-22T20:16:56.243278Z</relative-time> | `3d0d8ac` | PR opened |\n\n\n\n<details> <summary>ℹ️ About Codex in GitHub</summary>\n<br/>\n\n[Your team has set up Codex to review pull requests in this repo](https://chatgpt.com/codex/cloud/settings/general). Reviews are triggered when you\n- Open a pull request for review\n- Mark a draft as ready\n- Comment \"@codex review\" or \"@codex security review\".\n\nCodex reacts with 👀 while any review is running, comments if it has suggestions, and reacts with 👍 once all reviews finish with no findings.\n\n</details>\n\n</details>",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/openai/simple-evals/pull/163#issuecomment-7968863141",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-22T21:45:25Z",
+      "updated_at": "2026-12-22T21:45:25Z",
+      "body": "I checked the partial-results case at `3d0d8ac` against base `652c89d`. I simulated a `FileNotFoundError` only when the summary read back `mmlu_FR-FR_o3-mini_high_DEBUG.json`.\n\nOn the PR head, the table stayed 7 × 15. Exactly one cell was blank, at `o3-mini_high` / `mmlu_FR-FR`, and all 104 remaining scores were under their expected sampler and language labels. The base returned the same 104 scores in a 104 × 1 table, with the language codes still folded into sampler names. The complete-input control produced 105 scores on both revisions.\n\nI ran the pinned `main()` offline with synthetic scores, in-memory artifacts, and the real pandas pivot. I captured the table before Markdown rendering. Would it be useful to add the single missing-read case to the existing regression test?",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/run_multilingual_mmlu.py b/run_multilingual_mmlu.py\nindex 2ee367dc..4b4ebf27 100644\n--- a/run_multilingual_mmlu.py\n+++ b/run_multilingual_mmlu.py\n@@ -102,7 +102,7 @@ def get_evals(eval_name):\n     }\n     print(evals)\n     debug_suffix = \"_DEBUG\" if debug else \"\"\n-    mergekey2resultpath = {}\n+    result_paths = {}\n     for sampler_name, sampler in samplers.items():\n         for eval_name, eval_obj in evals.items():\n             result = eval_obj(sampler)\n@@ -118,17 +118,15 @@ def get_evals(eval_name):\n             with open(result_filename, \"w\") as f:\n                 f.write(json.dumps(metrics, indent=2))\n             print(f\"Writing results to {result_filename}\")\n-            mergekey2resultpath[f\"{file_stem}\"] = result_filename\n+            result_paths[eval_name, sampler_name] = result_filename\n     merge_metrics = []\n-    for eval_sampler_name, result_filename in mergekey2resultpath.items():\n+    for (eval_name, sampler_name), result_filename in result_paths.items():\n         try:\n             result = json.load(open(result_filename, \"r+\"))\n         except Exception as e:\n             print(e, result_filename)\n             continue\n         result = result.get(\"f1_score\", result.get(\"score\", None))\n-        eval_name = eval_sampler_name[: eval_sampler_name.find(\"_\")]\n-        sampler_name = eval_sampler_name[eval_sampler_name.find(\"_\") + 1 :]\n         merge_metrics.append(\n             {\"eval_name\": eval_name, \"sampler_name\": sampler_name, \"metric\": result}\n         )\ndiff --git a/run_multilingual_mmlu_test.py b/run_multilingual_mmlu_test.py\nnew file mode 100644\nindex 00000000..1256610b\n--- /dev/null\n+++ b/run_multilingual_mmlu_test.py\n@@ -0,0 +1,26 @@\n+from pathlib import Path\n+from types import SimpleNamespace\n+\n+from . import run_multilingual_mmlu as runner\n+\n+\n+def test_summary_keeps_language_and_sampler_names(monkeypatch, tmp_path):\n+    def fake_eval(*, num_examples, language):\n+        score = 0.75 if language == \"FR-FR\" else 0.25\n+        return lambda sampler: SimpleNamespace(metrics={}, score=score)\n+\n+    def local_open(filename, mode):\n+        return (tmp_path / Path(filename).name).open(mode)\n+\n+    monkeypatch.setattr(runner, \"MMLUEval\", fake_eval)\n+    monkeypatch.setattr(runner, \"ChatCompletionSampler\", lambda **kwargs: None)\n+    monkeypatch.setattr(runner, \"OChatCompletionSampler\", lambda **kwargs: None)\n+    monkeypatch.setattr(runner.common, \"make_report\", lambda result: \"\")\n+    monkeypatch.setattr(runner, \"open\", local_open, raising=False)\n+    monkeypatch.setattr(runner.pd.DataFrame, \"to_markdown\", lambda self: \"\")\n+\n+    rows = runner.main()\n+    scores = {(r[\"sampler_name\"], r[\"eval_name\"]): r[\"metric\"] for r in rows}\n+    assert scores[\"o3-mini_high\", \"mmlu_FR-FR\"] == 0.75\n+    assert scores[\"o3-mini_high\", \"mmlu_EN-US\"] == 0.25\n+    assert (tmp_path / \"mmlu_FR-FR_o3-mini_high_DEBUG.json\").exists()\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-22T20:14:54Z",
+  "github_updated_at": "2026-12-22T21:45:26Z",
+  "github_author": "mangeshraut712",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "mmmlu",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "mmmlu__openai__simple-evals__issue-162",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The MMMLU runner recovers evaluation and sampler names by splitting each result file stem at its first underscore, so every evaluation is labeled mmlu and the language code becomes part of the sampler name. This open pull request keeps the two names as a pair, which restores the table of seven samplers by fifteen languages.",
+  "decision_note": "The pull request changes only run_multilingual_mmlu.py and adds a test for it. The published Multilingual MMLU results page gives that runner as its reproduction command, so the benchmark is MMMLU. The summary code is shared by every language and sampler, so the scope is benchmark_level.\n\nSame root cause as the record from issue #162, which this pull request says it fixes: main() joins the eval name and sampler name into a file stem and recovers them by splitting at the first underscore. Eval names have the form mmlu_<language>, so the language code always moves into the sampler name. The pull request keeps the two names as a tuple key instead. The HealthBench record from PR #138 covers the same pattern in simple_evals.py, a separate entry point and benchmark.\n\nL3: main() from three pinned revisions was run unmodified in a python:3.12-slim container with real pandas. Samplers, the evaluator and HTML rendering were stubs with a fixed score per language, and printing was silenced; the table sizes below come from applying the runner's own pivot to the rows main() returned. No benchmark question was loaded and no model was called. Harbor preflight was not run because this is not a Harbor reproduction.\n- First release of the runner (01c488b): 60 rows in a 60 x 1 table, none labeled with the right language and sampler.\n- Default branch (652c89d): 105 rows in a 105 x 1 table, none labeled correctly. The French o1-mini score was returned as eval_name mmlu, sampler_name FR-FR_o1-mini.\n- Pull request head (3d0d8ac): 105 rows in a 7 x 15 table, all labeled correctly.\nThis matches the claim. Only the labels in the summary table and in the rows returned by main() are wrong; the scores and the per-language result files are not affected.\n\nA comment by TheOutlandsDev reports the same before and after result when one result file cannot be read. That commenter and the author are not repository maintainers, and the other commenter is a bot, so there is no maintainer judgment. The pull request is open and unmerged and the default branch still splits the stem, so the resolution is fixing.\n\nReproduction command:\ndocker run --rm -i --platform linux/amd64 python:3.12-slim sh -c 'pip install -q pandas==2.2.3 tabulate==0.9.0 && python -' <<'EOF'\nimport ast, json\nfrom types import SimpleNamespace\nfrom urllib.request import urlopen\nimport pandas as pd\n\nLANGS = \"AR-XY BN-BD DE-DE EN-US ES-LA FR-FR HI-IN ID-ID IT-IT JA-JP KO-KR PT-BR ZH-CN SW-KE YO-NG\".split()\n\ndef fake_eval(num_examples, language):\n    score = LANGS.index(language) / 100\n    return lambda sampler: SimpleNamespace(score=score, metrics={})\n\nfor rev in (\"01c488b07d9c4f93ea5c43b4be71fdb7207ee722\",\n            \"652c89d0ca9df547706735883097e9537d40dc47\",\n            \"3d0d8ac82aef49948c0f1bd7bb34680990683901\"):\n    url = f\"https://raw.githubusercontent.com/openai/simple-evals/{rev}/run_multilingual_mmlu.py\"\n    tree = ast.parse(urlopen(url, timeout=30).read())\n    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == \"main\")\n    ns = dict(json=json, pd=pd, MMLUEval=fake_eval, print=lambda *a: None,\n              ChatCompletionSampler=lambda **k: None, OChatCompletionSampler=lambda **k: None,\n              O1ChatCompletionSampler=lambda **k: None,\n              OPENAI_SYSTEM_MESSAGE_API=\"\", OPENAI_SYSTEM_MESSAGE_CHATGPT=\"\",\n              common=SimpleNamespace(make_report=lambda r: \"\"))\n    exec(compile(ast.Module(body=[main], type_ignores=[]), url, \"exec\"), ns)\n    rows = ns[\"main\"]()\n    table = pd.DataFrame(rows).pivot(index=[\"sampler_name\"], columns=\"eval_name\")\n    right = sum(r[\"eval_name\"][5:] in LANGS and r[\"metric\"] == LANGS.index(r[\"eval_name\"][5:]) / 100 for r in rows)\n    print(rev[:7], \"rows\", len(rows), \"table\", table.shape, \"correctly labeled\", right)\n    print(\"  \", [r for r in rows if \"FR-FR\" in str(r) and r[\"sampler_name\"].endswith(\"o1-mini\")])\n    print(\"  \", list(table.columns)[:3], list(table.index)[:3])\nEOF",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-23T01:36:39Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/163",
+    "https://github.com/openai/simple-evals/pull/163#issuecomment-7968863141",
+    "https://github.com/openai/simple-evals/issues/162",
+    "https://github.com/openai/simple-evals/commit/3d0d8ac82aef49948c0f1bd7bb34680990683901",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/run_multilingual_mmlu.py#L83-L140",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/multilingual_mmlu_benchmark_results.md#L26-L30",
+    "https://github.com/openai/simple-evals/blob/01c488b07d9c4f93ea5c43b4be71fdb7207ee722/run_multilingual_mmlu.py",
+    "https://github.com/openai/simple-evals/pull/138"
+  ]
+}

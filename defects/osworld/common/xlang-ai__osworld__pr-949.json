@@ -1,0 +1,122 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-949",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld Docker startup sends the local guest readiness check through the host HTTP proxy and accepts any HTTP 200 as a ready guest",
+  "summary": "The Docker provider in the desktop-env 1.0.3 release checks the guest at localhost through the runner's proxy settings, even when only 127.0.0.1 is exempt. A proxy that denies the request makes a working guest time out, and a proxy login page returning HTTP 200 marks the guest ready although screenshots never reach it. PR #949 uses the exempt loopback address for startup and controllers and requires an actual image before reporting ready.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/949",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/949",
+    "https://github.com/xlang-ai/OSWorld/commit/871a04d38939dc97306fc5d12d157decc58cd23e",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/docker/provider.py#L89-L109",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/docker/provider.py#L207-L210",
+    "https://github.com/xlang-ai/OSWorld/blob/b4c10aaaaa7bec9afca18bd81636b62159fe956c/desktop_env/providers/docker/provider.py",
+    "https://github.com/xlang-ai/OSWorld/blob/871a04d38939dc97306fc5d12d157decc58cd23e/desktop_env/providers/docker/provider.py",
+    "https://github.com/xlang-ai/OSWorld/blob/871a04d38939dc97306fc5d12d157decc58cd23e/tests/test_docker_provider_capabilities.py",
+    "https://github.com/xlang-ai/OSWorld/issues/147",
+    "https://github.com/xlang-ai/OSWorld/issues/168",
+    "https://github.com/xlang-ai/OSWorld/issues/205",
+    "https://github.com/xlang-ai/OSWorld/pull/903",
+    "https://github.com/xlang-ai/OSWorld/issues/495"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T08:40:06Z",
+  "last_reviewed_at": "2026-12-23T01:08:16Z",
+  "decision_note": "The desktop-env 1.0.3 release ships the shared Docker provider. Its readiness check calls Requests on `http://localhost:<port>/screenshot` with the environment's proxy settings and accepts any HTTP 200 (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/docker/provider.py#L89-L109). It then hands `localhost` to the guest controllers (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/docker/provider.py#L207-L210). Merged PR #949 uses `127.0.0.1` for the probe and the controllers when Requests would proxy `localhost` and that address is explicitly exempt. It also refuses redirects and requires a PNG or JPEG signature (https://github.com/xlang-ai/OSWorld/blob/871a04d38939dc97306fc5d12d157decc58cd23e/desktop_env/providers/docker/provider.py).\n\nReproduction: a clean Python container ran the provider from the release, from the commit just before the fix (b4c10aaa) and from the fix (871a04d3), using real HTTP requests to a local screenshot server and a local HTTP proxy. The Docker client was mocked, no QEMU guest was booted, and the readiness timeout was shortened to 3 seconds.\n\n- Proxy returns 403, `NO_PROXY=127.0.0.1`: the release and the pre-fix commit timed out while the guest server was answering directly. The fix became ready on 127.0.0.1 with no proxy requests, and the next screenshot was a PNG.\n- Proxy redirects to an HTTP 200 login page, `NO_PROXY=127.0.0.1`: the release and the pre-fix commit reported the guest ready, and the next screenshot request returned the login page. The fix reached the guest directly.\n- Same login proxy with no loopback exemption: the release and the pre-fix commit again reported ready. The fix timed out and reported HTTP 302.\n- Control, `NO_PROXY=localhost,127.0.0.1`: all three revisions reached the guest.\n\nThe failure needs a runner whose HTTP proxy settings cover `localhost`. Exempting `localhost` avoids it on the release. The PR references issues #147, #168 and #205, but those threads do not show a proxy as the cause.\n\nOther OSWorld Docker and proxy reports have different causes. PR #903 covers missing QEMU port forwarding (https://github.com/xlang-ai/OSWorld/pull/903). Issue #495 covers the Host header Playwright sends during Chrome DevTools discovery (https://github.com/xlang-ai/OSWorld/issues/495).\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2048m python:3.12-bookworm bash -s <<'OD_REPRO'\nset -eu\npython -m pip -q install requests==2.32.5 docker==7.1.0 psutil==7.0.0 filelock==3.20.0\npython - <<'PY'\nimport functools, os, sys, threading\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\nfrom types import ModuleType\nfrom unittest.mock import MagicMock, patch\nfrom urllib.request import urlopen\n\nROOT = \"https://raw.githubusercontent.com/xlang-ai/OSWorld\"\nRELEASE = \"9d6f711d234b84cbff1b5199211610baa03b000c\"\nPARENT = \"b4c10aaaaa7bec9afca18bd81636b62159fe956c\"\nFIX = \"871a04d38939dc97306fc5d12d157decc58cd23e\"\nPNG = b\"\\x89PNG\\r\\n\\x1a\\n\" + b\"guest\"\n\ndef load(rev, path, name):\n    url = f\"{ROOT}/{rev}/{path}\"\n    module = ModuleType(name)\n    sys.modules[name] = module\n    exec(compile(urlopen(url, timeout=30).read(), url, \"exec\"), module.__dict__)\n    return module\n\nclass Quiet(BaseHTTPRequestHandler):\n    def log_message(self, *args): pass\n    def reply(self, status, body, **headers):\n        self.send_response(status)\n        for key, value in headers.items(): self.send_header(key, value)\n        self.send_header(\"Content-Length\", str(len(body)))\n        self.end_headers()\n        self.wfile.write(body)\n\nclass Guest(Quiet):\n    def do_GET(self): self.reply(200, PNG)\n\nclass Proxy(Quiet):\n    mode, hits = \"deny\", 0\n    def do_GET(self):\n        Proxy.hits += 1\n        if Proxy.mode == \"deny\": self.reply(403, b\"Access denied\")\n        elif self.path.endswith(\"/login\"): self.reply(200, b\"<html>Sign in</html>\")\n        else: self.reply(302, b\"\", Location=\"http://proxy.invalid/login\")\n\ndef serve(port, handler):\n    server = ThreadingHTTPServer((\"127.0.0.1\", port), handler)\n    threading.Thread(target=server.serve_forever, daemon=True).start()\n    return server\n\nproxy_url = f\"http://127.0.0.1:{serve(0, Proxy).server_port}\"\nfor key in list(os.environ):\n    if key.lower() in {\"http_proxy\", \"https_proxy\", \"all_proxy\", \"no_proxy\"}: del os.environ[key]\nos.environ[\"http_proxy\"] = proxy_url\nos.environ[\"OSWORLD_DOCKER_READY_TIMEOUT\"] = \"3\"\n\ndef run(label, rev, mode, no_proxy):\n    load(rev, \"desktop_env/providers/base.py\", \"desktop_env.providers.base\")\n    module = load(rev, \"desktop_env/providers/docker/provider.py\", \"provider\")\n    os.environ[\"NO_PROXY\"], Proxy.mode, Proxy.hits = no_proxy, mode, 0\n    guests, client = [], MagicMock()\n    client.containers.list.return_value = []\n    with patch.object(module.docker, \"from_env\", return_value=client):\n        provider = module.DockerProvider(\"\")\n    if rev == RELEASE:  # the release hardcodes 300 s; shorten the same loop\n        provider._wait_for_vm_ready = functools.partial(provider._wait_for_vm_ready, timeout=3)\n    client.containers.create.return_value.start.side_effect = lambda: guests.append(serve(provider.server_port, Guest))\n    try:\n        provider.start_emulator(\"/tmp/System.qcow2\", True, \"Ubuntu\")\n    except TimeoutError as error:\n        result = \"TIMEOUT: \" + str(error)[:150]\n    else:\n        host, port = provider.get_ip_address(\"\").split(\":\")[:2]\n        shot = module.requests.get(f\"http://{host}:{port}/screenshot\", timeout=10)\n        result = f\"READY host={host}; next screenshot HTTP {shot.status_code}, is PNG={shot.content == PNG}\"\n    direct = module.requests.Session()\n    direct.trust_env = False\n    alive = direct.get(f\"http://127.0.0.1:{guests[0].server_port}/screenshot\", timeout=5).content == PNG\n    guests[0].shutdown(); guests[0].server_close()\n    print(f\"{label:7} proxy={mode:5} NO_PROXY={no_proxy:19} guest alive={alive} proxy hits={Proxy.hits} -> {result}\", flush=True)\n\nfor label, rev in ((\"release\", RELEASE), (\"parent\", PARENT), (\"fix\", FIX)):\n    run(label, rev, \"deny\", \"127.0.0.1\")\n    run(label, rev, \"login\", \"127.0.0.1\")\n    run(label, rev, \"login\", \"example.org\")\n    run(label, rev, \"deny\", \"localhost,127.0.0.1\")\nPY\nOD_REPRO\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/949",
+  "verdict_at": "2026-12-22T08:41:45Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/949",
+    "reported_at": "2026-12-22T08:40:06Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 949,
+    "merge_commit": "871a04d38939dc97306fc5d12d157decc58cd23e"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "desktop_env/providers/docker/provider.py",
+      "line": 106,
+      "text": "        url = f\"http://localhost:{self.server_port}/screenshot\""
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "desktop_env/providers/docker/provider.py",
+      "line": 110,
+      "text": "                response = requests.get(url, timeout=(10, 10))"
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "desktop_env/providers/docker/provider.py",
+      "line": 112,
+      "text": "                    return True"
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "desktop_env/providers/docker/provider.py",
+      "line": 113,
+      "text": "                detail = f\"HTTP {response.status_code}\""
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "desktop_env/providers/docker/provider.py",
+      "line": 121,
+      "text": "            f\"Docker guest did not respond with HTTP 200 at {url} within {timeout}s. \""
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "desktop_env/providers/docker/provider.py",
+      "line": 122,
+      "text": "            f\"Last result: {detail}. Check guest boot and port forwarding. \""
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "desktop_env/providers/docker/provider.py",
+      "line": 212,
+      "text": "            # Wait for VM to be ready"
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "desktop_env/providers/docker/provider.py",
+      "line": 231,
+      "text": "        return f\"localhost:{self.server_port}:{self.chromium_port}:{self.vnc_port}:{self.vlc_port}\""
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "scripts/validate_docker_capabilities_runtime.py",
+      "line": 42,
+      "text": "    base = f'http://localhost:{provider.server_port}'"
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "scripts/validate_docker_capabilities_runtime.py",
+      "line": 80,
+      "text": "        response = requests.get(f'http://localhost:{host_port}/probe', timeout=15)"
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "scripts/validate_docker_capabilities_runtime.py",
+      "line": 84,
+      "text": "    vnc = requests.get(f'http://localhost:{provider.vnc_port}/', timeout=15)"
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "tests/test_docker_provider_capabilities.py",
+      "line": 378,
+      "text": "    (Mock(status_code=200), None),"
+    }
+  ],
+  "issue_threads_open": true
+}

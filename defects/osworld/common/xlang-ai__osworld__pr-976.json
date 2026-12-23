@@ -1,0 +1,182 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-976",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld's VMware manager reuses a free guest without checking its OS, so a Windows run can get an Ubuntu VM and vice versa",
+  "summary": "In the OSWorld source released with desktop-env 1.0.3, the VMware manager returned the first free VM in its registry and ignored the requested guest OS. On a host whose pool held a free guest of the other OS, a Windows run could be given an Ubuntu VM, or an Ubuntu run a Windows VM. Merged PR #976 skips managed guests of the other OS and installs a matching one when none is free.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/976",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/976",
+    "https://github.com/xlang-ai/OSWorld/commit/52a59616b00dcd6af99fe1b97bbad32a65f6bd3b",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/vmware/manager.py#L361-L460",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/vmware/provider.py#L47",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L175-L215",
+    "https://github.com/xlang-ai/OSWorld/tree/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples_windows",
+    "https://github.com/xlang-ai/OSWorld/blob/367ed4272934b80452ecd28ba5dc4c5ccc015053/desktop_env/providers/vmware/manager.py",
+    "https://github.com/xlang-ai/OSWorld/blob/52a59616b00dcd6af99fe1b97bbad32a65f6bd3b/desktop_env/providers/vmware/manager.py",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/issues/99",
+    "https://github.com/xlang-ai/OSWorld/issues/180",
+    "https://github.com/xlang-ai/OSWorld/issues/163",
+    "https://github.com/xlang-ai/OSWorld/issues/332"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T10:32:13Z",
+  "last_reviewed_at": "2026-12-23T01:22:05Z",
+  "decision_note": "The desktop-env 1.0.3 release is built from commit 9d6f711d. There, VMwareVMManager.get_vm_path receives os_type but returns the first registry entry marked free, and uses os_type only when it has to install a new guest. DesktopEnv calls it whenever no VM path is given and boots the returned path; the VMware provider's start_emulator accepts os_type but does not use it. The release ships Windows tasks (evaluation_examples/examples_windows) and a Windows VMware image URL, so one pool can hold both guest types. The allocator is shared by all tasks run on the VMware provider. PR #976, written and merged by a repository member as commit 52a59616, skips generated guest names of the other OS. It is on the default branch and later than the latest release.\n\nReproduction: the script runs the unmodified get_vm_path from the release, the parent of the fix (367ed427) and the fix on empty placeholder VMX files. Only _install_vm is replaced, so that nothing is downloaded.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12-slim bash -s <<'EOF'\npip install -q --root-user-action=ignore --disable-pip-version-check filelock psutil requests tqdm\ncat > /tmp/check.py <<'PY'\nimport os, pathlib, sys, tempfile\nsys.path.insert(0, sys.argv[1])\nfrom desktop_env.providers.vmware import manager as m\nos.chdir(tempfile.mkdtemp())\nclass Install(Exception): pass\ndef install(name, *a, **k): raise Install(name)\nm._install_vm = install\ndef guest(name):\n    p = pathlib.Path(m.VMS_DIR, name, name + \".vmx\"); p.parent.mkdir(parents=True, exist_ok=True); p.touch(); return str(p)\ndef ask(os_type, free):\n    pathlib.Path(m.REGISTRY_PATH).write_text(\"\".join(f\"{p}|free\\n\" for p in free))\n    m.VMwareVMManager.checked_and_cleaned = False\n    try: return m.VMwareVMManager().get_vm_path(os_type)\n    except Install as e: return f\"installs new guest {e}\"\nfor os_type, names in [(\"Windows\", [\"Ubuntu0\", \"Windows0\"]), (\"Ubuntu\", [\"Windows0\", \"Ubuntu0\"]), (\"Windows\", [\"Ubuntu0\"]), (\"Ubuntu\", [\"Windows0\"])]:\n    print(os_type, \"requested, free pool\", names, \"->\", ask(os_type, [guest(n) for n in names]))\nfiles = [guest(\"Ubuntu0\"), guest(\"Windows0\")]\nask(\"Ubuntu\", [])\nprint(\"VMX files left after an empty registry:\", [f for f in files if os.path.exists(f)])\nPY\nfor c in 9d6f711d234b84cbff1b5199211610baa03b000c 367ed4272934b80452ecd28ba5dc4c5ccc015053 52a59616b00dcd6af99fe1b97bbad32a65f6bd3b; do\n  mkdir /tmp/$c\n  python -c \"import sys,urllib.request as u;sys.stdout.buffer.write(u.urlopen('https://github.com/xlang-ai/OSWorld/archive/$c.tar.gz').read())\" | tar xz -C /tmp/$c --strip-components=1\n  echo \"== $c\"; python /tmp/check.py /tmp/$c\ndone\nEOF\n```\n\nObserved, one run of this deterministic check: the release and the parent returned Ubuntu0 for a Windows request and Windows0 for an Ubuntu request, both when a matching guest was also free (listed second) and when it was not. The fix returned the matching guest, or went on to install a new one when none was free. This matches the claim. No benchmark tasks were sampled. No VMware host was used, so the task failure that follows from booting the wrong guest was not observed.\n\nThe PR also stops cleanup from deleting directories under the VM pool that the registry does not list. The same run confirmed that behavior: with an empty registry, the release and the parent deleted both guests' VMX files and the fix kept them. It costs the user local files and a new guest installation but does not by itself change a task or its score.\n\nNo other OSWorld record has this root cause. Issue #332 is about concurrent workers choosing the same new VM name, and issue #163 is about the runner hard-coding the Ubuntu task tree. The PR references issues #180 and #99, but neither thread reports a guest of the wrong OS being reused.",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/976",
+  "verdict_at": "2026-12-22T10:47:40Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/976",
+    "reported_at": "2026-12-22T10:32:13Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 976,
+    "merge_commit": "52a59616b00dcd6af99fe1b97bbad32a65f6bd3b"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 315,
+      "text": "            vm_paths = []"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 325,
+      "text": "                            vm_paths.append(vm_path)"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 332,
+      "text": "                    vm_paths.append(vm_path)"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 344,
+      "text": "            # Check and clean on the files inside vms_dir, delete the unregistered ones"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 346,
+      "text": "            vm_names = os.listdir(vms_dir)"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 347,
+      "text": "            for vm_name in vm_names:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 348,
+      "text": "                # Leave downloaded archives and other regular files alone."
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 349,
+      "text": "                if not os.path.isdir(os.path.join(vms_dir, vm_name)):"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 351,
+      "text": ""
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 352,
+      "text": "                flag = True"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 353,
+      "text": "                for vm_path in vm_paths:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 354,
+      "text": "                    if vm_name + \".vmx\" in vm_path:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 355,
+      "text": "                        flag = False"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 356,
+      "text": "                if flag:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 357,
+      "text": "                    shutil.rmtree(os.path.join(vms_dir, vm_name))"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 385,
+      "text": "            free_vms_paths = self._list_free_vms()"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 386,
+      "text": "            if free_vms_paths:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 387,
+      "text": "                chosen_vm_path = free_vms_paths[0][0]"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 401,
+      "text": "        try:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 402,
+      "text": "            new_vm_path = _install_vm("
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "tests/test_vmware_allocation.py",
+      "line": 58,
+      "text": "    assert not pool[0].registry_path.read_text()"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "tests/test_vmware_allocation.py",
+      "line": 60,
+      "text": "    pool[0].registry_path.write_text(f\"{incomplete}|installing:0\\n\")"
+    }
+  ],
+  "issue_threads_open": true
+}

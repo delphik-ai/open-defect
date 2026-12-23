@@ -1,0 +1,110 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-952",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "task_names": [
+    "gimp/d52d6308-ec58-42b7-a2c9-de80e4837b2b"
+  ],
+  "resolution": "fixed",
+  "title": "OSWorld's GIMP Hide Docks task scores a correct submission 0 when the sessionrc download fails",
+  "summary": "The GIMP Hide Docks task grades a sessionrc file downloaded from the guest. In desktop-env 1.0.3, a failed download returns no file and is scored as an ordinary 0, even if the docks were hidden. PR #952 makes a failed or empty download raise an error for this task instead of producing a score.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/952",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/952",
+    "https://github.com/xlang-ai/OSWorld/commit/67810a8deed9573da06f252bf3cab775323378ae",
+    "https://github.com/xlang-ai/OSWorld/issues/831",
+    "https://github.com/xlang-ai/OSWorld/issues/831#issuecomment-7876948933",
+    "https://github.com/xlang-ai/OSWorld/pull/832",
+    "https://github.com/xlang-ai/OSWorld/pull/908",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L54",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/gimp.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/gimp.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/python.py#L221",
+    "https://github.com/xlang-ai/OSWorld/blob/016c51ede2cbfcbfe0ccf1082effca456237cb50/evaluation_examples/examples/gimp/d52d6308-ec58-42b7-a2c9-de80e4837b2b.json",
+    "https://github.com/xlang-ai/OSWorld/blob/016c51ede2cbfcbfe0ccf1082effca456237cb50/desktop_env/evaluators/getters/gimp.py",
+    "https://github.com/xlang-ai/OSWorld/blob/016c51ede2cbfcbfe0ccf1082effca456237cb50/desktop_env/evaluators/metrics/gimp.py",
+    "https://github.com/xlang-ai/OSWorld/blob/016c51ede2cbfcbfe0ccf1082effca456237cb50/desktop_env/controllers/quit_gimp.py",
+    "https://github.com/xlang-ai/OSWorld/blob/67810a8deed9573da06f252bf3cab775323378ae/evaluation_examples/examples/gimp/d52d6308-ec58-42b7-a2c9-de80e4837b2b.json",
+    "https://github.com/xlang-ai/OSWorld/blob/67810a8deed9573da06f252bf3cab775323378ae/desktop_env/evaluators/getters/gimp.py",
+    "https://github.com/xlang-ai/OSWorld/blob/67810a8deed9573da06f252bf3cab775323378ae/desktop_env/evaluators/metrics/gimp.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T08:41:28Z",
+  "last_reviewed_at": "2026-12-23T01:12:39Z",
+  "decision_note": "The affected task is `gimp/d52d6308-ec58-42b7-a2c9-de80e4837b2b` (Hide Docks), which is in the desktop-env 1.0.3 task list (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L54).\n\nDefect: the task grades GIMP's sessionrc, which the evaluator downloads from the guest. In the release, PythonController.get_file returns None once its retries fail, get_gimp_config_file passes that None on (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/gimp.py), and check_config_status turns None into 0 (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/gimp.py). A correct submission whose file transfer fails therefore gets the same 0 as a wrong setting.\n\nThis is separate from two other defects in this task. PR #832 concerns the quit shortcut being swallowed by a menu, so sessionrc is stale; PR #908 fixed it, and the transfer path was still unchanged at the parent of PR #952. Issue #831 concerns the instruction naming only the left dock; PR #952 leaves that wording and scoring rule alone.\n\nFix: maintainer Timothyxxx merged PR #952 on 2026-12-22 (https://github.com/xlang-ai/OSWorld/commit/67810a8deed9573da06f252bf3cab775323378ae). It adds an opt-in `required` flag that makes a failed or empty download raise, and sets it for this task. The default branch at 61d031b59b60e8fa350181fbcb522d116552a789 keeps it. No tagged release contains the fix yet. The three gimprc tasks that use the same getter do not opt in.\n\nReproduction of the transfer failure in a clean container: get_file, the getter and the metric were loaded unmodified from three revisions and run against a local HTTP server holding a correct `(hide-docks yes)` file. At 1.0.3 and at the parent of the fix, HTTP 200 scored 1 and HTTP 500 scored 0. At the fix commit, HTTP 200 scored 1 and HTTP 500 raised HTTPError. This matches the PR's claim. The HTTP 500 is simulated: the OSWorld guest was not booted, and how often real guests fail this way was not measured.\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.11-slim bash -s <<'EOF_REPRO'\nset -e\npip install -q requests >/dev/null 2>&1\ncat > /tmp/t.py <<'P'\nimport ast,sys,types,logging,os,json,threading,tempfile,time,urllib.request,http.server\nfrom typing import *\nimport requests\nSTATUS=200; BODY=b\"(hide-docks yes)\\n\"\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_POST(s):\n        s.rfile.read(int(s.headers.get('content-length',0)))\n        s.send_response(STATUS); b=BODY if STATUS==200 else b''; s.send_header('content-length',str(len(b))); s.end_headers(); s.wfile.write(b)\n    def log_message(s,*a): pass\nsrv=http.server.ThreadingHTTPServer(('127.0.0.1',0),H); threading.Thread(target=srv.serve_forever,daemon=True).start()\nbase='https://raw.githubusercontent.com/xlang-ai/OSWorld/'\ndef get(r,p): return urllib.request.urlopen(base+r+'/'+p).read().decode()\ndef func(src,name,g):\n    n=[x for x in ast.walk(ast.parse(src)) if isinstance(x,ast.FunctionDef) and x.name==name][0]\n    exec(compile(ast.Module([n],[]),name,'exec'),g); return g[name]\nT='evaluation_examples/examples/gimp/d52d6308-ec58-42b7-a2c9-de80e4837b2b.json'\nfor label,r in (('v1.0.3','9d6f711d234b84cbff1b5199211610baa03b000c'),('pre-952','016c51ede2cbfcbfe0ccf1082effca456237cb50'),('post-952','67810a8deed9573da06f252bf3cab775323378ae')):\n    g=dict(globals(),logger=logging.getLogger('x')); logging.disable(50)\n    gf=func(get(r,'desktop_env/controllers/python.py'),'get_file',g)\n    getter=func(get(r,'desktop_env/evaluators/getters/gimp.py'),'get_gimp_config_file',g)\n    metric=func(get(r,'desktop_env/evaluators/metrics/gimp.py'),'check_config_status',g)\n    ev=json.loads(get(r,T))['evaluator']\n    c=types.SimpleNamespace(http_server=f'http://127.0.0.1:{srv.server_port}',retry_times=3,retry_interval=0.1,request_timeout=5)\n    c.get_file=types.MethodType(gf,c); c.execute_python_command=lambda *_:{'output':'/guest/sessionrc\\n'}\n    env=types.SimpleNamespace(vm_platform='Linux',cache_dir=tempfile.mkdtemp(),controller=c)\n    for STATUS in (200,500):\n        try: s=metric(getter(env,ev['result']),ev['expected']['rules'])\n        except Exception as e: s=type(e).__name__+': '+str(e)[:60]\n        print(label,'file endpoint HTTP',STATUS,'->',s)\nP\npython3 /tmp/t.py\nEOF_REPRO\n```\n\nParser change (not part of the defect): the PR also skips lines with no tokens, such as a standalone closing parenthesis. The old parser does raise IndexError on a synthetic file with such a line. GIMP was not seen writing one: sessionrc files saved by GIMP 2.10.30 in ubuntu:22.04, with docks at their default, hidden and shown again, had no such lines, and the old and new parsers gave the same scores (0, 1, 0). The PR's own guest run also scored 1 and 0 as expected. That part is hardening. The check was run with:\n\n```sh\ndocker run --rm -i --platform linux/amd64 ubuntu:22.04 bash -s <<'EOF_GIMP'\nset -e\nexport DEBIAN_FRONTEND=noninteractive\n(apt-get update && apt-get install -y gimp xvfb openbox xdotool python3-pip curl python3-tk python3-dev scrot) >/tmp/apt.log 2>&1 || { tail /tmp/apt.log; exit 9; }\ngimp --version\nfor r in 67810a8deed9573da06f252bf3cab775323378ae 016c51ede2cbfcbfe0ccf1082effca456237cb50; do\n curl -fsSL https://raw.githubusercontent.com/xlang-ai/OSWorld/$r/desktop_env/evaluators/metrics/gimp.py -o /tmp/$r.py; done\ncat > /tmp/score.py <<'P'\nimport ast,sys\ndef load(r):\n    t=ast.parse(open(f'/tmp/{r}.py').read()); n=[x for x in t.body if isinstance(x,ast.FunctionDef) and x.name=='check_config_status']\n    g={}; exec(compile(ast.Module(n,[]),r,'exec'),g); return g['check_config_status']\nfor name,r in (('pre','016c51ede2cbfcbfe0ccf1082effca456237cb50'),('post','67810a8deed9573da06f252bf3cab775323378ae')):\n    try: s=load(r)(sys.argv[1],{'key':sys.argv[2],'value':sys.argv[3]})\n    except Exception as e: s=repr(e)\n    print(sys.argv[4],name,s)\nbad=[(i,l) for i,l in enumerate(open(sys.argv[1]),1) if not l.startswith('#') and l!='\\n' and not l.strip().lstrip('(').rstrip(')\\n').split()]\nprint(sys.argv[4],'structural-only lines:',bad)\nP\nXvfb :1 -screen 0 1920x1080x24 >/dev/null 2>&1 & export DISPLAY=:1; sleep 2; openbox >/dev/null 2>&1 & sleep 1\nS=~/.config/GIMP/2.10/sessionrc\nstart(){ gimp >/tmp/gimp.log 2>&1 & for i in $(seq 90); do W=$(xdotool search --onlyvisible --name 'GNU Image Manipulation Program' 2>/dev/null|tail -1)||true; [ -n \"$W\" ] && break; sleep 1; done; sleep 8; xdotool windowactivate --sync $W || true; }\nquit(){ xdotool key ctrl+q; for i in $(seq 30); do pgrep -x 'gimp(-2\\.10)?' >/dev/null || return 0; sleep 1; done; echo \"gimp still running\"; }\nstart; quit; ls -l $S; python3 /tmp/score.py $S hide-docks yes default\nstart; xdotool key Tab; sleep 2; quit; python3 /tmp/score.py $S hide-docks yes hidden\nstart; xdotool key Tab; sleep 2; quit; python3 /tmp/score.py $S hide-docks yes shown-again\nG=~/.config/GIMP/2.10/gimprc; [ -f $G ] && python3 /tmp/score.py $G theme '\"Light\"' gimprc || true\necho ---; cat $S\nprintf '(session-info \"window\"\\n  (position 1 2)\\n)\\n(hide-docks yes)\\n' >/tmp/synth; python3 /tmp/score.py /tmp/synth hide-docks yes synthetic\nEOF_GIMP\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/952",
+  "verdict_at": "2026-12-22T08:53:05Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/952",
+    "reported_at": "2026-12-22T08:41:28Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 952,
+    "merge_commit": "67810a8deed9573da06f252bf3cab775323378ae"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "desktop_env/evaluators/getters/gimp.py",
+      "line": 3,
+      "text": "from typing import Dict"
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "desktop_env/evaluators/getters/gimp.py",
+      "line": 8,
+      "text": "def get_gimp_config_file(env, config: Dict[str, str]):"
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "desktop_env/evaluators/getters/gimp.py",
+      "line": 29,
+      "text": "    content = env.controller.get_file(config_path)"
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "desktop_env/evaluators/getters/gimp.py",
+      "line": 30,
+      "text": ""
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "desktop_env/evaluators/getters/gimp.py",
+      "line": 31,
+      "text": "    if not content:"
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "desktop_env/evaluators/getters/gimp.py",
+      "line": 32,
+      "text": "        logger.error(\"Failed to get GIMP config file.\")"
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "desktop_env/evaluators/getters/gimp.py",
+      "line": 33,
+      "text": "        return None"
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "evaluation_examples/examples/gimp/d52d6308-ec58-42b7-a2c9-de80e4837b2b.json",
+      "line": 47,
+      "text": "}"
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "tests/test_gimp_evaluator_boundaries.py",
+      "line": 7,
+      "text": "from unittest.mock import patch"
+    }
+  ],
+  "issue_threads_open": true
+}

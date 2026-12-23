@@ -1,0 +1,38 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mle-bench__openai__mle-bench__pr-170",
+  "benchmark_name": "mle-bench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "Runner extracts agent output archives without checking members, so links and paths can escape the run directory and a linked answer file can be graded",
+  "summary": "The MLE-bench runner unpacks the agent's submission, logs and code archives with tarfile.extractall and no member checks. On Python 3.11, archive entries can write outside the run directory or replace the runner's run.log, and a submission.csv that is a symlink to the host's private answers is restored and graded as a perfect score. Python 3.14's default filter blocks the link and the outside path but not the run.log overwrite. PR #170, which validates every entry, is open.",
+  "canonical_source_url": "https://github.com/openai/mle-bench/pull/170",
+  "evidence_urls": [
+    "https://github.com/openai/mle-bench/pull/170",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/utils.py#L86",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/utils.py#L108",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/run.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/entrypoint.sh#L14",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/make_submission.py#L33",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/pyproject.toml#L8",
+    "https://github.com/openai/mle-bench/blob/5248565bde56a1be03dd709b6f82a50eb13332df/environment/output.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T19:22:56Z",
+  "last_reviewed_at": "2026-12-23T01:50:27Z",
+  "decision_note": "PR #170, opened by a repository collaborator, concerns the shared runner in openai/mle-bench. No other mle-bench record has this root cause. The PR is open and unmerged, and the default branch (3f3a50b) still has the code.\n\nSource: save_output (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/run.py) copies /home/submission, /home/logs and /home/code out of the agent container. Both extraction functions call tar.extractall(path=local_dir) with no filter and no member checks (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/utils.py#L86 for Sysbox, https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/utils.py#L108 for Docker). The project supports Python >=3.11 (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/pyproject.toml#L8). Python 3.11 to 3.13 extract with full trust by default; 3.14 defaults to the 'data' filter. The agent runs as nonroot, but the entrypoint makes everything under /home except /home/data writable to it (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/entrypoint.sh#L14), so it controls these directories. The grading input is then read from <run dir>/submission/submission.csv (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/make_submission.py#L33), and grade_csv follows links (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade.py).\n\nReproduction (the repository's own extraction code was run in a python container with a mocked container object that returns the archive). Command:\n\n```bash\ndocker run --rm -i python:3.11 bash -s <<'EOF'\ngit clone -q --filter=blob:none --no-checkout https://github.com/openai/mle-bench /m && cd /m && git checkout -q 3f3a50b15ed3a7362562dd3153bae373dde8f4d5 -- environment mlebench/*.py && pip install -q docker pandas pyyaml py7zr tqdm appdirs diskcache tenacity 2>/dev/null; mkdir -p /host/run /home/submission; echo secret > /host/answers.csv; ln -s /host/answers.csv /home/submission/submission.csv\npython - <<'P'\nimport io, subprocess, tarfile\nfrom pathlib import Path\nfrom unittest.mock import Mock\nfrom environment.utils import extract_from_container as x\nrun = Path(\"/host/run\")\ndef go(data, p): x(Mock(get_archive=lambda _: (iter([data]), {})), p, run)\ngo(subprocess.check_output([\"tar\", \"cf\", \"-\", \"-C\", \"/home\", \"submission\"]), \"/home/submission\")\nb = io.BytesIO(); t = tarfile.open(fileobj=b, mode=\"w\"); i = tarfile.TarInfo(\"../outside.txt\"); i.size = 5; t.addfile(i, io.BytesIO(b\"agent\")); t.close()\ngo(b.getvalue(), \"/home/logs\")\nprint(\"submission.csv ->\", (run/\"submission/submission.csv\").readlink(), (run/\"submission/submission.csv\").read_text().strip())\nprint(\"written outside run dir:\", Path(\"/host/outside.txt\").exists())\nP\nEOF\n```\n\nObserved: \"submission.csv -> /host/answers.csv secret\" and \"written outside run dir: True\".\n\nA longer run called save_output through both the Sysbox and the Docker branch, with synthetic answers for random-acts-of-pizza:\n- Python 3.11, default branch: a submission.csv that is a symlink to the host's private test.csv, archived with real tar, was restored as a link, and grade_csv returned valid, score 1.0, gold. A crafted ../outside.txt entry was written outside the run directory. A crafted run.log entry replaced the runner's run.log.\n- Python 3.14, default branch: the absolute link and the ../ entry were refused, but run.log was still replaced. The extraction error was only logged, and save_output returned normally.\n- PR head (5248565), Docker branch: the symlink was rejected with ValueError and no submission was graded. The PR's handling of the other two cases was read in the diff (https://github.com/openai/mle-bench/blob/5248565bde56a1be03dd709b6f82a50eb13332df/environment/output.py) and not separately confirmed by this run.\n\nLimits: no live Docker or Sysbox agent container was used. The symlink case needs only an ordinary link in a directory the agent can write, plus the host path of the answers. The ../ and run.log cases used crafted archives; how an unprivileged agent would get such entries into the archive was not reproduced. The observed behavior matches the PR's claim that the runner unpacks agent output without checking where it lands.",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/openai/mle-bench/pull/170",
+  "verdict_at": "2026-12-22T19:22:56Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "danibalcells-openai",
+    "association": "COLLABORATOR",
+    "source_url": "https://github.com/openai/mle-bench/pull/170",
+    "reported_at": "2026-12-22T19:22:56Z"
+  },
+  "issue_threads_open": null
+}

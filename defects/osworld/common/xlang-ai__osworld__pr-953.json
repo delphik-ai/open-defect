@@ -1,0 +1,192 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-953",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld VMware provisioning fails on a single connection reset, hangs on a stalled download and cannot reuse a cached guest archive offline",
+  "summary": "In the OSWorld source released with desktop-env 1.0.3, the VMware manager contacted the download server even when the complete guest ZIP was already on disk, so provisioning failed if the server was unreachable. A connection reset on the initial request aborted setup without a retry, a stalled transfer waited with no timeout, and HTTP 416 on a stale file was treated as a finished download, which ended in BadZipFile. Merged PR #953 reuses a complete local ZIP without a request, adds timeouts and up to three attempts, and restarts stale downloads.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/953",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/953",
+    "https://github.com/xlang-ai/OSWorld/commit/545312de04d0053da55c147988c8c8352b9713db",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/vmware/manager.py#L119-L187",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L176-L182",
+    "https://github.com/xlang-ai/OSWorld/blob/fc85e11ff87d9f257ef30c14a4dd318fcf20556b/desktop_env/providers/vmware/manager.py#L138-L196",
+    "https://github.com/xlang-ai/OSWorld/blob/545312de04d0053da55c147988c8c8352b9713db/desktop_env/providers/vmware/manager.py#L138-L203",
+    "https://github.com/xlang-ai/OSWorld/blob/545312de04d0053da55c147988c8c8352b9713db/tests/test_vmware_provisioning.py",
+    "https://github.com/xlang-ai/OSWorld/issues/102",
+    "https://github.com/xlang-ai/OSWorld/issues/102#issuecomment-2476186629",
+    "https://github.com/xlang-ai/OSWorld/pull/909"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T08:43:05Z",
+  "last_reviewed_at": "2026-12-23T01:16:18Z",
+  "decision_note": "The desktop-env 1.0.3 release is built from commit 9d6f711d. There, _install_vm in the VMware manager always sends a request before using a cached ZIP, sends it outside the try block that handles transfer errors, sets no timeout, and treats HTTP 416 as a finished download. DesktopEnv calls this manager whenever no VM path is given, for every task run on the VMware provider. The download loop was still the same at the parent of the fix, fc85e11f. PR #953, written and merged by a repository member as commit 545312de, is on the default branch and later than the latest release.\n\nReproduction: the script below runs the unmodified _install_vm from the release, the parent of the fix and the fix, up to the end of archive extraction, against a local HTTP server and a synthetic 4 MiB guest ZIP. The release and the parent gave the same results.\n- Complete cached ZIP, endpoint resetting connections: release raised ConnectionError; fix extracted it with no request.\n- First request reset: release raised ConnectionError after one request; fix succeeded on the second.\n- Stale file longer than the archive, answered with 416: release raised BadZipFile; fix downloaded the archive again.\n- Transfer stalled halfway: release was still waiting when stopped after 45 seconds (the parent also after 180 seconds in a separate run); fix timed out and resumed. The script divides any timeout the source sets by 10; with the real 120-second read timeout the fix recovered in 121 seconds.\n- Partial file and a server that ignores Range: release appended the full archive to the partial file, leaving a wrong ZIP, but Python still extracted the correct guest file. This part of the claim did not cause a failure here.\n- Transfer dropped halfway: release already resumed correctly, so this case is not part of the defect.\nThis matches the claim except for the last two points. No VMware guest was booted and no benchmark task was run.\n\nRelated reports have other causes: PR #909 covers the separate Docker guest manager, issues #27 and #159 cover the choice of guest image, and issue #332 covers parallel workers choosing the same VM. The PR references issue #102, where a follow-up comment shows a connection reset; the PR says it does not address that issue's nested virtualization errors from vmrun.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=2 --memory=2048m python:3.11-bookworm bash -s <<'OD_REPRO'\nset -eu\npython -m pip -q install --root-user-action=ignore requests==2.32.5 tqdm==4.67.1 filelock==3.20.0 psutil==7.1.0\nmkdir -p /w; cd /w\ncat > repro.py <<'PY'\nimport inspect, io, logging, os, socket, struct, subprocess, sys, tempfile, threading, zipfile\nfrom concurrent.futures import ThreadPoolExecutor\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n\nif len(sys.argv) > 1:  # child: run the unmodified _install_vm up to the end of archive extraction\n    url, vms = sys.argv[1:]\n    import desktop_env.providers.vmware.manager as m\n    logging.disable(logging.CRITICAL)\n    class Extracted(Exception): pass\n    def stop(vmx, name):\n        assert os.path.getsize(vmx) == 4 * 1024 * 1024\n        raise Extracted\n    m._update_vm = stop\n    m.UBUNTU_X86_URL = url\n    m.RETRY_INTERVAL = 1\n    get = m.requests.get\n    def scaled(*a, timeout=None, **k):  # shorten a timeout only if the source sets one\n        return get(*a, timeout=timeout and tuple(t / 10 for t in timeout), **k)\n    m.requests.get = scaled\n    args = dict(vm_name=\"Ubuntu0\", vms_dir=vms, os_type=\"Ubuntu\")\n    if \"downloaded_file_name\" in inspect.signature(m._install_vm).parameters:\n        args[\"downloaded_file_name\"] = \"Ubuntu-x86.zip\"\n    try: m._install_vm(**args)\n    except Extracted: print(\"archive extracted\")\n    except Exception as e: print(\"raised\", type(e).__name__)\n    sys.exit()\n\nbuf = io.BytesIO()\nwith zipfile.ZipFile(buf, \"w\") as z: z.writestr(\"Ubuntu.vmx\", os.urandom(4 * 1024 * 1024))\nDATA = buf.getvalue(); HALF = len(DATA) // 2\nclass H(BaseHTTPRequestHandler):\n    def log_message(self, *a): pass\n    def reset(self):\n        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(\"ii\", 1, 0))\n        self.close_connection = True; self.connection.close()\n    def do_GET(self):\n        s = self.server; s.n += 1; first = s.n == 1\n        rng = self.headers.get(\"Range\")\n        if s.mode == \"offline\" or (s.mode == \"reset\" and first): return self.reset()\n        start = int(rng[6:-1]) if rng and s.mode != \"ignore\" else 0\n        if start >= len(DATA):\n            self.send_response(416); self.send_header(\"Content-Length\", \"0\"); self.end_headers(); return\n        self.send_response(206 if start else 200)\n        if start: self.send_header(\"Content-Range\", f\"bytes {start}-{len(DATA)-1}/{len(DATA)}\")\n        self.send_header(\"Content-Length\", str(len(DATA) - start)); self.end_headers()\n        if first and s.mode in (\"drop\", \"stall\"):\n            self.wfile.write(DATA[start:HALF]); self.wfile.flush()\n            if s.mode == \"stall\": s.go.wait(60)\n            self.close_connection = True; return\n        self.wfile.write(DATA[start:])\nclass S(ThreadingHTTPServer):\n    daemon_threads = True\n    def handle_error(self, *a): pass\n\nCASES = [(\"complete cached ZIP, endpoint down\", \"offline\", DATA),\n         (\"first request reset\", \"reset\", None),\n         (\"stale partial file, server answers 416\", \"ok\", b\"x\" * (len(DATA) + 10)),\n         (\"partial file, server ignores Range\", \"ignore\", DATA[:HALF]),\n         (\"transfer dropped halfway\", \"drop\", None),\n         (\"transfer stalls halfway\", \"stall\", None)]\nREVS = [(\"released\", \"9d6f711d234b84cbff1b5199211610baa03b000c\"),\n        (\"parent\", \"fc85e11ff87d9f257ef30c14a4dd318fcf20556b\"),\n        (\"fixed\", \"545312de04d0053da55c147988c8c8352b9713db\")]\ndef run(job):\n    (label, rev), (case, mode, cached) = job\n    s = S((\"127.0.0.1\", 0), H); s.n, s.mode, s.go = 0, mode, threading.Event()\n    threading.Thread(target=s.serve_forever, daemon=True).start()\n    with tempfile.TemporaryDirectory() as d:\n        p = d + \"/Ubuntu-x86.zip\"\n        if cached: open(p, \"wb\").write(cached)\n        try:\n            r = subprocess.run([sys.executable, __file__, f\"http://127.0.0.1:{s.server_port}/Ubuntu-x86.zip\", d],\n                               env={**os.environ, \"PYTHONPATH\": f\"/w/{rev}\"}, cwd=d, capture_output=True, text=True, timeout=45)\n            out = r.stdout.strip() or r.stderr[-300:]\n        except subprocess.TimeoutExpired: out = \"still waiting after 45 s, killed\"\n        s.go.set()\n        same = os.path.exists(p) and open(p, \"rb\").read() == DATA\n    return f\"{label} | {case} | {out} | requests {s.n} | ZIP identical to source: {same}\"\nwith ThreadPoolExecutor(6) as pool:\n    for line in pool.map(run, [(r, c) for r in REVS for c in CASES]): print(line, flush=True)\nPY\nfor c in 9d6f711d234b84cbff1b5199211610baa03b000c fc85e11ff87d9f257ef30c14a4dd318fcf20556b 545312de04d0053da55c147988c8c8352b9713db; do\n  mkdir -p $c/desktop_env/providers/vmware\n  for f in __init__ providers/__init__ providers/base providers/vmware/__init__ providers/vmware/manager providers/vmware/provider; do\n    curl -fsSL https://raw.githubusercontent.com/xlang-ai/OSWorld/$c/desktop_env/$f.py -o $c/desktop_env/$f.py\n  done\ndone\npython repro.py\nOD_REPRO\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/953",
+  "verdict_at": "2026-12-22T08:57:03Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/953",
+    "reported_at": "2026-12-22T08:43:05Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 953,
+    "merge_commit": "545312de04d0053da55c147988c8c8352b9713db"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 138,
+      "text": "def _install_vm(vm_name, vms_dir, os_type, original_vm_name=\"Ubuntu\"):"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 139,
+      "text": "    os.makedirs(vms_dir, exist_ok=True)"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 140,
+      "text": ""
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 141,
+      "text": "    def __download_and_unzip_vm():"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 142,
+      "text": "        # Download the virtual machine image"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 143,
+      "text": "        logger.info(\"Downloading the virtual machine image...\")"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 144,
+      "text": "        downloaded_size = 0"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 145,
+      "text": "        URL = _vm_image_url(os_type)"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 146,
+      "text": ""
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 147,
+      "text": "        # Check for HF_ENDPOINT environment variable and replace domain if set to hf-mirror.com"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 148,
+      "text": "        hf_endpoint = os.environ.get('HF_ENDPOINT')"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 149,
+      "text": "        if hf_endpoint and 'hf-mirror.com' in hf_endpoint:"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 150,
+      "text": "            URL = URL.replace('huggingface.co', 'hf-mirror.com')"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 151,
+      "text": "            logger.info(f\"Using HF mirror: {URL}\")"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 152,
+      "text": "        "
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 153,
+      "text": "        downloaded_file_name = URL.split('/')[-1]"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 154,
+      "text": ""
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 155,
+      "text": "        while True:"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 156,
+      "text": "            downloaded_file_path = os.path.join(vms_dir, downloaded_file_name)"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 157,
+      "text": "            headers = {}"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "tests/test_vmware_provisioning.py",
+      "line": 96,
+      "text": "        patch.object(manager.zipfile, \"ZipFile\"),"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "tests/test_vmware_provisioning.py",
+      "line": 102,
+      "text": "        download.return_value.__enter__.return_value.status_code = 416"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "tests/test_vmware_provisioning.py",
+      "line": 195,
+      "text": "        patch.object(manager.zipfile, \"ZipFile\"),"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "tests/test_vmware_provisioning.py",
+      "line": 202,
+      "text": "        download.return_value.__enter__.return_value.status_code = 416"
+    }
+  ],
+  "issue_threads_open": true
+}

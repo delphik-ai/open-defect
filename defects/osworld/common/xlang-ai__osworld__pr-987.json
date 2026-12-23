@@ -1,0 +1,82 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-987",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld's OpenCUA agent scales normalized coordinates to the resized model image instead of the guest screen",
+  "summary": "The OpenCUA agent shipped with OSWorld multiplies normalized coordinates by the size of the resized model image instead of the guest screen when it runs in its default qwen25 mode. On a 1920x1080 screen a click at the centre lands at (966, 546) instead of (960, 540), and a click at the bottom-right corner falls outside the screen. Merged PR #987 uses the screen size, clamps to valid pixels and adds regression tests.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/987",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/987",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_opencua.py#L106-L113",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_opencua.py#L256-L283",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/opencua/opencua_agent.py#L99-L119",
+    "https://github.com/xlang-ai/OSWorld/commit/8a6bf551030d5bfc736a382afc56df286c0161d9",
+    "https://github.com/xlang-ai/OSWorld/blob/8a6bf551030d5bfc736a382afc56df286c0161d9/mm_agents/opencua/opencua_agent.py#L112-L140",
+    "https://github.com/xlang-ai/OSWorld/blob/8a6bf551030d5bfc736a382afc56df286c0161d9/tests/test_opencua_and_anthropic_contracts.py#L240-L245",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/mm_agents/evocua/utils.py#L163-L175",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/mm_agents/opencua_agent.py#L246-L264",
+    "https://github.com/xlang-ai/OSWorld/issues/381",
+    "https://github.com/xlang-ai/OSWorld/issues/852",
+    "https://github.com/xlang-ai/OSWorld/issues/859",
+    "https://github.com/xlang-ai/OSWorld/issues/862",
+    "https://github.com/xlang-ai/OSWorld/pull/913"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T10:42:31Z",
+  "last_reviewed_at": "2026-12-23T01:29:08Z",
+  "decision_note": "The desktop-env-v1.0.3 source release ships scripts/python/run_multienv_opencua.py, which runs OpenCUAAgent on an OSWorld task list (test_nogdrive.json by default) with --coordinate_type qwen25 as the default. In that mode the agent accepts a pair between 0 and 1 and labels it \"already normalized\", but multiplies it by the dimensions of the smart-resized model image (1932x1092 for a 1920x1080 screen) and returns the result as a screen position. The click is therefore off target, and at the right and bottom edges it falls outside the screen. This is in the shared agent, not in one task.\n\nMaintainer Timothyxxx wrote and merged PR #987 (commit 8a6bf551), which multiplies by the guest screen size, clamps to the last valid pixel and adds regression tests. The fix is on the default branch and postdates the 1.0.3 release.\n\nLimits: only normalized replies in qwen25 mode are affected. Pixel coordinates in the resized image, the form this mode is meant for, were already projected correctly. The size of the error is small: 6 pixels per axis at the centre of a 1920x1080 screen and 12 at the far corner. How often a model returns normalized pairs in this mode, and the effect on scores, were not measured. The PR makes no claim about scores either.\n\nCommit 8a6bf551 fixes the OpenCUA agent. The EvoCUA agent has its own copy of the same projection in mm_agents/evocua/utils.py, and it is still unfixed on the default branch at 61d031b5; no thread about it was found. The OpenCUA agent in OSWorld V2.1 already multiplies by the screen size, so it does not have this error, though it does not clamp 1.0 to the last pixel.\n\nOther records have different causes: issue #852 is the model-type mismatch and scroll direction in the UI-TARS v2 agent, issue #859 is absolute pixels treated as normalized in the Kimi agent, and PR #913 is the spurious FAIL in this OpenCUA agent. Issue #862 also mentions this projection function, but for its missing relative1000 and absolute branches. Issue #381, which the PR references, is a report about OpenCUA-32B model output and serving.\n\nReproduction: the projection functions were run in a python:3.12-bookworm container at the release commit, the parent of the fix and the fix commit. At the release and the parent, (0.5, 0.5) gave (966, 546) on 1920x1080 and (686, 378) on 1366x768, and (1.0, 1.0) gave (1932, 1092) and (1372, 756). At the fix commit the results were (960, 540), (683, 384), (1919, 1079) and (1365, 767). The pixel pair (966, 546) gave (960, 540) at all three commits. This matches the claim. EvoCUA on the default branch gave the same wrong values as the release. No live model or desktop VM was run. No Harbor run was used.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2048m python:3.12-bookworm bash -s <<'OD_OPENCUA'\nset -eu\npip -q install loguru httpx backoff pillow requests 2>&1 | grep -v notice || true\npython - <<'PY'\nimport sys, types\nfrom urllib.request import urlopen\nfrom loguru import logger\nlogger.remove()\nraw = \"https://raw.githubusercontent.com/xlang-ai/\"\nMAIN = \"61d031b59b60e8fa350181fbcb522d116552a789\"\ndef load(repo, sha, path, name):\n    m = types.ModuleType(name); sys.modules[name] = m\n    exec(compile(urlopen(f\"{raw}{repo}/{sha}/{path}\").read(), path, \"exec\"), m.__dict__)\n    return m\ndef show(label, project):\n    for w, h in [(1920, 1080), (1366, 768)]:\n        for x, y in [(0.5, 0.5), (0.9, 0.9), (1.0, 1.0)]:\n            print(label, f\"{w}x{h}\", (x, y), project(f\"pyautogui.click(x={x}, y={y})\", w, h, \"qwen25\"), flush=True)\n    print(label, \"1920x1080 (966, 546)\", project(\"pyautogui.click(x=966, y=546)\", 1920, 1080, \"qwen25\"), flush=True)\nfor p in (\"mm_agents\", \"mm_agents.opencua\", \"mm_agents.utils\"):\n    sys.modules[p] = types.ModuleType(p); sys.modules[p].__path__ = []\nfor label, sha in [(\"release-1.0.3\", \"9d6f711d234b84cbff1b5199211610baa03b000c\"),\n                   (\"fix-parent\", \"17d36b0b609b62fb86f88b2f7072fa42428c480b\"),\n                   (\"fix\", \"8a6bf551030d5bfc736a382afc56df286c0161d9\")]:\n    for f in (\"utils\", \"prompts\"):\n        load(\"OSWorld\", sha, f\"mm_agents/opencua/{f}.py\", f\"mm_agents.opencua.{f}\")\n    show(label, load(\"OSWorld\", sha, \"mm_agents/opencua/opencua_agent.py\", \"opencua_agent\").project_coordinate_to_absolute_scale)\nload(\"OSWorld\", MAIN, \"mm_agents/utils/qwen_vl_utils.py\", \"mm_agents.utils.qwen_vl_utils\")\nshow(\"evocua-main\", load(\"OSWorld\", MAIN, \"mm_agents/evocua/utils.py\", \"evocua_utils\").project_coordinate_to_absolute_scale)\nshow(\"osworld-v2.1\", load(\"OSWorld-V2\", \"3d778a3c9a34a079316f70df023b166700445792\", \"mm_agents/opencua_agent.py\", \"opencua_v2\").project_coordinate_to_absolute_scale)\nPY\nOD_OPENCUA\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/987",
+  "verdict_at": "2026-12-22T10:45:07Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/987",
+    "reported_at": "2026-12-22T10:42:31Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 987,
+    "merge_commit": "8a6bf551030d5bfc736a382afc56df286c0161d9"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "29411a257d42ae6048dfaff464eb63cdeefd132e",
+      "path": "mm_agents/opencua/opencua_agent.py",
+      "line": 113,
+      "text": "        if coordinate_type == \"relative\":"
+    },
+    {
+      "commit": "29411a257d42ae6048dfaff464eb63cdeefd132e",
+      "path": "mm_agents/opencua/opencua_agent.py",
+      "line": 114,
+      "text": "            return int(round(x * screen_width)), int(round(y * screen_height))"
+    },
+    {
+      "commit": "29411a257d42ae6048dfaff464eb63cdeefd132e",
+      "path": "mm_agents/opencua/opencua_agent.py",
+      "line": 133,
+      "text": "            if 0 <= x <= 1 and 0 <= y <= 1:"
+    },
+    {
+      "commit": "29411a257d42ae6048dfaff464eb63cdeefd132e",
+      "path": "mm_agents/opencua/opencua_agent.py",
+      "line": 134,
+      "text": "                # If already normalized, treat like \"relative\""
+    },
+    {
+      "commit": "29411a257d42ae6048dfaff464eb63cdeefd132e",
+      "path": "mm_agents/opencua/opencua_agent.py",
+      "line": 135,
+      "text": "                return int(round(x * width)), int(round(y * height))"
+    }
+  ],
+  "issue_threads_open": true
+}

@@ -1,0 +1,294 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-946",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld Chrome evaluators repeat DevTools discovery, so a rejected lookup scores open tabs as missing and launches an extra browser",
+  "summary": "The Chrome getters in the desktop-env 1.0.3 release give Playwright the HTTP DevTools address, which triggers a lookup at /json/version/. If the forwarded endpoint rejects that path, the open-tabs getter launches another browser in the guest and returns no tabs, so a correct final state scores 0. PR #946 attaches the getters to the browser WebSocket on the forwarded port and stops the open-tabs getter from launching a browser.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/946",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/946",
+    "https://github.com/xlang-ai/OSWorld/commit/7aa5cf5b3e854b6a773ec689ad22b3286b639cd2",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/chrome.py#L1031-L1110",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/chrome.py#L132-L137",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/multi_apps/58565672-7bfe-48ab-b828-db349231de6b.json",
+    "https://github.com/xlang-ai/OSWorld/blob/fc85e11ff87d9f257ef30c14a4dd318fcf20556b/desktop_env/evaluators/getters/chrome.py#L1161-L1205",
+    "https://github.com/xlang-ai/OSWorld/blob/7aa5cf5b3e854b6a773ec689ad22b3286b639cd2/desktop_env/controllers/chrome_cdp.py",
+    "https://github.com/xlang-ai/OSWorld/blob/7aa5cf5b3e854b6a773ec689ad22b3286b639cd2/tests/test_chrome_enhancements.py",
+    "https://github.com/xlang-ai/OSWorld/pull/920",
+    "https://github.com/xlang-ai/OSWorld/issues/495"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T08:34:21Z",
+  "last_reviewed_at": "2026-12-23T01:05:21Z",
+  "decision_note": "The desktop-env 1.0.3 release source ships Chrome evaluator getters that hand Playwright the HTTP DevTools base URL. Playwright then runs its own discovery at /json/version/ (trailing slash). When the forwarded endpoint rejects that path, get_open_tabs_info posts a google-chrome launch to the guest, retries the same URL and returns an empty list (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/chrome.py#L1031-L1110). is_expected_tabs scores an empty list 0 (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/chrome.py#L132-L137), so a run with the right tabs open fails. Three released tasks use open_tabs_info: chrome/06fe7178-4491-4589-810f-2e2bc9502122, multi_apps/48c46dc7-fe04-4505-ade7-723cba1aa6f6 and multi_apps/58565672-7bfe-48ab-b828-db349231de6b. Other Chrome getters in the same file use the same HTTP attach call, so the defect is not limited to these three tasks.\n\nPR #920 (https://github.com/xlang-ai/OSWorld/pull/920) fixed the repeated discovery in the setup controller only. The parent of this fix already contains #920 and its getters still pass the HTTP URL (https://github.com/xlang-ai/OSWorld/blob/fc85e11ff87d9f257ef30c14a4dd318fcf20556b/desktop_env/evaluators/getters/chrome.py#L1161-L1205). This is therefore a separate defect in the evaluator, with its own fix and a scoring consequence. Issue #495 concerns host proxy handling of the Host header.\n\nMaintainer Timothyxxx merged PR #946 on 2026-12-22 (https://github.com/xlang-ai/OSWorld/commit/7aa5cf5b3e854b6a773ec689ad22b3286b639cd2). It adds connect_existing_browser, which reads /json/version once and attaches to the browser WebSocket on the forwarded port, and it removes the browser launch from get_open_tabs_info. The default branch at 61d031b59b60e8fa350181fbcb522d116552a789 keeps this helper and has no remaining direct HTTP attach call in the getters. No release after 1.0.3 contains the fix yet.\n\nReproduction in a clean container: a loopback forwarder in front of live Chromium served /json/version, returned HTTP 400 at /json/version/, and recorded launch requests. The unmodified get_open_tabs_info was loaded from three revisions while one tab titled Invoice was open. Release 1.0.3 and the parent of the fix each requested /json/version/ twice, posted one google-chrome launch and returned []. The fix commit requested /json/version once, attached over the forwarded WebSocket, launched nothing and returned the Invoice tab. This matches the PR's claim. The forwarder's 400 is simulated: the test did not boot the OSWorld guest, run whole tasks or establish how often real guests reject the trailing-slash path.\n\n```sh\ndocker run --rm -i --platform linux/amd64 mcr.microsoft.com/playwright/python:v1.55.0-noble bash -lc 'pip -q install playwright==1.55.0 requests==2.32.5 aiohttp==3.12.15 && python -' <<'PY_REPRO'\nimport ast, asyncio, json, logging, os, socket, sys, tempfile, time, types\nfrom types import SimpleNamespace\nfrom typing import Dict\nfrom urllib.parse import urlsplit\nimport requests\nfrom aiohttp import ClientSession, WSMsgType, web\nfrom playwright.async_api import async_playwright\nfrom playwright.sync_api import TimeoutError, sync_playwright\n\nRELEASE = \"9d6f711d234b84cbff1b5199211610baa03b000c\"\nPARENT = \"fc85e11ff87d9f257ef30c14a4dd318fcf20556b\"\nFIX = \"7aa5cf5b3e854b6a773ec689ad22b3286b639cd2\"\nRAW = \"https://raw.githubusercontent.com/xlang-ai/OSWorld/{}/{}\"\n\ndef source(rev, path):\n    r = requests.get(RAW.format(rev, path), timeout=20)\n    r.raise_for_status()\n    return r.text\n\ndef load_getter(rev):\n    tree = ast.parse(source(rev, \"desktop_env/evaluators/getters/chrome.py\"))\n    names = {\"get_open_tabs_info\", \"_is_arm_architecture\"}\n    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]\n    ns = dict(requests=requests, json=json, time=time, Dict=Dict, TimeoutError=TimeoutError,\n              sync_playwright=sync_playwright, logger=logging.getLogger(\"getter\"))\n    if rev == FIX:\n        cdp = types.ModuleType(\"chrome_cdp\")\n        exec(source(rev, \"desktop_env/controllers/chrome_cdp.py\"), cdp.__dict__)\n        ns[\"connect_existing_browser\"] = cdp.connect_existing_browser\n    exec(compile(ast.Module(body=nodes, type_ignores=[]), rev, \"exec\"), ns)\n    return ns[\"get_open_tabs_info\"]\n\nasync def main():\n    for key in list(os.environ):\n        if key.lower() in {\"http_proxy\", \"https_proxy\", \"all_proxy\", \"no_proxy\"}:\n            os.environ.pop(key)\n    with socket.socket() as s:\n        s.bind((\"127.0.0.1\", 0))\n        guest_port = s.getsockname()[1]\n    history = []\n    async with async_playwright() as p, ClientSession() as session:\n        guest = await p.chromium.launch_persistent_context(\n            tempfile.mkdtemp(), channel=\"chromium\", args=[f\"--remote-debugging-port={guest_port}\"])\n        async with session.get(f\"http://127.0.0.1:{guest_port}/json/version\") as r:\n            real_ws = (await r.json())[\"webSocketDebuggerUrl\"]\n        path = urlsplit(real_ws).path\n\n        async def version(request):\n            history.append(request.path)\n            if request.path.endswith(\"/\"):\n                return web.Response(status=400)\n            return web.json_response({\"webSocketDebuggerUrl\": f\"ws://guest.invalid:1337{path}\"})\n\n        async def launch(request):\n            history.append(\"LAUNCH \" + \" \".join((await request.json())[\"command\"]))\n            return web.Response(text=\"ok\")\n\n        async def page(request):\n            return web.Response(text=\"<title>Invoice</title>\", content_type=\"text/html\")\n\n        async def forward(request):\n            history.append(\"/devtools/browser/<id>\")\n            down = web.WebSocketResponse(max_msg_size=0)\n            await down.prepare(request)\n            async with session.ws_connect(real_ws, max_msg_size=0) as up:\n                async def pipe(a, b):\n                    async for m in a:\n                        if m.type == WSMsgType.TEXT:\n                            await b.send_str(m.data)\n                tasks = [asyncio.create_task(pipe(down, up)), asyncio.create_task(pipe(up, down))]\n                _, rest = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)\n                for t in rest:\n                    t.cancel()\n                await asyncio.gather(*tasks, return_exceptions=True)\n            return down\n\n        app = web.Application()\n        app.router.add_get(\"/json/version\", version)\n        app.router.add_get(\"/json/version/\", version)\n        app.router.add_post(\"/setup/launch\", launch)\n        app.router.add_get(\"/page\", page)\n        app.router.add_get(path, forward)\n        runner = web.AppRunner(app)\n        await runner.setup()\n        await web.TCPSite(runner, \"127.0.0.1\", 0).start()\n        port = runner.addresses[0][1]\n        await guest.pages[0].goto(f\"http://127.0.0.1:{port}/page\")\n        env = SimpleNamespace(vm_ip=\"127.0.0.1\", chromium_port=port, server_port=port, vm_machine=\"x86_64\")\n        for label, rev in ((\"release 1.0.3\", RELEASE), (\"parent of fix\", PARENT), (\"fix #946\", FIX)):\n            history.clear()\n            tabs = await asyncio.to_thread(load_getter(rev), env, {})\n            print(label, \"| tabs:\", [t[\"title\"] for t in tabs], \"| requests:\", history, flush=True)\n            if rev == FIX:\n                assert [t[\"title\"] for t in tabs] == [\"Invoice\"]\n                assert history == [\"/json/version\", \"/devtools/browser/<id>\"]\n            else:\n                assert tabs == [] and history.count(\"/json/version/\") == 2\n                assert sum(h.startswith(\"LAUNCH\") for h in history) == 1\n        await runner.cleanup()\n        await guest.close()\n\nasyncio.run(main())\nPY_REPRO\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/946",
+  "verdict_at": "2026-12-22T08:44:50Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/946",
+    "reported_at": "2026-12-22T08:34:21Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 946,
+    "merge_commit": "7aa5cf5b3e854b6a773ec689ad22b3286b639cd2"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 16,
+      "text": "from urllib.parse import urlsplit, urlunsplit"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 227,
+      "text": "def _chrome_ws_endpoint(remote_debugging_url: str, ws_url: str) -> str:"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 228,
+      "text": "    \"\"\"Use the mapped host and port for both the CDP probe and Playwright.\"\"\""
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 229,
+      "text": "    endpoint = urlsplit(remote_debugging_url)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 230,
+      "text": "    advertised = urlsplit(ws_url)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 231,
+      "text": "    scheme = \"wss\" if endpoint.scheme == \"https\" or advertised.scheme == \"wss\" else \"ws\""
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 232,
+      "text": "    return urlunsplit((scheme, endpoint.netloc, advertised.path, advertised.query, \"\"))"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 233,
+      "text": ""
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 234,
+      "text": ""
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 237,
+      "text": "    target = _chrome_ws_endpoint(remote_debugging_url, ws_url)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 291,
+      "text": "                return _chrome_ws_endpoint(remote_debugging_url, ws_url)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 297,
+      "text": "                    return _chrome_ws_endpoint(remote_debugging_url, ws_url)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 314,
+      "text": "    try:"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 315,
+      "text": "        return playwright.chromium.connect_over_cdp(endpoint)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 316,
+      "text": "    except Exception as exc:"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 317,
+      "text": "        # Playwright can include the complete debugger URL in its call log."
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 318,
+      "text": "        message = re.sub(r\"wss?://\\S+\", \"<browser websocket>\", str(exc))"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 319,
+      "text": "        raise RuntimeError(f\"Chrome CDP attachment failed: {message}\") from None"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 89,
+      "text": "                browser = p.chromium.connect_over_cdp(remote_debugging_url)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 111,
+      "text": "                browser = p.chromium.connect_over_cdp(remote_debugging_url)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 281,
+      "text": "            browser = playwright.chromium.connect_over_cdp(remote_debugging_url, timeout=15000)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 921,
+      "text": "                browser = p.chromium.connect_over_cdp(remote_debugging_url)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1073,
+      "text": "                    browser = p.chromium.connect_over_cdp(remote_debugging_url)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1093,
+      "text": "                    browser = p.chromium.connect_over_cdp(remote_debugging_url)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1164,
+      "text": "    server_port = env.server_port"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1177,
+      "text": "                # connect to remote Chrome instance"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1178,
+      "text": "                try:"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1179,
+      "text": "                    browser = p.chromium.connect_over_cdp(remote_debugging_url)"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1180,
+      "text": "                    logger.info(f\"[OPEN_TABS_INFO] Successfully connected to existing Chrome instance\")"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1181,
+      "text": "                except Exception as e:"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1182,
+      "text": "                    logger.warning(f\"[OPEN_TABS_INFO] Failed to connect to existing Chrome instance: {e}\")"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1183,
+      "text": "                    # If the connection fails, start a new browser instance"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1184,
+      "text": "                    if _is_arm_architecture(env):"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1185,
+      "text": "                        # start a new browser instance if the connection fails"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1186,
+      "text": "                        payload = json.dumps({\"command\": ["
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1187,
+      "text": "                            \"chromium\","
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1188,
+      "text": "                            \"--remote-debugging-port=1337\""
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "desktop_env/evaluators/getters/chrome.py",
+      "line": 1189,
+      "text": "                        ], \"shell\": False})"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "tests/test_chrome_setup_compat.py",
+      "line": 16,
+      "text": "from urllib.parse import urlsplit, urlunsplit"
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "tests/test_chrome_setup_compat.py",
+      "line": 30,
+      "text": "             \"_chrome_ws_endpoint\", \"_probe_chrome_ws_ready\", \"_wait_for_chrome_ws_ready\","
+    },
+    {
+      "commit": "cdd2256c098e216e75a428a7558fc98d2ccbb199",
+      "path": "tests/test_chrome_setup_compat.py",
+      "line": 36,
+      "text": "                 websocket=websocket, urlsplit=urlsplit, urlunsplit=urlunsplit,"
+    }
+  ],
+  "issue_threads_open": true
+}

@@ -1,0 +1,173 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-978",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld's Qwen3-VL agent ignores the configured temperature and top_p and executes tool calls quoted in the model's reasoning",
+  "summary": "The Qwen3-VL agent shipped with OSWorld accepts temperature and top_p but never sends them, so runs use the provider's sampling defaults. Its parser also executes tool calls that appear only in the model's reasoning, which can end an episode early, and drops tool calls written on a single line. Merged PR #978 fixes all three and adds regression tests.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/978",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/978",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_qwen3vl.py#L62-L63",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_qwen3vl.py#L199-L207",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/qwen3vl_agent.py#L507-L543",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/qwen3vl_agent.py#L598-L607",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/qwen3vl_agent.py#L634-L714",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/lib_run_single.py#L15-L70",
+    "https://github.com/xlang-ai/OSWorld/commit/52742eeb70caf15df60dd492911d71848d8722dd",
+    "https://github.com/xlang-ai/OSWorld/blob/52742eeb70caf15df60dd492911d71848d8722dd/mm_agents/qwen3vl_agent.py#L370-L374",
+    "https://github.com/xlang-ai/OSWorld/blob/52742eeb70caf15df60dd492911d71848d8722dd/mm_agents/qwen3vl_agent.py#L651-L702",
+    "https://github.com/xlang-ai/OSWorld/blob/52742eeb70caf15df60dd492911d71848d8722dd/tests/test_qwen_vl_terminate_status.py#L63-L132",
+    "https://github.com/xlang-ai/OSWorld/issues/391",
+    "https://github.com/xlang-ai/OSWorld/pull/841",
+    "https://github.com/xlang-ai/OSWorld/issues/855",
+    "https://github.com/xlang-ai/OSWorld/issues/441"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T10:33:26Z",
+  "last_reviewed_at": "2026-12-23T01:22:26Z",
+  "decision_note": "The desktop-env-v1.0.3 source release ships scripts/python/run_multienv_qwen3vl.py, which runs Qwen3VLAgent on an OSWorld task list (test_nogdrive.json by default). The runner declares --temperature (default 0) and --top_p (default 0.9) and passes both to the agent, but in both API calls the two arguments are commented out, so every request uses the provider's defaults. The same agent puts DashScope reasoning_content in front of the answer inside <think> tags, and parse_response then reads tool calls from the whole text. A tool call the model only mentions while reasoning is executed, and a mentioned terminate ends the episode before the real action. The parser also drops a tool call written on one line with its tags. These faults are in the shared agent, not in one task.\n\nMaintainer Timothyxxx wrote and merged PR #978 (commit 52742eeb), which sends the sampling values when they are set, removes the leading reasoning before parsing, accepts single-line calls and adds regression tests. The fix is on the default branch and postdates the 1.0.3 release.\n\nLimits: the runner leaves thinking off, so the reasoning fault needs a model that returns reasoning anyway or an agent built with enable_thinking. In 1.0.3 this runner also stops earlier on the reset error of issue #391, so these faults became reachable through it once PR #841 fixed that. The PR also makes the OpenAI-compatible path raise after its retries instead of returning an empty reply. The runner never selects that path (the agent defaults to DashScope, which already raised).\n\nOther records have different causes: issue #391 is the reset signature and issue #855 is the terminate status mapping. Issue #441, which the PR references, asks for a Qwen3.5 configuration, and the PR says it does not establish a Qwen3.5 score.\n\nReproduction: the agent file was run in a python:3.12-bookworm container at the release commit, the parent of the fix and the fix commit, with the two SDK calls replaced by recorders. At the release commit and the parent, neither backend was sent temperature or top_p, and a single-line wait call gave no action. A response whose reasoning mentions terminate and whose answer is wait gave [\"DONE\", \"WAIT\"] at the release and [\"FAIL\", \"WAIT\"] at the parent. At the fix commit both values were sent, and both responses gave [\"WAIT\"]. This matches the claim. No live model or desktop VM was run, so the effect on scores was not measured.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2048m python:3.12-bookworm bash -s <<'OD_QWEN3VL'\nset -eu\npip -q install pillow openai dashscope backoff requests google-api-core 2>&1 | grep -v notice || true\npython - <<'PY'\nimport io, json, logging, sys, types\nfrom urllib.request import urlopen\nfrom PIL import Image\nlogging.disable(logging.CRITICAL)\nsys.modules[\"mm_agents\"] = types.ModuleType(\"mm_agents\")\nsys.modules[\"mm_agents.utils\"] = types.ModuleType(\"mm_agents.utils\")\nbase = \"https://raw.githubusercontent.com/xlang-ai/OSWorld/\"\nbuf = io.BytesIO(); Image.new(\"RGB\", (640, 480)).save(buf, format=\"PNG\")\nobs = {\"screenshot\": buf.getvalue()}\ndef call(action, **kw):\n    return json.dumps({\"name\": \"computer_use\", \"arguments\": dict(action=action, **kw)})\nfor sha in [\"9d6f711d234b84cbff1b5199211610baa03b000c\", \"6997977d83dfcf6475d1af056e79e9fbc6dce5c8\", \"52742eeb70caf15df60dd492911d71848d8722dd\"]:\n    def load(path, name):\n        mod = types.ModuleType(name); sys.modules[name] = mod\n        exec(compile(urlopen(base + sha + \"/\" + path).read(), path, \"exec\"), mod.__dict__)\n        return mod\n    load(\"mm_agents/utils/qwen_vl_utils.py\", \"mm_agents.utils.qwen_vl_utils\")\n    m = load(\"mm_agents/qwen3vl_agent.py\", \"mm_agents.qwen3vl_agent\")\n    m.time = types.SimpleNamespace(sleep=lambda s: None)\n    sent = []; state = {}\n    def create(**kw):\n        sent.append(kw)\n        if state.get(\"fail\"): raise RuntimeError(\"connection lost\")\n        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=\"ok\"))])\n    m.openai = types.SimpleNamespace(OpenAI=lambda **kw: types.SimpleNamespace(chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=create))))\n    def ds(**kw):\n        sent.append(kw)\n        return {\"output\": {\"choices\": [{\"message\": {\"content\": [{\"text\": \"ok\"}]}}]}}\n    m.MultiModalConversation = types.SimpleNamespace(call=ds)\n    def agent(backend):\n        a = m.Qwen3VLAgent(api_backend=backend, temperature=0.0, top_p=0.8); a.reset(); return a\n    for backend in [\"openai\", \"dashscope\"]:\n        sent.clear(); agent(backend).call_llm({\"messages\": []}, \"offline\")\n        print(sha[:8], \"1 sampling sent\", backend, {k: sent[0][k] for k in (\"temperature\", \"top_p\") if k in sent[0]})\n    a = agent(\"dashscope\")\n    text = a._extract_text_from_dashscope_response({\"output\": {\"choices\": [{\"message\": {\n        \"reasoning_content\": \"I could stop here:\\n<tool_call>\\n\" + call(\"terminate\", status=\"failure\") + \"\\n</tool_call>\\nbut I should wait.\",\n        \"content\": [{\"text\": \"Action: Wait\\n<tool_call>\\n\" + call(\"wait\") + \"\\n</tool_call>\"}]}}]}})\n    print(sha[:8], \"2 reasoning + answer WAIT ->\", a.parse_response(text)[1])\n    print(sha[:8], \"3 single-line tool call WAIT ->\", a.parse_response(\"Action: Wait\\n<tool_call>\" + call(\"wait\") + \"</tool_call>\")[1])\n    a = agent(\"openai\"); state[\"fail\"] = True\n    try: out = a.predict(\"task\", obs)\n    except Exception as e: out = \"%s: %s\" % (type(e).__name__, e)\n    print(sha[:8], \"4 API down ->\", out, \"| history\", len(a.screenshots), len(a.responses), len(a.actions), flush=True)\nPY\nOD_QWEN3VL\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/978",
+  "verdict_at": "2026-12-22T10:39:01Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/978",
+    "reported_at": "2026-12-22T10:33:26Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 978,
+    "merge_commit": "52742eeb70caf15df60dd492911d71848d8722dd"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 7,
+      "text": "from typing import Dict, List, Tuple"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 65,
+      "text": "        top_p: float = 0.9,"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 66,
+      "text": "        temperature: float = 0.0,"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 121,
+      "text": "        self.screenshots.append(processed_image)"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 122,
+      "text": ""
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 244,
+      "text": "            history_screenshots = self.screenshots[-history_len - 1:-1]"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 338,
+      "text": "        self.responses.append(response)"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 339,
+      "text": ""
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 522,
+      "text": "                continue"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 523,
+      "text": "            elif line.startswith(\"</tool_call>\"):"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 530,
+      "text": "            if inside_tool_call:"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 657,
+      "text": "                    # temperature=self.temperature,"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 658,
+      "text": "                    # top_p=self.top_p,"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 660,
+      "text": "                return response.choices[0].message.content"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 666,
+      "text": "                break"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 667,
+      "text": "        return \"\""
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 688,
+      "text": "                    # \"temperature\": self.temperature,"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "mm_agents/qwen3vl_agent.py",
+      "line": 689,
+      "text": "                    # \"top_p\": self.top_p,"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "scripts/python/run_multienv_qwen3vl.py",
+      "line": 63,
+      "text": "    parser.add_argument(\"--temperature\", type=float, default=0)"
+    },
+    {
+      "commit": "8317b02c87ee9eb2334a1be077f12c8cba9487a3",
+      "path": "scripts/python/run_multienv_qwen3vl.py",
+      "line": 64,
+      "text": "    parser.add_argument(\"--top_p\", type=float, default=0.9)"
+    }
+  ],
+  "issue_threads_open": true
+}

@@ -1,0 +1,90 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-948",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "task_names": [
+    "libreoffice_impress/455d3c66-7dc6-4537-a39a-36d3e9119df7"
+  ],
+  "resolution": "fixed",
+  "title": "OSWorld Impress PNG export task 455d3c66 scores a correct export 0 if the evaluator reads the file while it is still being written",
+  "summary": "The OSWorld Impress task that exports a slide to `res.png` fetched the file without checking that the image was complete. If the evaluator read it while the export was still being written, the partial PNG was kept and scored 0, even though the finished file would have scored 1. Merged PR #948 validates the image and retries the read up to three times, five seconds apart.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/948",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/948",
+    "https://github.com/xlang-ai/OSWorld/issues/184",
+    "https://github.com/xlang-ai/OSWorld/pull/656",
+    "https://github.com/xlang-ai/OSWorld/pull/825",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/commit/016c51ede2cbfcbfe0ccf1082effca456237cb50",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L129",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/libreoffice_impress/455d3c66-7dc6-4537-a39a-36d3e9119df7.json#L67-L71",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/python.py#L239-L254",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/file.py#L183-L207",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/vlc.py#L212-L216",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/lib_run_single.py#L65-L66",
+    "https://github.com/xlang-ai/OSWorld/blob/c73f8db5bf1ccb3a774afacb9aa2a2458914a6ad/evaluation_examples/examples/libreoffice_impress/455d3c66-7dc6-4537-a39a-36d3e9119df7.json",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/libreoffice_impress/455d3c66-7dc6-4537-a39a-36d3e9119df7.json",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/desktop_env/evaluators/getters/file.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T08:39:07Z",
+  "last_reviewed_at": "2026-12-23T01:10:07Z",
+  "decision_note": "Task `libreoffice_impress/455d3c66-7dc6-4537-a39a-36d3e9119df7` is in the task manifest of `desktop-env-v1.0.3` (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L129). It asks the agent to export a slide to `res.png` and scores that file with `compare_images`. In the release its result is a plain `vm_file` with no image validation (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/libreoffice_impress/455d3c66-7dc6-4537-a39a-36d3e9119df7.json#L67-L71).\n\nOn that path the controller retries non-200 responses every five seconds, up to three times, but returns the first HTTP 200 body as is (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/python.py#L239-L254). The getter saves those bytes unchecked (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/file.py#L183-L207), and `compare_images` scores an undecodable image 0 (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/vlc.py#L212-L216). The validating reader already existed in the release, but this task did not use it. The same path also turns a persistent server error into a missing file, scored 0.\n\nReproduction: the released controller, getter, metric and task config were run in a python:3.12-slim container against a local HTTP server standing in for the guest, serving the task's own reference PNG as the correct export. At 9d6f711d (`desktop-env-v1.0.3`) and c73f8db5 (the parent of the fix), the complete file scored 1.0, but half the file followed by the complete file scored 0.0, with or without a 404 first. A persistent HTTP 500 also scored 0.0. At 016c51ed (the fix) and 61d031b5 (default branch), both sequences scored 1.0, a permanently truncated file and a persistent 404 still scored 0.0, and HTTP 500 raised `HTTPError`. This matches the claim. Command:\n\n```bash\ndocker run --rm -i python:3.12-slim bash -s <<'SH'\npip -q install numpy pandas scikit-image pillow requests 2>/dev/null\ncat > /tmp/t.py <<'PY'\nimport sys,json,types,os,threading,tempfile,urllib.request,importlib\nfrom http.server import BaseHTTPRequestHandler,HTTPServer\nfrom unittest.mock import MagicMock\nc=sys.argv[1]; B=\"https://raw.githubusercontent.com/xlang-ai/OSWorld/\"+c+\"/\"\nget=lambda u:urllib.request.urlopen(u).read()\nroot=tempfile.mkdtemp(); sys.path.insert(0,root); D=\"desktop_env/\"\nfor p in [D+\"controllers/python.py\",D+\"actions.py\",D+\"evaluators/image_utils.py\",D+\"evaluators/getters/file.py\",D+\"evaluators/metrics/vlc.py\"]:\n    os.makedirs(os.path.dirname(root+\"/\"+p),exist_ok=True); open(root+\"/\"+p,\"wb\").write(get(B+p))\nfor m in [\"acoustid\",\"cv2\",\"imagehash\",\"librosa\",\"fastdtw\",\"desktop_env.controllers.recording\"]: sys.modules[m]=MagicMock()\nimp=lambda m:importlib.import_module(\"desktop_env.\"+m)\nP,G,V=imp(\"controllers.python\"),imp(\"evaluators.getters.file\"),imp(\"evaluators.metrics.vlc\")\nev=json.loads(get(B+\"evaluation_examples/examples/libreoffice_impress/455d3c66-7dc6-4537-a39a-36d3e9119df7.json\"))[\"evaluator\"]\ngold=get(ev[\"expected\"][\"path\"]); open(root+\"/gold.png\",\"wb\").write(gold); half=gold[:len(gold)//2]; S={}\nclass H(BaseHTTPRequestHandler):\n    def do_POST(s):\n        s.rfile.read(int(s.headers[\"Content-Length\"])); r=S[\"r\"][min(S[\"i\"],len(S[\"r\"])-1)]; S[\"i\"]+=1\n        code,body=(r,b\"\") if isinstance(r,int) else (200,r)\n        s.send_response(code); s.send_header(\"Content-Length\",str(len(body))); s.end_headers(); s.wfile.write(body)\n    def log_message(*a): pass\nh=HTTPServer((\"127.0.0.1\",0),H); threading.Thread(target=h.serve_forever,daemon=True).start()\nfor name,r in {\"complete\":[gold],\"404,half,complete\":[404,half,gold],\"half,complete\":[half,gold],\"always half\":[half],\"always 404\":[404],\"always 500\":[500]}.items():\n    S.update(r=r,i=0); env=types.SimpleNamespace(cache_dir=tempfile.mkdtemp(),controller=P.PythonController(\"127.0.0.1\",h.server_port))\n    try: out=V.compare_images(G.get_vm_file(env,ev[\"result\"]),root+\"/gold.png\")\n    except Exception as e: out=\"raised \"+type(e).__name__\n    print(c[:8],name,\"score:\",out,\"requests:\",S[\"i\"],flush=True)\nPY\nfor c in 9d6f711d234b84cbff1b5199211610baa03b000c c73f8db5bf1ccb3a774afacb9aa2a2458914a6ad 016c51ede2cbfcbfe0ccf1082effca456237cb50 61d031b59b60e8fa350181fbcb522d116552a789; do python /tmp/t.py $c 2>/dev/null & done; wait\nSH\n```\n\nA separate check in debian:12-slim (LibreOffice 7.4.7.2) converted the task's PPTX with `soffice --headless --convert-to png` four times while polling the output. One run exposed an undecodable 32768-byte file about 3.5 ms before the complete 81620-byte file, so LibreOffice can expose a partial PNG at the final path.\n\nLimits: no desktop VM or full task run was made. The runner waits 20 seconds before evaluating (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/lib_run_single.py#L65-L66), so the race needs an export that is still being written after that wait; how often this happens was not measured.\n\nMaintainer Timothyxxx wrote and merged the fix as https://github.com/xlang-ai/OSWorld/commit/016c51ede2cbfcbfe0ccf1082effca456237cb50. No release contains it yet. Issue #184 reports a 0 on this task, but its log shows only 404 responses and never a partial file, and the PR says it addresses one failure mode in that report, so #184 does not prove this root cause. PR #656 covers a GIF in another task that raised an evaluator error, and PR #825 covers malformed submissions left unscored. Neither covers this task scoring a correct export 0.",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/948",
+  "verdict_at": "2026-12-22T08:52:51Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/948",
+    "reported_at": "2026-12-22T08:39:07Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 948,
+    "merge_commit": "016c51ede2cbfcbfe0ccf1082effca456237cb50"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "desktop_env/evaluators/getters/file.py",
+      "line": 136,
+      "text": "def _get_vm_image_bytes(env, path: str) -> Optional[bytes]:"
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "desktop_env/evaluators/getters/file.py",
+      "line": 147,
+      "text": "                time.sleep(0.5)"
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "desktop_env/evaluators/getters/file.py",
+      "line": 195,
+      "text": "                file = _get_vm_image_bytes(env, p)"
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "evaluation_examples/examples/libreoffice_impress/455d3c66-7dc6-4537-a39a-36d3e9119df7.json",
+      "line": 70,
+      "text": "      \"dest\": \"res.png\""
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "evaluation_examples/examples/libreoffice_impress/455d3c66-7dc6-4537-a39a-36d3e9119df7.json",
+      "line": 76,
+      "text": "}"
+    },
+    {
+      "commit": "31c70a980dd60ff6ebbd1c2d0ad93303a58e86ec",
+      "path": "tests/test_vm_image_retry.py",
+      "line": 14,
+      "text": "from unittest.mock import Mock, patch"
+    }
+  ],
+  "issue_threads_open": true
+}

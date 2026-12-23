@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/MME-Benchmarks/Video-MME-v2/issues/11",
+  "repo": "mme-benchmarks/video-mme-v2",
+  "source_type": "github_issue",
+  "github_number": 11,
+  "title": "`extract_characters_regex_v2` returns the first capital A–H anywhere, so \"Based on the video, the answer is D\" is scored as B",
+  "body": "The standalone evaluation script (`evaluation/test_video_mme_v2.py`) extracts the answer letter with:\n\nhttps://github.com/MME-Benchmarks/Video-MME-v2/blob/6541dad59a8a9decb43cc72f899852bdd43e8391/evaluation/test_video_mme_v2.py#L278-L283\n\n```python\nmatches = re.search(r'[A-H]', s)\n```\n\nAfter the prefix list is removed, this returns the first capital A–H anywhere in the reply, including the first letter of an ordinary word. The prefix list is case-sensitive, so \"Answer is D\" keeps its \"A\". Output of the function on main (gold answer D in every row):\n\n| Prediction | extracted |\n|---|---|\n| `D` | D |\n| `The answer is D` | D |\n| `Based on the video, the answer is D` | **B** |\n| `According to the clip the answer is D.` | **A** |\n| `Answer is D` | **A** |\n\nIn `evaluate()` (L403–404) a wrong letter is scored 0, not -1, so these count as wrong answers in both the simple accuracy and the per-question scores that `get_final_metrics` groups. They are not reported as extraction failures.\n\n**Proposed fix (one line):** the letter must not be part of a Latin word.\n\n```diff\n-    matches = re.search(r'[A-H]', s)\n+    matches = re.search(r'(?<![A-Za-z])[A-H](?![A-Za-z])', s)\n```\n\nThe same inputs with the fix: all five give D. `(D) The man`, `Final Answer: D` and `The answer is (D)` still give D, and so do Chinese replies such as `答案是D`, `选项D`, `D选项`. A plain `\\b[A-H]\\b` would break those, because Python's `\\b` treats CJK characters as word characters. One case is not fixed: a reply that starts with the article (\"A man walks in; the answer is D\") still gives A, because there \"A\" is a whole word. Handling that needs answer-position logic, which I've left out of this one-line change.\n\nHappy to open a PR with this and a small test if useful.\n\n**Why this matters.** I work on whether automated verdicts about AI systems can be trusted. When the answer extractor reads the first letter of \"Based\" as the model's choice, the benchmark measures how the model phrases its reply, not what it knows. Models that explain before answering are scored wrong on questions they got right, and nothing in the output marks those rows as extraction problems.\n\nMore of this work: https://github.com/Lakshmi-Chakradhar-Vijayarao\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-22T19:41:42Z",
+  "github_updated_at": "2026-12-22T19:41:42Z",
+  "github_author": "Lakshmi-Chakradhar-Vijayarao",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "video-mme"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "video-mme",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "video-mme__mme-benchmarks__video-mme-v2__issue-11",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "Video-MME-v2 standalone evaluator takes the first capital A-H in a reply as the answer, so correct answers after words like \"Based\" are scored wrong",
+  "summary": "The standalone evaluator extracts the first capital A-H anywhere in the reply, including the first letter of an ordinary word. A correct reply such as \"Based on the video, the answer is D\" is read as B and scored wrong. Replies that follow the script's own reasoning prompt and end in \"Final Answer: D\" are affected too, and they are not reported as extraction failures.",
+  "decision_note": "Video-MME-v2 is the current release line of this benchmark, and the function is in its official standalone evaluator, which the README documents. extract_characters_regex_v2 deletes a fixed list of answer prefixes and then returns the first capital A-H anywhere in the reply, including the first letter of an ordinary word. The script's own reasoning prompt asks for detailed reasoning followed by 'Final Answer: <letter>', and the whole decoded reply is passed to this function, so a reply that follows the prompt can be misread. The code has been there since the first evaluation script commit (013b6c9) and is unchanged at 6541dad. Reproduction, with constructed replies and no model inference: the evaluator was run on all 3,200 questions of the public test.parquet, with the correct letter in every reply. 'Final Answer: <gold>' scored 100% accuracy and a 100.0 grouped rating. 'Based on the video frames, the man picks up the red cup first.' followed by 'Final Answer: <gold>' scored 12.53% accuracy and a 3.50 grouped rating, with 0 extraction failures reported. The issue's examples also reproduced: with gold D, 'Based on the video, the answer is D' gives B, and 'According to the clip the answer is D.' and 'Answer is D' give A. With the one-line regex change proposed in the issue, the same replies scored 100%. How often real model replies trigger this was not measured. The effect depends on wording: a reasoning reply with no capital A-H before the final letter is scored correctly. No maintainer has replied and no fix pull request is open. No other video-mme record has this root cause (issue 3 is subtitle repetition, issue 10 is a wrong video). Reproduction command (torch is stubbed because scoring does not use it):\n\n```bash\ndocker run --rm -i python:3.11-slim bash -s <<'E'\npip install -q numpy pandas pyarrow pillow tqdm; cd /tmp; python - <<'P'\nimport sys,types,urllib.request as u\nsys.modules['torch']=types.ModuleType('torch')\nu.urlretrieve('https://raw.githubusercontent.com/MME-Benchmarks/Video-MME-v2/6541dad59a8a9decb43cc72f899852bdd43e8391/evaluation/test_video_mme_v2.py','t.py')\nu.urlretrieve('https://huggingface.co/datasets/MME-Benchmarks/Video-MME-v2/resolve/main/test.parquet','q.parquet')\nsys.path.insert(0,'.')\nimport pandas as pd,t\nd=pd.read_parquet('q.parquet')\nfor p in ['Final Answer: ','Based on the video frames, the man picks up the red cup first.\\n\\nFinal Answer: ']:\n    t.evaluate(d.assign(prediction=p+d.answer),'o.tsv')\nP\nE\n```",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-23T01:36:35Z",
+  "checked_urls": [
+    "https://github.com/MME-Benchmarks/Video-MME-v2/issues/11",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/blob/6541dad59a8a9decb43cc72f899852bdd43e8391/evaluation/test_video_mme_v2.py#L47-L55",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/blob/6541dad59a8a9decb43cc72f899852bdd43e8391/evaluation/test_video_mme_v2.py#L260-L283",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/blob/6541dad59a8a9decb43cc72f899852bdd43e8391/evaluation/test_video_mme_v2.py#L394-L415",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/blob/6541dad59a8a9decb43cc72f899852bdd43e8391/evaluation/test_video_mme_v2.py#L581-L592",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/blob/6541dad59a8a9decb43cc72f899852bdd43e8391/README.md#L243-L325",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/commit/013b6c92f1c4b37b9a020c71fd709614d3a7d279",
+    "https://huggingface.co/datasets/MME-Benchmarks/Video-MME-v2/blob/main/test.parquet"
+  ]
+}

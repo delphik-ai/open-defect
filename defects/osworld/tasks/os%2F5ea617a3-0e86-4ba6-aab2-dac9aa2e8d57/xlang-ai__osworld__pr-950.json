@@ -1,0 +1,84 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-950",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "task_names": [
+    "os/5ea617a3-0e86-4ba6-aab2-dac9aa2e8d57"
+  ],
+  "resolution": "fixed",
+  "title": "OSWorld's poster recovery task scores a restored poster 0 when the grading probe request fails",
+  "summary": "The Trash recovery task grades the output of a file check run in the guest. In desktop-env 1.0.3, a failed check request returns no output and is scored as an ordinary 0, even if the poster was restored. PR #950 makes failed guest checks raise an error for this task instead of producing a score. It also stops the task when the setup step that moves the poster to the Trash fails.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/950",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/950",
+    "https://github.com/xlang-ai/OSWorld/commit/c73f8db5bf1ccb3a774afacb9aa2a2458914a6ad",
+    "https://github.com/xlang-ai/OSWorld/issues/149",
+    "https://github.com/xlang-ai/OSWorld/pull/592",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L310",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/5ea617a3-0e86-4ba6-aab2-dac9aa2e8d57.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/general.py#L8-L22",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/general.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/setup.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/server/main.py",
+    "https://github.com/xlang-ai/OSWorld/blob/2b793c068dd2356193d4970debef603920a4707f/desktop_env/evaluators/getters/general.py",
+    "https://github.com/xlang-ai/OSWorld/blob/c73f8db5bf1ccb3a774afacb9aa2a2458914a6ad/evaluation_examples/examples/os/5ea617a3-0e86-4ba6-aab2-dac9aa2e8d57.json",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/desktop_env/evaluators/getters/general.py",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/5ea617a3-0e86-4ba6-aab2-dac9aa2e8d57.json"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T08:40:31Z",
+  "last_reviewed_at": "2026-12-23T01:07:29Z",
+  "decision_note": "The affected task is `os/5ea617a3-0e86-4ba6-aab2-dac9aa2e8d57` (recover a poster from the Trash), which is in the desktop-env 1.0.3 task list (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L310).\n\nGrading defect: the task scores the output of a guest file probe with exact_match. In the release, get_vm_command_line returns None when the guest answers with a non-200 status (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/general.py#L8-L22), and exact_match turns None into 0. A restored poster therefore gets the same 0 as a missing one when the probe request fails. No other OSWorld record covers this failure.\n\nSetup defect: the PR also makes this task's `gio trash` step fail setup on a nonzero exit. The general cause, setup treating nonzero exits as success, is covered by PR #592 (https://github.com/xlang-ai/OSWorld/pull/592). In this task it leaves the poster on the Desktop, so an agent that does nothing scores 1. PR #950 closes that path for this task only.\n\nFix: maintainer Timothyxxx merged PR #950 on 2026-12-22 (https://github.com/xlang-ai/OSWorld/commit/c73f8db5bf1ccb3a774afacb9aa2a2458914a6ad). It adds an opt-in `check` to the getter and enables it for this task's probe and trash step. The default branch at 61d031b59b60e8fa350181fbcb522d116552a789 keeps both. The getter still returns None for commands that do not opt in, so the fix is limited to this task. No release after 1.0.3 contains the fix yet.\n\nIssue #149 reported a zero score for a restored poster. Its cause is not established: the PR states that the reporter's Windows-hosted VMware setup was not reproduced.\n\nReproduction in a clean container: the getter, exact_match and _execute_setup were loaded unmodified from three revisions and run against a local HTTP server using the guest server's reply shapes. Results at 1.0.3 and at the parent of the fix were identical: poster missing 0, poster restored 1, poster restored with an HTTP 500 probe 0. With a `gio` that exits 1, setup returned normally and the untouched task scored 1. At the fix commit the two normal scores were unchanged, while the HTTP 500 probe and the failed trash step each raised RuntimeError. The final 1.0 printed for that revision is reached only because the script continues after the setup error. This matches the PR's claim. The HTTP 500 and the failing gio are simulated: the OSWorld guest was not booted, and how often real guests fail this way was not measured.\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.11-bookworm bash -c 'pip -q install requests==2.32.5 && python -' <<'PY_REPRO'\nimport ast, json, logging, os, subprocess, threading, time, typing, urllib.request\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nfrom types import SimpleNamespace\nimport requests\n\nBASE = \"https://raw.githubusercontent.com/xlang-ai/OSWorld/\"\nTASK = \"evaluation_examples/examples/os/5ea617a3-0e86-4ba6-aab2-dac9aa2e8d57.json\"\nPOSTER = \"/home/user/Desktop/poster_party_night.webp\"\nprobe_fails = False\n\nclass Guest(BaseHTTPRequestHandler):  # reply shapes of desktop_env/server/main.py\n    def do_POST(self):\n        req = json.loads(self.rfile.read(int(self.headers[\"Content-Length\"])))\n        if probe_fails:\n            code, body = 500, {\"status\": \"error\", \"message\": \"simulated failure\"}\n        else:\n            r = subprocess.run(req[\"command\"], shell=req[\"shell\"], capture_output=True, text=True)\n            code, body = 200, {\"status\": \"success\", \"output\": r.stdout, \"error\": r.stderr, \"returncode\": r.returncode}\n        self.send_response(code); self.end_headers(); self.wfile.write(json.dumps(body).encode())\n    def log_message(self, *a): pass\n\nthreading.Thread(target=HTTPServer((\"127.0.0.1\", 5000), Guest).serve_forever, daemon=True).start()\n\ndef load(rev, path, name):\n    src = urllib.request.urlopen(BASE + rev + \"/\" + path).read().decode()\n    fn = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef) and n.name == name)\n    ns = dict(vars(typing), requests=requests, json=json, os=os, time=time,\n              logger=logging.getLogger(\"x\"), _redact_command_for_log=str, print=lambda *a: None)\n    exec(compile(ast.Module([fn], []), path, \"exec\"), ns)\n    return ns[name]\n\ndef attempt(f):\n    try: return f()\n    except Exception as e: return f\"{type(e).__name__}: {e}\"\n\n# A gio that always fails, to exercise the failed-setup path.\nwith open(\"/usr/local/bin/gio\", \"w\") as f: f.write(\"#!/bin/sh\\nexit 1\\n\")\nos.chmod(\"/usr/local/bin/gio\", 0o755)\nos.makedirs(os.path.dirname(POSTER), exist_ok=True)\nenv = SimpleNamespace(vm_ip=\"127.0.0.1\", server_port=5000)\nctl = SimpleNamespace(client_password=\"\", screen_width=1920, screen_height=1080,\n                      http_server=\"http://127.0.0.1:5000\", cache_dir=\"/tmp\")\nfor rev in (\"9d6f711d234b84cbff1b5199211610baa03b000c\",   # desktop-env-v1.0.3\n            \"2b793c068dd2356193d4970debef603920a4707f\",   # parent of the fix\n            \"c73f8db5bf1ccb3a774afacb9aa2a2458914a6ad\"):  # PR #950\n    task = json.load(urllib.request.urlopen(BASE + rev + \"/\" + TASK)); ev = task[\"evaluator\"]\n    get = load(rev, \"desktop_env/evaluators/getters/general.py\", \"get_vm_command_line\")\n    match = load(rev, \"desktop_env/evaluators/metrics/general.py\", \"exact_match\")\n    setup = load(rev, \"desktop_env/controllers/setup.py\", \"_execute_setup\")\n    score = lambda: match(get(env, ev[\"result\"]), ev[\"expected\"][\"rules\"])\n    print(\"Revision\", rev)\n    probe_fails = False\n    if os.path.exists(POSTER): os.remove(POSTER)\n    print(\"  poster missing, probe ok:\", attempt(score))\n    open(POSTER, \"w\").close()\n    print(\"  poster restored, probe ok:\", attempt(score))\n    probe_fails = True\n    print(\"  poster restored, probe HTTP 500:\", attempt(score))\n    probe_fails = False\n    print(\"  setup when gio trash exits 1:\", attempt(lambda: setup(ctl, **task[\"config\"][1][\"parameters\"])))\n    print(\"  score with no agent action after that setup:\", attempt(score))\nPY_REPRO\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/950",
+  "verdict_at": "2026-12-22T08:52:35Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/950",
+    "reported_at": "2026-12-22T08:40:31Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 950,
+    "merge_commit": "c73f8db5bf1ccb3a774afacb9aa2a2458914a6ad"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "desktop_env/evaluators/getters/general.py",
+      "line": 2,
+      "text": "from typing import Dict"
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "desktop_env/evaluators/getters/general.py",
+      "line": 8,
+      "text": "def get_vm_command_line(env, config: Dict[str, str]):"
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "desktop_env/evaluators/getters/general.py",
+      "line": 14,
+      "text": "    response = requests.post(f\"http://{vm_ip}:{port}/execute\", json={\"command\": command, \"shell\": shell})"
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "evaluation_examples/examples/os/5ea617a3-0e86-4ba6-aab2-dac9aa2e8d57.json",
+      "line": 57,
+      "text": "}"
+    },
+    {
+      "commit": "873a90e232bfbdf109617c7b9aed989b669a88e4",
+      "path": "tests/test_os_task_matching.py",
+      "line": 28,
+      "text": "                         {\"check_include_exclude\", \"check_line_include_exclude\"})"
+    }
+  ],
+  "issue_threads_open": false
+}

@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/992",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 992,
+  "title": "compare_docx_images crashes on malformed embedded images",
+  "body": "## Summary\n\n`compare_docx_images` decodes embedded images without handling malformed bytes. A DOCX that opens normally but contains a non-image `word/media/*` part raises `PIL.UnidentifiedImageError` instead of scoring 0, turning a malformed submission into an evaluator error.\n\n## Reproduction\n\n`compare_docx_images` is used by `libreoffice_writer/6ada715d` and `multi_apps/227d2f97`.\n\n```python\nimport zipfile\n\nwith zipfile.ZipFile(\"result.docx\", \"r\") as original, zipfile.ZipFile(\"broken.docx\", \"w\") as changed:\n    for info in original.infolist():\n        payload = original.read(info.filename)\n        if info.filename.startswith(\"word/media/\"):\n            payload = b\"not a decodable image\"\n        changed.writestr(info, payload)\n```\n\nThen:\n\n```python\nfrom desktop_env.evaluators.metrics import compare_docx_images\n\ncompare_docx_images(\"broken.docx\", \"gold.docx\")\n# PIL.UnidentifiedImageError: cannot identify image file <_io.BytesIO object ...>\n```\n\nThe expected behavior is that malformed candidate content scores 0. A malformed reference embedded image should remain an evaluation error rather than silently scoring 0.\n\n## Current main\n\nReproduced on `c357695dc49cef6aef5c9fd80fd47e3dcc65764d` with Python 3.14.5 and Pillow 13.0.0.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_state_reason": "completed",
+  "github_created_at": "2026-12-22T15:38:11Z",
+  "github_updated_at": "2026-12-22T22:15:12Z",
+  "github_author": "he-yufeng",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-22T22:15:12Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-993",
+  "task_names": [
+    "libreoffice_writer/6ada715d-3aae-4a32-a6a7-429b2e43fb93",
+    "multi_apps/227d2f97-562b-4ccb-ae47-a5ec9e142fbb"
+  ],
+  "resolution": "fixed",
+  "summary": "The issue reports that `compare_docx_images`, the grader of two OSWorld image-insertion tasks, raises `UnidentifiedImageError` when a submitted DOCX contains an undecodable embedded image, instead of scoring the submission 0. PR #993 fixed it.",
+  "decision_note": "Issue #992 reports the root cause already confirmed in this run from its fix, PR #993 (osworld__xlang-ai__osworld__pr-993). The PR body says \"Fixes #992\", and merging it closed the issue.\n\nBoth named tasks are in the desktop-env-v1.0.3 task manifest and use `compare_docx_images`. The release calls `Image.open` on every embedded image without error handling (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/docs.py#L372-L398). The same gap was present at the commit named in the issue (https://github.com/xlang-ai/OSWorld/blob/c357695dc49cef6aef5c9fd80fd47e3dcc65764d/desktop_env/evaluators/metrics/docs.py#L436-L469). PR #993 returns 0 for an undecodable submission image and raises `ValueError` for an undecodable reference image (https://github.com/xlang-ai/OSWorld/blob/4dd29b4aef29c2a960d3d706125dbf3de3560788/desktop_env/evaluators/metrics/docs.py#L436-L474).\n\nL3 reproduction: `compare_docx_images` from each commit was run in a python:3.12-slim container on both tasks' public gold documents. With the embedded image bytes of the submission replaced, desktop-env-v1.0.3 (9d6f711d) and c357695d raised `UnidentifiedImageError` for both tasks. At 4dd29b4a, the merge commit of PR #993, the same submissions scored 0. A corrupt reference raised an error at all three commits, and the gold document scored 1. This matches the claim. The function was run in isolation, with no desktop VM or Harbor run, so the Harbor preflight does not apply. Command:\n\n```\ndocker run --rm -i python:3.12-slim sh -ec 'pip -q --disable-pip-version-check install Pillow==13.0.0 python-docx==1.2.0 && python -' <<'PY'\nimport ast, logging, urllib.request, zipfile\nfrom io import BytesIO\nfrom docx import Document\nfrom PIL import Image\nget = lambda u: urllib.request.urlopen(u, timeout=60).read()\nH = \"https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/\"\ngolds = [H + \"libreoffice_writer/6ada715d-3aae-4a32-a6a7-429b2e43fb93/Viewing_Your_Class_Schedule_and_Textbooks_Gold.docx\",\n         H + \"multi_apps/227d2f97-562b-4ccb-ae47-a5ec9e142fbb/image.docx\"]\ndef corrupt(data):\n    out = BytesIO()\n    with zipfile.ZipFile(BytesIO(data)) as s, zipfile.ZipFile(out, \"w\") as t:\n        for i in s.infolist():\n            t.writestr(i, b\"not a decodable image\" if i.filename.startswith(\"word/media/\") else s.read(i))\n    return out.getvalue()\ndocs = [get(u) for u in golds]\nfor c in (\"9d6f711d234b84cbff1b5199211610baa03b000c\", \"c357695dc49cef6aef5c9fd80fd47e3dcc65764d\", \"4dd29b4aef29c2a960d3d706125dbf3de3560788\"):\n    tree = ast.parse(get(\"https://raw.githubusercontent.com/xlang-ai/OSWorld/\" + c + \"/desktop_env/evaluators/metrics/docs.py\"))\n    ns = dict(Document=Document, Image=Image, BytesIO=BytesIO, logger=logging.getLogger())\n    exec(compile(ast.Module([n for n in tree.body if getattr(n, \"name\", \"\") == \"compare_docx_images\"], []), \"m\", \"exec\"), ns)\n    for url, gold in zip(golds, docs):\n        for name, a, b in ((\"gold\", gold, gold), (\"corrupt-submission\", corrupt(gold), gold), (\"corrupt-reference\", gold, corrupt(gold))):\n            try: r = ns[\"compare_docx_images\"](BytesIO(a), BytesIO(b))\n            except Exception as e: r = \"raises \" + type(e).__name__\n            print(c[:8], url.split(\"/\")[-2][:8], name, r)\nPY\n```\n\nMaintainer Timothyxxx approved and merged PR #993 on 2026-12-22. PR #829 is a separate root cause: it covers wrong scores for decodable images in the same two tasks.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/993",
+    "at": "2026-12-22T22:15:11Z",
+    "login": "Timothyxxx",
+    "quote": null
+  },
+  "reviewed_at": "2026-12-23T01:33:11Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/992",
+    "https://github.com/xlang-ai/OSWorld/pull/993",
+    "https://github.com/xlang-ai/OSWorld/pull/829",
+    "https://github.com/xlang-ai/OSWorld/commit/4dd29b4aef29c2a960d3d706125dbf3de3560788",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L185",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L262",
+    "https://github.com/xlang-ai/OSWorld/blob/4dd29b4aef29c2a960d3d706125dbf3de3560788/evaluation_examples/examples/libreoffice_writer/6ada715d-3aae-4a32-a6a7-429b2e43fb93.json",
+    "https://github.com/xlang-ai/OSWorld/blob/4dd29b4aef29c2a960d3d706125dbf3de3560788/evaluation_examples/examples/multi_apps/227d2f97-562b-4ccb-ae47-a5ec9e142fbb.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/docs.py#L372-L398",
+    "https://github.com/xlang-ai/OSWorld/blob/c357695dc49cef6aef5c9fd80fd47e3dcc65764d/desktop_env/evaluators/metrics/docs.py#L436-L469",
+    "https://github.com/xlang-ai/OSWorld/blob/4dd29b4aef29c2a960d3d706125dbf3de3560788/desktop_env/evaluators/metrics/docs.py#L436-L474",
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/libreoffice_writer/6ada715d-3aae-4a32-a6a7-429b2e43fb93/Viewing_Your_Class_Schedule_and_Textbooks_Gold.docx",
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/multi_apps/227d2f97-562b-4ccb-ae47-a5ec9e142fbb/image.docx"
+  ]
+}

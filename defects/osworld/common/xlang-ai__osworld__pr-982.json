@@ -1,0 +1,147 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-982",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld's /terminal endpoint walks every open application, so an unrelated app can blank the terminal output, and an empty terminal returns HTTP 500",
+  "summary": "To read the focused terminal, the OSWorld guest server serialized the accessibility tree of the whole desktop. An error in an unrelated application could make /terminal return no output even though the terminal showed the answer, and other open applications slowed the request. An empty focused terminal returned HTTP 500. The PHP line count task is graded from this endpoint. Merged PR #982 reads only the active GNOME Terminal window and returns an empty string for an empty terminal.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/982",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/982",
+    "https://github.com/xlang-ai/OSWorld/commit/9232f12e39d00920e67b6fbfa432e20a94f41c5a",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/server/main.py#L338-L362",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/python.py#L199-L219",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/general.py#L41-L42",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/general.py#L44-L66",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L418",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/4127319a-8b79-4410-b58a-7a151e15f3d7.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9232f12e39d00920e67b6fbfa432e20a94f41c5a/desktop_env/server/main.py#L342-L370",
+    "https://github.com/xlang-ai/OSWorld/blob/9232f12e39d00920e67b6fbfa432e20a94f41c5a/tests/test_calc_accessibility_viewport.py",
+    "https://github.com/xlang-ai/OSWorld/issues/316",
+    "https://github.com/xlang-ai/OSWorld/issues/241",
+    "https://github.com/xlang-ai/OSWorld/issues/298"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T10:35:49Z",
+  "last_reviewed_at": "2026-12-23T01:25:12Z",
+  "decision_note": "The guest server and its /terminal endpoint are shared OSWorld code. The endpoint supplies the optional terminal observation (require_terminal, off by default) and the vm_terminal_output getter, which one published task uses for grading, the PHP line count task os/4127319a-8b79-4410-b58a-7a151e15f3d7.\n\nThe desktop-env 1.0.3 release (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/server/main.py#L338-L362) first checks that a GNOME Terminal frame is active, then serializes the whole desktop, every application included, only to select the focused terminal from the result. This has two consequences. An error while reading another application stops the loop over applications, and if GNOME Terminal comes later in the list its text is lost and the endpoint returns a null output with HTTP 200. The released controller passes that null on without a retry, and the task's matcher scores null as 0 (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/general.py#L44-L66), so a correct answer on screen would be rejected. Other open applications also add their full traversal cost to the request. Separately, the handler calls rstrip() on the terminal node's text, which lxml reports as None when the terminal is empty, so an empty focused terminal returns HTTP 500.\n\nMaintainer Timothyxxx wrote and merged PR #982 (commit 9232f12e39d00920e67b6fbfa432e20a94f41c5a). It reads only active GNOME Terminal frames and returns an empty string for an empty terminal.\n\nReproduction (container run with simulated AT-SPI objects and the real Flask handler; no Harbor run). The script runs the upstream regression test against the parent's and the fix's main.py. It also runs a copy in which the unrelated application fails when its state is read. The sed on the loader is needed because the upstream test does not load the helper that the fix removed.\n\n```bash\ndocker run --rm -i python:3.11-bookworm bash -s <<'SH'\ngit clone -q --filter=blob:none https://github.com/xlang-ai/OSWorld /tmp/o && cd /tmp/o\nFIX=9232f12e39d00920e67b6fbfa432e20a94f41c5a; git checkout -q $FIX\npip install -q flask lxml pytest 2>/dev/null\nT=tests/test_calc_accessibility_viewport.py\n# let the test loader also load the helper that the fix removed\nsed -i 's/\"get_accessibility_tree\", \"_active/\"get_accessibility_tree\", \"_has_active_terminal\", \"_active/' $T\n# second copy: the unrelated application fails when its state is read\nsed 's/^    tabs = \\[Widget/    unrelated.getState = None\\n&/' $T > tests/test_broken_app.py\nfor ref in $FIX^ $FIX; do\n  git checkout -q $ref -- desktop_env/server/main.py; echo \"== $ref\"\n  python -m pytest -q -k terminal --tb=short $T tests/test_broken_app.py 2>&1 | grep -E '^E  |^FAILED|passed|failed'\ndone\nSH\n```\n\nObserved: 6 of 8 cases fail on the parent and all 8 pass on the fix. On the parent the unrelated application is traversed, the empty terminal gives HTTP 500, and with the failing application the output is null instead of \"54\". This matches the PR's claim. The same handler taken from the desktop-env-v1.0.3 tag gave the same null output and HTTP 500 in a second probe, and made 251,001 Calc cell lookups for one /terminal request when a simulated sheet with no visible cells in the scanned range was open. No live guest was run, so how often real runs hit these conditions was not measured.\n\nNo other OSWorld record covers /terminal. The records from PR #929 (missing AT-SPI attributes) and issue #185 (Calc viewport scan) concern faults inside the tree serializer that the /accessibility endpoint also uses. This record is about /terminal depending on unrelated applications and mishandling empty text. The record from PR #219 concerns the PHP task's match string. PR #982 references #316, #241 and #298 without claiming to resolve them: #316 asks for run_bash_script output to appear in the terminal, and #241 and #298 report general VM slowdown with no evidence tying them to this endpoint.\n\nThe fix is on the default branch. No release tag contains it yet, and existing guest images need the full server update to receive it.",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/982",
+  "verdict_at": "2026-12-22T10:41:46Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/982",
+    "reported_at": "2026-12-22T10:35:49Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 982,
+    "merge_commit": "9232f12e39d00920e67b6fbfa432e20a94f41c5a"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 342,
+      "text": "def _has_active_terminal(desktop: Accessible) -> bool:"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 343,
+      "text": "    \"\"\" A quick check whether the terminal window is open and active."
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 344,
+      "text": "    \"\"\""
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 346,
+      "text": "        if app.getRoleName() == \"application\" and app.name == \"gnome-terminal-server\":"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 347,
+      "text": "            for frame in app:"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 348,
+      "text": "                if frame.getRoleName() == \"frame\" and frame.getState().contains(pyatspi.STATE_ACTIVE):"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 349,
+      "text": "                    return True"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 350,
+      "text": "    return False"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 360,
+      "text": "            if _has_active_terminal(desktop):"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 361,
+      "text": "                desktop_xml: _Element = _create_atspi_node(desktop)"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 362,
+      "text": "                # 1. the terminal window (frame of application is st:active) is open and active"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 363,
+      "text": "                # 2. the terminal tab (terminal status is st:focused) is focused"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 364,
+      "text": "                xpath = '//application[@name=\"gnome-terminal-server\"]/frame[@st:active=\"true\"]//terminal[@st:focused=\"true\"]'"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 365,
+      "text": "                terminals: List[_Element] = desktop_xml.xpath(xpath, namespaces=_accessibility_ns_map_ubuntu)"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "desktop_env/server/main.py",
+      "line": 366,
+      "text": "                output = terminals[0].text.rstrip() if len(terminals) == 1 else None"
+    },
+    {
+      "commit": "dd4b7acc4f347e7602594cd2f5ec01150e3a42bc",
+      "path": "tests/test_calc_accessibility_viewport.py",
+      "line": 20,
+      "text": "             \"get_accessibility_tree\"}"
+    }
+  ],
+  "issue_threads_open": true
+}

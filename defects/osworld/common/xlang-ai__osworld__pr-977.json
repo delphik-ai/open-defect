@@ -1,0 +1,242 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-977",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld's hosted GBOX runner scores service errors as the agent declaring the task infeasible",
+  "summary": "The hosted GBOX agent shipped with OSWorld returned FAIL when the service timed out, could not be reached, rejected the request, or replied without actions. The evaluator gives a final FAIL full credit on infeasible tasks and zero on feasible ones, so a service failure was scored as the agent's own decision. Merged PR #977 raises an error instead and leaves the attempt unscored.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/977",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/977",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/hosted_gbox_agent.py#L108-L154",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_hosted_gbox.py#L178-L205",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_hosted_gbox.py#L329-L367",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/lib_run_single.py#L15-L70",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L503-L511",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L533-L555",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L320",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/c288e301-e626-4b98-a1ab-159dcb162af5.json",
+    "https://github.com/xlang-ai/OSWorld/commit/3bc3a10c475d28ce8d7eec936735368726fe6d06",
+    "https://github.com/xlang-ai/OSWorld/blob/3bc3a10c475d28ce8d7eec936735368726fe6d06/mm_agents/hosted_gbox_agent.py#L108-L160",
+    "https://github.com/xlang-ai/OSWorld/blob/3bc3a10c475d28ce8d7eec936735368726fe6d06/tests/test_hosted_gbox_actions.py",
+    "https://github.com/xlang-ai/OSWorld/pull/913",
+    "https://github.com/xlang-ai/OSWorld/pull/956",
+    "https://github.com/xlang-ai/OSWorld/pull/981",
+    "https://github.com/xlang-ai/OSWorld/pull/911",
+    "https://github.com/xlang-ai/OSWorld/issues/279",
+    "https://github.com/xlang-ai/OSWorld/issues/177"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T10:32:18Z",
+  "last_reviewed_at": "2026-12-23T01:30:17Z",
+  "decision_note": "The desktop-env-v1.0.3 source release ships the hosted GBOX runner, which defaults to evaluation_examples/test_all.json and passes HostedGboxAgent to the shared run_single_example. In that release, predict() returns [\"FAIL\"] on a timeout, a connection error, a rejected API key, any other non-200 status, or a reply without an actions field. DesktopEnv.step ends the episode on FAIL. DesktopEnv.evaluate then returns 1 on an infeasible task and 0 on any other task, and run_single_example writes that value to result.txt. A service outage can therefore pass an infeasible task that the agent never judged, or record a scored zero on a feasible one. This affects every task run through the runner, so it is a shared runner defect rather than a task defect.\n\nMaintainer Timothyxxx wrote and merged PR #977 (commit 3bc3a10c) with regression tests. The agent now raises on these errors and requires a valid action list, so FAIL is only recorded when the service returns it. The fix is on the default branch and postdates the 1.0.3 release.\n\nNo other record covers the GBOX agent. PR #913 (OpenCUA), PR #956 (UI-TARS 1.5 v2) and PR #981 (Surfer H) fix similar fallbacks in separate agent code. Issue #177, which the PR references, questions the infeasible tasks themselves.\n\nThe PR also changes three other things in the same runner: resume looked for results under a hard-coded \"claude-sonnet-4-5\" directory instead of the selected model, the success rate was divided by scored tasks only (the cause recorded for issue #279), and AWS image IDs were looked up for every provider (the cause recorded for PR #911).\n\nReproduction: the agent's predict() and the real DesktopEnv.evaluate() were run in a python:3.12-bookworm container at the release commit, the parent of the fix, and the fix commit, with the HTTP call replaced by a stub. At the release commit and the parent, all five service failures (timeout, connection error, HTTP 401, HTTP 503, reply without actions) returned [\"FAIL\"] and scored 1 on an infeasible task. At the fix commit, all five raised an error and gave no score. An explicit FAIL scored 1 and an explicit DONE scored 0 at all three commits. This matches the claim. The score of 0 on feasible tasks and the write to result.txt were read from source. No hosted service or desktop VM was used.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2048m python:3.12-bookworm bash -s <<'OD_GBOX_REPLAY'\nset -eu\npip -q install requests\npython - <<'PY'\nimport ast, logging, types\nfrom unittest.mock import Mock\nfrom urllib.request import urlopen\nimport requests\nlogging.disable(logging.CRITICAL)\nbase = \"https://raw.githubusercontent.com/xlang-ai/OSWorld/\"\ndef src(sha, path): return urlopen(base + sha + \"/\" + path, timeout=30).read().decode()\ndef reply(status, body=None):\n    r = Mock(status_code=status, text=\"error\"); r.json.return_value = body\n    return r\ncases = {\"timeout\": requests.Timeout(), \"connection error\": requests.ConnectionError(\"offline\"), \"HTTP 401\": reply(401), \"HTTP 503\": reply(503),\n         \"reply without actions\": reply(200, {}), \"explicit FAIL\": reply(200, {\"actions\": [\"FAIL\"]}), \"explicit DONE\": reply(200, {\"actions\": [\"DONE\"]})}\nfor label, sha in [(\"release-1.0.3\", \"9d6f711d234b84cbff1b5199211610baa03b000c\"), (\"parent\", \"9232f12e39d00920e67b6fbfa432e20a94f41c5a\"), (\"fix\", \"3bc3a10c475d28ce8d7eec936735368726fe6d06\")]:\n    ns = {\"__name__\": \"hosted_gbox_agent\"}\n    exec(compile(src(sha, \"mm_agents/hosted_gbox_agent.py\"), \"agent\", \"exec\"), ns)\n    node = next(n for n in ast.walk(ast.parse(src(sha, \"desktop_env/desktop_env.py\"))) if isinstance(n, ast.FunctionDef) and n.name == \"evaluate\")\n    env_ns = {\"logger\": Mock()}\n    exec(compile(ast.Module([node], []), \"evaluate\", \"exec\"), env_ns)\n    for name, case in cases.items():\n        agent = ns[\"HostedGboxAgent\"](\"https://example.invalid\", \"key\", \"192.0.2.1\")\n        agent.client.post = Mock(side_effect=case) if isinstance(case, Exception) else Mock(return_value=case)\n        try:\n            actions = agent.predict(\"task\", {})[1]\n            env = types.SimpleNamespace(evaluator={\"func\": \"infeasible\"}, action_history=actions, enable_proxy=False, setup_controller=Mock())\n            out = f\"{actions} infeasible-task score {env_ns['evaluate'](env)}\"\n        except Exception as exc:\n            out = f\"raised {type(exc).__name__}, no score\"\n        print(\"RESULT\", label, \"|\", name, \"->\", out, flush=True)\nPY\nOD_GBOX_REPLAY\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/977",
+  "verdict_at": "2026-12-22T10:44:04Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/977",
+    "reported_at": "2026-12-22T10:32:18Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 977,
+    "merge_commit": "3bc3a10c475d28ce8d7eec936735368726fe6d06"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/hosted_gbox_agent.py",
+      "line": 112,
+      "text": "                raise RuntimeError(f\"Service returned {response.status_code}: {response.text}\")"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/hosted_gbox_agent.py",
+      "line": 117,
+      "text": "            actions = result.get(\"actions\", [\"FAIL\"])"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/hosted_gbox_agent.py",
+      "line": 140,
+      "text": "            return f\"ERROR: {error_msg}\", [\"FAIL\"]"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/hosted_gbox_agent.py",
+      "line": 147,
+      "text": "            return f\"ERROR: {error_msg}\", [\"FAIL\"]"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "mm_agents/hosted_gbox_agent.py",
+      "line": 154,
+      "text": "            return f\"ERROR: {error_msg}\", [\"FAIL\"]"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 13,
+      "text": "from multiprocessing import current_process"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 178,
+      "text": "def check_completed_tasks(result_dir: str, test_all_meta: dict) -> List[str]:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 179,
+      "text": "    \"\"\"Check which tasks have already been completed."
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 181,
+      "text": "    Args:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 182,
+      "text": "        result_dir: Directory containing results"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 183,
+      "text": "        test_all_meta: Dictionary of domain -> list of task IDs"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 184,
+      "text": ""
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 185,
+      "text": "    Returns:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 186,
+      "text": "        List of completed task IDs (format: \"domain/task_id\")"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 187,
+      "text": "    \"\"\""
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 188,
+      "text": "    completed = []"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 189,
+      "text": "    for domain, examples in test_all_meta.items():"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 190,
+      "text": "        for example_id in examples:"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 191,
+      "text": "            result_path = os.path.join("
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 192,
+      "text": "                result_dir,"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 193,
+      "text": "                \"pyautogui\","
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 194,
+      "text": "                \"screenshot\","
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 195,
+      "text": "                \"claude-sonnet-4-5\",  # Model name from args"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 196,
+      "text": "                domain,"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "scripts/python/run_multienv_hosted_gbox.py",
+      "line": 197,
+      "text": "                example_id,"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "tests/test_agent_worker_snapshots.py",
+      "line": 14,
+      "text": "@pytest.mark.parametrize(\"agent\", [\"claude\", \"opencua\", \"seedagent\", \"openaicua\"])"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "tests/test_record_example_error.py",
+      "line": 141,
+      "text": "            \"OpenAICUAAgent\": Mock(), \"Queue\": object,"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "tests/test_record_example_error.py",
+      "line": 154,
+      "text": "            max_trajectory_length=3,"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "tests/test_record_example_error.py",
+      "line": 164,
+      "text": "                   \"scripts/python/run_multienv_openaicua.py\","
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "tests/test_success_rate_total_tasks.py",
+      "line": 339,
+      "text": "        for runner in (\"opencua\", \"seedagent\", \"qwen3vl\", \"openaicua\"):"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "tests/test_success_rate_total_tasks.py",
+      "line": 370,
+      "text": "        for runner in (\"opencua\", \"seedagent\", \"qwen3vl\", \"openaicua\"):"
+    }
+  ],
+  "issue_threads_open": true
+}

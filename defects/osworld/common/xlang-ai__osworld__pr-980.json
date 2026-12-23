@@ -1,0 +1,169 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-980",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld AWS provider does not wait for a pending instance and uses an empty host when its private IP is missing",
+  "summary": "In desktop-env 1.0.3, the AWS provider did not wait for a supplied EC2 instance that was still pending, and returned an empty string if its private IP was not yet available. DesktopEnv then used an empty guest host, failed startup after 60 seconds, and terminated the supplied instance. PR #980 waits for pending instances, retries the private IP lookup, and raises a clear error if no address appears.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/980",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/980",
+    "https://github.com/xlang-ai/OSWorld/commit/932329b28646761153ce892e9f7eeaa50984bc1b",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/aws/provider.py#L24-L87",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L212-L247",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/recording_update/host.py#L71-L82",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/aws/manager.py#L151-L153",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/quickstart.py#L35-L51",
+    "https://github.com/xlang-ai/OSWorld/blob/932329b28646761153ce892e9f7eeaa50984bc1b/tests/test_aws_guest_images.py#L87-L131",
+    "https://github.com/xlang-ai/OSWorld/issues/211",
+    "https://github.com/xlang-ai/OSWorld/issues/70",
+    "https://github.com/xlang-ai/OSWorld/pull/941"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T10:34:15Z",
+  "last_reviewed_at": "2026-12-23T01:28:43Z",
+  "decision_note": "The public desktop-env 1.0.3 release ships this code in the AWS provider shared by all OSWorld tasks. In that release, start_emulator only logs a warning for an instance in the pending state and returns, and get_ip_address makes one lookup and returns an empty string when no private address is present (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/aws/provider.py#L24-L87). DesktopEnv uses that string as the guest host (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L212-L247).\n\nThe affected path is an existing instance ID passed as path_to_vm, which quickstart.py exposes (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/quickstart.py#L35-L51). When OSWorld allocates the instance itself, it already waits for the running state (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/aws/manager.py#L151-L153), so the pending-state part does not apply there.\n\nTwo checks were run in a clean container with EC2 mocked.\n\n1. Upstream regression tests (https://github.com/xlang-ai/OSWorld/blob/932329b28646761153ce892e9f7eeaa50984bc1b/tests/test_aws_guest_images.py#L87-L131): all 31 tests in the file pass on the merge commit. With the 1.0.3 provider, 5 of the 8 selected tests fail. The same 5 fail with the provider from the PR's parent commit 0a147528.\n2. DesktopEnv startup from the 1.0.3 release, with a mocked instance that is pending without a private address for 20 seconds and then running, and a local HTTP server standing in for the guest. With the 1.0.3 provider, startup requested http://:5000/recording/version, retried for 60 seconds (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/recording_update/host.py#L71-L82), raised \"Guest server did not become ready for a version check\", and called terminate_instances on the supplied instance. With the merged provider in the same release, startup waited and connected to the guest.\n\nIn a further mocked run where the pending instance already had its private address, the 1.0.3 provider also started successfully, because the guest version check retries. The failure therefore needs the address to be missing at lookup time. No real EC2 instance was launched, so how often EC2 returns that state was not measured.\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.12 bash -s <<'EOS'\npip -q install boto3 requests gymnasium requests-toolbelt python-dotenv pytest\ngit clone -q https://github.com/xlang-ai/OSWorld /o && cd /o\nFIX=932329b28646761153ce892e9f7eeaa50984bc1b\ngit checkout -q $FIX && python -m pytest -q tests/test_aws_guest_images.py | tail -1\ngit checkout -q desktop-env-v1.0.3 -- desktop_env/providers/aws/provider.py && python -m pytest -q tests/test_aws_guest_images.py -k \"pending or private\" | tail -6\ngit checkout -q -f desktop-env-v1.0.3\ncat > /tmp/t.py <<'PY'\nimport sys, time, json, threading, http.server as h\nfrom unittest.mock import MagicMock\nsys.path.insert(0, \"/o\")\nfor m in (\"desktop_env.controllers.setup\", \"desktop_env.evaluators\"): sys.modules[m] = MagicMock()\nimport boto3\nt0 = time.time(); up = lambda: time.time() - t0 > 20\nec2 = MagicMock()\nec2.describe_instances.side_effect = lambda **k: {\"Reservations\": [{\"Instances\": [{\"State\": {\"Name\": \"running\"}, \"PrivateIpAddress\": \"127.0.0.2\"} if up() else {\"State\": {\"Name\": \"pending\"}}]}]}\nec2.get_waiter.return_value.wait.side_effect = lambda **k: time.sleep(21)\nboto3.client = lambda *a, **k: ec2\nfrom desktop_env.recording_update.host import payload\nfrom desktop_env.desktop_env import DesktopEnv\nbody = json.dumps({\"build_id\": payload()[\"build_id\"]}).encode()\nclass H(h.BaseHTTPRequestHandler):\n    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(body)\nthreading.Thread(target=lambda: (time.sleep(20), h.HTTPServer((\"127.0.0.2\", 5000), H).serve_forever()), daemon=True).start()\ntry: print(\"started, vm_ip =\", DesktopEnv(provider_name=\"aws\", region=\"us-east-1\", path_to_vm=\"i-pending\", disable_key_autorepeat=False).vm_ip)\nexcept Exception as e: print(\"failed:\", e, \"|\", e.__cause__)\nprint(\"terminate calls:\", ec2.terminate_instances.call_args_list)\nPY\nexport AWS_REGION=us-east-1 AWS_SUBNET_ID=subnet-x AWS_SECURITY_GROUP_ID=sg-x\ncp -r /o /fixed && git -C /fixed checkout -q $FIX -- desktop_env/providers/aws/provider.py\nsed 's#\"/o\"#\"/fixed\"#; s#127.0.0.2#127.0.0.3#g' /tmp/t.py > /tmp/f.py\n(python /tmp/t.py > /tmp/t.log 2>&1) & (cd /fixed && python /tmp/f.py > /tmp/f.log 2>&1) & wait\necho \"== 1.0.3 provider\"; tail -2 /tmp/t.log; echo \"== merged provider\"; tail -2 /tmp/f.log\nEOS\n```\n\nIssue #211, which the PR references, reports instances that are running with an assigned address but cannot be reached. The PR says that report still needs a network-specific check, so it is a different root cause. The record from issue #70 covers setup requests sent before the guest HTTP server is ready at a known address, and PR #941 covers replacement instances left running after a failed reset. Neither covers the missing wait or the empty host.\n\nMaintainer Timothyxxx merged PR #980 as commit 932329b2 on the default branch, and the fix is still there at commit 61d031b5. No release contains it yet.",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/980",
+  "verdict_at": "2026-12-22T10:50:24Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/980",
+    "reported_at": "2026-12-22T10:34:15Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 980,
+    "merge_commit": "932329b28646761153ce892e9f7eeaa50984bc1b"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 44,
+      "text": "                # Wait until the instance reaches 'running' state"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 52,
+      "text": "                # For all other states (terminated, pending, etc.), log a warning"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 65,
+      "text": "            response = ec2_client.describe_instances(InstanceIds=[path_to_vm])"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 66,
+      "text": "            for reservation in response['Reservations']:"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 67,
+      "text": "                for instance in reservation['Instances']:"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 68,
+      "text": "                    private_ip_address = instance.get('PrivateIpAddress', '')"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 69,
+      "text": "                    public_ip_address = instance.get('PublicIpAddress', '')"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 70,
+      "text": "                    "
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 71,
+      "text": "                    if public_ip_address:"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 72,
+      "text": "                        vnc_url = f\"http://{public_ip_address}:5910/vnc.html\""
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 73,
+      "text": "                        logger.info(\"=\"*80)"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 74,
+      "text": "                        logger.info(f\"🖥️  VNC Web Access URL: {vnc_url}\")"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 75,
+      "text": "                        logger.info(f\"📡 Public IP: {public_ip_address}\")"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 76,
+      "text": "                        logger.info(f\"🏠 Private IP: {private_ip_address}\")"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 77,
+      "text": "                        logger.info(\"=\"*80)"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 78,
+      "text": "                        print(f\"\\n🌐 VNC Web Access URL: {vnc_url}\")"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 79,
+      "text": "                        print(f\"📍 Please open the above address in the browser for remote desktop access\\n\")"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 80,
+      "text": "                    else:"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 81,
+      "text": "                        logger.warning(\"No public IP address available for VNC access\")"
+    },
+    {
+      "commit": "0ce6614b0418de8576c7a9f12acb0f7cb93338ea",
+      "path": "desktop_env/providers/aws/provider.py",
+      "line": 82,
+      "text": "                    "
+    }
+  ],
+  "issue_threads_open": true
+}

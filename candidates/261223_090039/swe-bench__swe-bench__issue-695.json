@@ -1,0 +1,65 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/issues/695",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_issue",
+  "github_number": 695,
+  "title": "exec_run_with_timeout leaves child processes running on timeout and uses a non-daemon reader thread",
+  "body": "### Describe the bug\n\nIn `swebench/harness/docker_utils.py`, `exec_run_with_timeout` has three reliability issues when an evaluation script (`/bin/bash /eval.sh`) exceeds `timeout`:\n\n1. **Orphaned child processes on timeout**: When `thread.is_alive()` is true after `thread.join(timeout)`, `exec_run_with_timeout` runs `container.exec_run(f\"kill -TERM {exec_pid}\", detach=True)`. Because `kill -TERM <pid>` only signals the top-level `/bin/bash /eval.sh` process (rather than its process group `-{exec_pid}`) and never escalates to `SIGKILL`, child test runners (`pytest`, `tox`, etc.) and any `SIGTERM`-ignoring subprocesses keep running in the container. They continue holding the exec stream pipe open and can mutate the working tree while post-timeout steps (`cleanup_container`) run.\n2. **Non-daemon reader thread**: `threading.Thread(target=run_command)` is started without `daemon=True`. If the underlying Docker socket read remains blocked when a child process keeps the stdout/stderr pipe open, the non-daemon thread prevents the harness process from exiting cleanly.\n3. **Unguarded `exec_inspect` before stream teardown**: If `exec_inspect(exec_id)` fails (for example, if the container exited or the Docker daemon returns an error) or `Pid` is `0`/`None`, an exception is raised before `_close_exec_stream(exec_stream)` is called, leaking the stream and masking the timeout result.\n\n### Steps/Code to Reproduce\n\n```python\nfrom swebench.harness.docker_utils import exec_run_with_timeout\n\noutput, timed_out, runtime = exec_run_with_timeout(\n    container,\n    \"/bin/bash -c \\\"python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)'\\\"\",\n    timeout=2,\n)\n```\n\n### Expected Results\n\n- `exec_run_with_timeout` starts the reader thread with `daemon=True`.\n- On timeout, it signals both the process group and process (`kill -TERM -<pid> <pid>`), waits briefly, and escalates to `SIGKILL` (`kill -KILL -<pid> <pid>`).\n- Even if `exec_inspect` or the kill `exec_run` raises, `_close_exec_stream(exec_stream)` still executes and `exec_run_with_timeout` returns `(output, True, runtime)`.\n\n### Actual Results\n\n- Only the top-level shell PID receives `SIGTERM`; child test processes or `SIGTERM`-ignoring processes remain running inside the container.\n- The reader thread is non-daemon (`daemon=False`).\n- Any exception from `exec_inspect` skips `_close_exec_stream(exec_stream)`.\n\n### System Information\n\n- OS: Linux / Windows (Docker Engine 29.x)\n- Python: 3.11\n- `swebench`: 5.0.2 (`02e7a74`)\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/SWE-bench/SWE-bench/issues/695#issuecomment-7965375779",
+      "user": "RajaBabu15",
+      "author_association": "NONE",
+      "created_at": "2026-12-22T19:50:58Z",
+      "updated_at": "2026-12-22T19:50:58Z",
+      "body": "I think there is one more cause here, and #696 would not fix it as it is now.\n\n`exec_inspect(exec_id)[\"Pid\"]` is the PID on the Docker host, but the `kill` runs inside the container, which has its own PIDs. For the same process I recorded 1124 from the Docker API and 19 inside the container, and the two were different in all 4 runs I checked. So `kill -TERM 1124` in the container finds no such process, or a different one if that number is in use there.\n\nKilling the group with `-1124` has the same problem, and the tests in #696 use a fake Docker API, so they can't show it.\n\nYou can check it without SWE-bench:\n\n```sh\ndocker run -d --rm --name pidtest python:3.11-slim tail -f /dev/null\ndocker exec -d pidtest sleep 300\ndocker top pidtest -o pid,args                 # PIDs on the host\ndocker exec pidtest sh -c 'for p in /proc/[0-9]*; do echo \"${p#/proc/} $(tr \"\\0\" \" \" < $p/cmdline)\"; done'   # PIDs in the container\ndocker rm -f pidtest\n```\n\nOne way around it is to let the command record its own PID inside the container (`echo $$ > file; exec ...`) and kill that one.\n\nI read the code on `main` and in #696, and took the PIDs from my own Docker traces. I have not run the SWE-bench harness itself.\n\n(I used an AI coding agent for this.)\n",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-10-20T12:54:30Z",
+  "github_updated_at": "2026-12-22T19:50:58Z",
+  "github_author": "eram",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "swebench-verified",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "swebench-verified__swe-bench__swe-bench__pr-696",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "On timeout, the SWE-bench Docker evaluator sends one SIGTERM to the exec PID, so child test processes can keep running until the container is removed. An exception while inspecting or signaling that process skips stream closure and hides the timeout result. A later comment adds that the PID is a host PID used inside the container, which the open fix does not address.",
+  "decision_note": "This issue is already a source of the record for PR #696, which is the open fix for it, so it stays linked there. The benchmark attribution follows that record: the shared harness path runs /bin/bash /eval.sh through exec_run_with_timeout. The default branch (02e7a74) still has the reported code: a single kill -TERM to the inspected PID, no SIGKILL escalation, a non-daemon reader thread, and unguarded inspect and signal calls before the stream is closed. PR #696 is open and unmerged, so the resolution is fixing. No maintainer has commented on the issue or the PR.\n\nL3 ran on python:3.11-slim (linux/amd64) with direct container runs, so no Harbor preflight was run, and no benchmark task was sampled because the target is the shared helper. Two results match the issue. (1) SIGTERM to the top-level bash of a script ended bash while its python3 child kept running. (2) With the helper from 02e7a74 and a fake Docker API, an exception from inspect or kill escaped before the stream was closed, and the reader thread was non-daemon. With the PR #696 helper, both cases returned the timeout tuple and closed the stream.\n\nThe comment of 2026-12-22 adds that the PID from exec_inspect belongs to the Docker host, while the kill runs inside the container's PID namespace, so the signal can miss even the top-level shell and #696 would not correct that. Source reading supports this: the Docker API describes the field as the system process ID, and both the default branch and #696 pass it to a kill run through container.exec_run. It is another cause of the same failure to stop a timed-out evaluation, not a separate record. The PID mismatch was not reproduced here: the available sandbox could not run a Docker daemon and refused to create a PID namespace. A full reproduction needs a Linux host with Docker, calling exec_run_with_timeout on a real container and comparing docker top with /proc inside it.\n\nImpact is limited: a timeout raises EvaluationError before grading, and cleanup_container then stops and removes the container, so no wrong grade was observed or is claimed.\n\nReproduce (1) with:\ndocker run --rm --platform linux/amd64 python:3.11-slim bash -c 'printf \"python3 -c \\\"import time; time.sleep(41)\\\"\\necho done\\n\" >/eval.sh; /bin/bash /eval.sh & P=$!; sleep 2; C=$(cat /proc/$P/task/$P/children); kill -TERM $P; sleep 2; for x in $P $C; do if [ -r /proc/$x/cmdline ] && [ -n \"$(tr -d \"\\0\" </proc/$x/cmdline)\" ]; then echo \"$x alive\"; else echo \"$x gone\"; fi; done'\n\nReproduce (2) with:\ndocker run --rm -i --platform linux/amd64 python:3.11-slim python - <<'PY'\nimport ast\nfrom urllib.request import urlopen\nfrom types import SimpleNamespace\n\nbase = \"02e7a74ffd0b707aab73d203fe87bdc7c76afc8e\"\nfix = \"7bc108403cd3c5de9078d8a37c4671c72334e11e\"\n\ndef load(sha, path, excluded):\n    url = f\"https://raw.githubusercontent.com/swe-bench/swe-bench/{sha}/{path}\"\n    tree = ast.parse(urlopen(url, timeout=30).read(), filename=url)\n    tree.body = [node for node in tree.body if not (\n        isinstance(node, ast.ImportFrom) and node.module.split(\".\")[0] in excluded\n    )]\n    scope = {}\n    exec(compile(tree, url, \"exec\"), scope)\n    return scope\n\nfor sha in (base, fix):\n    code = load(sha, \"swebench/harness/docker_utils.py\", {\"docker\", \"swebench\"})\n    import sys\n    sys.modules[\"pytest\"] = SimpleNamespace()\n    fixture = load(fix, \"tests/test_docker_utils.py\", {\"swebench\"})\n    for failure in (\"inspect\", \"kill\", \"none\"):\n        stream = fixture[\"_BlockingStream\"]([b\"partial output\"])\n        original_iter = type(stream).__iter__\n        class ObservedStream(type(stream)):\n            def __iter__(self):\n                import threading\n                self.daemon = threading.current_thread().daemon\n                yield from original_iter(self)\n        stream = ObservedStream([b\"partial output\"])\n        error = RuntimeError(\"container gone\")\n        container = fixture[\"_FakeContainer\"](stream, inspect_error=error if failure == \"inspect\" else None)\n        if failure == \"kill\":\n            def broken_kill(*args, **kwargs):\n                raise error\n            container.exec_run = broken_kill\n        try:\n            result = code[\"exec_run_with_timeout\"](container, \"/bin/bash /eval.sh\", timeout=0.2)\n            outcome = result[:2]\n        except RuntimeError as exc:\n            outcome = str(exc)\n        print(sha[:7], failure, repr(outcome), \"closed:\", stream.closed, \"daemon:\", stream.daemon, \"commands:\", container.exec_runs, flush=True)\n        assert stream.daemon == (sha == fix)\n        if sha == base and failure != \"none\":\n            assert outcome == \"container gone\" and not stream.closed\n        else:\n            assert outcome == (\"partial output\", True) and stream.closed\n        if sha == base and failure == \"none\":\n            assert container.exec_runs == [(\"kill -TERM 4321\", {\"detach\": True})]\n        stream.close()\nPY",
+  "reviewed_at": "2026-12-23T00:36:07Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/issues/695",
+    "https://github.com/SWE-bench/SWE-bench/issues/695#issuecomment-7965375779",
+    "https://github.com/SWE-bench/SWE-bench/pull/696",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/docker_utils.py#L128-L170",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/run_evaluation.py#L366-L381",
+    "https://github.com/SWE-bench/SWE-bench/blob/7bc108403cd3c5de9078d8a37c4671c72334e11e/swebench/harness/docker_utils.py#L143-L178",
+    "https://github.com/SWE-bench/SWE-bench/blob/7bc108403cd3c5de9078d8a37c4671c72334e11e/tests/test_docker_utils.py",
+    "https://github.com/moby/moby/blob/4c9b3b011ae4c30145a7b344c870bdda01b454e2/daemon/inspect.go#L214-L246",
+    "https://github.com/moby/moby/blob/4c9b3b011ae4c30145a7b344c870bdda01b454e2/api/swagger.yaml#L10260-L10262"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

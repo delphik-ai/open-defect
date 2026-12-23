@@ -1,0 +1,98 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/issues/485",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_issue",
+  "github_number": 485,
+  "title": "[banking_knowledge] tasks 065/068/069 unsolvable: free-text close_bank_account_7392 reason enters the hashed DB state",
+  "body": "## Summary\n\nTasks **065, 068, 069** in `banking_knowledge` appear to be unsolvable for any model, and the cause is a free-text tool parameter entering the hashed DB state.\n\n## How we found it\n\nRunning the domain at scale on our side (60+ runs across 6 retrieval configs plus a 10-trial × 3 frontier-model study — over a thousand simulations), these three tasks were never solved by any model. We then checked the published leaderboard trajectories (27 submissions, v1.0.1 scorer): **0 successes in ~106 attempts on each of the three tasks**.\n\n## Root cause\n\n`close_bank_account_7392` accepts an unconstrained, optional free-text `reason` with a default (`\"Customer requested closure\"`), stores it on the closed account record, and that record is hashed by the env evaluator.\n\nThe gold trajectories for 065/068/069 leave the parameter at its default. An agent that puts the bank into **exactly the gold final state** but words the closure reason more specifically — e.g. `\"Customer requested closure after transferring full balance to new Silver Plus Account\"` — gets reward 0.\n\nCounterfactual evidence: in **17 of 90** failed attempts from our frontier-model study, the final bank state matches gold exactly and the *only* diverging field is the free-text `closure_reason`. Excluding that field from the hash flips the reward 0 → 1 with `db_match: true`.\n\n## Why this tool specifically\n\nEvery other `reason`-style parameter in the domain is effectively categorical and legitimately discriminating (`stolen` vs `lost` in T079/T077, `fraud_suspected`, `annual_fee`, …), and `log_credit_card_closure_reason_4521` already validates its `closure_reason` against a fixed set with an explicit error. `close_bank_account_7392` is the one exception with unconstrained text.\n\n## Relation to existing issues\n\n#463 describes the same class of problem (\"loosely-specified write actions penalize semantically equivalent answers\") on task_048; this issue pins down the concrete instance that makes 065/068/069 unsolvable.\n\n## Proposed fix\n\nValidate `reason` against a fixed value set, mirroring `log_credit_card_closure_reason_4521` — PR attached.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/485#issuecomment-5347992255",
+      "user": "ArthurBabkin",
+      "author_association": "NONE",
+      "created_at": "2026-08-19T21:05:41Z",
+      "updated_at": "2026-08-19T21:05:41Z",
+      "body": "Fix proposed in #484.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/485#issuecomment-7601835648",
+      "user": "bishoppython",
+      "author_association": "NONE",
+      "created_at": "2026-12-10T21:57:47Z",
+      "updated_at": "2026-12-16T18:29:32Z",
+      "body": "Independent confirmation on the public v1.0.1 leaderboard trajectories of `gpt-5.2 (high)` and `claude-opus-4-6`, with two additions.\n\n**1. The effect is not limited to 065/068/069.** We re-graded with `evaluate-trajs` (embedded v1.0.1 tasks) after changing only the agent's `reason` in `close_bank_account_7392` calls to the default `\"Customer requested closure\"`. A control run without the change reproduces the official scores. **11 failures flip to reward 1**, and most come from tasks that the leaderboard does count as solvable:\n\n- gpt-5.2 (high): task_062 (4 trials), task_067 (1)\n- claude-opus-4-6: task_060 (3), task_062 (1), task_065 (1), task_066 (1)\n\nOn pass^1 this is 125→130/388 for gpt-5.2 (high) and 106→112/388 for claude-opus-4-6. The 8 tasks that include this tool in their gold actions are 060, 061, 062, 065, 066, 067, 068 and 069, and none of them sets `reason`.\n\n**2. The agents also pass category-like codes**, not only free text: `customer_request`, `customer_requested`. This is relevant to #484: if those values are not in the fixed set, the agent now gets an explicit error instead of a silent DB mismatch, which seems the right behaviour. The closing procedures in the KB (docs `bank_accounts_(general)_005` to `_008`) only say \"Use close_bank_account_7392 to close the account\", so the accepted values should probably also be listed there.\n\nA related, more debatable pattern on the same tasks: `open_bank_account_4821` accepts the document-title form of the class name (`\"Green Account (savings)\"`) and stores it verbatim. Stripping the suffix flips 6 more gpt-5.2 failures (task_059 ×3, task_065 ×3). Validating `account_class` the same way #484 validates `reason` would turn this into an explicit error too.\n\n*Edit (2026-12-16): corrected the claude-opus-4-6 totals, previously given as 109→115/388. Our offline re-grading did not run the LLM judge, so three failed task_102 trials were counted as passes; apart from those three, the control run matches the official scores. The 11 flips and the gpt-5.2 numbers are unchanged.*\n",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/issues/485#issuecomment-7959485297",
+      "user": "bishoppython",
+      "author_association": "NONE",
+      "created_at": "2026-12-22T16:49:15Z",
+      "updated_at": "2026-12-22T16:49:15Z",
+      "body": "Follow-up after reading the [second-order issue described in #484](https://github.com/sierra-research/tau2-bench/pull/484#issuecomment-5375375662). I said above that an explicit error seemed the right behaviour. It helps with free text, but I agree it is not sufficient on its own: a valid non-default value would still fail the DB match.\n\nThe public v1.0.1 trajectories of `gpt-5.2 (high)` and `claude-opus-4-6` point the same way. On the 8 tasks with `close_bank_account_7392` in the gold actions (060, 061, 062, 065–069; 64 trials in total):\n\n| Agent behaviour | Trials | Reward 1 |\n|---|---|---|\n| Closed an account and set `reason` | 58 | 0 |\n| Closed an account and left `reason` unset | 1 (claude-opus-4-6, task_061, trial 2) | 1 |\n| Never called the tool | 5 | 0 |\n\nNot all 58 failures are caused by `reason`: many have other errors too. Resetting only that field to the default flips the 11 trials listed in my previous comment.\n\n`gpt-5.2 (high)` also chose exactly `simplifying_finances` in task_060 (trial 0) and task_061 (trial 3). Both trials have other errors, so they would not flip, but they show agents picking that value even without the enum.\n\nSo I would support **option 1** from that comment: leave `closure_reason` out of the hashed DB state when the gold action does not set `reason`. For the 11 trials above, this should have the same effect as our re-grade, since `reason` was the only field we changed. It can be combined with the validation in #484, and tasks where the reason matters can still set it explicitly in the gold action.\n\nI would keep the `\"(savings)\"` suffix in `account_class` as a separate question: there the agent stores a non-canonical class name, so failing it may be intended.\n\nWould the maintainers accept a PR along the lines of option 1? I can share the per-trial list if useful.\n",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-08-19T21:05:06Z",
+  "github_updated_at": "2026-12-22T16:49:15Z",
+  "github_author": "ArthurBabkin",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-485",
+  "task_names": [
+    "banking_knowledge/task_060",
+    "banking_knowledge/task_061",
+    "banking_knowledge/task_062",
+    "banking_knowledge/task_065",
+    "banking_knowledge/task_066",
+    "banking_knowledge/task_067",
+    "banking_knowledge/task_068",
+    "banking_knowledge/task_069"
+  ],
+  "resolution": "fixing",
+  "summary": "close_bank_account_7392 in the banking_knowledge domain stores its optional free-text reason verbatim as closure_reason on the closed account. The eight database-scored tasks that close an account leave the reason at its default in their reference actions, so an otherwise correct closure with different wording changes the database hash and earns zero reward.",
+  "decision_note": "This thread is the canonical source of the existing record tau-bench__sierra-research__tau2-bench__issue-485, so it stays linked as duplicate evidence.\n\nSource check: v2.0.0 and default-branch commit 9daa383b5fe51615248e320759c86a9e100ba5fa both default reason to \"Customer requested closure\" and write it to account[\"closure_reason\"], which is part of the hashed database. All eight tasks use DB reward and omit reason in their reference close calls.\n\nReproduction (L3, all eight tasks; no Harbor run, so the Harbor preflight does not apply): the reference actions were replayed through the repository's own EnvironmentEvaluator at that commit. With the reference actions unchanged, all eight tasks get reward 1.0. Changing only the closure reason to \"Customer requested closure of old account\" gives reward 0.0 on all eight, although every closure succeeds. This matches the claimed cause. The issue's word \"unsolvable\" is too strong: these tasks can be passed when the reason is left at its default. The leaderboard and trial counts in the thread were not re-run.\n\nPR #484 is open and unmerged. At its head c88fd065035ff82295d017186decb8c9acbd3e58 the same replay gives reward 1.0 with customer_request but still 0.0 on all eight tasks with the accepted value simplifying_finances. It turns free text into an explicit error but does not fully remove the mismatch, as its author and the 2026-12-22 comment here also say. The scenarios of tasks 060, 061 and 062 have the customer say they want to simplify. Resolution stays fixing because the fix PR is open. No maintainer has commented on the issue or the PR.\n\nCommand for the default-branch result (prints task, reward with the reference actions, reward with the reworded reason):\ndocker run --rm -i python:3.12 bash -s <<'EOF'\nset -e\ngit clone -q --filter=blob:none --no-checkout https://github.com/sierra-research/tau2-bench /t && cd /t\ngit sparse-checkout set --no-cone '/*' '!/web/' '!/data/' '/data/tau2/domains/banking_knowledge/'\ngit checkout -q 9daa383b5fe51615248e320759c86a9e100ba5fa\npip install -q -e '.[knowledge]'\ncat > /r.py <<'P'\nimport json\nfrom tau2.domains.banking_knowledge.environment import get_environment, get_tasks\nfrom tau2.evaluator.evaluator_env import EnvironmentEvaluator\nfrom tau2.data_model.message import AssistantMessage, UserMessage, ToolCall\ndef run(t, reason):\n    acts = t.evaluation_criteria.actions\n    kw = dict(retrieval_variant='no_knowledge', read_log_allowlist={a.arguments.get('agent_tool_name') for a in acts if a.name == 'call_discoverable_agent_tool'})\n    env = get_environment(**kw); i = t.initial_state; tr = []\n    env.set_state(i and i.initialization_data, i and i.initialization_actions, list((i and i.message_history) or []))\n    for n, a in enumerate(acts):\n        g = dict(a.arguments)\n        if reason and a.name == 'call_discoverable_agent_tool' and g['agent_tool_name'] == 'close_bank_account_7392':\n            g['arguments'] = json.dumps({**json.loads(g['arguments']), 'reason': reason})\n        c = ToolCall(id=str(n), name=a.name, arguments=g, requestor=a.requestor)\n        M = AssistantMessage if a.requestor == 'assistant' else UserMessage\n        tr += [M(role=a.requestor, content=None, tool_calls=[c]), env.get_response(c)]\n    return EnvironmentEvaluator.calculate_reward(get_environment, t, tr, env_kwargs=kw).reward\nfor t in get_tasks():\n    if t.id[-3:] in ('060','061','062','065','066','067','068','069'):\n        print(t.id, run(t, None), run(t, 'Customer requested closure of old account'))\nP\npython /r.py 2>/dev/null\nEOF",
+  "reviewed_at": "2026-12-23T00:19:07Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/issues/485",
+    "https://github.com/sierra-research/tau2-bench/issues/485#issuecomment-7601835648",
+    "https://github.com/sierra-research/tau2-bench/issues/485#issuecomment-7959485297",
+    "https://github.com/sierra-research/tau2-bench/pull/484",
+    "https://github.com/sierra-research/tau2-bench/pull/484#issuecomment-5375375662",
+    "https://github.com/sierra-research/tau2-bench/commit/c88fd065035ff82295d017186decb8c9acbd3e58",
+    "https://github.com/sierra-research/tau2-bench/issues/753",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/domains/banking_knowledge/tools.py#L2507-L2601",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/evaluator/evaluator_env.py",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/data/tau2/domains/banking_knowledge/tasks/task_060.json",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/data/tau2/domains/banking_knowledge/tasks/task_061.json",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/data/tau2/domains/banking_knowledge/tasks/task_062.json",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/data/tau2/domains/banking_knowledge/tasks/task_065.json",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/data/tau2/domains/banking_knowledge/tasks/task_066.json",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/data/tau2/domains/banking_knowledge/tasks/task_067.json",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/data/tau2/domains/banking_knowledge/tasks/task_068.json",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/data/tau2/domains/banking_knowledge/tasks/task_069.json"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

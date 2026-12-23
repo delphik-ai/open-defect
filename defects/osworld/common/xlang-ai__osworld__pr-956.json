@@ -1,0 +1,174 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-956",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld's UI-TARS 1.5 v2 runner turns API and parsing errors into a scored FAIL",
+  "summary": "The UI-TARS 1.5 v2 agent shipped with OSWorld returned FAIL when its retries ran out after an API error or an unparseable response. The evaluator gives a final FAIL full credit on infeasible tasks and zero on feasible ones, so a service failure could be scored as the model's own decision. Merged PR #956 raises an error instead and leaves the attempt unscored.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/956",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/956",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_uitars15_v2.py#L191-L238",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/uitars15_v2.py#L757-L784",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/uitars15_v2.py#L848-L904",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/lib_run_single.py#L15-L70",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L491-L511",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L533-L555",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L320",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/c288e301-e626-4b98-a1ab-159dcb162af5.json",
+    "https://github.com/xlang-ai/OSWorld/commit/21940b6d766cc2fa1647d49c61a8a83a2ace5711",
+    "https://github.com/xlang-ai/OSWorld/blob/21940b6d766cc2fa1647d49c61a8a83a2ace5711/mm_agents/uitars15_v2.py#L856-L876",
+    "https://github.com/xlang-ai/OSWorld/blob/21940b6d766cc2fa1647d49c61a8a83a2ace5711/tests/test_uitars15_v2_parser.py#L48-L92",
+    "https://github.com/xlang-ai/OSWorld/pull/913",
+    "https://github.com/xlang-ai/OSWorld/issues/195",
+    "https://github.com/xlang-ai/OSWorld/issues/852",
+    "https://github.com/xlang-ai/OSWorld/issues/177"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T08:44:30Z",
+  "last_reviewed_at": "2026-12-23T01:11:58Z",
+  "decision_note": "The desktop-env-v1.0.3 source release ships the UI-TARS 1.5 v2 runner, which defaults to evaluation_examples/test_all.json and passes UITarsAgent to the shared run_single_example. In that release, predict() returns [\"FAIL\"] when its retries run out, whether the API call raised, the API returned an HTTP error object, or the response could not be parsed. DesktopEnv.step ends the episode on FAIL. DesktopEnv.evaluate then returns 1 on an infeasible task and 0 on any other task, and run_single_example writes that value to result.txt. An outage can therefore pass an infeasible task that the model never judged, or record a scored zero on a feasible one. The released task list contains 26 tasks with the infeasible evaluator, so this is a shared runner defect rather than a task defect.\n\nMaintainer Timothyxxx wrote and merged PR #956 (commit 21940b6d), which raises after three failed attempts and keeps FAIL only for the model's explicit error_env action. The fix is on the default branch and postdates the 1.0.3 release.\n\nOther reports cover different causes: PR #913 is the same kind of fallback in the separate OpenCUA agent, issue #195 is the legacy UI-TARS history guard, and issue #852 is coordinate projection and scroll direction in this v2 agent. Issue #177, which the PR references, questions the infeasible tasks and the CALL_USER mapping in the legacy agent.\n\nReproduction: the agent file was run in a python:3.12-bookworm container at the release commit, the parent of the fix, and the fix commit, with inference replaced by recorded failures and a synthetic screenshot. At the release commit and the parent, all six failures (timeout, HTTP error object, None, blank text, text without an action, malformed action) returned [\"FAIL\"]. At the fix commit, all six raised RuntimeError after three attempts. An explicit error_env() returned [\"FAIL\"] and wait() returned [\"WAIT\"] at all three commits. This matches the claim. The replay covers predict(); the scoring step was read from source, and no desktop VM or live model was run.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2048m python:3.12-bookworm bash -s <<'OD_UITARS_REPLAY'\nset -eu\npip -q install pillow requests loguru\npython - <<'PY'\nimport io, json\nfrom urllib.request import urlopen\nfrom PIL import Image\nbase = \"https://raw.githubusercontent.com/xlang-ai/OSWorld/\"\nbuf = io.BytesIO(); Image.new(\"RGB\", (640, 480)).save(buf, format=\"PNG\")\ncases = [TimeoutError(\"offline\"), {\"error\": \"HTTP 503\"}, None, \"  \", \"no action\", \"Action: click(\", \"Action: error_env()\", \"Action: wait()\"]\nfor sha in [\"9d6f711d234b84cbff1b5199211610baa03b000c\", \"5e76c9c1120530c19a1cbf474f6099318491471b\", \"21940b6d766cc2fa1647d49c61a8a83a2ace5711\"]:\n    url = base + sha + \"/mm_agents/uitars15_v2.py\"\n    ns = {\"__name__\": \"uitars15_v2\"}\n    exec(compile(urlopen(url).read(), url, \"exec\"), ns)\n    for case in cases:\n        agent = ns[\"UITarsAgent\"](model=\"offline\", model_type=\"qwen25\", max_tokens=256, top_p=0.9, temperature=0.0, max_trajectory_length=5, max_image_history_length=5)\n        calls = []\n        def infer(_):\n            calls.append(1)\n            if isinstance(case, Exception): raise case\n            return case\n        agent.inference_func = infer\n        try:\n            outcome = agent.predict(\"task\", {\"screenshot\": buf.getvalue()})[1]\n        except Exception as exc:\n            outcome = f\"{type(exc).__name__}: {exc}\"\n        print(\"RESULT\", sha[:8], repr(case), \"->\", outcome, \"calls\", len(calls), flush=True)\nPY\nOD_UITARS_REPLAY\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/956",
+  "verdict_at": "2026-12-22T08:51:17Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/956",
+    "reported_at": "2026-12-22T08:44:30Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 956,
+    "merge_commit": "21940b6d766cc2fa1647d49c61a8a83a2ace5711"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 816,
+      "text": "        self.history_images.append(screenshot)"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 817,
+      "text": "        "
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 818,
+      "text": "        self.observations.append("
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 819,
+      "text": "            {\"screenshot\": screenshot, \"accessibility_tree\": None}"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 820,
+      "text": "        )"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 821,
+      "text": "        "
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 822,
+      "text": "        if len(self.history_images) > self.history_n:"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 823,
+      "text": "            self.history_images = self.history_images[-self.history_n:]"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 824,
+      "text": "        "
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 825,
+      "text": "        images = self.history_images"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 826,
+      "text": "        "
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 864,
+      "text": "        try_times = 3"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 865,
+      "text": "        prediction = None"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 866,
+      "text": "        while True:"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 867,
+      "text": "            if try_times <= 0:"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 868,
+      "text": "                self.logger.error(f\"Reach max retry times to fetch response from client, as error flag.\")"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 869,
+      "text": "                return prediction, [\"FAIL\"]"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 873,
+      "text": ""
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 874,
+      "text": "            except Exception as e:"
+    },
+    {
+      "commit": "fc85e11ff87d9f257ef30c14a4dd318fcf20556b",
+      "path": "mm_agents/uitars15_v2.py",
+      "line": 875,
+      "text": "                self.logger.error(f\"Error when fetching response from client, with error:\\n{e}\")"
+    }
+  ],
+  "issue_threads_open": true
+}

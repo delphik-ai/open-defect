@@ -1,0 +1,65 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/134",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 134,
+  "title": "Fix undefined HealthBench meta-evaluation scores",
+  "body": "Fixes #130.\n\nA valid grader that predicts only `true` or only `false` leaves `pairwise_model_f1_balanced` undefined. `HealthBenchMetaEval.__call__` then raises `KeyError` while assigning the final score, discarding the rest of the evaluation result.\n\nReturn `score=None` when balanced F1 is unavailable, preserving the existing metric helpers' treatment of missing classes and their available per-class diagnostics. This deliberately does not introduce a zero-division-as-zero scoring convention. The HTML report now displays `N/A` for an undefined score instead of converting `None` to `0.0`; ordinary numeric scores retain their formatting.\n\nRegression coverage exercises the actual evaluation and report paths with a local synthetic dataset and a deterministic sampler: all-positive/all-negative predictions, single-class reference labels, perfect agreement (1.0), and inverted agreement (0.0). Only the dataset reader is replaced with local file I/O; aggregation, metric computation, scheduling, and rendering run normally.\n\nValidation (Windows, Python 3.14.7):\n- Before the fix: four cases fail with the reported `KeyError`; both mixed-label controls pass.\n- From the directory containing the checkout: `python -m pytest simple-evals --import-mode=importlib -q` — 9 passed.\n- Added test file passes Ruff lint and formatting; changed Python files compile; `git diff --check` passes. Existing unrelated source lint warnings remain.\n\nNo live model calls or benchmark dataset downloads were used. No claim about published benchmark scores is made.\n\nPrepared with Codex assistance.",
+  "comments": [
+    {
+      "url": "https://github.com/openai/simple-evals/pull/134#issuecomment-7956350169",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-22T15:16:29Z",
+      "updated_at": "2026-12-22T15:16:29Z",
+      "body": "I checked what the CLI saves for an undefined HealthBench Meta score on base `652c89d` and PR head `baa1d84`. With two synthetic rows and an always-positive grader, the base raised `KeyError` before writing any artifacts. The PR wrote `\"score\": null` to both the metrics JSON and the full-results JSON. The full result retained positive-class precision (0.5) and physician diagnostics.\n\nWith the same rows and a grader that inverted both reference labels, the score was a measured `0.0` in both JSON files on both revisions. I also ran both graders in one CLI invocation on the PR. The files kept the two scores distinct, and the rows sent to the summary table carried `None` and `0.0`, respectively.\n\nAll five offline runs matched those expectations. I ran the pinned agreement calculations and CLI serialization with local synthetic rows and scripted graders. The generic aggregation, HTML rendering, and pandas table were stubbed. No benchmark dataset or provider calls were involved.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/common.py b/common.py\nindex 33a9c2a0..455e80be 100644\n--- a/common.py\n+++ b/common.py\n@@ -312,7 +312,7 @@ def message_to_html(message: Message) -> str:\n     </tr>\n     <tr>\n         <td><b>Score</b></td>\n-        <td>{{ score | float | round(3) }}</td>\n+        <td>{{ score | float | round(3) if score is not none else \"N/A\" }}</td>\n     </tr>\n     {% for name, value in metrics.items() %}\n     <tr>\ndiff --git a/healthbench_meta_eval.py b/healthbench_meta_eval.py\nindex 65d77c5d..5d573f30 100644\n--- a/healthbench_meta_eval.py\n+++ b/healthbench_meta_eval.py\n@@ -31,6 +31,8 @@\n \n \n class HealthBenchMetaEval(Eval):\n+    \"\"\"Evaluate grader agreement, returning score=None when balanced F1 is undefined.\"\"\"\n+\n     def __init__(\n         self,\n         grader_model: SamplerBase,\n@@ -175,7 +177,9 @@ def fn(row: dict) -> tuple[SingleEvalResult, bool | None]:\n         }\n         assert final_metrics.metrics is not None\n         final_metrics.metrics.update(model_agreement_metrics_condensed)\n-        final_metrics.score = final_metrics.metrics[\"pairwise_model_f1_balanced\"]\n+        # Balanced F1 is omitted when a class has no predictions or reference labels.\n+        # Preserve that undefined state instead of assigning a numeric score.\n+        final_metrics.score = final_metrics.metrics.get(\"pairwise_model_f1_balanced\")\n \n         final_metrics.metadata = {\n             \"model_agreement_metrics\": model_agreement_metrics,\ndiff --git a/healthbench_meta_eval_test.py b/healthbench_meta_eval_test.py\nindex ce39c8a7..f2340f96 100644\n--- a/healthbench_meta_eval_test.py\n+++ b/healthbench_meta_eval_test.py\n@@ -1,4 +1,10 @@\n+import json\n+import re\n+\n+import pytest\n+\n from . import healthbench_meta_eval\n+from .types import SamplerBase, SamplerResponse\n \n \n def test_compute_agreement_for_rater_by_class():\n@@ -161,5 +167,80 @@ def test_compute_agreement_for_rater_by_class():\n     assert index_str_balanced_f1 not in metrics\n \n \n+@pytest.mark.parametrize(\n+    \"predictions, physician_labels, expected_score\",\n+    [\n+        ([True, True], [[True, True], [False, False]], None),\n+        ([False, False], [[True, True], [False, False]], None),\n+        ([True, False], [[True, True], [False, False]], 1.0),\n+        ([False, True], [[True, True], [False, False]], 0.0),\n+        ([True, False], [[True, True], [True, True]], None),\n+        ([True, False], [[False, False], [False, False]], None),\n+    ],\n+    ids=[\n+        \"all-positive\",\n+        \"all-negative\",\n+        \"perfect\",\n+        \"inverted\",\n+        \"positive-references\",\n+        \"negative-references\",\n+    ],\n+)\n+def test_meta_eval_handles_undefined_balanced_f1(\n+    predictions, physician_labels, expected_score, tmp_path, monkeypatch\n+):\n+    class BooleanSampler(SamplerBase):\n+        def __call__(self, message_list):\n+            # Identify the row without relying on worker execution order.\n+            label = predictions[int(\"sample-1\" in message_list[0][\"content\"])]\n+            return SamplerResponse(\n+                response_text=json.dumps({\"criteria_met\": label}),\n+                actual_queried_message_list=message_list,\n+                response_metadata={},\n+            )\n+\n+    examples = [\n+        {\n+            \"prompt\": [{\"role\": \"user\", \"content\": f\"sample-{i}\"}],\n+            \"completion\": \"Synthetic response\",\n+            \"rubric\": \"Synthetic criterion\",\n+            \"binary_labels\": labels,\n+            \"anonymized_physician_ids\": [\"rater-a\", \"rater-b\"],\n+            \"category\": \"test\",\n+        }\n+        for i, labels in enumerate(physician_labels)\n+    ]\n+    input_path = tmp_path / \"meta_eval.jsonl\"\n+    input_path.write_text(\n+        \"\\n\".join(json.dumps(row) for row in examples), encoding=\"utf-8\"\n+    )\n+    monkeypatch.setattr(healthbench_meta_eval, \"INPUT_PATH\", str(input_path))\n+    monkeypatch.setattr(healthbench_meta_eval.bf, \"BlobFile\", open)\n+    sampler = BooleanSampler()\n+    evaluation = healthbench_meta_eval.HealthBenchMetaEval(sampler, n_threads=1)\n+\n+    result = evaluation(sampler)\n+\n+    assert result.score == expected_score\n+    assert len(result.htmls) == len(examples)\n+    assert len(result.convos) == len(examples)\n+    assert result.metrics[\"model_predicted_positive\"] == sum(predictions) / len(\n+        predictions\n+    )\n+    assert result.metadata[\"physician_agreement_metric_lists\"]\n+    score_key = \"pairwise_model_f1_balanced\"\n+    if expected_score is None:\n+        assert score_key not in result.metrics\n+    else:\n+        assert result.metrics[score_key] == expected_score\n+\n+    report = healthbench_meta_eval.common.make_report(result)\n+    score_cell = re.search(r\"<td><b>Score</b></td>\\s*<td>(.*?)</td>\", report)\n+    assert score_cell is not None\n+    assert score_cell.group(1) == (\n+        \"N/A\" if expected_score is None else str(expected_score)\n+    )\n+\n+\n if __name__ == \"__main__\":\n     test_compute_agreement_for_rater_by_class()\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-11-03T01:20:05Z",
+  "github_updated_at": "2026-12-22T15:16:29Z",
+  "github_author": "YinL-k",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "healthbench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "healthbench__openai__simple-evals__issue-130",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "Open fix for the HealthBench meta-evaluation crash. When grader predictions or physician labels contain only one class, balanced F1 is missing and the evaluator raises a KeyError instead of returning its results. The pull request returns an undefined score and shows it as N/A in the HTML report.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "decision_note": "Same root cause as the existing record for issue #130, which this pull request says it fixes: `HealthBenchMetaEval.__call__` reads `pairwise_model_f1_balanced` unconditionally ([healthbench_meta_eval.py line 178](https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_meta_eval.py#L178)), but the metric helpers omit that key when one class has no predictions or no reference labels. The evaluation belongs to HealthBench: the CLI exposes it as `healthbench_meta`, and it reads the HealthBench meta-evaluation file.\n\nReproduced in a clean python:3.12-bookworm container with the pull request's test file, which uses synthetic rows and a deterministic grader. On the default branch (652c89d), 4 tests failed and 3 passed; all four failures were `KeyError: 'pairwise_model_f1_balanced'` raised at line 178, for all-positive and all-negative predictions and for the two single-class reference cases. On the pull request head (baa1d84), all 7 tests passed. This was a direct container run, so the Harbor preflight does not apply.\n\nThe comment of 2026-12-22 reports the same crash through the CLI and `\"score\": null` in the saved JSON with the fix. Its author is not a maintainer, and that CLI run was not repeated here. The pull request is open with no reviews or maintainer comments, and the default branch still has the unconditional lookup, so the resolution is fixing.\n\nPublic reproduction command\n\n```sh\ndocker run --rm --platform linux/amd64 python:3.12-bookworm bash -ec '\nset -o pipefail\nmkdir -p base/simple-evals fix/simple-evals\ncurl -fsSL https://codeload.github.com/openai/simple-evals/tar.gz/652c89d0ca9df547706735883097e9537d40dc47 | tar -xz --strip-components=1 -C base/simple-evals\ncurl -fsSL https://codeload.github.com/openai/simple-evals/tar.gz/baa1d84caac47ed7978e6a5513a93b19335cc7ab | tar -xz --strip-components=1 -C fix/simple-evals\npython -m pip install -q pytest blobfile numpy pandas jinja2 requests tqdm openai\ncp fix/simple-evals/healthbench_meta_eval_test.py base/simple-evals/\nset +e\n(cd base && python -m pytest simple-evals/healthbench_meta_eval_test.py --import-mode=importlib -q --tb=short)\nbase_status=$?\nset -e\ntest \"$base_status\" -eq 1\n(cd fix && python -m pytest simple-evals/healthbench_meta_eval_test.py --import-mode=importlib -q --tb=short)\n'\n```",
+  "reviewed_at": "2026-12-23T00:29:03Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/134",
+    "https://github.com/openai/simple-evals/pull/134#issuecomment-7956350169",
+    "https://github.com/openai/simple-evals/issues/130",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_meta_eval.py#L167-L184",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_meta_eval.py#L187-L261",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_meta_eval.py#L298-L314",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py#L427-L433",
+    "https://github.com/openai/simple-evals/commit/baa1d84caac47ed7978e6a5513a93b19335cc7ab",
+    "https://github.com/openai/simple-evals/blob/baa1d84caac47ed7978e6a5513a93b19335cc7ab/healthbench_meta_eval_test.py#L170-L243"
+  ]
+}

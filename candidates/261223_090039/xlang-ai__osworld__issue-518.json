@@ -1,0 +1,116 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/518",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 518,
+  "title": "Feasible-task evaluators return reward=1 without verifying the task was done (loose substring matching, no causation/delta check)",
+  "body": "  ## Summary                                                                                                                                                                                                         \n  Separate from the *infeasible*-task discussion in #177, several **feasible**-task                                                                                                                                  \n  evaluators return `reward=1` when the agent did not actually accomplish the task.                                                                                                                                  \n  Common root: `evaluate()` grades the **final state only**, with **loose matching** —                                                                                                                               \n  it does not verify the agent's actions caused the state, nor compare against the                                                                                                                                   \n  initial state. Examples below (task IDs from `test_all`).                                                                                                                                                          \n                                                                                                                                                                                                                     \n  ## 1. Substring matching is too loose (`check_include_exclude`, `file_contains`)                                                                                                                                   \n  `check_include_exclude` (`metrics/general.py`) is `all(r in result for r in include)`                                                                                                                              \n  — a plain Python substring test on whatever the getter returns.                                                                                                                                                    \n  - `4127319a` (\"count lines of all php files, show result on terminal\"): getter = raw                                                                                                                               \n    terminal output, `include=[\"54\"]`. Any \"54\" anywhere in the scrollback passes                                                                                                                                    \n    (\"154\", a timestamp, an unrelated number) — the count need not be correct or even                                                                                                                                \n    produced by the right command.                                                                                                                                                                                   \n  - `13584542` (\"make terminal size 132x43 persist across reboot\"): `include=[\"43 132\"]`                                                                                                                             \n    on terminal output. The string appearing once passes; the *persistence across                                                                                                                                    \n    reboot* — the actual task — is never checked.                                                                                                                                                                    \n                                                                                                                                                                                                                     \n  ## 2. Final-state checkers can't tell *how* the state arose                                                                                                                                                        \n  - `e0df059f` (\"rename todo_list_Jan_1 → todo_list_Jan_2\"): checker is                                                                                                                                              \n    `[ -d ~/Desktop/todo_list_Jan_2 ] && echo 'Directory exists.'`. A plain                                                                                                                                          \n    `mkdir todo_list_Jan_2` passes — it only checks the new dir exists, never that the                     \n    old one is gone, so it cannot distinguish a rename from a create.\n                                                                                                           \n  ## 3. Lenient spec / fragile parse / pre-satisfied  \n  - `b6781586` (\"set timezone to UTC+0\"): `is_utc_0` (`metrics/basic_os.py`) checks                        \n    `timedatectl` output `split(\"\\n\")[3]` ends with `+0000)`. (a) the hard-coded line\n    index 3 is fragile to output format; (b) *any* +0000 zone passes (GMT, WET,                            \n    Atlantic/Reykjavik…), not only UTC; (c) if the VM is already UTC, `reward=1` with no\n    agent action at all.                              \n                                                                                                           \n  ## Why it matters\n  These return `reward=1` on tasks the agent didn't accomplish (or that were already                       \n  satisfied) — inflating scores and adding run-to-run noise. It's the false-positive\n  complement to the false-negatives in #149 and the infeasible discussion in #177.\n                                                      \n  ## Suggested directions                                                                                  \n  - Compare an initial→final delta (reject pre-satisfied states).                                          \n  - Verify causation where feasible (agent actions produced the state, not a\n    coincidental substring or a pre-existing condition).                                                   \n  - Tighten substring getters to exact / regex-anchored / structured comparison; for\n    `is_utc_0`, parse the \"Time zone:\" line by key (not a fixed index) and check the\n    requested zone rather than any +0000 offset.\n\n  ## Related                                                                                               \n  - #177 (infeasible tasks / FAIL-token case — maintainer-acknowledged)\n  - #149 (opposite direction: task done but reward=0)",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-4639844297",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-06-06T17:30:06Z",
+      "updated_at": "2026-06-06T17:30:06Z",
+      "body": "Good point, could you apply a fix when available? Would love to check them in.",
+      "maintainer": true
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-5751155544",
+      "user": "nk3750",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-09-20T16:41:27Z",
+      "updated_at": "2026-09-20T16:41:27Z",
+      "body": "> Good point, could you apply a fix when available? Would love to check them in.\n\nhttps://github.com/xlang-ai/OSWorld/pull/593 => Fixes all the issues reported here",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-7876984791",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-19T23:52:00Z",
+      "updated_at": "2026-12-19T23:52:00Z",
+      "body": "An update on the fixes. #593 was closed without merging. #622 and #623 landed separately. I rechecked the terminal line-count and directory cases. A line containing `154` or a file named `file54.txt` no longer counts as the expected total, and leaving both the old and new directories in place fails the rename check.\n\nThe broader concern still applies. A matching line in terminal history doesn't establish how it was produced, and checking a newly opened terminal doesn't exercise persistence after reboot. I'm keeping this open for those cases.",
+      "maintainer": true
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-7944509671",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-22T09:02:12Z",
+      "updated_at": "2026-12-22T09:02:12Z",
+      "body": "I reproduced the remaining false positives on the [stock Ubuntu 22.04.3 QCOW2](https://github.com/xlang-ai/OSWorld/blob/cdd2256c098e216e75a428a7558fc98d2ccbb199/docs/guest-image-status.md) with its bundled server and main at cdd2256c. I ran the task setup and `DesktopEnv.evaluate()`, keeping the same disk through three full guest reboots.\n\n- **Terminal size (`13584542`)** Saving 132×43 in the default GNOME profile scored 1 before and after reboot. With the profile back at 80×24, I had `PROMPT_COMMAND` resize the window (`CSI 8;43;132t`) only while a temporary flag existed in `/run/user/1000`. On both runs this scored 1 before reboot and 0 afterward. I confirmed the visible grid reverted from 132×43 to 80×24 using `CSI 18 t` in a separate window. Separately, running `stty rows 43 cols 132` at each prompt scored 1 while GNOME Terminal still displayed 80×24. The evaluator reads the PTY size, which can differ from the visible grid.\n- **PHP count (`4127319a`)** `154` scored 0 and the recursive `wc` total scored 1. Both `echo 54` and `echo 54; wc -l < index.php` scored 1, even though the latter ended in 8. A correct recursive count labelled `PHP lines: 54` scored 0. #936 targets the stale-output problem.\n- **Rename (`e0df059f`)** Keeping both names scored 0. Moving the original aside and leaving an unrelated directory at the target scored 1. I verified the original inode was still at the other path. A symlink at the target also scored 1.\n- **UTC+0 (`b6781586`)** Starting from UTC, setup switched to Tokyo. No action scored 0 and switching back to UTC scored 1.\n\nKeeping this open for the first three tasks. For the terminal task, regression tests should cover both a one-boot resize and a PTY-only size change.",
+      "maintainer": true
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-7947918444",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-22T10:52:50Z",
+      "updated_at": "2026-12-22T10:52:50Z",
+      "body": "The remaining fixes landed in #967 (e2e1a2c) and #972 (eb16e1c, incorporating @ethaenall’s #936). I reran the [reported cases](https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-7944509671) with the actual task setup and `DesktopEnv.evaluate()` on the stock Ubuntu 22.04.3 x86_64 QCOW2 and its bundled guest service.\n\n- **Terminal size** (`13584542`) — I kept the same writable disk through two full guest reboots and verified three distinct boots. A saved 132×43 default scored **1 before and after** reboot. A one-boot resize scored **0 before and after**, even though the visible grid was initially 132×43 and reverted to 80×24. Changing only the PTY with `stty` also scored 0. The evaluator checks the saved default GNOME profile and the actual grid and PTY after shell startup. This excludes shell-only settings without a matching saved profile.\n- **Directory rename** (`e0df059f`) — Both genuine renames scored 1. All six negative cases scored 0, including moving the original aside, substituting a symlink and recreating the directory when the filesystem reused the original inode.\n- **PHP line count** (`4127319a`) — All eight cases passed. Sorted recursive totals, a labelled count and a count without a trailing newline scored 1. A stale total, a partial count, and simply printing 54 with or without earlier reads scored 0. The check uses the latest result and evidence of access to all four original files. Access times alone cannot identify the reader or prove what arbitrary code computed.\n- **UTC+0** (`b6781586`) — Setup moved a UTC guest to Tokyo. No action scored 0 and switching back to UTC scored 1. The task asks for an offset, so other zones currently at +0000, including Atlantic/Reykjavik, remain valid.\n\nBoth PRs passed CI. I verified the combined changes on main and am closing this as completed. Thanks for the detailed reproductions.",
+      "maintainer": true
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_state_reason": "completed",
+  "github_created_at": "2026-06-06T15:55:06Z",
+  "github_updated_at": "2026-12-22T10:53:00Z",
+  "github_author": "JeffPengCoder",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-12-22T10:53:00Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "audit_level": "L2",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-518",
+  "task_names": [
+    "os/4127319a-8b79-4410-b58a-7a151e15f3d7",
+    "os/13584542-872b-42d8-b299-866967b5c3ef",
+    "os/e0df059f-28a6-4169-924f-b9623e7184cc",
+    "os/b6781586-6346-41cd-935a-a6b1487918fc"
+  ],
+  "resolution": "fixed",
+  "summary": "Four OSWorld OS task checkers could give reward 1 when the task had not been done. In v0.1.16 the PHP line-count and terminal-size tasks matched substrings of terminal text, the rename task accepted a newly created directory, and the UTC+0 task could start already satisfied. PRs #622 and #623, shipped in desktop-env 1.0.3, fixed those cases. That release still accepted a printed 54, a terminal resize that did not persist, and an unrelated directory at the rename target. PRs #967 and #972 fixed these on the default branch on 2026-12-22, and the maintainer closed the issue as completed. No tagged release contains the last two fixes yet.",
+  "decision_note": "This thread is the canonical source of osworld__xlang-ai__osworld__issue-518, so it stays linked to that record. New since the last review: the maintainer reproduced further false positives and merged fixes for them. All four tasks are OSWorld tasks shipped in v0.1.16 and desktop-env 1.0.3. The original cases (substring matches, rename by mkdir, pre-satisfied UTC) were fixed by #622 and #623, which are in desktop-env 1.0.3. The 1.0.3 evaluators still match any complete terminal line for the two terminal tasks (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/4127319a-8b79-4410-b58a-7a151e15f3d7.json, https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/13584542-872b-42d8-b299-866967b5c3ef.json) and check only directory presence and absence for the rename (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/e0df059f-28a6-4169-924f-b9623e7184cc.json). On 2026-12-22 the maintainer reported live runs on the stock Ubuntu guest with main at cdd2256c (https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-7944509671): echo 54 scored 1, a one-boot resize scored 1 before reboot and 0 after, and moving the original directory aside with an unrelated one at the target scored 1. The UTC task behaved correctly. PR #967 (https://github.com/xlang-ai/OSWorld/commit/e2e1a2c101d89e0f9050af2955531e640f01a009) requires the saved GNOME Terminal profile, visible grid and PTY size to agree, and compares the renamed directory's device, inode and birth time with the original. PR #972 (https://github.com/xlang-ai/OSWorld/commit/eb16e1c56dc2308ffa1e0df0aed5982b1b6e206d) scores the latest terminal result and requires evidence that all four PHP files were read. Both commits are on the default branch at 61d031b59b60e8fa350181fbcb522d116552a789 and in no release tag. The maintainer reran the reported cases with the expected scores and closed the issue (https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-7947918444). A stated limit remains: access times cannot identify the reader or prove what arbitrary code computed. The follow-up #989 lets the PHP checker accept a separate count after an earlier echo; it does not undo the fix. Audit: L2 read of the released task configs, fix diffs and current default branch. Delphik did not rerun the guest; the live-run results are the maintainer's.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-7947918444",
+    "at": "2026-12-22T10:52:50Z",
+    "login": "Timothyxxx",
+    "quote": "Both PRs passed CI. I verified the combined changes on main and am closing this as completed."
+  },
+  "reviewed_at": "2026-12-23T00:12:12Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/518",
+    "https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-4639844297",
+    "https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-7876984791",
+    "https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-7944509671",
+    "https://github.com/xlang-ai/OSWorld/issues/518#issuecomment-7947918444",
+    "https://github.com/xlang-ai/OSWorld/pull/593",
+    "https://github.com/xlang-ai/OSWorld/pull/622",
+    "https://github.com/xlang-ai/OSWorld/pull/623",
+    "https://github.com/xlang-ai/OSWorld/pull/936",
+    "https://github.com/xlang-ai/OSWorld/pull/967",
+    "https://github.com/xlang-ai/OSWorld/pull/972",
+    "https://github.com/xlang-ai/OSWorld/pull/989",
+    "https://github.com/xlang-ai/OSWorld/commit/e2e1a2c101d89e0f9050af2955531e640f01a009",
+    "https://github.com/xlang-ai/OSWorld/commit/eb16e1c56dc2308ffa1e0df0aed5982b1b6e206d",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/4127319a-8b79-4410-b58a-7a151e15f3d7.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/13584542-872b-42d8-b299-866967b5c3ef.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/e0df059f-28a6-4169-924f-b9623e7184cc.json",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/4127319a-8b79-4410-b58a-7a151e15f3d7.json",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/13584542-872b-42d8-b299-866967b5c3ef.json",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/e0df059f-28a6-4169-924f-b9623e7184cc.json",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/os/b6781586-6346-41cd-935a-a6b1487918fc.json",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/desktop_env/evaluators/metrics/general.py#L71-L134"
+  ]
+}

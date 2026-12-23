@@ -1,0 +1,84 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-959",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld Chrome tab setup closes the first tab by position, so it can close the requested task page",
+  "summary": "After opening the first task URL, the Chrome tab setup in the desktop-env 1.0.3 release closes whichever tab is first, assuming it is the blank startup tab. If Chrome has no startup tab yet, setup closes the requested page and the task starts without it; if the first tab is a real page, that page is closed. PR #959 captures the startup tab beforehand and closes it only if it is still present and blank.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/959",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/959",
+    "https://github.com/xlang-ai/OSWorld/commit/28374cc782e05f05e0b91a52349bb1eb4957050a",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/setup.py#L885-L939",
+    "https://github.com/xlang-ai/OSWorld/blob/7e9e605e27e16def3c82060b78942b1277b99fc5/desktop_env/controllers/setup.py#L942-L945",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/desktop_env/controllers/setup.py",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/controllers/setup.py#L700-L724",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/issues/495",
+    "https://github.com/xlang-ai/OSWorld/issues/109",
+    "https://github.com/xlang-ai/OSWorld/pull/920",
+    "https://github.com/xlang-ai/OSWorld/pull/922"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T08:50:02Z",
+  "last_reviewed_at": "2026-12-23T01:16:39Z",
+  "decision_note": "The desktop-env 1.0.3 release opens the first task URL with new_page() and then closes context.pages[0], assuming that entry is Chrome's blank startup tab (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/controllers/setup.py#L885-L939). Nothing checks that assumption. If no startup tab exists when setup attaches, pages[0] is the task tab itself. If the first tab is a real page, that page is closed. In the 1.0.3 source, 52 task configs use chrome_open_tabs.\n\nNo other OSWorld record has this root cause. Issue #495 covers proxy handling of DevTools discovery, PR #920 covers how setup attaches to Chrome, and PR #922 covers a missing detach after an exception. Here setup attaches and finishes normally but closes the wrong tab. The PR itself describes it as a separate race from #495 and #109.\n\nMaintainer Timothyxxx merged PR #959 on 2026-12-22 (https://github.com/xlang-ai/OSWorld/commit/28374cc782e05f05e0b91a52349bb1eb4957050a). It captures the first page before opening task tabs and closes it only if it is still present and blank. The default branch at 61d031b59b60e8fa350181fbcb522d116552a789 keeps this logic (https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/desktop_env/controllers/setup.py). No release after 1.0.3 contains the fix yet. The OSWorld V2.1 controller collects blank tabs before opening task tabs and did not show the defect in the cases tested (https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/controllers/setup.py#L700-L724).\n\nReproduction: the unmodified _chrome_open_tabs_setup from each revision ran against live headless Chromium, and the remaining tabs were read from /json/list. With a blank startup tab, every revision kept the requested tabs. With no startup tab, release 1.0.3 and the parent of the fix left no tabs when one URL was requested, and only the second when two were requested. With an existing real page, both closed that page. The fix commit and V2.1 kept every requested and existing tab. This matches the PR's claim for missing startup tabs and real pages. The missing startup tab was forced with --no-startup-window, and the CDP attach helper was replaced by a direct connect_over_cdp call. The test did not boot the OSWorld guest, run whole tasks, establish how often the race occurs in real runs, or exercise reordering or a startup tab that changes during navigation.\n\n```sh\ndocker run --rm -i --platform linux/amd64 mcr.microsoft.com/playwright/python:v1.55.0-noble bash -lc 'pip -q install playwright==1.55.0 && python -' <<'PY_REPRO'\nimport ast, json, logging, os, subprocess, tempfile, threading, time, urllib.request\nfrom http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\nfrom types import SimpleNamespace\nfrom typing import List, Optional\nfrom playwright.sync_api import sync_playwright\n\nRAW = \"https://raw.githubusercontent.com/xlang-ai/{}/desktop_env/controllers/setup.py\"\nREVS = [(\"release 1.0.3\", \"OSWorld/9d6f711d234b84cbff1b5199211610baa03b000c\"),\n        (\"parent of fix\", \"OSWorld/7e9e605e27e16def3c82060b78942b1277b99fc5\"),\n        (\"fix #959\", \"OSWorld/28374cc782e05f05e0b91a52349bb1eb4957050a\"),\n        (\"OSWorld V2.1\", \"OSWorld-V2/3d778a3c9a34a079316f70df023b166700445792\")]\n\nclass Page(BaseHTTPRequestHandler):\n    def log_message(self, *a): pass\n    def do_GET(self):\n        self.send_response(200); self.send_header(\"Content-Type\", \"text/html\"); self.end_headers()\n        self.wfile.write(b\"<title>page</title>\")\nweb = ThreadingHTTPServer((\"127.0.0.1\", 0), Page)\nthreading.Thread(target=web.serve_forever, daemon=True).start()\nsite = f\"http://127.0.0.1:{web.server_port}\"\n\ndef load(rev):\n    tree = ast.parse(urllib.request.urlopen(RAW.format(rev), timeout=20).read())\n    cls = next(n for n in tree.body if getattr(n, \"name\", \"\") == \"SetupController\")\n    fn = next(n for n in cls.body if getattr(n, \"name\", \"\") == \"_chrome_open_tabs_setup\")\n    ns = dict(os=os, sync_playwright=sync_playwright, logger=logging.getLogger(\"setup\"), List=List,\n              Optional=Optional, time=time, ChromeNotReadyError=type(\"ChromeNotReadyError\", (Exception,), {}),\n              _connect_chrome_over_cdp=lambda p, url, *a: p.chromium.connect_over_cdp(url))\n    exec(compile(ast.Module(body=[fn], type_ignores=[]), rev, \"exec\"), ns)\n    return ns[fn.name]\n\ndef tabs(port):\n    data = json.load(urllib.request.urlopen(f\"http://127.0.0.1:{port}/json/list\", timeout=5))\n    return sorted(t[\"url\"].replace(site, \"\") for t in data if t[\"type\"] == \"page\")\n\nwith sync_playwright() as p:\n    exe = p.chromium.executable_path\nport = 9300\nfor case, args, urls in ((\"blank startup tab\", [\"about:blank\"], [\"/one\", \"/two\"]),\n                         (\"no startup tab, one URL\", [\"--no-startup-window\"], [\"/one\"]),\n                         (\"no startup tab, two URLs\", [\"--no-startup-window\"], [\"/one\", \"/two\"]),\n                         (\"existing real page\", [site + \"/existing\"], [\"/one\", \"/two\"])):\n    for label, rev in REVS:\n        port += 1\n        proc = subprocess.Popen([exe, \"--headless=new\", \"--no-sandbox\", \"--no-first-run\",\n            f\"--user-data-dir={tempfile.mkdtemp()}\", f\"--remote-debugging-port={port}\", *args],\n            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n        try:\n            for _ in range(100):\n                try: before = tabs(port); break\n                except OSError: time.sleep(0.1)\n            time.sleep(1); before = tabs(port)\n            obj = SimpleNamespace(vm_ip=\"127.0.0.1\", chromium_port=port, http_server=site)\n            try: load(rev)(obj, [site + u for u in urls]); err = \"\"\n            except Exception as e: err = f\" {type(e).__name__}: {e}\"\n            time.sleep(0.5)\n            try: after = tabs(port)\n            except OSError as e: after = f\"browser gone ({e})\"\n            print(f\"{case} | {label}: before={before} after={after}{err}\", flush=True)\n        finally:\n            proc.kill(); proc.wait()\nPY_REPRO\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/959",
+  "verdict_at": "2026-12-22T09:01:15Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/959",
+    "reported_at": "2026-12-22T08:50:02Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 959,
+    "merge_commit": "28374cc782e05f05e0b91a52349bb1eb4957050a"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "67810a8deed9573da06f252bf3cab775323378ae",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 942,
+      "text": "                        if i == 0:"
+    },
+    {
+      "commit": "67810a8deed9573da06f252bf3cab775323378ae",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 943,
+      "text": "                            # clear the default tab"
+    },
+    {
+      "commit": "67810a8deed9573da06f252bf3cab775323378ae",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 944,
+      "text": "                            default_page = context.pages[0]"
+    },
+    {
+      "commit": "67810a8deed9573da06f252bf3cab775323378ae",
+      "path": "desktop_env/controllers/setup.py",
+      "line": 945,
+      "text": "                            default_page.close()"
+    },
+    {
+      "commit": "67810a8deed9573da06f252bf3cab775323378ae",
+      "path": "tests/test_live_cookie_volume_scoring.py",
+      "line": 53,
+      "text": "    def _open_tabs(self, **overrides):"
+    },
+    {
+      "commit": "67810a8deed9573da06f252bf3cab775323378ae",
+      "path": "tests/test_live_cookie_volume_scoring.py",
+      "line": 58,
+      "text": "        self.context.pages = [mock.Mock()]"
+    }
+  ],
+  "issue_threads_open": true
+}

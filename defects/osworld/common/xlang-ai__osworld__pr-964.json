@@ -1,0 +1,86 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-964",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "OSWorld's VMware installer treats any HTTP 200 as a ready guest and can save the initial snapshot before the desktop is up",
+  "summary": "In the OSWorld source released with desktop-env 1.0.3, the VMware installer checks only that the guest's /screenshot request ends in HTTP 200. A proxy login page, an empty body or a redirect to such a page passes the check, so the installer can save init_state, the snapshot restored between tasks, before the guest serves a screenshot. Merged PR #964 requires a direct PNG or JPEG response before saving the snapshot.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/964",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/964",
+    "https://github.com/xlang-ai/OSWorld/commit/367ed4272934b80452ecd28ba5dc4c5ccc015053",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/providers/vmware/manager.py#L248-L271",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L324-L376",
+    "https://github.com/xlang-ai/OSWorld/blob/52742eeb70caf15df60dd492911d71848d8722dd/desktop_env/providers/vmware/manager.py",
+    "https://github.com/xlang-ai/OSWorld/blob/367ed4272934b80452ecd28ba5dc4c5ccc015053/desktop_env/providers/vmware/manager.py#L208-L237",
+    "https://github.com/xlang-ai/OSWorld/blob/367ed4272934b80452ecd28ba5dc4c5ccc015053/tests/test_vmware_provisioning.py",
+    "https://github.com/xlang-ai/OSWorld/pull/215",
+    "https://github.com/xlang-ai/OSWorld/pull/942",
+    "https://github.com/xlang-ai/OSWorld/issues/151",
+    "https://github.com/xlang-ai/OSWorld/issues/175",
+    "https://github.com/xlang-ai/OSWorld/issues/180"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-22T10:27:29Z",
+  "last_reviewed_at": "2026-12-23T01:27:27Z",
+  "decision_note": "The desktop-env 1.0.3 release is built from commit 9d6f711d. There, download_screenshot in the VMware manager returns True for any response with status 200, follows redirects and never looks at the body; the installer then runs vmrun snapshot for init_state. DesktopEnv uses init_state as its default snapshot when it resets a used guest. The code is shared by all tasks on the VMware provider. PR #964, written and merged by a repository member as commit 367ed427, disables redirects and requires a PNG or JPEG signature. The fix is on the default branch and is later than the latest release.\n\nReproduction, with a stand-in vmrun that records its calls and a local HTTP proxy that answers for the guest address. For the fixed revisions the script lowers MAX_READY_ATTEMPTS to 2 to shorten the wait:\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.11 bash -s <<'EOF'\nset -e\npip -q install filelock psutil requests tqdm 2>/dev/null\nmkdir -p /w/bin; cd /w\ncat > bin/vmrun <<'V'\n#!/bin/sh\necho \"$3\" >> \"$VMLOG\"\n[ \"$3\" = getGuestIPAddress ] && echo 192.0.2.5\nexit 0\nV\nchmod +x bin/vmrun\ncat > t.py <<'P'\nimport sys, os, inspect, threading, http.server\nmode = sys.argv[1]\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(s):\n        if mode == \"redirect\" and \"/login\" not in s.path:\n            s.send_response(302); s.send_header(\"Location\", \"http://192.0.2.5:5000/login\"); s.end_headers(); return\n        s.send_response(200); s.end_headers()\n        s.wfile.write({\"empty\": b\"\", \"png\": b\"\\x89PNG\\r\\n\\x1a\\n\"}.get(mode, b\"<html>proxy login</html>\"))\n    def log_message(s, *a): pass\nsrv = http.server.ThreadingHTTPServer((\"127.0.0.1\", 0), H)\nthreading.Thread(target=srv.serve_forever, daemon=True).start()\nos.environ[\"http_proxy\"] = \"http://127.0.0.1:%d\" % srv.server_port\nos.makedirs(\"vms/Ubuntu0\"); open(\"vms/Ubuntu0/Ubuntu0.vmx\", \"w\").close()\nimport desktop_env.providers.vmware.manager as m\nm.MAX_READY_ATTEMPTS = 2\nkw = dict(vm_name=\"Ubuntu0\", vms_dir=\"vms\", os_type=\"Ubuntu\", downloaded_file_name=\"x.zip\")\nkw = {k: v for k, v in kw.items() if k in inspect.signature(m._install_vm).parameters}\ntry: r = \"returned \" + m._install_vm(**kw)\nexcept Exception as e: r = \"raised \" + repr(e)\nprint(r, \"| vmrun calls:\", open(os.environ[\"VMLOG\"]).read().split())\nP\nfor c in 9d6f711d234b84cbff1b5199211610baa03b000c 52742eeb70caf15df60dd492911d71848d8722dd 367ed4272934b80452ecd28ba5dc4c5ccc015053; do\n  mkdir $c; curl -fsSL https://github.com/xlang-ai/OSWorld/archive/$c.tar.gz | tar xz -C $c --strip-components=1\n  for m in login redirect empty png; do\n    ( mkdir -p run/$c-$m; cd run/$c-$m; VMLOG=$PWD/log PATH=/w/bin:$PATH PYTHONPATH=/w/$c timeout 50 python /w/t.py $m > out 2>&1 || echo \"exit $?\" >> out ) &\n  done\ndone; wait\nfor d in run/*; do echo \"${d#run/}: $(tail -n 1 $d/out)\"; done\nEOF\n```\n\nObserved for the released source (9d6f711d) and the parent of the fix (52742eeb): with a login page, a redirect to a login page and an empty body, the installer returned the VM path and vmrun received start, getGuestIPAddress, snapshot. Observed for the fix (367ed427): all three cases raised RuntimeError \"VMware guest did not become ready after 2 attempts\", with last error \"HTTP 200 without a screenshot\" or \"HTTP 302\", and no snapshot call was made. The control, a response starting with the PNG signature, reached the snapshot in all three revisions. This matches the claim. No benchmark tasks were sampled because the check runs during provisioning. A real VMware host was not used, so a task run from a bad snapshot was not observed.\n\nOther OSWorld VMware reports cover other root causes: a stale guest IP during provisioning (PR #215), failed IP lookups accepted as addresses (issue #151) and vmrun snapshot, restore and stop calls that were not awaited (PR #942). The PR also references issues #151, #175 and #180; it is not established that those reports share this cause.",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/964",
+  "verdict_at": "2026-12-22T10:39:16Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Timothyxxx",
+    "association": "MEMBER",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/964",
+    "reported_at": "2026-12-22T10:27:29Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 964,
+    "merge_commit": "367ed4272934b80452ecd28ba5dc4c5ccc015053"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 217,
+      "text": "                response = requests.get(url, timeout=(10, 10))"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 219,
+      "text": "                    break"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "desktop_env/providers/vmware/manager.py",
+      "line": 220,
+      "text": "                detail = f\"HTTP {response.status_code}\""
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "tests/test_vmware_provisioning.py",
+      "line": 37,
+      "text": "                patch.object(manager.requests, \"get\", return_value=Mock(status_code=200)) as get,"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "tests/test_vmware_provisioning.py",
+      "line": 45,
+      "text": "        get.assert_called_once_with(\"http://192.0.2.5:5000/screenshot\", timeout=(10, 10))"
+    },
+    {
+      "commit": "f73df7ea255209945bb9a5dfde7493b0cc5452c7",
+      "path": "tests/test_vmware_provisioning.py",
+      "line": 207,
+      "text": "    download.assert_called_once_with(\"http://192.0.2.5:5000/screenshot\", timeout=(10, 10))"
+    }
+  ],
+  "issue_threads_open": true
+}
