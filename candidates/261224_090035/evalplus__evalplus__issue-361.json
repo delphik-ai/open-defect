@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/issues/361",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_issue",
+  "github_number": 361,
+  "title": "🐛 [Ground Truth] - Mbpp/593 reference deletes zero octets (\"10.0.0.1\" → \"10...1\")",
+  "body": "**Dataset:** MBPP+ dataset release v0.2.0 (`MbppPlus.jsonl.gz` from evalplus/mbppplus_release)\n**Task ID:** Mbpp/593\n\n**Prompt:** \"Write a function to remove leading zeroes from an ip address.\"\n\n**Problem.** The canonical solution\n\n```python\nreturn re.sub('\\.[0]*', '.', ip)\n```\n\nremoves every zero after a dot, including an octet that *is* zero:\n\n```python\n>>> removezero_ip(\"10.0.0.1\")\n'10...1'   # expected '10.0.0.1'\n```\n\n**Impact.** 45 of the test inputs are dotted numbers. On 42 of them the expected output differs from a straightforward correct solution, so correct solutions fail the plus tests. Shortest case: `removezero_ip(\"00.0.0\")` → reference `'00..'`, correct `'0.0.0'`. The base tests are unaffected.\n\n**Reproduce**\n\n```python\nfrom evalplus.data import get_mbpp_plus\nt = get_mbpp_plus()[\"Mbpp/593\"]\nns = {}; exec(t[\"canonical_solution\"], ns)\nprint(ns[\"removezero_ip\"](\"10.0.0.1\"))   # '10...1'\n```\n\n**Suggested reference** (passes the base tests)\n\n```python\ndef removezero_ip(ip):\n    return \".\".join(str(int(octet)) for octet in ip.split(\".\"))\n```\n\nNote: 59 plus inputs are not dotted numbers (e.g. `'Q'`, `'ogsr'`, `'00.0.'`), so they would also need removing or an input contract.\n\nFound while ranking tasks by how often plausible model solutions disagree with the reference: 8 of 9 base-passing solutions returned the corrected form. Happy to open a PR if useful.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-23T18:34:03Z",
+  "github_updated_at": "2026-12-23T18:34:03Z",
+  "github_author": "bhaveshmadisetty",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "mbpp-plus",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "mbpp-plus__evalplus__evalplus__issue-361",
+  "task_names": [
+    "Mbpp/593"
+  ],
+  "resolution": "found",
+  "defect_title": "MBPP+ Mbpp/593 reference deletes octets equal to zero, so correct solutions fail the plus tests",
+  "summary": "The Mbpp/593 prompt asks for leading zeroes to be removed from an IP address. The MBPP+ v0.2.0 reference removes every zero after a dot, so it turns 0.0.0.0 into \"0...\". Expected outputs come from that reference, so a correct solution passes the 3 base tests but fails all 42 plus tests whose input is a dotted number.",
+  "decision_note": "MBPP+ v0.2.0 is the version EvalPlus v0.3.1 and the current main branch load by default. Its Mbpp/593 reference is `re.sub('\\.[0]*', '.', ip)`, which removes every zero after a dot. An octet equal to zero therefore becomes empty, and leading zeroes in the first octet are never removed. The prompt asks only to remove leading zeroes from an IP address, so `0.0.0.0` should stay `0.0.0.0`; the reference returns `0...`. EvalPlus computes expected outputs by running this reference.\n\nThe `untrusted_check` evaluator from EvalPlus v0.3.1 was run on the released task in a python:3.11-slim container. Two corrected solutions were graded, one converting each octet with `int` and one using a regex that keeps the last digit of each octet. Both passed all 3 base tests and failed the plus tests. Of the 101 plus inputs, 42 are dotted numbers, and both solutions failed all 42. Five of those have exactly four octets, including `0.0.0.0`, and both failed all five. The reference passed every tier. The report's 42 of 45 dotted inputs is the same count with the 3 base inputs included.\n\nThe other 59 plus inputs, such as `Q` and `0.00.0.00..0`, are not dotted numbers. The defect does not depend on them.\n\nNo other record covers Mbpp/593. No open pull request changes this reference, and the thread has no maintainer comment. To reproduce the result, run the following command.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.11-slim sh -c 'pip -q install --no-deps evalplus==0.3.1 numpy psutil && python -u -' <<'PY'\nimport gzip, json, re\nfrom urllib.request import urlopen\nfrom evalplus.eval import untrusted_check\n\nURL = \"https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/MbppPlus.jsonl.gz\"\nwith urlopen(URL, timeout=60) as r, gzip.open(r, \"rt\") as f:\n    task = next(t for t in map(json.loads, f) if t[\"task_id\"] == \"Mbpp/593\")\nref = {}\nexec(task[\"prompt\"] + task[\"canonical_solution\"], ref)\nref = ref[\"removezero_ip\"]\ncodes = {\n    \"octet-int\": \"def removezero_ip(ip):\\n    return '.'.join(str(int(o)) for o in ip.split('.'))\\n\",\n    \"regex\": \"import re\\ndef removezero_ip(ip):\\n    return re.sub(r'(^|\\\\.)0+(?=\\\\d)', r'\\\\1', ip)\\n\",\n    \"reference\": task[\"prompt\"] + task[\"canonical_solution\"],\n}\ndotted = [a for a in task[\"plus_input\"] if re.fullmatch(r\"\\d+(\\.\\d+)+\", a[0])]\nfour = [a for a in dotted if a[0].count(\".\") == 3]\ntiers = {\"base\": task[\"base_input\"], \"plus\": task[\"plus_input\"], \"plus, dotted numbers only\": dotted, \"plus, four octets only\": four}\nfor name, code in codes.items():\n    for tier, tests in tiers.items():\n        status, details = untrusted_check(\"mbpp\", code, tests, \"removezero_ip\", [ref(*a) for a in tests], task[\"atol\"], [0.01] * len(tests))\n        print(name, \"|\", tier, \"|\", len(tests), status, \"failed:\", sum(not ok for ok in details))\nprint(\"four-octet inputs and reference outputs:\", [(a[0], ref(*a)) for a in four])\nprint(\"10.0.0.1 ->\", ref(\"10.0.0.1\"))\nPY\n```",
+  "reviewed_at": "2026-12-24T01:15:30Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/issues/361",
+    "https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/MbppPlus.jsonl.gz",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/data/mbpp.py#L16",
+    "https://github.com/evalplus/evalplus/pull/310"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

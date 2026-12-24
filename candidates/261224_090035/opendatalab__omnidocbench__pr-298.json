@@ -1,0 +1,68 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/opendatalab/OmniDocBench/pull/298",
+  "repo": "opendatalab/omnidocbench",
+  "source_type": "github_pr",
+  "github_number": 298,
+  "title": "Fix BLEU and METEOR scoring the ground truth against the model output",
+  "body": "**What's wrong.** In `src/metrics/cal_metric.py`, `call_BLEU` and `call_METEOR` collect the texts like this:\n\n```python\npredictions.append(gt)\nreferences.append(pred)\n```\n\nand then call `compute(predictions=predictions, references=references)`. So the ground truth is scored as if it were the model's output, and the model's output is used as the reference.\n\nBLEU and METEOR are not symmetric. BLEU takes n-gram precision and the brevity penalty from the prediction side, and METEOR weights recall more heavily than precision. With the roles reversed, the scores reward and penalise the wrong failure modes. Example with NLTK corpus BLEU, one 14-word ground-truth sentence:\n\n| model output | correct roles | roles as in `cal_metric.py` |\n|---|---:|---:|\n| truncated (first 9 words) | 0.472 | 0.514 |\n| full text plus 11 extra words | 0.530 | 0.456 |\n\nWith the swapped roles, dropping text scores higher than with the correct roles, and adding text scores lower. For OCR, missing text is usually the worse error.\n\n**Fix.** Both classes now append `pred` to `predictions` and `gt` to `references`. Nothing else changes.\n\n**Scope.** As noted in #87, the main leaderboard uses edit distance, which is symmetric and unaffected. BLEU and METEOR are still listed as supported text metrics in the README and configs, and the formula-recognition table in the README has a BLEU column. I haven't traced which run produced that column, so I'm not claiming its values change, only that BLEU and METEOR from this code have the roles reversed.\n\n**Test.** The repo has no test folder yet, so I added `tests/test_text_metric_roles.py`. It replaces `evaluate.load` with a recorder, runs `call_BLEU` and `call_METEOR` on one sample, and checks which text was passed as the prediction and which as the reference.\n- It fails on `main` (`assert ['the ground truth text'] == ['the model output']`) and passes with the fix.\n- It also replaces `random.randint`, because `random.randint(1, 1e8)` raises `TypeError` on Python 3.12+. The project pins Python below 3.12, so that isn't a bug here; the patch only keeps the test runnable on newer interpreters.\n- I ran it with `pytest tests/test_text_metric_roles.py` on Python 3.13.\n\nI'll sign the CLA through the bot on this PR.\n\n### Why this matters\nI work on whether automated verdicts about AI systems can be trusted. A metric whose prediction and reference are swapped still returns a plausible number, so nothing looks wrong, but it ranks systems by the opposite failure mode from the one it names. More of this work: https://github.com/Lakshmi-Chakradhar-Vijayarao\n",
+  "comments": [
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/pull/298#issuecomment-7967515170",
+      "user": "Lakshmi-Chakradhar-Vijayarao",
+      "author_association": "NONE",
+      "created_at": "2026-12-22T21:00:36Z",
+      "updated_at": "2026-12-22T21:00:36Z",
+      "body": "I have read the CLA Document and I hereby sign the CLA\r\n",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/pull/298#issuecomment-7986227627",
+      "user": "Lakshmi-Chakradhar-Vijayarao",
+      "author_association": "NONE",
+      "created_at": "2026-12-23T08:53:42Z",
+      "updated_at": "2026-12-23T08:53:42Z",
+      "body": "@ouyanglinke @wangbinDL a heads-up on the CLA check: the \"OmniDocBench CLA Assistant\" workflow has ended in `startup_failure` on every `pull_request_target` run since 17 Dec, this PR's included, and there's no `cla` branch for the signatures file. So my signature above may not have been recorded. I'm happy to re-sign once it's running again. The PR itself (BLEU and METEOR scoring the ground truth against the prediction) is ready for review.\n",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/metrics/cal_metric.py b/src/metrics/cal_metric.py\nindex 8993efdc..17bfd311 100644\n--- a/src/metrics/cal_metric.py\n+++ b/src/metrics/cal_metric.py\n@@ -324,8 +324,8 @@ def evaluate(self, group_info=[], save_name='default'):\n             for sample in samples:\n                 gt = sample['norm_gt'] if sample.get('norm_gt') else sample['gt']\n                 pred = sample['norm_pred'] if sample.get('norm_pred') else sample['pred']\n-                predictions.append(gt)\n-                references.append(pred)\n+                predictions.append(pred)\n+                references.append(gt)\n             bleu = evaluate.load(\"bleu\", keep_in_memory=True, experiment_id=random.randint(1, 1e8))\n             bleu_results = bleu.compute(predictions=predictions, references=references)\n             result[group_name] = bleu_results[\"bleu\"]\n@@ -347,8 +347,8 @@ def evaluate(self, group_info=[], save_name='default'):\n             for sample in samples:\n                 gt = sample['norm_gt'] if sample.get('norm_gt') else sample['gt']\n                 pred = sample['norm_pred'] if sample.get('norm_pred') else sample['pred']\n-                predictions.append(gt)\n-                references.append(pred)\n+                predictions.append(pred)\n+                references.append(gt)\n             meteor = evaluate.load('meteor', keep_in_memory=True, experiment_id=random.randint(1, 1e8))\n             meteor_results = meteor.compute(predictions=predictions, references=references)\n             result[group_name] = meteor_results['meteor']\ndiff --git a/tests/test_text_metric_roles.py b/tests/test_text_metric_roles.py\nnew file mode 100644\nindex 00000000..61f628e1\n--- /dev/null\n+++ b/tests/test_text_metric_roles.py\n@@ -0,0 +1,29 @@\n+\"\"\"BLEU and METEOR must score the model output against the ground truth, not the reverse.\"\"\"\n+\n+import pytest\n+\n+from src.metrics import cal_metric\n+\n+\n+class _RecordingMetric:\n+    def __init__(self, key):\n+        self.key = key\n+        self.calls = []\n+\n+    def compute(self, predictions, references):\n+        self.calls.append((predictions, references))\n+        return {self.key: 0.0}\n+\n+\n+@pytest.mark.parametrize((\"metric_cls\", \"key\"), [(cal_metric.call_BLEU, \"bleu\"), (cal_metric.call_METEOR, \"meteor\")])\n+def test_model_output_is_the_prediction_and_ground_truth_the_reference(monkeypatch, metric_cls, key):\n+    recorder = _RecordingMetric(key)\n+    monkeypatch.setattr(cal_metric.evaluate, \"load\", lambda *args, **kwargs: recorder)\n+    monkeypatch.setattr(cal_metric.random, \"randint\", lambda *args: 1)\n+    samples = [{\"gt\": \"the ground truth text\", \"pred\": \"the model output\"}]\n+\n+    metric_cls(samples).evaluate()\n+\n+    predictions, references = recorder.calls[0]\n+    assert predictions == [\"the model output\"]\n+    assert references == [\"the ground truth text\"]\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-22T15:19:50Z",
+  "github_updated_at": "2026-12-23T08:53:42Z",
+  "github_author": "Lakshmi-Chakradhar-Vijayarao",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "omnidocbench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "omnidocbench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "omnidocbench__opendatalab__omnidocbench__pr-298",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "OmniDocBench's shared evaluator passes the ground truth to BLEU and METEOR as the prediction and the model output as the reference. Both metrics are asymmetric, so the reversed roles distort scores when output text is missing or added: in a one-sentence test, an output missing 5 of 14 words got METEOR 0.906 instead of 0.637. Both are optional metrics that the default end-to-end config does not enable.",
+  "decision_note": "This pull request is the canonical source of the existing record omnidocbench__opendatalab__omnidocbench__pr-298, so it stays linked to that record. Since the record was created, the thread has gained only two comments from the pull request author: a CLA signature and a note that the CLA workflow fails to start. There is no review and no maintainer statement about the swap. A maintainer's reply in issue #87 says only that the final leaderboard does not use BLEU or METEOR; it does not say whether the argument order is right.\n\nThe defect is still on main at commit 66489b1: call_BLEU and call_METEOR append the ground truth to `predictions` and the model output to `references`. PR #298 (head 1abe9cc) is open and unmerged and swaps them back, so the resolution is fixing. The defect is in the shared evaluator, so the scope is benchmark_level. The README lists both metrics as supported, but the default end2end config does not enable them.\n\nReproduction was run again for this decision, on synthetic one-sentence inputs with the repository's own metric classes; no benchmark tasks were sampled, and the Harbor preflight does not apply because Harbor was not used. The ground truth has 14 words. With the output truncated to its first 9 words, main returns BLEU 0.5956 and METEOR 0.9058; the PR head returns 0.5738 and 0.6374. With 11 extra words appended, main returns BLEU 0.4558 and METEOR 0.5627; the PR head returns 0.5304 and 0.8907. This matches the claim: main scores missing text too high and added text too low. Equivalent reproduction command:\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.11 bash -s <<'EOF'\nset -e\npip install -q uv\ngit clone -q https://github.com/opendatalab/OmniDocBench /w\ncd /w\ngit fetch -q origin refs/pull/298/head\ngit worktree add -q /pr 1abe9cce52dcfd522ab147ec31d8f47edb49be8d\ngit checkout -q 66489b1cba746369d3312e8238248143e086d130\nuv pip install -q --system -e . 'pyarrow<20' 'huggingface_hub<1'\ncat > /tmp/r.py <<'PY'\nimport sys\nsys.path.insert(0, sys.argv[1])\nfrom src.metrics.cal_metric import call_BLEU, call_METEOR\ngt = \"the quick brown fox jumps over the lazy dog near the old river bank\"\nfor name, pred in ((\"truncated\", \" \".join(gt.split()[:9])), (\"extra\", gt + \" and then it ran away into the dark forest at night\")):\n    for cls in (call_BLEU, call_METEOR):\n        print(sys.argv[1], name, cls([{\"gt\": gt, \"pred\": pred, \"gt_attribute\": [{}], \"img_id\": \"a.jpg\"}]).evaluate()[1])\nPY\ncd /tmp\npython r.py /w 2>/dev/null\npython r.py /pr 2>/dev/null\nEOF\n```",
+  "reviewed_at": "2026-12-24T00:34:41Z",
+  "checked_urls": [
+    "https://github.com/opendatalab/OmniDocBench/pull/298",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/metrics/cal_metric.py#L313-L356",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/README.md#L26-L31",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/configs/end2end.yaml",
+    "https://github.com/opendatalab/OmniDocBench/commit/1abe9cce52dcfd522ab147ec31d8f47edb49be8d",
+    "https://github.com/opendatalab/OmniDocBench/issues/87#issuecomment-3181968276"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

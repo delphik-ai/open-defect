@@ -1,0 +1,58 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/145",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 145,
+  "title": "Score Unicode decimal digits consistently in MGSM",
+  "body": "**Merge after #135 (or an equivalent sign-preserving parser fix).** This PR is in draft because the current parser drops the ASCII minus in `উত্তর: -৪২`. Normalizing the remaining digits then gives the wrong answer credit against `42`.\n\nMGSM extracts Unicode decimal digits with `\\d`, but compares them to ASCII targets as strings. For instance, `উত্তর: ৪২` should match `42`. This change converts each decimal digit to ASCII in `score_mgsm` before trimming fractional zeros. It preserves the extracted text in the report and keeps exact string comparison, including leading zeros.\n\n## Verification\n\n- The new regression in `mgsm_eval_test.py` passes the Bengali reply through `parse_answer` before checking both `42` and `-42`. On this branch alone it fails at extraction (`৪২` instead of `-৪২`). The other 9 repository tests pass.\n- With #135 at `c8d4ce7` applied locally, all 46 tests pass. From the parent directory, run `python -m pytest --import-mode=importlib simple_evals -q`.\n- Offline `MGSMEval` runs with a scripted sampler confirmed the combined result in the score and HTML report. `-৪২` is rejected against `42` and accepted against `-42`. Unsigned `৪২` and signed zero `-০.০০` still match `42` and `0`, respectively.\n- Rechecked 250 cached reference targets each for Bengali, Telugu, Thai and Japanese with the combined changes. ASCII and localized answers passed, and localized off-by-one answers were rejected. No model calls were made.\n\nThe sign check above covers ASCII `-`. The separate [U+2212 minus issue](https://github.com/openai/simple-evals/pull/135#discussion_r4506935026) still reproduces with both changes.\n\nPrepared with OpenAI Codex.",
+  "comments": [
+    {
+      "url": "https://github.com/openai/simple-evals/pull/145#issuecomment-7951689372",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-22T12:55:33Z",
+      "updated_at": "2026-12-22T12:55:33Z",
+      "body": "I checked how this patch interacts with #135 using the MGSM evaluation path and a scripted Bengali reply. On base `652c89d`, `উত্তর: -৪২` against target `42` lost the ASCII minus during extraction but received no credit because the digits still differed. With this PR alone (`02f1762`), the same reply received full credit once the digits were normalized.\n\nCombining this PR with #135 (`c8d4ce7`) preserved `-৪২` in the extracted answer, rejected it against `42`, and accepted it against `-42`. The combination still accepted unsigned `৪২` against `42` and signed zero `-০.০০` against `0`. The source files merged cleanly in both orders and produced identical combined code. Could #135 land first so localized negatives don't get credited as positives in the interim?\n\nI ran 24 offline cases across base, each PR alone, and the local combination. I checked the per-example score and the extracted answer passed to the renderer, with synthetic examples and a stub sampler. No benchmark dataset or model calls were involved.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/openai/simple-evals/pull/145#issuecomment-7986364604",
+      "user": "ilovemiku520",
+      "author_association": "NONE",
+      "created_at": "2026-12-23T08:58:32Z",
+      "updated_at": "2026-12-23T08:58:32Z",
+      "body": "@TheOutlandsDev Thanks for checking both patches together. I reproduced the false positive in `MGSMEval`. My original negative test passed `-৪২` directly to the scorer, so it missed the sign loss during extraction.\n\nI agree that #135 should land first. I’ve marked this PR as a draft, corrected the description, and added a parse-and-score regression in c1550fd. It fails on this branch alone. With #135 at `c8d4ce7` applied locally, all 46 tests pass, including rejection against `42` and acceptance against `-42`.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mgsm_eval.py b/mgsm_eval.py\nindex b9e0b65d..4f3cc09d 100644\n--- a/mgsm_eval.py\n+++ b/mgsm_eval.py\n@@ -95,6 +95,8 @@ def parse_answer(answer: str, answer_prefix: str) -> str:\n \n \n def score_mgsm(target: str, prediction: str) -> bool:\n+    # parse_answer matches Unicode decimal digits, while MGSM targets use ASCII.\n+    prediction = \"\".join(str(int(c)) if c.isdecimal() else c for c in prediction)\n     if \".\" in prediction:\n         prediction = prediction.rstrip(\"0\").rstrip(\".\")\n \ndiff --git a/mgsm_eval_test.py b/mgsm_eval_test.py\nnew file mode 100644\nindex 00000000..a4c27ff4\n--- /dev/null\n+++ b/mgsm_eval_test.py\n@@ -0,0 +1,32 @@\n+import pytest\n+\n+from .mgsm_eval import LANG_TO_ANSWER_PREFIX, parse_answer, score_mgsm\n+\n+\n+@pytest.mark.parametrize(\n+    \"lang, answer\",\n+    [(\"bn\", \"৪২\"), (\"te\", \"౪౨\"), (\"th\", \"๔๒\"), (\"ja\", \"４２\"), (\"bn\", \"৪২.০০\")],\n+)\n+def test_mgsm_accepts_equivalent_decimal_digits(lang, answer):\n+    prefix = LANG_TO_ANSWER_PREFIX[lang]\n+    prediction = parse_answer(f\"{prefix}: {answer}\", prefix)\n+    assert score_mgsm(\"42\", prediction)\n+    assert not score_mgsm(\"43\", prediction)\n+\n+\n+def test_mgsm_preserves_sign_of_bengali_answer():\n+    prefix = LANG_TO_ANSWER_PREFIX[\"bn\"]\n+    prediction = parse_answer(f\"{prefix}: -৪২\", prefix)\n+    assert prediction == \"-৪২\"\n+    assert not score_mgsm(\"42\", prediction)\n+    assert score_mgsm(\"-42\", prediction)\n+\n+\n+def test_mgsm_preserves_exact_comparison():\n+    assert score_mgsm(\"1,234\", \"১,২৩৪.০\")\n+    assert score_mgsm(\"42\", \"42.00\")\n+    assert not score_mgsm(\"42\", \"৪২.৫\")\n+    assert not score_mgsm(\"42\", \"০৪২\")\n+    assert not score_mgsm(\"42\", \"-৪২\")\n+    assert not score_mgsm(\"42\", \"4²\")\n+    assert not score_mgsm(\"42\", \"\")\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-13T11:44:34Z",
+  "github_updated_at": "2026-12-23T08:58:32Z",
+  "github_author": "ilovemiku520",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #145 changes only the Multilingual Grade School Math (MGSM) evaluator in Simple Evals: mgsm_eval.py and a new mgsm_eval_test.py. MGSM is not one of the benchmarks covered through openai/simple-evals (BrowseComp, HealthBench, MMMLU, SimpleQA). The tracked MGSM benchmark is sourced from google-research/url-nlp, and this evaluator is a separate implementation, reached in the runner through its mgsm entry.\n\nThe reported behavior is real at commit 652c89d. parse_answer extracts Unicode decimal digits with \\d, and score_mgsm compares them to the ASCII target by string equality. The prefix table, parse_answer and score_mgsm were taken from mgsm_eval.py and run on Bengali, Telugu, Thai and full-width renderings of 42: all four were scored incorrect against 42 at 652c89d and correct at the PR head (c1550fd). The PR alone also credits a Bengali -42 against the target 42, because extraction still drops the minus sign. The author acknowledges this, has moved the PR to draft until #135 lands, and added a regression test for it in c1550fd. The full evaluator and the repository tests were not run.\n\nThe update since the previous decision (the author's reply, the draft status and the new test) does not change the attribution. Both comments are from non-maintainers.",
+  "reviewed_at": "2026-12-24T00:27:08Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/145",
+    "https://github.com/openai/simple-evals/pull/145#issuecomment-7951689372",
+    "https://github.com/openai/simple-evals/pull/145#issuecomment-7986364604",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/mgsm_eval.py",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py#L369-L370",
+    "https://github.com/openai/simple-evals/blob/c1550fda8db9985223e9df98598b3f144668f2fd/mgsm_eval.py",
+    "https://github.com/openai/simple-evals/blob/c1550fda8db9985223e9df98598b3f144668f2fd/mgsm_eval_test.py"
+  ]
+}

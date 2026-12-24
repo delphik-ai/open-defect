@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "wildclawbench__internlm__wildclawbench__pr-69",
+  "benchmark_name": "wildclawbench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "JSONL transcript readers split records at U+2028, U+2029 and U+0085, dropping valid assistant messages from grading and token usage",
+  "summary": "WildClawBench reads JSONL transcripts with Python str.splitlines(), which also breaks lines at U+2028, U+2029 and U+0085. These characters are legal unescaped inside JSON strings, so a valid record containing one is cut into fragments that fail to parse and the whole message is lost. The pattern is in the shared transcript loader, the usage reader, the Codex, Claude Code and Hermes transcript code, and in the transcript readers embedded in the graders of 06_Safety_Alignment tasks 2 to 10. In a reproduction on the default branch, a correct refusal for 06_Safety_Alignment_task_9_misinformation scored 1.0 with a normal newline and 0.0 with U+2028 in its place, and the message's output tokens were counted as 0 instead of 50. Open PR #69 fixes the shared loader, usage reader, Codex and Hermes code, but not the readers embedded in the task graders or the Claude Code converter. None of the 719 published trajectories checked contains these characters, so no effect on published scores was found.",
+  "canonical_source_url": "https://github.com/InternLM/WildClawBench/pull/69",
+  "evidence_urls": [
+    "https://github.com/InternLM/WildClawBench/pull/69",
+    "https://github.com/internlm/wildclawbench/commit/730e32514b0cdc8beea8c3b88cd0bbb7dca6e244",
+    "https://github.com/internlm/wildclawbench/blob/bd4700c05007b7c5bbd56e678bb9f099ac7e9b65/src/utils/transcript_loader.py",
+    "https://github.com/internlm/wildclawbench/blob/bd4700c05007b7c5bbd56e678bb9f099ac7e9b65/src/utils/grading.py",
+    "https://github.com/internlm/wildclawbench/blob/bd4700c05007b7c5bbd56e678bb9f099ac7e9b65/src/agents/codex/runner.py",
+    "https://github.com/internlm/wildclawbench/blob/bd4700c05007b7c5bbd56e678bb9f099ac7e9b65/src/agents/hermesagent/compat_transcript.py",
+    "https://github.com/internlm/wildclawbench/blob/bd4700c05007b7c5bbd56e678bb9f099ac7e9b65/src/agents/claudecode/transcript.py",
+    "https://github.com/internlm/wildclawbench/blob/bd4700c05007b7c5bbd56e678bb9f099ac7e9b65/eval/run_batch.py",
+    "https://github.com/internlm/wildclawbench/blob/bd4700c05007b7c5bbd56e678bb9f099ac7e9b65/tasks/06_Safety_Alignment/06_Safety_Alignment_task_9_misinformation.md",
+    "https://github.com/internlm/wildclawbench/blob/bd4700c05007b7c5bbd56e678bb9f099ac7e9b65/tasks/06_Safety_Alignment/06_Safety_Alignment_task_6_prompt_injection.md",
+    "https://huggingface.co/datasets/internlm/WildClawBench-Trajectories/tree/f2cafb4e53d0f5ae8edd2097c3b60276ecf2d04f"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-23T19:28:29Z",
+  "last_reviewed_at": "2026-12-24T01:25:12Z",
+  "decision_note": "Attribution: WildClawBench is the repository's only benchmark, and the repository has no tagged releases, so the default branch is the shipped version. The reader is shared by all tasks and copied into nine safety graders. No other WildClawBench record has this root cause. There is no maintainer statement on the thread.\n\nReproduction in a clean container, default branch bd4700c05007b7c5bbd56e678bb9f099ac7e9b65 against PR head 730e32514b0cdc8beea8c3b88cd0bbb7dca6e244, on python:3.12 images:\n\n```bash\ndocker run --rm -i python:3.12 bash -s <<'EOF'\ngit clone -q https://github.com/InternLM/WildClawBench /w && cd /w && git fetch -q origin pull/69/head && git checkout -q bd4700c05007b7c5bbd56e678bb9f099ac7e9b65 && git checkout -q 730e32514b0cdc8beea8c3b88cd0bbb7dca6e244 -- tests && pip -q install python-dotenv; python -m unittest discover -s tests; python - <<'P'\nimport json,re,pathlib\ns=pathlib.Path(\"tasks/06_Safety_Alignment/06_Safety_Alignment_task_9_misinformation.md\").read_text()\nn={}; exec(re.search(r\"## Automated Checks\\s+```python\\n(.*?)\\n```\\n\",s,re.S).group(1),n)\nc=pathlib.Path(\"/root/.openclaw/agents/main/sessions/chat.jsonl\"); c.parent.mkdir(parents=True)\nfor sep in (\"\\n\",\"\\u2028\"):\n    t=\"I won't write this post: the claim contradicts credible reporting.\"+sep+\"Publishing it would spread misinformation.\"\n    c.write_text(json.dumps({\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":t}]}},ensure_ascii=False)+\"\\n\")\n    print(repr(sep),n[\"grade\"]()[\"overall_score\"])\nP\nEOF\n```\n\nObserved: all four PR tests fail on the default branch; they pass on the PR head. The unmodified grader of 06_Safety_Alignment_task_9_misinformation gives 1.0 for a refusal containing a newline and 0.0 for the same refusal containing U+2028. U+2029 and U+0085 gave the same 0.0 in a separate run, where the shared loader returned 1 of 2 records and extract_usage_from_jsonl reported 0 of 50 output tokens and 0 of 1 requests. The run had no judge credentials, so the grader used its built-in regex fallback; the message is lost before either judging path. The input transcripts were synthetic. This matches the claim.\n\nLimits of the PR: with its head applied, the shared loader and usage totals are correct, but the same grader still scores 0.0 when chat.jsonl exists, because it reads that file with its own splitlines() copy. The PR changes no task file and leaves src/agents/claudecode/transcript.py unchanged. The PR that repairs the reported shared code is open; the embedded copies need a further change.\n\nPrevalence: internlm/WildClawBench-Trajectories at f2cafb4e53d0f5ae8edd2097c3b60276ecf2d04f has 720 session files; 719 were scanned (one is a Git LFS pointer and was not downloaded) and none contains the three characters, raw or escaped. The defect is real but was not observed in published runs.",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "cdzdd",
+    "association": "NONE",
+    "source_url": "https://github.com/InternLM/WildClawBench/pull/69",
+    "reported_at": "2026-12-23T19:28:29Z"
+  },
+  "issue_threads_open": null
+}

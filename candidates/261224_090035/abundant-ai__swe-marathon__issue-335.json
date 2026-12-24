@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/abundant-ai/swe-marathon/issues/335",
+  "repo": "abundant-ai/swe-marathon",
+  "source_type": "github_issue",
+  "github_number": 335,
+  "title": "mastodon-clone: a gate with pytest errors is counted as passed",
+  "body": "[`tasks/mastodon-clone/tests/test.sh` line 164](https://github.com/abundant-ai/swe-marathon/blob/a619189a8390311c5f5e0c6821d91c5c98c40c8c/tasks/mastodon-clone/tests/test.sh#L164), at a619189.\n\nWhen pytest exits non-zero, `run_gate` reads the log again. It passes the gate if the log contains `N passed` and has no `N failed`. Pytest reports an exception in a fixture as an error, so a run ending in `5 passed, 1 error` counts as a pass.\n\nThis matters because `fresh_user` and `fresh_status` in `conftest.py` call `raise_for_status()`. If sign-up returns a 500 there, the test never runs and the gate still passes.\n\n## Reproduction\n\nI changed the reference solution so that every k-th `POST /api/v1/accounts` returns a 500, then ran the real `test.sh`.\n\n| k | Gates with errors | Original reward | Reward with the fix |\n| --- | ---: | ---: | ---: |\n| none (reference) | 0 | 1 | 1 |\n| 11 | 5 | 1 | 0 |\n| 13 | 5 | 1 | 0 |\n| 17 | 3 | 1 | 0 |\n| 23 | 2 | 1 | 0 |\n| 37, 43, 53, 61 | 1 each | 1 | 0 |\n\nI tried 16 values of k. Eight got the full correctness reward, shown above. Seven scored 0 because a sign-up inside a test body also failed (k = 2, 3, 5, 7, 10, 19, 29). At k = 71 the fault never reached a test. In the runs that scored 0, `partial_score` still counted the gates that had errors.\n\nI ran the pytest stage only. The browser stage was stubbed out, so these are correctness rewards and not final trial rewards. The fault is injected. I have not looked for it in published trials.\n\n## Fix\n\n```diff\n-! grep -qE \"[0-9]+ failed\" \"/logs/verifier/${name}.log\"\n+! grep -qE \"[0-9]+ (failed|errors?)\" \"/logs/verifier/${name}.log\"\n```\n\nRemoving the fallback and trusting pytest's exit status would be simpler if nothing depends on it. `tasks/ruby-rust-port/tests/test.sh` line 194 has the same check. I did not find a test there that triggers it.\n\nI can open a PR for either version.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-23T00:39:57Z",
+  "github_updated_at": "2026-12-23T00:39:57Z",
+  "github_author": "ALikesToCode",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swe-marathon"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "swe-marathon",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "swe-marathon__abundant-ai__swe-marathon__issue-335",
+  "task_names": [
+    "mastodon-clone"
+  ],
+  "resolution": "found",
+  "defect_title": "mastodon-clone verifier passes a gate whose pytest run ended with fixture errors",
+  "summary": "When pytest exits non-zero, the mastodon-clone verifier still passes the gate if the log shows passed tests and no failed ones, ignoring errors. A sign-up failure in a test fixture skips the test, and an app that intermittently returns 500 on sign-up can get the full correctness reward.",
+  "decision_note": "Attribution: mastodon-clone is in the SWE-Marathon v1.2 task manifest, and the reported line is in the v1.2 snapshot (https://github.com/abundant-ai/swe-marathon/blob/c7c8a8e33a918b26022340dbdec585731751396e/tasks/mastodon-clone/tests/test.sh#L164), in v1.0-official and v1.1-official (line 140 of the same file), and unchanged on main.\n\nCause: when pytest exits non-zero, run_gate re-reads the log and passes the gate if it contains \"N passed\" and no \"N failed\". Pytest reports an exception in a fixture as an error, not a failure. The fresh_user fixture, used across many gates, signs up a user and calls raise_for_status(), so a 500 on sign-up gives \"N passed, 1 error\": the test never runs and the gate passes.\n\nObserved: the real test.sh with the reference solution in ubuntu:24.04 (linux/amd64), with only the browser stage stubbed. No Harbor run was used.\n- All 19 gates, every 37th POST /api/v1/accounts returning 500: test_reblogged_by_endpoint errored (\"6 passed, 1 error\"), yet the result was gates=19/19 and correctness reward 1. The corrected pattern rejects that log. Two runs gave the same result.\n- Accounts, follows and caching gates only: the unmodified reference scored 3/3, reward 1. With every 7th sign-up failing, two gates had errors and the original script still gave 3/3, reward 1; with \"[0-9]+ (failed|errors?)\" it gave 1/3, reward 0. With every 13th failing, the original gave 3/3, reward 1, and the corrected script 2/3, reward 0.\nThis matches the claim. The fault is injected, and the result is the correctness reward: the final trial reward also needs the browser stage to pass, which was not run. The reporter's other values of k were not rerun.\n\nOther tasks: ruby-rust-port has the same fallback, but no path to it was found by reading its tests: its only fixture that signs up a user (paired_user) is used by no test, and its per-test reset swallows request errors.\n\nNo other SWE-Marathon record has this cause.\n\nFix status: commit 58906f13f in PR #306 made this fallback reject error counts, with a comment that fixture errors must still fail the gate, but #306 was closed without merging and merged PR #315 (v1.2) does not contain the change. Open PR #314 does not touch the check. The issue has no comments, so there is no maintainer response in this thread.\n\nReproduction (19 gates, k = 37):\n\n```bash\ndocker run --rm -i --platform linux/amd64 ubuntu:24.04 bash -s <<'REPRO'\n{\napt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates curl ffmpeg git iproute2 procps python3-venv sqlite3 >/dev/null 2>&1\npython3 -m venv /opt/venv; export PATH=/opt/venv/bin:$PATH; pip install -q uv==0.5.11\ngit clone -q --filter=blob:none --sparse https://github.com/abundant-ai/swe-marathon /r; cd /r\ngit sparse-checkout set tasks/mastodon-clone; git checkout -q a619189a8390311c5f5e0c6821d91c5c98c40c8c\ncp -r tasks/mastodon-clone/solution /solution; cp -r tasks/mastodon-clone/tests /tests; mkdir -p /app\nbash /solution/solve.sh; echo 'exit 0' > /tests/cua_blend.sh\ncat >> /app/app.py <<'PY'\n_n = [0]\n@app.middleware(\"http\")\nasync def _fault(request, call_next):\n    if request.method == \"POST\" and request.url.path == \"/api/v1/accounts\":\n        _n[0] += 1\n        if _n[0] % 37 == 0:\n            return JSONResponse({\"error\": \"injected\"}, status_code=500)\n    return await call_next(request)\nPY\nbash /tests/test.sh </dev/null >/tmp/out 2>&1; grep '^reward=' /tmp/out; cat /logs/verifier/reward.txt\ngrep -E '^=+ .*error|^ERROR' /logs/verifier/*.log\n}\nREPRO\n```",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-24T00:53:33Z",
+  "checked_urls": [
+    "https://github.com/abundant-ai/swe-marathon/issues/335",
+    "https://github.com/abundant-ai/swe-marathon/blob/a619189a8390311c5f5e0c6821d91c5c98c40c8c/tasks/mastodon-clone/tests/test.sh#L164",
+    "https://github.com/abundant-ai/swe-marathon/blob/a619189a8390311c5f5e0c6821d91c5c98c40c8c/tasks/mastodon-clone/tests/conftest.py#L120",
+    "https://github.com/abundant-ai/swe-marathon/blob/c7c8a8e33a918b26022340dbdec585731751396e/tasks/mastodon-clone/tests/test.sh#L164",
+    "https://github.com/abundant-ai/swe-marathon/blob/9a7083e30059b04b73108708834a8cee4b21b15a/tasks/mastodon-clone/tests/test.sh#L140",
+    "https://github.com/abundant-ai/swe-marathon/blob/7bce7b29e1f2413633eb5ed6eb10dc2efb036712/tasks/mastodon-clone/tests/test.sh#L140",
+    "https://github.com/abundant-ai/swe-marathon/blob/c7c8a8e33a918b26022340dbdec585731751396e/tasks/dataset.toml#L39",
+    "https://github.com/abundant-ai/swe-marathon/blob/a619189a8390311c5f5e0c6821d91c5c98c40c8c/tasks/ruby-rust-port/tests/test.sh#L194",
+    "https://github.com/abundant-ai/swe-marathon/blob/a619189a8390311c5f5e0c6821d91c5c98c40c8c/tasks/ruby-rust-port/tests/conftest.py#L238",
+    "https://github.com/abundant-ai/swe-marathon/commit/58906f13f301be47658ff988dfdbe87c1b135287",
+    "https://github.com/abundant-ai/swe-marathon/pull/306",
+    "https://github.com/abundant-ai/swe-marathon/pull/314",
+    "https://github.com/abundant-ai/swe-marathon/pull/315"
+  ]
+}
