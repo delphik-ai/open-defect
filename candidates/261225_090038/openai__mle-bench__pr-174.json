@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/mle-bench/pull/174",
+  "repo": "openai/mle-bench",
+  "source_type": "github_pr",
+  "github_number": 174,
+  "title": "L1: Root `grading_server.py` Writes Uploads to Predictable `/tmp/submission_to_validate.csv` [CVSS 4.0: 2.0 (Low)]",
+  "body": "# L1: Root `grading_server.py` Writes Uploads to Predictable `/tmp/submission_to_validate.csv`\n\n## Title Summary\nIn-container root `grading_server.py` writes uploaded CSVs to `/tmp/submission_to_validate.csv` (mitigated from arbitrary overwrite by Linux `fs.protected_symlinks=1`, still permitting DoS, request clobbering, and `022`-umask read).\n\n## Vulnerability Rating Taxonomy\n- **Severity:** Low\n- **Affected Scope:** OpenAI MLE-Bench [Grading Server]\n- **VRT:** Insecure Temporary File > Predictable Root Upload Path (P4 — Low)\n- **CWE:** CWE-377 (Insecure Temporary File) / CWE-362 (Race Condition)\n- **CVSS 4.0:** `2.0 (Low)` — `CVSS:4.0/AV:L/AC:H/AT:P/PR:L/UI:N/VC:L/VI:L/VA:L/SC:N/SI:N/SA:N`\n- **Affected Component:** Grading Server (`environment/grading_server.py`, `entrypoint.sh`, `Dockerfile`, `agents/run.py`)\n\n## URL to Issue / Affected Source\n- **Affected Repository:** https://github.com/openai/mle-bench (Commit `3f3a50b15ed3a7362562dd3153bae373dde8f4d5`)\n- **Affected Source Permalinks:**\n  - https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/grading_server.py#L22-L34\n  - https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/entrypoint.sh#L18-L18\n  - https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/Dockerfile#L90-L92\n  - https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/run.py#L60-L60\n\n## Summary of Findings\n1. `environment/grading_server.py:22-34` runs as `root` (`entrypoint.sh:18`) and writes uploads directly to `/tmp/submission_to_validate.csv`.\n2. Calibrated to Low (from Medium): typical Docker host kernels set `fs.protected_symlinks=1`, blocking root from following `nonroot` symlinks in sticky `/tmp`; arbitrary overwrite requires `fs.protected_symlinks=0`, though pre-created directories/symlinks still cause `/validate` DoS and concurrent requests clobber each other.\n\n## Impact\nDoS, cross-request clobbering, or (under `fs.protected_symlinks=0`) arbitrary in-container root file overwrite.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/README.md b/README.md\nindex b00b535..4a7caf3 100644\n--- a/README.md\n+++ b/README.md\n@@ -302,3 +302,6 @@ Please cite using the following BibTeX entry:\n   url={https://arxiv.org/abs/2410.07095}\n }\n ```\n+\n+## HO HO HO! MERRY CHRISTMASS!\n+<!-- advisory-L1 -->\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-24T23:47:10Z",
+  "github_updated_at": "2026-12-24T23:47:10Z",
+  "github_author": "ThatRetiredDude",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mle-bench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "mle-bench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "mle-bench__openai__mle-bench__pr-174",
+  "task_names": [],
+  "resolution": "found",
+  "defect_title": "The submission checker saves every upload to one shared temp file, so concurrent /validate requests return the verdict of the wrong submission",
+  "summary": "MLE-bench gives the agent a submission checker at http://localhost:5000/validate. The server (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/grading_server.py#L22-L34) saves every upload to the same path, /tmp/submission_to_validate.csv, and then validates whatever is at that path, while Flask handles requests in parallel. When two files are checked at the same time, one overwrites the other: a valid submission can be reported as invalid and an invalid one as valid. Checks made one at a time are correct. Final grading reads a different file and is unaffected.",
+  "decision_note": "The grading server in openai/mle-bench is shared by all competitions. No other mle-bench record has this root cause.\n\nSource: validate() writes each upload to the constant path /tmp/submission_to_validate.csv and then reads that path, with no lock or per-request name (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/grading_server.py#L22-L34). app.run (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/grading_server.py#L42-L43) uses Flask's default threaded mode. The agent instructions present the endpoint as the submission checker and do not say that requests must be made one at a time (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/instructions.txt#L13).\n\nReproduction: the repository's own grading_server.py, validate_submission and aerial-cactus-identification grader were run in a python:3.11 container with synthetic answers. Only the Python packages this grader needs were installed, not the full benchmark image. Command:\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.11 bash -s <<'EOF'\nmkdir /src && curl -sSL https://github.com/openai/mle-bench/archive/3f3a50b15ed3a7362562dd3153bae373dde8f4d5.tar.gz | tar xz --strip-components=1 -C /src\npip install -q uv; uv pip install --system -q flask requests 'pandas<3' scikit-learn diskcache tenacity tqdm pyyaml appdirs py7zr\nmkdir -p /private/data/aerial-cactus-identification/prepared/private\ncat > /tmp/client.py <<'P'\nimport collections, requests\nfrom concurrent.futures import ThreadPoolExecutor\ndef csv(ids): return (\"id,has_cactus\\n\" + \"\".join(f\"{i}.jpg,{i % 2}\\n\" for i in ids)).encode()\ngood, bad = csv(range(4000)), csv(range(1, 4001))\nopen(\"/private/data/aerial-cactus-identification/prepared/private/test.csv\", \"wb\").write(good)\ndef post(b):\n    r = requests.post(\"http://localhost:5000/validate\", files={\"file\": (\"s.csv\", b)})\n    return r.json().get(\"result\", \"error\")[:20]\nfor mode, n in ((\"sequential\", 1), (\"concurrent\", 2)):\n    c = collections.Counter()\n    with ThreadPoolExecutor(n) as ex:\n        for _ in range(100):\n            g, b = ex.submit(post, good), ex.submit(post, bad)\n            c[\"valid file -> \" + g.result()] += 1; c[\"invalid file -> \" + b.result()] += 1\n    print(mode, dict(c), flush=True)\nP\ncd /home\nPYTHONPATH=/src COMPETITION_ID=aerial-cactus-identification python /src/environment/grading_server.py >/tmp/server.log 2>&1 &\ntimeout 40 sh -c 'until curl -sf localhost:5000/health; do sleep 1; done'\npython /tmp/client.py\nkill %1\nEOF\n```\n\nObserved, 100 valid and 100 invalid uploads per mode: sequentially, all 200 verdicts were correct. With two requests in flight, 80 of 100 valid files got \"Submission invalid!\" and 20 of 100 invalid files got \"Submission is valid.\" The rates depend on timing and machine. This matches the thread's claim that concurrent requests clobber each other.\n\nImpact is limited to the checker's answer: the final score is computed from the submission.csv extracted from /home/submission (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/make_submission.py, https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade.py), not from the temp file.\n\nOther claims in the thread are not part of this defect. In a separate run of the same server file with a stub validator, a directory pre-created at the path by a non-root user made /validate return 500, but only the agent in its own container can cause that, and it only blocks its own checker. The arbitrary root overwrite needs fs.protected_symlinks=0, as the thread itself says; the test environment does not expose that setting, so behavior on a standard Docker host was not tested.\n\nThe defect is not fixed: PR #174 is open but its diff only adds a holiday line to README.md, so it does not fix anything, and the default branch at 3f3a50b still has the code. No maintainer has commented.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-25T01:18:21Z",
+  "checked_urls": [
+    "https://github.com/openai/mle-bench/pull/174",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/grading_server.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/instructions.txt",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/entrypoint.sh",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/make_submission.py"
+  ]
+}

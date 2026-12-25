@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "omnidocbench__opendatalab__omnidocbench__pr-304",
+  "benchmark_name": "omnidocbench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "OmniDocBench's end-to-end evaluator crashes with the documented simple_match and no_split matching methods",
+  "summary": "OmniDocBench v1.7 documents three end-to-end matching methods, but only the default quick_match runs. The dataset code does not unpack the pair that simple_match returns, and no_split calls a shared helper with an outdated signature. Selecting either one stops the evaluator before it writes any score. Default quick_match scores are not affected.",
+  "canonical_source_url": "https://github.com/opendatalab/OmniDocBench/pull/304",
+  "evidence_urls": [
+    "https://github.com/opendatalab/OmniDocBench/pull/304",
+    "https://github.com/opendatalab/OmniDocBench/pull/304/files",
+    "https://github.com/opendatalab/OmniDocBench/commit/ecf7d21f6111bfff3760e2a9d90418ec3d03fd4a",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/README.md#L1105-L1110",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/configs/end2end.yaml",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/dataset/end2end_dataset.py#L2126-L2148",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/dataset/end2end_dataset.py#L2192-L2239",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/core/matching/match.py#L520",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/core/matching/match.py#L642-L746",
+    "https://github.com/opendatalab/OmniDocBench/blob/59b103c4b47d3a01fada83491585d6512a40c0bc/utils/match.py#L269-L274",
+    "https://github.com/opendatalab/OmniDocBench/blob/3a85a7efb37550327be96bf222de9c7afa77d942/utils/match.py#L253-L258",
+    "https://github.com/opendatalab/OmniDocBench/pull/290"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-24T12:21:53Z",
+  "last_reviewed_at": "2026-12-25T01:00:23Z",
+  "decision_note": "The affected code is OmniDocBench's shared end-to-end evaluator. At commit 66489b1 (current main), the README documents no_split, simple_match and quick_match as options of `match_method` and suggests simple_match for faster evaluation. match_gt2pred_simple returns a pair (matches, unmatched table predictions); the table path unpacks it, but the text path iterates over the pair as if it were the match list. match_gt2pred_no_split calls get_gt_pred_lines without the required line_type and unpacks five values where the helper returns seven. Its merged row also has category text_merge, which the text category filter does not accept, so correcting the call alone would still drop the text result. The v1_5 branch has the same no_split call mismatch and the same pair return in its source; it was not run. In the initial December 2024 release (3a85a7e) the no_split call matches the helper and simple_match returns a plain list.\n\nBoth failures come from the same cause: non-default matchers left inconsistent with the shared matching interface. No other public report covers it; PR #290 only corrects the option names in README comments. PR #304 is open and unmerged with no maintainer comment or review. The default config uses quick_match, so default scores are not affected.\n\nReproduction: the repository's own pdf_validation.py was run on all 18 bundled demo pages for each method, on main and on the PR head ecf7d21, in a python:3.11 linux/amd64 container with one matching worker and CDM disabled. The pyarrow and huggingface_hub pins only let the pinned evaluate package load.\n- main, simple_match: exit code 1, AttributeError: 'list' object has no attribute 'get' in _adapt_cross_category_norm; no result files.\n- main, no_split: TypeError: get_gt_pred_lines() missing 1 required positional argument: 'line_type'; no result files. The evaluator catches the exception and calls sys.exit() without a code, so the process exits 0 despite producing no score.\n- PR head, simple_match: completed with 248 text and 18 reading-order results.\n- PR head, no_split: completed with 18 text and 0 reading-order results.\n- Control, quick_match: completed on both commits with identical scores (page-average text edit distance 0.3356).\nThis matches the claim, including the pull request's result counts. The pull request's two unit tests were not run separately. Reproduction command:\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.11 bash -s <<'EOF'\nset -e\nM=66489b1cba746369d3312e8238248143e086d130\nP=ecf7d21f6111bfff3760e2a9d90418ec3d03fd4a\npip install -q uv\ngit init -q /w; cd /w\ngit remote add origin https://github.com/opendatalab/OmniDocBench\ngit fetch -q --depth 1 origin $M $P\ngit checkout -q $M\nuv pip install -q --system -e . 'pyarrow<20' 'huggingface_hub<1'\nfor m in quick_match simple_match no_split; do for r in main pr; do\n  [ $r = main ] && c=$M || c=$P\n  git worktree add -q --detach /$r-$m $c\n  sed -e \"s/match_method: .*/match_method: $m/\" -e 's/match_workers: .*/match_workers: 1/' -e 's/teds_workers: .*/teds_workers: 1/' -e '/^ *- CDM$/d' -e '/cdm_workers/d' /$r-$m/configs/end2end.yaml > /$r-$m/run.yaml\n  (cd /$r-$m && rm -rf result && mkdir result && rc=0 && PYTHONPATH=. timeout 400 python pdf_validation.py --config run.yaml > /tmp/$r-$m.log 2>&1 || rc=$?; echo $rc > /tmp/$r-$m.rc) &\ndone; done; wait\nfor m in quick_match simple_match no_split; do for r in main pr; do\n  echo \"== $r $m exit $(cat /tmp/$r-$m.rc)\"\n  tail -n 14 /tmp/$r-$m.log | cut -c1-300\n  python - /$r-$m/result <<'PY'\nimport sys,glob,json,os\nfor f in sorted(glob.glob(sys.argv[1]+'/*_result.json')):\n    d=json.load(open(f)); print('  file',os.path.basename(f),len(d))\n    if 'metric_result' in f: print({k:v.get('all') for k,v in d.items()})\nPY\ndone; done\nEOF\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Gavin-Meng",
+    "association": "NONE",
+    "source_url": "https://github.com/opendatalab/OmniDocBench/pull/304",
+    "reported_at": "2026-12-24T12:21:53Z"
+  },
+  "issue_threads_open": null
+}

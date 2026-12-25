@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "omnidocbench__opendatalab__omnidocbench__pr-303",
+  "benchmark_name": "omnidocbench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "OmniDocBench gives matched blocks the wrong position after dropping an empty Markdown line",
+  "summary": "OmniDocBench v1.7's shared matcher drops lines that normalize to empty text, such as a Markdown `---` rule, but keeps them in the item list it later reads positions, categories and attributes from. Every later block can then take its neighbor's metadata. In a four-block test page, a prediction that matches the reference gets a reading-order edit distance of 0.5 instead of 0 once a `---` line is added.",
+  "canonical_source_url": "https://github.com/opendatalab/OmniDocBench/pull/303",
+  "evidence_urls": [
+    "https://github.com/opendatalab/OmniDocBench/pull/303",
+    "https://github.com/opendatalab/OmniDocBench/commit/7dfc1106eb07c763058cc117c1907aee759e6f35",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/core/matching/match.py#L520-L639",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/core/matching/match_quick.py#L797-L808",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/core/matching/match_quick.py#L1119-L1137",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/dataset/end2end_dataset.py#L240-L258",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/configs/end2end.yaml",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/README.md#L84",
+    "https://github.com/opendatalab/OmniDocBench/issues/139",
+    "https://github.com/opendatalab/OmniDocBench/issues/229"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-24T12:12:49Z",
+  "last_reviewed_at": "2026-12-25T01:00:06Z",
+  "decision_note": "The affected code is OmniDocBench's shared end-to-end evaluator. At commit 66489b1 (current main, v1.7), get_gt_pred_lines filters empty entries out of the line lists but returns the unfiltered gt_mix and pred_dataset_mix. match_gt2pred_quick, the default matcher, then uses the filtered index to look up pred_position, pred_category_type, gt_position and gt_attribute in the unfiltered lists. get_order_paired sorts by pred_position, so a wrong position can change the reading-order score.\n\nRelated records have different root causes: issue-139 is about incompatible offsets produced by the Markdown extractor, and issue-229 is about prediction index 0 being treated as missing. No maintainer has commented on or reviewed PR #303, which is open and unmerged.\n\nReproduction: the repository's own pdf_validation.py was run in a clean container on main and on the PR head, with one matching worker and CDM disabled. No benchmark tasks were sampled. The synthetic page has two paragraphs, a display formula and a third paragraph, and the prediction has the same content in the same order. Without a `---` line, reading-order edit distance is 0 on both versions. With `---` between the first two paragraphs, main orders the blocks 1, 2, 4, 3 and reports 0.5, while the PR head reports 0; text and formula edit distances stay 0. On the 18 bundled demo pages, the reading-order page average is 0.2243 on main and 0.2132 on the PR head. One page accounts for the change (docstructbench_llm-raw-scihub-o.O-j.physletb.2004.06.101.pdf_3.jpg, 0.28 to 0.08), and text, formula and table edit distances do not change. The PR's five regression tests all fail on main and pass on the PR head. This matches the claim. The effect on the full 1,651-page set was not measured. The command pins pyarrow<20 only so that the pinned evaluate package loads. Reproduction command:\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.10-bookworm bash -s <<'EOF'\nset -e\ngit clone -q https://github.com/opendatalab/OmniDocBench /main\ncd /main\ngit fetch -q origin refs/pull/303/head\ngit worktree add -q /pr 7dfc1106eb07c763058cc117c1907aee759e6f35\ngit checkout -q 66489b1cba746369d3312e8238248143e086d130\npip install -q -e . 'pyarrow<20' 2>/dev/null\nmkdir /p\ncat > /p/make.py <<'PY'\nimport json, os, yaml\nP = [\"The first paragraph introduces the experiment.\", \"Second, we describe how samples were prepared.\", \"Finally the results are discussed in detail here.\"]\nF = \"E = m c^{2}\"\ndef d(i, c, **k): return dict(category_type=c, anno_id=i, order=i, ignore=False, poly=[0] * 8, **k)\ngt = [{\"layout_dets\": [d(1, \"text_block\", text=P[0]), d(2, \"text_block\", text=P[1]), d(3, \"equation_isolated\", latex=\"$$\" + F + \"$$\"), d(4, \"text_block\", text=P[2])],\n       \"page_info\": {\"image_path\": \"p.jpg\", \"page_no\": 0, \"height\": 1, \"width\": 1, \"page_attribute\": {}}, \"extra\": {\"relation\": []}}]\njson.dump(gt, open(\"/p/gt.json\", \"w\"))\ndef cfg(name, g, p):\n    c = yaml.safe_load(open(\"/main/configs/end2end.yaml\")); e = c[\"end2end_eval\"]\n    e[\"metrics\"][\"display_formula\"] = {\"metric\": [\"Edit_dist\"]}\n    e[\"metrics\"][\"table\"][\"teds_workers\"] = 1\n    e[\"dataset\"].update(match_workers=1, ground_truth={\"data_path\": g}, prediction={\"data_path\": p})\n    yaml.safe_dump(c, open(f\"/p/{name}.yaml\", \"w\"))\nfor name, rule in ((\"norule\", \"\"), (\"rule\", \"---\\n\\n\")):\n    os.mkdir(f\"/p/{name}\")\n    open(f\"/p/{name}/p.md\", \"w\").write(f\"{P[0]}\\n\\n{rule}{P[1]}\\n\\n$$\\n{F}\\n$$\\n\\n{P[2]}\\n\")\n    cfg(name, \"/p/gt.json\", f\"/p/{name}\")\ncfg(\"demo\", \"./demo_data/omnidocbench_demo/OmniDocBench_demo.json\", \"./demo_data/end2end\")\nPY\npython /p/make.py\none() {\n  cp -r $1 $1-$2; cd $1-$2; rm -rf result; mkdir result\n  PYTHONPATH=$PWD python pdf_validation.py --config /p/$2.yaml > /p/log-${1#/}-$2 2>&1\n  python -c \"import glob,json; print('$1 $2', json.load(open(glob.glob('result/*metric_result.json')[0]))['reading_order']['all'])\"\n}\nfor v in /main /pr; do for n in norule rule demo; do one $v $n & done; done\nwait\nEOF\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Gavin-Meng",
+    "association": "NONE",
+    "source_url": "https://github.com/opendatalab/OmniDocBench/pull/303",
+    "reported_at": "2026-12-24T12:12:49Z"
+  },
+  "issue_threads_open": true
+}

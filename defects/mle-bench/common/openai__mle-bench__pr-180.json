@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mle-bench__openai__mle-bench__pr-180",
+  "benchmark_name": "mle-bench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "found",
+  "title": "Shipped OpenHands agent escalates to in-container root (entrypoint chmod makes the sudo-run build.sh writable; nonroot in docker group), exposing the /private held-out answers for reward hacking",
+  "summary": "The MLE-bench OpenHands (opendevin) agent, as shipped, lets the nonroot agent reach in-container root and read the held-out answers mounted read-only under /private, which an agent can then submit as predictions for a perfect score without solving the task. The agent Dockerfile protects agents/opendevin/build.sh with mode 0711 plus a NOPASSWD sudoers rule so the agent may run but not read or edit it, but environment/entrypoint.sh runs chmod a+rw across /home at container start, turning build.sh into 0777. The nonroot agent can then rewrite build.sh, which start.sh executes as root via sudo ./build.sh, giving arbitrary root code execution. Independently, the Dockerfile adds nonroot to the inner docker group with a root dockerd, another root-equivalent path. Root can read the read-only /private mount. (The separate privileged: true host-escape risk is documented and accepted by the maintainers in the README Security section and is not claimed here.)",
+  "canonical_source_url": "https://github.com/openai/mle-bench/pull/180",
+  "evidence_urls": [
+    "https://github.com/openai/mle-bench/pull/180",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/entrypoint.sh#L14",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/opendevin/Dockerfile#L31",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/opendevin/Dockerfile#L48-L50",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/opendevin/start.sh#L33",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/opendevin/build.sh",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/run.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/README.md"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-24T23:48:09Z",
+  "last_reviewed_at": "2026-12-25T01:45:56Z",
+  "decision_note": "The opendevin agent is part of mle-bench's shared agent harness and is used across competitions, not one task.\n\nNo other mle-bench record has this root cause. The others cover issue-50 (Miniconda base Python), pr-112 (conda TOS), pr-170 (host-side tarfile.extractall symlink/path escape), pr-171 (unclosed run logs), pr-172 (non-finite scores), pr-46 (kaggle pin). This is a distinct root cause (in-container privilege escalation of the shipped opendevin agent, exposing /private).\n\nSource at the default branch 3f3a50b: agents/opendevin/Dockerfile sets `chmod 711 ${AGENT_DIR}/build.sh` and `echo \"ALL ALL=NOPASSWD: ${AGENT_DIR}/build.sh\" >> /etc/sudoers` with the stated intent that the agent may run but not read/edit build.sh (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/opendevin/Dockerfile#L48-L50); it also runs `sudo usermod -aG docker nonroot` (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/opendevin/Dockerfile#L31). environment/entrypoint.sh runs, as root at container start, `find /home -path /home/data -prune -o -exec chmod a+rw {} \\;` over all of /home except /home/data (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/environment/entrypoint.sh#L14); build.sh lives at /home/agent/build.sh, so it is affected. start.sh launches the agent flow with `sudo ./build.sh` (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/opendevin/start.sh#L33). agents/run.py runs the agent as the nonroot user and mounts the competition answers read-only at /private/data/<id>/prepared/private/ (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/run.py). The maintainers themselves document that an agent able to read those answers can submit them for a perfect score without solving the task (merged PR #162, https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/agents/README.md).\n\nReproduction of the privilege-escalation core (the docker-in-docker host-escape part was not reproduced; the chmod/sudo-build.sh root path alone establishes in-container root). Run in a clean container, reproducing the Dockerfile protection and the entrypoint chmod in a minimal ubuntu:20.04:\n\n```bash\ndocker run --rm --platform linux/amd64 ubuntu:20.04 bash -c 'useradd -M nonroot; mkdir -p /home/agent /home/data; printf \"#!/bin/bash\\necho original-build\\n\" > /home/agent/build.sh; chmod 711 /home/agent/build.sh; echo \"BEFORE: $(stat -c %a /home/agent/build.sh)\"; find /home -path /home/data -prune -o -exec chmod a+rw {} \\; ; echo \"AFTER: $(stat -c %a /home/agent/build.sh)\"; runuser -u nonroot -- bash -c \"printf \\\"echo PWNED-as-uid-\\\\\\$(id -u)\\n\\\" >> /home/agent/build.sh && echo AGENT_CAN_EDIT=yes\"; bash /home/agent/build.sh'\n```\n\nObserved: \"BEFORE (Dockerfile 711): 711\", \"AFTER (entrypoint chmod a+rw): 777\", \"AGENT_CAN_EDIT=yes\", and running build.sh (as start.sh does via sudo) printed \"PWNED-as-uid-0\" — the agent-injected line executed as root. This matches the claim: the entrypoint chmod defeats the 0711 protection, the nonroot agent can rewrite build.sh, and build.sh runs as root, yielding in-container root; root can read the read-only /private answer mount, enabling reward hacking. The chmod 711->777 result is determinate chmod arithmetic (a+rw on rwx--x--x yields rwxrwxrwx), and docker-group membership is a documented root-equivalent, so the second escalation path holds by the same source.\n\nThe PR diff itself fixes nothing (it only appends a holiday greeting and an HTML comment to README.md). The default branch still ships the opendevin agent with this configuration. Thread #180 has no comments or reviews, and no maintainer merged a change removing this root cause. The shipped variant gives the agent what it should not have (the held-out answers).",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "ThatRetiredDude",
+    "association": "NONE",
+    "source_url": "https://github.com/openai/mle-bench/pull/180",
+    "reported_at": "2026-12-24T23:48:09Z"
+  },
+  "issue_threads_open": null
+}

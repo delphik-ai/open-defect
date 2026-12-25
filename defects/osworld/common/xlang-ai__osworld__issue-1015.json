@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__issue-1015",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "OSWorld credits EvoCUA runs that hit the step limit or return no code block as correct infeasibility reports",
+  "summary": "The EvoCUA agent shipped with OSWorld records FAIL on the model's behalf in two cases: when S2 mode reaches the step limit, and when an S1 reply contains no code block. The evaluator gives a final FAIL full credit on infeasible tasks, so a run can pass one without the model ever judging it infeasible. Open PR #1016 tags the S2 forced stop and makes the S1 parser return no action, so both cases score zero.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/issues/1015",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/1015",
+    "https://github.com/xlang-ai/OSWorld/pull/1016",
+    "https://github.com/xlang-ai/OSWorld/pull/985",
+    "https://github.com/xlang-ai/OSWorld/issues/1017",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/mm_agents/evocua/evocua_agent.py#L183-L189",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/mm_agents/evocua/evocua_agent.py#L594-L601",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/lib_run_single.py#L710-L799",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/desktop_env/desktop_env.py#L677-L698",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/evocua/evocua_agent.py#L183-L189",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/evocua/evocua_agent.py#L594-L595",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L545-L551",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/scripts/python/run_multienv_evocua.py#L158",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_nogdrive.json",
+    "https://github.com/xlang-ai/OSWorld/commit/c47d1c7148c84c2e087b81c729c358e163edb939"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-24T07:08:46Z",
+  "last_reviewed_at": "2026-12-25T00:50:39Z",
+  "decision_note": "Benchmark: the EvoCUA agent, its runner function and DesktopEnv.evaluate are all in the OSWorld repository. The affected code is shared by every infeasible task, so the defect is not limited to one task.\n\nSource: at main commit 61d031b5, the S2 path replaces any non-terminal action with a plain FAIL once max_steps is reached, and the S1 parser defaults to FAIL when the reply has no fenced code block. The EvoCUA runner passes both to env.step. DesktopEnv.evaluate returns 1 for a final FAIL on an infeasible task unless the action carries forced_max_steps, and EvoCUA never sets that tag. The desktop-env-v1.0.3 source release has the same two paths. Its EvoCUA script defaults to evaluation_examples/test_nogdrive.json, which lists 26 infeasible tasks.\n\nPR #985 introduced the forced_max_steps tag and fixed this for AutoGLM and Kimi only. EvoCUA's fallback is separate code that the PR left unchanged. Issue #1017 covers the same pattern in other agent adapters and names EvoCUA as handled separately.\n\nPR #1016 is open and would fix both paths. No maintainer has commented on this issue.\n\nReproduction: the real EvoCUA agent class, its runner function, and the step and evaluate functions of DesktopEnv were run in a python:3.12-bookworm container. Model replies and the VM controller were stubbed, max_steps was 3 and the evaluator was infeasible.\n\n- At the 1.0.3 release and at main, an S2 agent that only clicked scored 1 when it hit the step limit, and an S1 reply without a code block scored 1 after one step.\n- At the PR #1016 head, both cases scored 0.\n- Explicit terminate calls with failure status scored 1 at all three commits, in S1 and S2.\n- An S1 agent that only clicked until the step limit scored 0 at all three commits, so the step-limit path is S2 only.\n\nThis matches the claim. No live model or desktop VM was run.\n\nRun this in bash:\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2048m python:3.12-bookworm bash -s <<'OD_REPLAY'\nset -eu\npip -q install requests pillow backoff openai 2>/dev/null\ngit clone -q --filter=blob:none https://github.com/xlang-ai/OSWorld /tmp/o\ncd /tmp/o\ngit fetch -q origin pull/1016/head\ncat > /tmp/replay.py <<'PY'\nimport ast, datetime, io, json, logging, os, sys, tempfile, types\nfrom unittest.mock import Mock\nfrom PIL import Image\nsys.path.insert(0, \"/tmp/o\")\nfrom mm_agents.evocua.evocua_agent import EvoCUAAgent\nlogging.disable(logging.CRITICAL)\ndef func(path, name, ns):\n    node = next(n for n in ast.walk(ast.parse(open(path).read())) if isinstance(n, ast.FunctionDef) and n.name == name)\n    exec(compile(ast.Module([node], []), name, \"exec\"), ns)\n    return ns[name]\nevaluate = func(\"desktop_env/desktop_env.py\", \"evaluate\", {\"logger\": Mock(), \"getters\": Mock(), \"metrics\": Mock()})\nenv_step = func(\"desktop_env/desktop_env.py\", \"step\", {\"logger\": Mock(), \"time\": Mock()})\nrunner = func(\"lib_run_single.py\", \"run_single_example_evocua\", {\"datetime\": datetime, \"json\": json, \"os\": os, \"time\": Mock(), \"logger\": Mock(), \"setup_logger\": Mock(), \"log_task_completion\": Mock()})\nbuf = io.BytesIO(); Image.new(\"RGB\", (1920, 1080), \"white\").save(buf, \"PNG\"); obs = {\"screenshot\": buf.getvalue()}\ntool = lambda a: \"Action: x\\n<tool_call>\\n\" + json.dumps({\"name\": \"computer_use\", \"arguments\": a}) + \"\\n</tool_call>\"\nclick = tool({\"action\": \"left_click\", \"coordinate\": [100, 100]})\ncases = [(\"S2 step limit, only clicks\", \"S2\", click),\n         (\"S2 explicit terminate failure\", \"S2\", tool({\"action\": \"terminate\", \"status\": \"failure\"})),\n         (\"S1 reply without code block\", \"S1\", \"I will look at the screen next.\"),\n         (\"S1 explicit terminate failure\", \"S1\", \"## Action:\\nStop\\n## Code:\\n```code\\ncomputer.terminate(status='failure')\\n```\"),\n         (\"S1 step limit, only clicks\", \"S1\", \"## Action:\\nClick\\n## Code:\\n```python\\npyautogui.click(x=100, y=100)\\n```\")]\nfor title, style, reply in cases:\n    agent = EvoCUAAgent(model=\"offline\", max_steps=3, prompt_style=style)\n    agent.call_llm = Mock(return_value=reply)\n    env = Mock(action_history=[], _step_no=0, _traj_no=0, action_space=\"pyautogui\", enable_proxy=False, evaluator={\"func\": \"infeasible\"})\n    env._get_obs.return_value = obs\n    env.step.side_effect = lambda a, p=0: env_step(env, a, p)\n    env.evaluate.side_effect = lambda: evaluate(env)\n    scores = []\n    with tempfile.TemporaryDirectory() as d:\n        runner(agent, env, {\"id\": \"x\"}, 3, \"task\", types.SimpleNamespace(sleep_after_execution=0), d, scores)\n    print(f\"{sys.argv[1]} | {title} | steps={len(env.action_history)} last={env.action_history[-1:]} score={scores}\", flush=True)\nPY\nfor c in 9d6f711d234b84cbff1b5199211610baa03b000c 61d031b59b60e8fa350181fbcb522d116552a789 c47d1c7148c84c2e087b81c729c358e163edb939; do\n  git checkout -q $c\n  python /tmp/replay.py ${c:0:8}\ndone\nOD_REPLAY\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "he-yufeng",
+    "association": "CONTRIBUTOR",
+    "source_url": "https://github.com/xlang-ai/OSWorld/issues/1015",
+    "reported_at": "2026-12-24T07:08:46Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "he-yufeng",
+      "source_url": "https://github.com/xlang-ai/OSWorld/pull/1016",
+      "reported_at": "2026-12-24T07:10:09Z"
+    }
+  ],
+  "issue_threads_open": true
+}

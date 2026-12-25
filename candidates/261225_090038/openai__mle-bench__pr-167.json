@@ -1,0 +1,75 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/mle-bench/pull/167",
+  "repo": "openai/mle-bench",
+  "source_type": "github_pr",
+  "github_number": 167,
+  "title": "Reject mismatched row counts in mean_average_precision_at_k",
+  "body": "The metric helper can return a perfect score for two sets of ground truth and only one prediction row. Plain zip silently drops the unpaired row. This affects direct calls to the helper. The competition graders I checked already validate row counts.\n\nUse strict zip so missing or extra prediction rows raise ValueError. Tests cover both mismatches and a valid two-row score of 0.75. No leaderboard changes.\n\nBoth mismatch tests failed before the fix. All three tests in tests/unit/test_metrics.py passed afterward on Python 3.12. I did not run dataset evaluations.\n\nDeveloped with AI assistance.",
+  "comments": [
+    {
+      "url": "https://github.com/openai/mle-bench/pull/167#issuecomment-8011392712",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-23T22:31:50Z",
+      "updated_at": "2026-12-23T22:31:50Z",
+      "body": "I checked the empty-input boundary of `mean_average_precision_at_k` offline on [the base](https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/metrics.py#L34-L44) and [this PR](https://github.com/rinnegannn/mle-bench/blob/15b0206d99e0fa28309833c7da6a4124beb0fb84/mlebench/metrics.py#L34-L44), using Python 3.10 and NumPy 2.2.6.\n\n- One answer row with no prediction row, or one prediction row with no answer row, returned `NaN` with a warning on the base. The PR raises `ValueError` in both directions.\n- A paired row with an empty prediction ranking (`[[]]`) still scores `0.0` on both revisions. A paired row with an empty answer set also still scores `0.0`.\n- With no rows on either side, both revisions return `NaN` with a warning.\n\nA one-sided empty case would complement the existing mismatch tests. Pairing it with the empty-ranking control would preserve the distinction between an absent row and a present row with zero predictions. This exercised the metric helper directly with synthetic inputs.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/openai/mle-bench/pull/167#issuecomment-8040334919",
+      "user": "rinnegannn",
+      "author_association": "NONE",
+      "created_at": "2026-12-24T17:00:22Z",
+      "updated_at": "2026-12-24T17:00:22Z",
+      "body": "Thanks @TheOutlandsDev. In 23d0562 I added both one-sided empty cases and a paired empty ranking as a control. Missing rows raise ValueError while a present empty ranking scores 0.0. All six metric tests passed.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mlebench/metrics.py b/mlebench/metrics.py\nindex 95265738..40af965d 100644\n--- a/mlebench/metrics.py\n+++ b/mlebench/metrics.py\n@@ -41,7 +41,7 @@ def mean_average_precision_at_k(actual: list[set], predicted: list[list], k: int\n         predicted : a list of lists of predicted elements (order does matter, most relevant go first)\n         k : The maximum number of predicted elements\n     \"\"\"\n-    return np.mean([average_precision_at_k(a, p, k) for a, p, in zip(actual, predicted)])\n+    return np.mean([average_precision_at_k(a, p, k) for a, p in zip(actual, predicted, strict=True)])\n \n \n def dice_coefficient(\ndiff --git a/tests/unit/test_metrics.py b/tests/unit/test_metrics.py\nnew file mode 100644\nindex 00000000..2e3a77dc\n--- /dev/null\n+++ b/tests/unit/test_metrics.py\n@@ -0,0 +1,27 @@\n+import pytest\n+\n+from mlebench.metrics import mean_average_precision_at_k\n+\n+\n+@pytest.mark.parametrize(\n+    \"actual,predicted\",\n+    [\n+        ([{\"a\"}], []),\n+        ([], [[\"a\"]]),\n+        ([{\"a\"}, {\"b\"}], [[\"a\"]]),\n+        ([{\"a\"}], [[\"a\"], [\"b\"]]),\n+    ],\n+)\n+def test_map_rejects_unpaired_rows(actual, predicted):\n+    with pytest.raises(ValueError):\n+        mean_average_precision_at_k(actual, predicted, k=2)\n+\n+\n+def test_map_empty_ranking_is_a_present_row():\n+    assert mean_average_precision_at_k([{\"a\"}], [[]], k=2) == 0.0\n+\n+\n+def test_map_averages_all_paired_rows():\n+    actual = [{\"a\"}, {\"b\"}]\n+    predicted = [[\"a\"], [\"c\", \"b\"]]\n+    assert mean_average_precision_at_k(actual, predicted, k=2) == pytest.approx(0.75)\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-19T21:28:18Z",
+  "github_updated_at": "2026-12-24T17:00:22Z",
+  "github_author": "rinnegannn",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mle-bench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "mle-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "mle-bench__openai__mle-bench__pr-164",
+  "task_names": [
+    "google-quest-challenge",
+    "h-and-m-personalized-fashion-recommendations"
+  ],
+  "resolution": "fixing",
+  "summary": "Open PR that makes mean_average_precision_at_k pair rows with zip(strict=True) instead of silently dropping unpaired rows. This is the pairing step behind the H&M half of the record: the H&M grader keeps repeated customer_id rows, and the helper then drops the trailing predictions. With the PR such a submission raises ValueError instead of getting a score. The PR does not touch the google-quest-challenge half.",
+  "decision_note": "Attribution: the repository maps only to mle-bench, and the helper is shared code of its graders. At the default branch 3f3a50b it has three callers. hotel-id-2021-fgvc8 and whale-categorization-playground check both row count and id set before calling it (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/hotel-id-2021-fgvc8/grade.py, https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/whale-categorization-playground/grade.py). h-and-m-personalized-fashion-recommendations checks only that the submitted customer_ids are a superset of the answer ids and keeps repeated rows (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/h-and-m-personalized-fashion-recommendations/grade.py), so it can pass more predictions than answers. The PR author states that the competition graders they checked already validate row counts; that does not hold for H&M. This is the zip truncation already described in the record for PR #164, so this thread is linked there as a partial fix. The thread is already an evidence source of that record and stays linked to it.\n\nReproduced in a clean container with the metrics and graders fetched from GitHub at the base commit and at the current PR head 23d0562; only mlebench.grade_helpers.InvalidSubmissionError is stubbed, and the data is synthetic. No Harbor run was involved, so the Harbor preflight was not run. Command:\n\n```bash\ndocker run --rm -i python:3.11-slim sh -c 'pip install -q pandas==2.2.3 numpy==2.1.3 && python -' < repro.py\n```\n\nwhere repro.py is:\n\n```python\nimport sys, types, urllib.request\nimport pandas as pd\nBASE = \"3f3a50b15ed3a7362562dd3153bae373dde8f4d5\"\nHEAD = \"23d0562787d62e01f5e711c7ff92cf920fc05e8e\"\nget = lambda c, p: urllib.request.urlopen(f\"https://raw.githubusercontent.com/openai/mle-bench/{c}/mlebench/{p}\").read().decode()\nclass InvalidSubmissionError(Exception): pass\nm = types.ModuleType(\"mlebench\"); m.__path__ = []\ng = types.ModuleType(\"mlebench.grade_helpers\"); g.InvalidSubmissionError = InvalidSubmissionError\nsys.modules.update({\"mlebench\": m, \"mlebench.grade_helpers\": g})\ndef tryf(f, *a, **k):\n    try: return float(f(*a, **k))\n    except Exception as e: return f\"{type(e).__name__}: {e}\"\nfor name, c in [(\"base\", BASE), (\"PR\", HEAD)]:\n    met = types.ModuleType(\"mlebench.metrics\"); exec(get(c, \"metrics.py\"), met.__dict__)\n    sys.modules[\"mlebench.metrics\"] = met\n    print(name, \"helper, 2 answers 1 prediction:\", tryf(met.mean_average_precision_at_k, [{\"a\"}, {\"b\"}], [[\"a\"]], k=2))\n    print(name, \"helper, 1 answer 0 predictions:\", tryf(met.mean_average_precision_at_k, [{\"a\"}], [], k=2))\n    print(name, \"helper, 1 answer 1 empty ranking:\", tryf(met.mean_average_precision_at_k, [{\"a\"}], [[]], k=2))\n    for comp, i, t in [(\"h-and-m-personalized-fashion-recommendations\", \"customer_id\", \"prediction\"),\n                       (\"hotel-id-2021-fgvc8\", \"image\", \"hotel_id\"),\n                       (\"whale-categorization-playground\", \"Image\", \"Id\")]:\n        mod = types.ModuleType(\"grade\"); exec(get(c, f\"competitions/{comp}/grade.py\"), mod.__dict__)\n        ans = pd.DataFrame({i: [\"a\", \"b\"], t: [\"101\", \"202\"]})\n        for label, ids, preds in [(\"unique ids, b wrong\", [\"a\", \"b\"], [\"101\", \"303\"]),\n                                  (\"a repeated, b wrong\", [\"a\", \"a\", \"b\"], [\"101\", \"202\", \"303\"]),\n                                  (\"b missing\", [\"a\"], [\"101\"])]:\n            print(name, comp, label + \":\", tryf(mod.grade, pd.DataFrame({i: ids, t: preds}), ans))\n```\n\nObserved at base: the helper returns 1.0 for two answers and one prediction, NaN for one answer and no prediction row, and 0.0 for one answer paired with an empty ranking. H&M scores 0.5 for unique ids with b wrong, and 1.0 when a second row for a carrying b's answer is added. H&M rejects a missing customer. hotel-id and whale reject both the repeated and the missing row. Observed at the PR head: both unpaired helper calls and the H&M submission with the repeated row raise ValueError, and every other result is unchanged. Grader.__call__ catches that exception and returns no score (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade_helpers.py).\n\nNew since the last review: one commenter reported the empty-input behavior of the helper called directly, and the PR author added tests for it in 23d0562, which changes only tests/unit/test_metrics.py. Neither adds another affected grader: all three graders reject a submission that lacks an answer id. Resolution is fixing: this PR and PR #164 are open and unmerged, and the default branch still has the defect. The thread has no reviews and no maintainer comment.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-25T00:28:11Z",
+  "checked_urls": [
+    "https://github.com/openai/mle-bench/pull/167",
+    "https://github.com/openai/mle-bench/pull/167#issuecomment-8011392712",
+    "https://github.com/openai/mle-bench/pull/167#issuecomment-8040334919",
+    "https://github.com/openai/mle-bench/pull/164",
+    "https://github.com/openai/mle-bench/commit/23d0562787d62e01f5e711c7ff92cf920fc05e8e",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/metrics.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade_helpers.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/h-and-m-personalized-fashion-recommendations/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/hotel-id-2021-fgvc8/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/whale-categorization-playground/grade.py"
+  ]
+}

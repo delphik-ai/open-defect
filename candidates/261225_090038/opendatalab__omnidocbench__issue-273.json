@@ -1,0 +1,71 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/opendatalab/OmniDocBench/issues/273",
+  "repo": "opendatalab/omnidocbench",
+  "source_type": "github_issue",
+  "github_number": 273,
+  "title": "Reading order: the first matched table on a page loses its position (`if pred_idx` is false for index 0)",
+  "body": "**Version:** `main` at 7ddb8df411ad9bd2fff139acafe0ed16aa1694fe\n\n**Where:** `src/core/matching/match.py`, function `match_gt2pred_simple`, lines 713–714:\n\n```python\n'pred_category_type': get_pred_category_type(pred_idx, pred_items) if pred_idx else \"\",\n'pred_position': pred_items[pred_idx]['position'][0] if pred_idx else \"\",\n```\n\nThis function matches tables (`end2end_dataset.py:2188`, `line_type='html_table'`).\n\n**Problem:** `pred_idx` is an integer index when a gold table has a match (line 692), and `\"\"` when it has none (line 697). The test `if pred_idx` is false in both cases. So when the matched prediction is the **first** table in the prediction (index 0), the match gets no `pred_position` and no `pred_category_type`. The reading-order step then treats that gold table as not found, and the page gets a reading-order error even when the order is correct.\n\n**Effect:** with the ground truth itself used as the prediction (each page's Markdown built from `OmniDocBench.json`), on all 1,651 pages:\n\n| | Reading-order edit, current code | With the fix below |\n|---|---|---|\n| All pages | 0.0871 | 0.0052 |\n| `data_source: research_report` | 0.3009 | 0.0000 |\n| `language: english` | 0.0646 | 0.0068 |\n\nText, formula and table metrics do not change. Every page with a table can get this penalty, so it affects the published reading-order scores of all models.\n\n**Proposed fix:** test for the no-match value, not for truth:\n\n```python\n'pred_category_type': get_pred_category_type(pred_idx, pred_items) if pred_idx != \"\" else \"\",\n'pred_position': pred_items[pred_idx]['position'][0] if pred_idx != \"\" else \"\",\n```\n\nNote: `if pred_idx is not None` is **not** a correct fix. The no-match value is `\"\"`, not `None`, so that form calls `pred_items[\"\"]` and raises `TypeError: list indices must be integers or slices, not str` when a gold table has no match. This does not appear in the ground-truth check (every table matches there), but it does on real model output.\n\n**To reproduce:** run the end2end eval with the ground truth as the prediction, then again with the fix. Only the reading-order values change.\n",
+  "comments": [
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/273#issuecomment-7150231141",
+      "user": "dt-yy",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-11-25T02:01:34Z",
+      "updated_at": "2026-11-25T02:01:34Z",
+      "body": "非常感谢您的反馈，我们将会在后续发布中检查和处理~",
+      "maintainer": true
+    },
+    {
+      "url": "https://github.com/opendatalab/OmniDocBench/issues/273#issuecomment-8041569291",
+      "user": "garrnizon",
+      "author_association": "NONE",
+      "created_at": "2026-12-24T17:48:02Z",
+      "updated_at": "2026-12-24T17:48:02Z",
+      "body": "Agreed. We ran into same issue",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-11-15T21:01:44Z",
+  "github_updated_at": "2026-12-24T17:48:03Z",
+  "github_author": "minty-rust",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "omnidocbench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "omnidocbench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "omnidocbench__opendatalab__omnidocbench__issue-229",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "OmniDocBench v1.7's shared evaluator clears position and category metadata for a table matched to prediction index 0. Reading-order scoring drops that match from the predicted sequence while retaining the reference position, so it can penalize a correctly ordered prediction.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "decision_note": "Same root cause as canonical issue #229, which already lists this thread as evidence. On the default branch at 66489b1cba746369d3312e8238248143e086d130, match_gt2pred_simple still guards pred_category_type and pred_position with `if pred_idx`, so a table matched to prediction index 0 gets the same empty values as an unmatched table. get_order_paired then drops it from the predicted order but keeps its reference position. L3 reproduction in a python:3.10 linux/amd64 container (function level, no Harbor run, so no Harbor preflight applies) used two reference tables and identical predictions in the correct order. The current code returned gt [1, 2], pred [2] and reading-order edit 0.5. Comparing against the empty-string sentinel instead returned pred [1, 2] and edit 0.0. The reporter's side note also holds: with `is not None`, a page whose second table has no match raises TypeError (list indices must be integers or slices, not str). This matches the claim. Command for the current-code case, run inside `docker run --rm -it python:3.10 bash`: git clone -q --filter=blob:none https://github.com/opendatalab/OmniDocBench /w && cd /w && git checkout -q 66489b1cba746369d3312e8238248143e086d130 && pip install -q . \"pyarrow<18\" && PYTHONPATH=. python -c 'from src.core.matching.match import match_gt2pred_simple as m; from src.dataset.end2end_dataset import End2EndDataset as E; h=[\"<table><tr><td>%s</td></tr></table>\"%s for s in (\"alpha\",\"bravo\")]; g=[dict(category_type=\"table\",html=x,order=i+1,attribute={}) for i,x in enumerate(h)]; p=[dict(category_type=\"html_table\",content=x,position=[i*100,i*100+50]) for i,x in enumerate(h)]; print(E.get_order_paired(None,m(g,p,\"html_table\",\"p.png\")[0],\"p.png\"))' . The reported averages over 1,651 pages (0.0871 to 0.0052) were not re-run; that would need the full annotations exported as predictions and two full end-to-end evaluations. PRs #230 and #260, which replace both checks with a sentinel comparison, are open and unmerged, so the resolution is fixing. The collaborator's reply of 2026-11-25 only says the report will be checked and handled in a later release; it does not say whether the behavior is wrong, so there is no maintainer judgment in this thread.",
+  "reviewed_at": "2026-12-25T00:17:32Z",
+  "checked_urls": [
+    "https://github.com/opendatalab/OmniDocBench/issues/273",
+    "https://github.com/opendatalab/OmniDocBench/issues/273#issuecomment-7150231141",
+    "https://github.com/opendatalab/OmniDocBench/issues/229",
+    "https://github.com/opendatalab/OmniDocBench/pull/230",
+    "https://github.com/opendatalab/OmniDocBench/pull/260",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/core/matching/match.py#L642-L717",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/dataset/end2end_dataset.py#L240-L255",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/src/dataset/end2end_dataset.py#L2176-L2190",
+    "https://github.com/opendatalab/OmniDocBench/blob/66489b1cba746369d3312e8238248143e086d130/README.md#L84"
+  ]
+}

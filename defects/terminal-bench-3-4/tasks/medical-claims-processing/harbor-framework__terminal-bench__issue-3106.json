@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "terminal-bench-3-4__harbor-framework__terminal-bench__issue-3106",
+  "benchmark_name": "terminal-bench-3-4",
+  "scope": "task_specific",
+  "task_names": [
+    "medical-claims-processing"
+  ],
+  "resolution": "found",
+  "title": "medical-claims-processing offers its browser tools only over legacy SSE, which Codex and Muse Code cannot use",
+  "summary": "The medical-claims-processing task points agents to its Playwright browser server through the legacy SSE endpoint. Under Harbor, Codex cannot connect to it and runs without any browser tools, and the Muse Code adapter rejects the setting before the agent starts. The same server also offers a streamable HTTP endpoint at /mcp, which gives Codex all 22 browser tools. Terminal-Bench 3.0, 4.0 and 4.1 all ship the SSE setting.",
+  "canonical_source_url": "https://github.com/harbor-framework/terminal-bench/issues/3106",
+  "evidence_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/3106",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/medical-claims-processing/task.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/medical-claims-processing/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/medical-claims-processing/environment/docker-compose.yaml",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/medical-claims-processing/environment/playwright-novnc/entrypoint.sh",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/medical-claims-processing/environment/playwright-novnc/package-lock.json",
+    "https://github.com/harbor-framework/terminal-bench/blob/2b0442c3c583b710ca8da14c8e601b99f2f1f244/tasks/medical-claims-processing/task.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/452bf305c6daa62fc59061d22133a7cbc7c1572e/tasks/medical-claims-processing/task.toml",
+    "https://github.com/harbor-framework/terminal-bench/blob/567c989ec147751f955f5e29f6c2d57a51f636f2/tasks/medical-claims-processing/task.toml#L40-L43",
+    "https://github.com/harbor-framework/harbor/blob/40e942491c849dadf9316b6e8ea66e7735ab33ad/src/harbor/agents/installed/codex.py#L2110-L2119",
+    "https://github.com/harbor-framework/harbor/blob/40e942491c849dadf9316b6e8ea66e7735ab33ad/src/harbor/agents/installed/muse_code.py#L274-L300",
+    "https://github.com/harbor-framework/harbor/blob/40e942491c849dadf9316b6e8ea66e7735ab33ad/src/harbor/models/task/config.py#L632-L640",
+    "https://github.com/harbor-framework/harbor/pull/5007",
+    "https://github.com/harbor-framework/terminal-bench/pull/2658",
+    "https://github.com/harbor-framework/terminal-bench/pull/2827",
+    "https://github.com/harbor-framework/terminal-bench/pull/2975",
+    "https://github.com/harbor-framework/terminal-bench/pull/3061"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-24T02:16:25Z",
+  "last_reviewed_at": "2026-12-25T01:04:28Z",
+  "decision_note": "Reproduced with the sidecar's locked @playwright/mcp 0.0.64. task.toml sets transport = \"sse\" and url = \"http://playwright-mcp:3080/sse\" in v3.0.0, v4.0.0, v4.1.0 and on main at 567c989.\n\nCodex: Harbor's adapter writes only the URL for a non-stdio server, and Codex connects to it over streamable HTTP. With Codex 0.177.1 and 0.179.0 and a mock model endpoint that logged the offered tools, /sse gave \"MCP server unavailable\" and 0 browser tools; /mcp on the same server gave 22. A POST initialize returned 400 \"Missing sessionId\" on /sse and 200 on /mcp.\n\nMuse Code: Harbor's adapter at 40e9424, given the task's MCP entry, raised \"ValueError: Muse Code does not support SSE MCP servers; use streamable-http or stdio\". The same entry with streamable-http and /mcp built a valid config. The submitter of PR #2658 (a Terminal-Bench 4.0 run) also reports that all five trials of this task failed on the SSE transport.\n\nTo rerun the Codex check (the /sse pass prints 400 and the warning, the /mcp pass prints 200 and no warning):\n\n```bash\ndocker run --rm -i --platform linux/amd64 mcr.microsoft.com/playwright:v1.54.1-noble bash -s <<'EOF'\ngit clone -q --depth 1 --branch v4.1.0 https://github.com/harbor-framework/terminal-bench /tb && cd /tb/tasks/medical-claims-processing/environment/playwright-novnc && npm ci --silent && npm i --silent --prefix /cx @openai/codex@0.179.0\n(node_modules/.bin/playwright-mcp --port 3080 --headless >/dev/null 2>&1 &) ; sleep 5\nfor p in sse mcp; do echo \"== $p\"; curl -s -o /dev/null -w '%{http_code}\\n' -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}' localhost:3080/$p; timeout 20 /cx/node_modules/.bin/codex exec --skip-git-repo-check -m gpt-5 -c model_provider=mock -c model_providers.mock.name=mock -c model_providers.mock.base_url=http://localhost:9/v1 -c model_providers.mock.wire_api=responses -c mcp_servers.playwright.url=http://localhost:3080/$p hi </dev/null 2>&1 | grep 'MCP server unavailable'; done\nEOF\n```\n\nTo rerun the Muse Code check:\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.13-bookworm bash -s <<'EOF'\npip install -q uv 2>/dev/null; uv run -q --no-project --with 'harbor @ git+https://github.com/harbor-framework/harbor@40e942491c849dadf9316b6e8ea66e7735ab33ad' python -c \"from pathlib import Path; from harbor.agents.installed.muse_code import MuseCode; from harbor.models.task.config import MCPServerConfig; MuseCode(logs_dir=Path('/tmp'), model_name='meta/muse-wonder-1.0', mcp_servers=[MCPServerConfig(name='playwright', transport='sse', url='http://playwright-mcp:3080/sse')])\" 2>&1 | tail -1\nEOF\n```\n\nLimits: these were component runs on the sidecar's base image, not a full Harbor trial; no Harbor run was started. The MCP server ran headless, without the task's VNC and CDP setup. The leaderboard counts in the issue (25 Codex zeros, 15 Muse Code failures) were not checked independently.\n\nImpact: the instruction does not mention the browser, and the workspace is also reachable over HTTP. Codex can therefore still attempt the task, and nothing here shows that the missing tools caused its zeros. Muse Code cannot start at all. The defect is that the task declares an endpoint these agents cannot use while its own server already offers a compatible one at /mcp.\n\nThe main branch still has the SSE entry and no open Terminal-Bench pull request changes it. Harbor PR #5007 only declares Muse Code's skills and MCP capabilities; the adapter would still reject SSE. Muse Code needs both that change and the task's transport change. No maintainer has commented. Other records for this task cover different causes; #2203 is about the sidecar's npm lockfile, and #2658 is about the leaderboard's agent-version filter.",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Koobi33",
+    "association": "NONE",
+    "source_url": "https://github.com/harbor-framework/terminal-bench/issues/3106",
+    "reported_at": "2026-12-24T02:16:25Z"
+  },
+  "issue_threads_open": true
+}
