@@ -1,0 +1,81 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mathvista__lupantech__mathvista__pr-48",
+  "benchmark_name": "mathvista",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "MathVista scorer reports wrong gains over the bundled random baseline because it subtracts a percentage from a fraction",
+  "summary": "With --caculate_gain, MathVista's calculate_score.py subtracts the baseline's stored accuracy from the new accuracy. The scorer computes accuracy as a fraction, but the random-guess score file bundled in the repository stores percentages, so the reported gains are wrong: random guessing compared with itself gives -17.72 instead of 0. Only the optional gain values are affected; accuracy and counts are correct. The merged fix computes the baseline accuracy from its correct and total counts.",
+  "canonical_source_url": "https://github.com/lupantech/MathVista/pull/48",
+  "evidence_urls": [
+    "https://github.com/lupantech/MathVista/pull/48",
+    "https://github.com/lupantech/MathVista/blob/0974c94b76933e5a08e4199afe82b37e96f98d05/evaluation/calculate_score.py#L305-L320",
+    "https://github.com/lupantech/MathVista/blob/0974c94b76933e5a08e4199afe82b37e96f98d05/results/random/scores_random_guess.json",
+    "https://github.com/lupantech/MathVista/commit/2a249bbeb72cf1c25520c2677376def9b6fb4304",
+    "https://github.com/lupantech/MathVista/pull/22",
+    "https://github.com/lupantech/MathVista/commit/1cb97077e6f18b81aa79e9bb4843a4d435aeb50a",
+    "https://github.com/lupantech/MathVista/blob/1cb97077e6f18b81aa79e9bb4843a4d435aeb50a/evaluation/calculate_score.py#L146-L152",
+    "https://github.com/lupantech/MathVista/blob/1cb97077e6f18b81aa79e9bb4843a4d435aeb50a/tests/test_calculate_score.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-25T20:05:40Z",
+  "last_reviewed_at": "2026-12-26T00:56:12Z",
+  "decision_note": "The defect is in evaluation/calculate_score.py, the scorer shared by the MathVista testmini and test splits. With --caculate_gain it subtracts the baseline file's accuracy field from the new accuracy. The new accuracy is a fraction (correct / total), while the score file bundled in the repository, results/random/scores_random_guess.json, stores a percentage string (179/1000 as \"17.9\"): https://github.com/lupantech/MathVista/blob/0974c94b76933e5a08e4199afe82b37e96f98d05/evaluation/calculate_score.py#L305-L320\n\nThe first version of the scorer wrote percentages, matching the bundled file. Commit 2a249bbeb72cf1c25520c2677376def9b6fb4304 changed the scorer to fractions without converting the bundled score files; it reached the default branch with PR #22 in September 2024.\n\nReproduction in a clean python:3.11 container (pandas 3.0.6), comparing the parent commit 0974c94b76933e5a08e4199afe82b37e96f98d05 with the merged fix 1cb97077e6f18b81aa79e9bb4843a4d435aeb50a. Each scorer's main() was run on copies of three output files from the repository, with load_dataset stubbed because the records already contain their answers. Average gain over the bundled random baseline, before and after the fix:\n\n- random guess (179/1000), i.e. the baseline against its own answers: -17.72, then 0.0\n- frequent guess (263/1000): -17.64, then 0.08\n- Bard (348/1000): -17.55, then 0.17\n\nIn each file 59 of 75 gains were outside [-1, 1] before the fix and none after it. Average accuracy and counts are identical in both versions. The two regression tests added by the PR do not pass on the old scorer (one fails with -49.5 != 0.0, the other errors because the new helper does not exist); all 6 tests in the file pass on the fixed one. This matches the claim. Command:\n\n```bash\ndocker run --rm -i python:3.11 bash -s <<'SH'\npip install -q \"datasets==2.18.0\" \"pyarrow<26\" \"numpy<2\" pandas opencv-python-headless==4.9.0.80 pillow python-Levenshtein==0.25.0 rich==13.7.1 word2number==1.1\nR=https://raw.githubusercontent.com/lupantech/MathVista\nOLD=0974c94b76933e5a08e4199afe82b37e96f98d05; NEW=1cb97077e6f18b81aa79e9bb4843a4d435aeb50a\nfor c in $OLD $NEW; do\n  for f in evaluation/calculate_score.py utilities.py results/random/scores_random_guess.json results/random/output_random_guess.json results/random/output_frequent_guess.json results/bard/output_bard.json; do curl -fsS --create-dirs -o /$c/$f $R/$c/$f; done\n  curl -fsS --create-dirs -o /$c/tests/test_calculate_score.py $R/$NEW/tests/test_calculate_score.py\ndone\ncat > /gain.py <<\"EOF\"\nimport json, os, shutil, sys\nroot = sys.argv[1]\nsys.path[:0] = [root + \"/evaluation\", root]\nimport calculate_score as cs\ncs.load_dataset = lambda *a, **k: []\nw = root + \"/w\"; os.makedirs(w)\nfor name in (\"random/output_random_guess\", \"random/output_frequent_guess\", \"bard/output_bard\"):\n    shutil.copy(f\"{root}/results/{name}.json\", w + \"/o.json\")\n    sys.argv = [\"x\", \"--output_dir\", w, \"--output_file\", \"o.json\", \"--score_file\", \"s.json\", \"--caculate_gain\", \"--random_file\", root + \"/results/random/scores_random_guess.json\"]\n    cs.main()\n    s = json.load(open(w + \"/s.json\"))\n    g = [float(v[\"acc_gain\"]) for k, d in s.items() if k != \"average\" for v in d.values()] + [s[\"average\"][\"acc_gain\"]]\n    print(\"RESULT\", name, s[\"average\"], \"gains outside [-1,1]:\", sum(abs(x) > 1 for x in g), \"of\", len(g))\nEOF\nfor c in $OLD $NEW; do cd /$c; echo \"=== scorer $c\"; python /gain.py /$c 2>&1 | grep -a RESULT; python -m unittest tests.test_calculate_score; done\nSH\n```\n\nImpact is limited to the optional acc_gain field. Accuracy, correct counts and the breakdown accuracies were already right, and a baseline scored again with the current scorer is on the same scale. The user must point --random_file at the bundled file, since the default file name does not match it.\n\nThe repository owner merged PR #48 on 2026-12-25. The fix computes the baseline accuracy from its correct and total counts. The other benchmark-level MathVista records (issues #13, #19, #31, #32 and PRs #46, #47) have different root causes.",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/lupantech/MathVista/pull/48",
+  "verdict_at": "2026-12-25T20:26:49Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Lazarus-coder",
+    "association": "CONTRIBUTOR",
+    "source_url": "https://github.com/lupantech/MathVista/pull/48",
+    "reported_at": "2026-12-25T20:05:40Z"
+  },
+  "fix": {
+    "repo": "lupantech/MathVista",
+    "pr": 48,
+    "merge_commit": "1cb97077e6f18b81aa79e9bb4843a4d435aeb50a"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "0974c94b76933e5a08e4199afe82b37e96f98d05",
+      "path": "evaluation/calculate_score.py",
+      "line": 308,
+      "text": "        random_scores = json.load(open(random_file))"
+    },
+    {
+      "commit": "0974c94b76933e5a08e4199afe82b37e96f98d05",
+      "path": "evaluation/calculate_score.py",
+      "line": 313,
+      "text": "                gain = round(float(scores[key]['accuracy']) - float(random_scores[key]['accuracy']), 2)"
+    },
+    {
+      "commit": "0974c94b76933e5a08e4199afe82b37e96f98d05",
+      "path": "evaluation/calculate_score.py",
+      "line": 314,
+      "text": "                scores[key]['acc_gain'] = gain"
+    },
+    {
+      "commit": "0974c94b76933e5a08e4199afe82b37e96f98d05",
+      "path": "evaluation/calculate_score.py",
+      "line": 317,
+      "text": "                    gain = round("
+    },
+    {
+      "commit": "0974c94b76933e5a08e4199afe82b37e96f98d05",
+      "path": "evaluation/calculate_score.py",
+      "line": 318,
+      "text": "                        float(scores[key][sub_key]['accuracy']) - float(random_scores[key][sub_key]['accuracy']), 2"
+    },
+    {
+      "commit": "0974c94b76933e5a08e4199afe82b37e96f98d05",
+      "path": "evaluation/calculate_score.py",
+      "line": 319,
+      "text": "                    )"
+    }
+  ],
+  "issue_threads_open": null
+}

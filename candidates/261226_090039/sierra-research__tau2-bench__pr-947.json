@@ -1,0 +1,84 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/947",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 947,
+  "title": "fix: keep the stop reason when an episode ends on its last allowed step",
+  "body": "When the user or the agent ends an episode on step `max_steps`, the run is saved as `max_steps`. `evaluate_simulation()` gives it 0.0 without looking at the result, so a finished task counts as a failure.\n\n`_check_termination()` runs after `step()` and replaces the reason that the step has just set. It now returns early when the episode is already over, as `_check_timeout()` does. The error limit and the full-duplex orchestrator had the same problem.\n\nOnly episodes that ended by themselves in the step that reached a limit change. A run that is cut off by a limit is still saved as `max_steps` or `too_many_errors`. The changelog marks this as a scoring change.\n\n**Tests:** one full episode that completes its task on the last step and is then scored, plus the step and error limits in both orchestrators, with and without an earlier reason. Nine of these 13 fail on `main`. The lint and test steps of `tests.yml` pass, and so do the streaming tests that need no API key.\n\nThis answers #935 with \"keep the stop\", and its author supports this version. Please close it if the current rule is intended.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/947#issuecomment-8018153960",
+      "user": "chris-lee-mc",
+      "author_association": "NONE",
+      "created_at": "2026-12-24T02:50:31Z",
+      "updated_at": "2026-12-24T02:50:31Z",
+      "body": "Thanks @ALikesToCode for picking this up and linking #935. Please keep this PR open; I’m happy for your implementation to proceed. I independently replayed the seven new regression cases on `9daa383` and with the #947 patch applied offline: five failed on the base and all seven passed with the patch. I also checked eight synthetic cases at `num_errors == max_errors` across both orchestrators; existing terminal reasons were preserved, and unfinished episodes still became `TOO_MANY_ERRORS`. Could we add a parameterized error-limit case to the new test matrix so that precedence is documented as well? If maintainers agree on the behavioral change, it would be helpful to note the revision boundary for comparing benchmark scores. A stop still goes through ordinary task evaluation. Appreciate the contribution.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/947#issuecomment-8018570336",
+      "user": "ALikesToCode",
+      "author_association": "NONE",
+      "created_at": "2026-12-24T03:07:23Z",
+      "updated_at": "2026-12-24T03:07:23Z",
+      "body": "Thanks for replaying it. Both points are in the branch now.\n\nThe test matrix also covers `num_errors == max_errors`, for both orchestrators, with and without an earlier reason. Of the 13 new tests, 9 fail on `9daa383` and all 13 pass with the fix. A run can really get there. In full duplex, the user's stop and the agent's last allowed tool error can fall in the same tick, and `main` saves that as `too_many_errors`.\n\n`CHANGELOG.md` has a note on the scoring change under Unreleased, so it lands only if the maintainers merge this. Results saved before that keep their old reason and score, even when they are graded again.\n",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/947#issuecomment-8068033065",
+      "user": "chris-lee-mc",
+      "author_association": "NONE",
+      "created_at": "2026-12-25T13:55:43Z",
+      "updated_at": "2026-12-25T13:55:43Z",
+      "body": "Thanks, @ALikesToCode. I verified both updates at `1249264`. Nine of the 13 new cases failed as expected on `9daa383`, and all 22 offline orchestrator tests passed with the patch, including all 13 new cases. The error-limit matrix covers both orchestrators, and the Unreleased changelog explains how the scoring change affects comparisons with previously saved results. This addresses both points I raised.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/CHANGELOG.md b/CHANGELOG.md\nindex ed7f280d41..29bf8e8d8f 100644\n--- a/CHANGELOG.md\n+++ b/CHANGELOG.md\n@@ -88,6 +88,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0\n   excluded. `VerdictFingerprint` gains `input_error_units`, so voice-v2\n   packages prepared before this change must be re-prepared.\n \n+### Fixed\n+- **Scoring change.** An episode that ends by itself in the step that reaches\n+  `max_steps` or `max_errors` keeps its own termination reason. Before, it was\n+  saved as `max_steps` or `too_many_errors` and got 0.0 without an evaluation.\n+  A user or agent stop in that step is now evaluated like any other stop, so\n+  scores can only stay the same or rise. Results saved before this change keep\n+  the old reason and score, also when they are graded again.\n+\n ## [2.0.0] - 2026-10-19\n \n > **⚠️ Scoring change — scores are not comparable with 1.x.** Communication checks,\ndiff --git a/src/tau2/orchestrator/full_duplex_orchestrator.py b/src/tau2/orchestrator/full_duplex_orchestrator.py\nindex 4c547dc030..00784a7eb5 100644\n--- a/src/tau2/orchestrator/full_duplex_orchestrator.py\n+++ b/src/tau2/orchestrator/full_duplex_orchestrator.py\n@@ -547,7 +547,10 @@ def _check_termination(self) -> None:\n         Check for full-duplex specific termination conditions.\n \n         Checks max_steps, max_errors, and timeout after each tick.\n+        An episode that already ended in this tick keeps its termination reason.\n         \"\"\"\n+        if self.done:\n+            return\n         if self.step_count >= self.max_steps:\n             self.done = True\n             self.termination_reason = TerminationReason.MAX_STEPS\ndiff --git a/src/tau2/orchestrator/orchestrator.py b/src/tau2/orchestrator/orchestrator.py\nindex 09ff006011..28d4c7f787 100644\n--- a/src/tau2/orchestrator/orchestrator.py\n+++ b/src/tau2/orchestrator/orchestrator.py\n@@ -757,9 +757,10 @@ def _check_termination(self) -> None:\n         Check for half-duplex specific termination conditions.\n \n         Only checks max_steps/max_errors/timeout when not waiting for environment response.\n+        An episode that already ended in this step keeps its termination reason.\n         \"\"\"\n         # Skip termination checks if we're waiting for environment to respond\n-        if self.to_role == Role.ENV:\n+        if self.done or self.to_role == Role.ENV:\n             return\n \n         if self.step_count >= self.max_steps:\ndiff --git a/tests/test_orchestrator.py b/tests/test_orchestrator.py\nindex e025bf6037..c77f35eb37 100644\n--- a/tests/test_orchestrator.py\n+++ b/tests/test_orchestrator.py\n@@ -1,18 +1,27 @@\n from copy import deepcopy\n+from types import SimpleNamespace\n from typing import Callable\n \n import pytest\n \n from tau2.agent.llm_agent import LLMAgent, LLMSoloAgent\n-from tau2.data_model.message import AssistantMessage, UserMessage\n+from tau2.data_model.message import AssistantMessage, ToolCall, UserMessage\n+from tau2.data_model.semantic_communication import (\n+    CommunicateScorer,\n+    CommunicateScoring,\n+)\n+from tau2.data_model.simulation import TerminationReason\n from tau2.data_model.tasks import EnvAssertion, InitialState, Task\n from tau2.environment.environment import Environment\n+from tau2.evaluator.evaluator import EvaluationType, evaluate_simulation\n+from tau2.orchestrator.full_duplex_orchestrator import FullDuplexOrchestrator\n from tau2.orchestrator.orchestrator import (\n     DEFAULT_FIRST_AGENT_MESSAGE,\n     Orchestrator,\n     Role,\n )\n from tau2.user.user_simulator import DummyUser, UserSimulator\n+from tau2.user.user_simulator_base import STOP\n \n \n @pytest.fixture\n@@ -511,3 +520,89 @@ def test_validate_communication_allows_valid_messages(\n     # Should initialize successfully with valid message\n     assert orchestrator.done is False\n     assert orchestrator.termination_reason is None\n+\n+\n+@pytest.mark.parametrize(\"orchestrator_cls\", [Orchestrator, FullDuplexOrchestrator])\n+@pytest.mark.parametrize(\n+    \"ended_with\", [None, TerminationReason.USER_STOP, TerminationReason.AGENT_ERROR]\n+)\n+@pytest.mark.parametrize(\n+    \"step_count, num_errors, limit_reason\",\n+    [\n+        pytest.param(5, 0, TerminationReason.MAX_STEPS, id=\"step-limit\"),\n+        pytest.param(4, 10, TerminationReason.TOO_MANY_ERRORS, id=\"error-limit\"),\n+    ],\n+)\n+def test_limits_keep_the_reason_an_episode_ended_with(\n+    orchestrator_cls, ended_with, step_count, num_errors, limit_reason\n+):\n+    state = SimpleNamespace(\n+        done=ended_with is not None,\n+        termination_reason=ended_with,\n+        to_role=Role.USER,\n+        step_count=step_count,\n+        max_steps=5,\n+        num_errors=num_errors,\n+        max_errors=10,\n+        _check_timeout=lambda: None,\n+    )\n+    orchestrator_cls._check_termination(state)\n+    assert state.done\n+    assert state.termination_reason == (ended_with or limit_reason)\n+\n+\n+def test_task_completed_on_the_last_step_is_evaluated(\n+    domain_name: str,\n+    get_environment: Callable[[], Environment],\n+    task_with_env_assertions: Task,\n+    monkeypatch,\n+):\n+    def agent_messages():\n+        create_task = ToolCall(\n+            id=\"call_1\",\n+            name=\"create_task\",\n+            arguments={\"user_id\": \"user_1\", \"title\": \"Important Meeting\"},\n+        )\n+        yield AssistantMessage(role=\"assistant\", tool_calls=[create_task], cost=0.0)\n+        yield AssistantMessage(role=\"assistant\", content=\"Task created.\", cost=0.0)\n+\n+    def user_messages():\n+        yield UserMessage(role=\"user\", content=\"Please create the task.\", cost=0.0)\n+        yield UserMessage(role=\"user\", content=f\"Thanks! {STOP}\", cost=0.0)\n+\n+    environment = get_environment()\n+    agent = LLMAgent(\n+        tools=environment.get_tools(),\n+        domain_policy=environment.get_policy(),\n+        llm=\"test\",\n+    )\n+    user = UserSimulator(llm=\"test\", instructions=\"Create a task then stop.\")\n+    agent_replies, user_replies = agent_messages(), user_messages()\n+    monkeypatch.setattr(\n+        agent, \"_generate_next_message\", lambda message, state: next(agent_replies)\n+    )\n+    monkeypatch.setattr(\n+        user,\n+        \"generate_next_message\",\n+        lambda message, state: (next(user_replies), state),\n+    )\n+\n+    simulation = Orchestrator(\n+        domain=domain_name,\n+        user=user,\n+        agent=agent,\n+        environment=environment,\n+        task=task_with_env_assertions,\n+        max_steps=5,\n+    ).run()\n+\n+    assert simulation.termination_reason == TerminationReason.USER_STOP\n+    reward_info = evaluate_simulation(\n+        simulation=simulation,\n+        task=task_with_env_assertions,\n+        evaluation_type=EvaluationType.ALL,\n+        solo_mode=False,\n+        domain=domain_name,\n+        communicate_scoring=CommunicateScoring(scorer=CommunicateScorer.SUBSTRING),\n+    )\n+    assert reward_info.reward == 1.0\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-24T01:30:24Z",
+  "github_updated_at": "2026-12-25T13:55:43Z",
+  "github_author": "ALikesToCode",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "tau-bench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "tau-bench__sierra-research__tau2-bench__issue-935",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "Open PR #947 is the proposed fix for issue #935. In τ-bench v2.0.0, the shared orchestrators overwrite a stop reason set in the step that reaches the step or error limit, so an episode that finishes on its last allowed step is saved as MAX_STEPS or TOO_MANY_ERRORS and gets reward 0 without an evaluation. The PR keeps the original reason in both the half-duplex and full-duplex orchestrators.",
+  "decision_note": "Same root cause as the canonical record from issue #935, which this PR says it answers: _check_termination() runs after step() and replaces a termination reason the step has already set. Benchmark: tau-bench, v2.0.0 release (989d3285) and main (9daa383b); the code is the same in both. evaluate_simulation() returns 0 for any reason other than AGENT_STOP and USER_STOP. L3 reproduction, offline with scripted messages and no LLM calls: the PR head's regression tests were run against the source of each revision.\n\n```bash\ndocker run --rm --platform linux/amd64 python:3.12-bookworm bash -c 'git clone -q --filter=blob:none --no-checkout https://github.com/sierra-research/tau2-bench /r && cd /r && git sparse-checkout set src tests data/tau2/domains/mock data/tau2/user_simulator data/tau2/multilingual/en && git checkout -q v2.0.0 && pip install -q -e . pytest && git fetch -q origin 12492642eac5b467882e036bdf0f56f44f14eb0f && for c in v2.0.0 9daa383b5fe51615248e320759c86a9e100ba5fa 12492642eac5b467882e036bdf0f56f44f14eb0f; do git checkout -q -f $c && git checkout -q 12492642eac5b467882e036bdf0f56f44f14eb0f -- tests/test_orchestrator.py && echo == $c && python -m pytest -q tests/test_orchestrator.py -k \"limits_keep or last_step\"; done'\n```\n\nResult: 9 failed, 4 passed on v2.0.0; the same 9 failed, 4 passed on main; 13 passed on the PR head (12492642). The failures include the end-to-end test that completes its task, stops on step 5 of 5 and is then scored. The observed results match the claim. Harbor was not used, so no Harbor preflight applies. The full-duplex overwrite was checked by unit tests of _check_termination, not by a full voice run, and how often published runs end on exactly the limit step was not measured. The newest comment (2026-12-25) is the #935 reporter confirming the updated PR; it adds no new claim. No maintainer has commented or reviewed in #935 or #947. Resolution is fixing because the PR is open and unmerged and main still has the overwrite.",
+  "reviewed_at": "2026-12-26T00:19:41Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/947",
+    "https://github.com/sierra-research/tau2-bench/pull/947#issuecomment-8018153960",
+    "https://github.com/sierra-research/tau2-bench/pull/947#issuecomment-8018570336",
+    "https://github.com/sierra-research/tau2-bench/pull/947#issuecomment-8068033065",
+    "https://github.com/sierra-research/tau2-bench/issues/935",
+    "https://github.com/sierra-research/tau2-bench/releases/tag/v2.0.0",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/orchestrator.py#L755-L771",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/orchestrator/full_duplex_orchestrator.py#L545-L557",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/evaluator/evaluator.py#L123-L133",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/orchestrator/orchestrator.py#L755-L771",
+    "https://github.com/sierra-research/tau2-bench/blob/12492642eac5b467882e036bdf0f56f44f14eb0f/tests/test_orchestrator.py#L525-L608",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/orchestrator/full_duplex_orchestrator.py#L545-L557",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/evaluator/evaluator.py#L123-L133"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

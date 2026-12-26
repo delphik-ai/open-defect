@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/367",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 367,
+  "title": "Keep decorated functions and classes in the Python sanitizer",
+  "body": "Fixes #365. Thanks to [Karply](https://github.com/evalplus/evalplus/issues/365) for identifying the tree-sitter wrapper and suggesting the fix.\n\nWith `from functools import lru_cache` followed by a decorated `add`, the sanitizer keeps only the import. If a later plain definition has the same name, it can even replace the intended entry point.\n\nUse the inner definition to check the type, name and return statement. Keep the outer node for source extraction and dependency traversal so stacked decorators and locally defined decorators survive. The existing duplicate and reachability rules still apply.\n\n**Verification**\n\n- Both new regressions fail on `26d6d00`. All 10 tests pass with `python -m pytest -q tests` on Python 3.12.16, tree-sitter 0.27.0 and tree-sitter-python 0.25.0. Black and isort passed.\n- Sanitizing `prompt + canonical_solution` with each task’s entry point produced identical output before and after on all 164 HumanEval+ v0.1.10 and 378 MBPP+ v0.2.0 references.\n- As a separate stress test, I prefixed each reference with an identity decorator definition and added `@identity` to its entry point. An AST check found both the decorator definition and decorated entry point in 452/542 outputs before and 542/542 after. No generated solutions were executed or model scores measured.\n\n[Standalone replay script](https://github.com/Lazarus-coder/evalplus/blob/c5939aac1870c8577e9136b6bffdbb9e86b57aa8/reproduce_decorators.py) with release download commands and input checksums. Save as `decorators.py` outside the checkout and run it on either revision to compare the output digests and retention counts.\n\nPrepared with Codex.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evalplus/sanitize.py b/evalplus/sanitize.py\nindex 0206aa8188..1e8d3a11dc 100644\n--- a/evalplus/sanitize.py\n+++ b/evalplus/sanitize.py\n@@ -126,22 +126,24 @@ def extract_target_code_or_empty(code: str, entrypoint: Optional[str] = None) ->\n     definition_nodes = []\n \n     for child in root_node.children:\n+        # Inspect the wrapped definition, but keep decorators for output and dependencies.\n+        definition = child.child_by_field_name(\"definition\") or child\n         if child.type in IMPORT_TYPE:\n             import_nodes.append(child)\n-        elif child.type == CLASS_TYPE:\n-            name = get_definition_name(child)\n+        elif definition.type == CLASS_TYPE:\n+            name = get_definition_name(definition)\n             if not (\n                 name in class_names or name in variable_names or name in function_names\n             ):\n                 definition_nodes.append((name, child))\n                 class_names.add(name)\n-        elif child.type == FUNCTION_TYPE:\n-            name = get_definition_name(child)\n+        elif definition.type == FUNCTION_TYPE:\n+            name = get_definition_name(definition)\n             if not (\n                 name in function_names or name in variable_names or name in class_names\n-            ) and has_return_statement(child):\n+            ) and has_return_statement(definition):\n                 definition_nodes.append((name, child))\n-                function_names.add(get_definition_name(child))\n+                function_names.add(name)\n         elif (\n             child.type == EXPRESSION_TYPE and child.children[0].type == ASSIGNMENT_TYPE\n         ):\ndiff --git a/tests/test_treesitter_sanitizer.py b/tests/test_treesitter_sanitizer.py\nindex 49dd6656be..605f509ab6 100644\n--- a/tests/test_treesitter_sanitizer.py\n+++ b/tests/test_treesitter_sanitizer.py\n@@ -95,6 +95,34 @@ def f(x):\n     )\n \n \n+def test_decorated_entrypoint():\n+    code = \"\"\"from functools import lru_cache\n+def trace(fn):\n+    return fn\n+@trace\n+@lru_cache(None)\n+def add(x, y):\n+    return x + y\"\"\"\n+    duplicate = \"\\ndef add(x, y):\\n    return 0\"\n+    assert sanitize(code + duplicate, \"add\") == code\n+\n+\n+def test_decorated_dependencies():\n+    code = \"\"\"from dataclasses import dataclass\n+from functools import cache\n+@dataclass\n+class Point:\n+    x: int\n+@cache\n+def point(x):\n+    return Point(x)\n+def answer():\n+    return point(42).x\"\"\"\n+    unused = \"\\n@cache\\ndef other():\\n    return 0\"\n+    assert sanitize(code + unused, \"answer\") == code\n+    assert sanitize(code + unused) == code + unused\n+\n+\n def test_entrypoint_basic():\n     icode = r\"\"\"Following is the code snippet:\n ```python\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-25T18:45:01Z",
+  "github_updated_at": "2026-12-25T18:52:53Z",
+  "github_author": "Lazarus-coder",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "evalplus",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "evalplus__evalplus__evalplus__issue-365",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "Open PR #367 fixes the EvalPlus sanitizer defect reported in issue #365. In v0.3.1 and on main, the sanitizer deletes top-level functions and classes that have a decorator, and a later plain definition with the same name can replace the intended entry point. The PR checks the definition inside tree-sitter's decorated_definition node and keeps the decorators in the saved solution. Its two regression tests fail on v0.3.1 and main and pass with the fix.",
+  "decision_note": "Benchmark: evalplus. The changed function, extract_target_code_or_empty in evalplus/sanitize.py, is shared by the HumanEval+ and MBPP+ code generation paths and is not tied to one task, so the scope is benchmark_level.\n\nSame root cause as issue #365, confirmed earlier in this run: the sanitizer loop does not handle tree-sitter's decorated_definition wrapper, so top-level decorated functions and classes are deleted. PR #367 states that it fixes #365 and changes that loop to inspect the inner definition while keeping the outer node. It is therefore fix evidence for that record, not a separate defect. The PR also describes a second symptom of the same cause: a later plain definition with the same name replaces the decorated entry point.\n\nL3 reproduction in the python:3.11-slim image with evalplus 0.3.1. This is not a Harbor run, so the Harbor preflight does not apply. The test file from the PR head was run against three versions of sanitize.py. On v0.3.1 and on main (26d6d00), test_decorated_entrypoint and test_decorated_dependencies fail and the other 7 tests pass. On the PR head (72a14a4), all 9 pass. For a decorated add followed by a plain add that returns 0, v0.3.1 and main keep only the wrong plain add, and the PR head keeps the decorated one. This matches the claim. The PR's 542-reference stress test was not rerun.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.11-slim sh -ec 'python -m pip -q install evalplus==0.3.1 --no-deps && python -m pip -q install pytest datasets wget tempdir appdirs tqdm termcolor psutil numpy multipledispatch tree-sitter==0.24.0 tree-sitter-python==0.23.6 && python -' <<'PY'\nimport pathlib, subprocess, sys\nfrom urllib.request import urlopen\nimport evalplus.sanitize as s\nRAW = \"https://raw.githubusercontent.com/evalplus/evalplus/\"\nHEAD = \"72a14a4118c61bf4914b18c3a13aaa42365a2041\"\nMAIN = \"26d6d00bb1fd0fa37f39c99d5290da67891d1c5e\"\nget = lambda ref, path: urlopen(RAW + ref + \"/\" + path, timeout=60).read()\npathlib.Path(\"/tmp/t\").mkdir()\npathlib.Path(\"/tmp/t/test_s.py\").write_bytes(get(HEAD, \"tests/test_treesitter_sanitizer.py\"))\ncode = \"from functools import lru_cache\\n\\n@lru_cache(None)\\ndef add(x, y):\\n    return x + y\\n\\ndef add(x, y):\\n    return 0\\n\"\nfor label, ref in ((\"v0.3.1\", None), (\"main\", MAIN), (\"PR 367\", HEAD)):\n    if ref:\n        pathlib.Path(s.__file__).write_bytes(get(ref, \"evalplus/sanitize.py\"))\n    print(\"==\", label, flush=True)\n    subprocess.run([sys.executable, \"-c\", \"import sys; from evalplus.sanitize import sanitize; print(repr(sanitize(sys.argv[1], 'add')))\", code])\n    subprocess.run([sys.executable, \"-m\", \"pytest\", \"-q\", \"--tb=no\", \"-rf\", \"/tmp/t/test_s.py\"])\nPY\n```\n\nThe PR is open and unmerged with no comments or reviews, so the resolution is fixing and there is no maintainer judgment.",
+  "reviewed_at": "2026-12-26T00:35:53Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/367",
+    "https://github.com/evalplus/evalplus/issues/365",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/sanitize.py",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/sanitize.py",
+    "https://github.com/evalplus/evalplus/blob/72a14a4118c61bf4914b18c3a13aaa42365a2041/evalplus/sanitize.py",
+    "https://github.com/evalplus/evalplus/blob/72a14a4118c61bf4914b18c3a13aaa42365a2041/tests/test_treesitter_sanitizer.py"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

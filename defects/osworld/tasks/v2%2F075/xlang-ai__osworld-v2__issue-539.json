@@ -1,0 +1,161 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld-v2__issue-539",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "task_names": [
+    "v2/075"
+  ],
+  "resolution": "fixed",
+  "title": "Task 075 grader sends its 5760 x 25992 reference pictures to an OpenAI-type judge at full size, and a refusal by the judge crashes grading",
+  "summary": "In OSWorld V2.1 the OpenAI judge backend sends image files at their original size. The task 075 reference pictures are reported as 5760 x 25992 pixels, and the reporter found that gpt-4o on Azure OpenAI refuses them with a 400 error. The error leaves the grader, so the task ends without a real score whatever the agent delivered. A later commit on main shrinks images to at most 8000 pixels per side for this backend; no release includes it yet.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld-V2/issues/539",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/issues/539",
+    "https://github.com/xlang-ai/OSWorld-V2/commit/ddf25f03e0e28ea1355032cb531c5e8f249c3db9",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/evaluators/backends/openai_backend.py#L51",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/evaluators/backends/base.py#L50",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/evaluators/backends/anthropic_backend.py",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/evaluators/model_client.py",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/evaluators/backends/openai_backend.py#L52-L53",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/image_utils.py",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/5049426dfe5943ba69aa161d0f9f3cab36b2f978/evaluation_examples/task_class/task_075.py",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/evaluation_examples/test_v2.json#L77",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.json",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/benchmark_releases/osworld-v2.1.task_hashes.json#L299-L302",
+    "https://huggingface.co/api/datasets/xlangai/osworld_v2_assets_gated/tree/osworld-v2.1/task_075",
+    "https://huggingface.co/api/datasets/xlangai/osworld_v2_assets_gated/tree/main/task_075"
+  ],
+  "audit_level": "L2",
+  "first_reported_at": "2026-12-25T19:37:30Z",
+  "last_reviewed_at": "2026-12-26T00:40:38Z",
+  "decision_note": "The osworld-v2.1 release of OSWorld V2 lists task 075 in test_v2.json and pins task_075.py (13,883 bytes). No other record covers task 075 or oversized images sent to an OpenAI-type judge.\n\nRelease code: at the osworld-v2.1 tag the OpenAI backend, whose docstring names Azure OpenAI as a supported endpoint, base64-encodes each image file unchanged (https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/desktop_env/evaluators/backends/openai_backend.py#L51). The Anthropic backend already shrank images to at most 8000 pixels per side.\n\nTask code: the v2.1 grader and the reference pictures are access-gated and were not read. The last public version of task_075.py sends the reference picture and the agent's screenshot to the judge in one call and does not catch a judge error. The public file listing gives 13,139,560 bytes for reference_light.png and 15,020,623 bytes for reference_dark.png. The 5760 x 25992 size comes from the issue.\n\nReproduction: the command below runs evaluate() from the last public task_075.py with the unchanged model client of four commits. VM and asset access are replaced by stubs, the reference is a synthetic 5760 x 25992 PNG, and a local server stands in for the judge. With osworld-v2.1 and with the parent of the fix commit, the reference was sent at 5760 x 25992, and the server's 400 left evaluate() as BadRequestError with no score. With the fix commit and with main at d1f4b375, the reference was sent at 1772 x 8000 and evaluate() returned 1.00.\n\nLimits: the server was written to refuse any side above 8000 pixels, so the run proves what is sent and how a refusal is handled, not that Azure refuses the picture. That refusal is the reporter's observation with gpt-4o (2024-11-20); checking it needs Azure OpenAI credentials and access to the gated assets. The last public grader names gpt-5.4 as its default judge, and the reporter did not try other models, so the crash is established only for the reported judge.\n\nFix: commit ddf25f03 by yuanmengqi, on main since 2026-09-27, makes the OpenAI backend apply the same size and dimension limits as the Anthropic one. That is the change the reporter says worked (long side at most 8000 pixels). No release contains it yet; osworld-v2.1 is the latest release and still has the defect. The reference pictures themselves are unchanged on the dataset's main branch.\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.12-bookworm bash -s <<'SH'\nset -e\napt-get update -qq && apt-get install -y -qq git >/dev/null 2>&1 &\npip install -q --root-user-action=ignore openai==1.109.1 pillow==11.3.0 &\nwait\ncat > /tmp/t.py <<'PY'\nimport base64, io, json, os, sys, threading, types, warnings, logging\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nfrom PIL import Image\nwarnings.simplefilter(\"ignore\"); logging.disable(logging.CRITICAL); Image.MAX_IMAGE_PIXELS = None\nroot, label = sys.argv[1:3]\nsys.path.insert(0, root)\ncalls = []\nclass H(BaseHTTPRequestHandler):\n    def log_message(self, *a): pass\n    def do_POST(self):\n        body = json.loads(self.rfile.read(int(self.headers[\"Content-Length\"])))\n        info = []\n        for p in body[\"messages\"][-1][\"content\"]:\n            if p[\"type\"] == \"image_url\":\n                b = p[\"image_url\"][\"url\"].split(\",\", 1)[1]\n                info.append((Image.open(io.BytesIO(base64.b64decode(b))).size, round(len(b) / 1e6, 2)))\n        calls.append((body[\"model\"], info))\n        # Stand-in for the refusal in the issue: any side above 8000 px is a 400.\n        bad = any(max(s) > 8000 for s, _ in info)\n        out = {\"error\": {\"message\": \"You uploaded an unsupported image. Please make sure your image is valid.\", \"type\": \"invalid_request_error\", \"param\": None, \"code\": \"image_parse_error\"}} if bad else {\n            \"id\": \"x\", \"object\": \"chat.completion\", \"created\": 0, \"model\": \"stub\",\n            \"choices\": [{\"index\": 0, \"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"YES\"}}]}\n        d = json.dumps(out).encode()\n        self.send_response(400 if bad else 200); self.send_header(\"Content-Type\", \"application/json\")\n        self.send_header(\"Content-Length\", str(len(d))); self.end_headers(); self.wfile.write(d)\nsrv = HTTPServer((\"127.0.0.1\", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()\nos.environ.update(OPENAI_API_KEY=\"x\", OSWORLD_EVAL_MODEL_NAME=\"gpt-4o\", OSWORLD_EVAL_MODEL_BASE_URL=f\"http://127.0.0.1:{srv.server_port}/v1\")\n# Only VM/asset access is replaced; the grader and model client are the repository's.\ndef mod(name, **kw):\n    m = types.ModuleType(name); m.__dict__.update(kw); sys.modules[name] = m; return m\nhtml = \"200\\nSagar Full Stack Developer About Work Testimonials Contact React Node TypeScript JavaScript upwork GitHub\"\nfor n in (\"desktop_env\", \"desktop_env.evaluators\"):\n    mod(n).__path__ = [os.path.join(root, *n.split(\".\"))]\nmod(\"desktop_env.task_base\", BaseTask=object)\nmod(\"desktop_env.evaluators.getters\", get_vm_command_line=lambda env, c: html).__path__ = []\nmod(\"desktop_env.evaluators.getters.file\", get_cloud_file=lambda env, c: \"/tmp/ref.png\")\nmod(\"desktop_env.file_source\", asset=lambda p: p)\nns = {\"__name__\": \"task_075\"}; exec(open(\"/tmp/task_075.py\").read(), ns)\ncache = \"/tmp/cache_\" + label; os.makedirs(cache, exist_ok=True)\nenv = types.SimpleNamespace(cache_dir=cache, controller=types.SimpleNamespace(get_file=lambda p: open(\"/tmp/agent.png\", \"rb\").read()))\ntry: res = \"score %.2f\" % ns[\"Task075\"]().evaluate(env)\nexcept Exception as e: res = f\"evaluate() raised {type(e).__name__}: {e}\"\nprint(f\"== {label}\\n{res}\\nrequests (model, [(size, base64 MB)]): {calls}\", flush=True)\nPY\ngit clone -q --filter=blob:none https://github.com/xlang-ai/OSWorld-V2 /tmp/r\ncd /tmp/r\ngit show 5049426dfe5943ba69aa161d0f9f3cab36b2f978:evaluation_examples/task_class/task_075.py > /tmp/task_075.py\nfor c in osworld-v2.1 5ec231629c6bdc49190dd05c5d72e379690f5636 ddf25f03e0e28ea1355032cb531c5e8f249c3db9 d1f4b375a118065825e157b940282bcde0af6cd5; do\n  mkdir -p /tmp/$c; git archive $c desktop_env/evaluators desktop_env/image_utils.py | tar x -C /tmp/$c\ndone\npython - <<'PY'\nimport os\nfrom PIL import Image\ns = Image.frombytes(\"RGB\", (1440, 6498), bytes(b & 15 for b in os.urandom(1440 * 6498 * 3)))\ns.save(\"/tmp/agent.png\", compress_level=1)\ns.resize((5760, 25992), Image.NEAREST).save(\"/tmp/ref.png\", compress_level=1)\nprint(\"reference\", os.path.getsize(\"/tmp/ref.png\"), \"bytes; agent\", os.path.getsize(\"/tmp/agent.png\"), \"bytes\")\nPY\nfor c in osworld-v2.1 5ec231629c6bdc49190dd05c5d72e379690f5636 ddf25f03e0e28ea1355032cb531c5e8f249c3db9 d1f4b375a118065825e157b940282bcde0af6cd5; do\n  python /tmp/t.py /tmp/$c $c > /tmp/$c.out 2>&1 &\ndone\nwait\ncat /tmp/*.out\nSH\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld-V2/commit/ddf25f03e0e28ea1355032cb531c5e8f249c3db9",
+  "verdict_at": "2026-09-27T15:57:59Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "StartupBros",
+    "association": "NONE",
+    "source_url": "https://github.com/xlang-ai/OSWorld-V2/issues/539",
+    "reported_at": "2026-12-25T19:37:30Z"
+  },
+  "fix": {
+    "repo": "xlang-ai/OSWorld-V2",
+    "pr": null,
+    "merge_commit": "ddf25f03e0e28ea1355032cb531c5e8f249c3db9"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 84,
+      "text": "        # The first content block holds the text response."
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 85,
+      "text": "        text = \"\""
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 86,
+      "text": "        for block in resp.content:"
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 87,
+      "text": "            if hasattr(block, \"text\"):"
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 88,
+      "text": "                text = block.text"
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 89,
+      "text": "                break"
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 90,
+      "text": "        return text.strip()"
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 127,
+      "text": "        text = \"\""
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 128,
+      "text": "        for block in resp.content:"
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 129,
+      "text": "            if hasattr(block, \"text\"):"
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 130,
+      "text": "                text = block.text"
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 131,
+      "text": "                break"
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/anthropic_backend.py",
+      "line": 132,
+      "text": "        return text.strip()"
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/base.py",
+      "line": 72,
+      "text": "    retry_attempts : Number of call attempts before giving up."
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/base.py",
+      "line": 117,
+      "text": "        \"\"\"Call the model with retry logic. Returns the raw text response.\"\"\""
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/openai_backend.py",
+      "line": 7,
+      "text": "from .base import BackendConfig, ModelBackend, encode_image, guess_mime"
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/backends/openai_backend.py",
+      "line": 51,
+      "text": "                        \"url\": f\"data:{guess_mime(path)};base64,{encode_image(path)}\","
+    },
+    {
+      "commit": "5ec231629c6bdc49190dd05c5d72e379690f5636",
+      "path": "desktop_env/evaluators/model_client.py",
+      "line": 31,
+      "text": "OSWORLD_EVAL_MODEL_RETRY_ATTEMPTS  : Number of retry attempts (default 3)"
+    }
+  ],
+  "issue_threads_open": true
+}

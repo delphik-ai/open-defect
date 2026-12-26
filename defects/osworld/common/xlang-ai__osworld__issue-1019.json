@@ -1,0 +1,53 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__issue-1019",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "OSWorld's DART agent crashes on a press action and records it as the model giving up",
+  "summary": "The DART agent shipped with OSWorld has a branch for press actions that reads a variable set only for hotkey actions, so converting a standalone press raises UnboundLocalError. The agent catches the error and returns FAIL, which ends the episode, scores 1 on an infeasible task and 0 on a feasible one. DART's prompt offers hotkey rather than press, so this needs an off-prompt reply. Open PR #1020 removes the branch.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/issues/1019",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/1019",
+    "https://github.com/xlang-ai/OSWorld/pull/1020",
+    "https://github.com/xlang-ai/OSWorld/issues/1017",
+    "https://github.com/xlang-ai/OSWorld/issues/853",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/mm_agents/dart_gui/utils.py#L306-L359",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/mm_agents/dart_gui/prompts.py#L9-L19",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/mm_agents/dart_gui_agent.py#L182",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/mm_agents/dart_gui_agent.py#L635-L669",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/desktop_env/desktop_env.py#L677-L704",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/lib_run_single.py#L15-L66",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/scripts/python/run_multienv_dart_gui.py",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/mm_agents/mano_agent.py",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/dart_gui/utils.py#L335-L359",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/dart_gui_agent.py#L635-L669",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/desktop_env.py#L533-L557",
+    "https://github.com/xlang-ai/OSWorld/commit/f846cc57a68fb918ea636f2b603af9b107e976f0"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-25T05:34:26Z",
+  "last_reviewed_at": "2026-12-26T00:24:56Z",
+  "decision_note": "The DART agent, its runner script and DesktopEnv.evaluate are all in the OSWorld repository. The code is shared by every task.\n\nSource: at main commit 61d031b5, the press branch of parsing_response_to_pyautogui_code reads the key into key_to_press but then compares hotkey, which only the hotkey branch assigns. DartAgent._parse_and_convert_actions catches the exception and appends a plain FAIL. DesktopEnv.evaluate returns 1 for a final FAIL on an ordinary infeasible task and 0 on a feasible one. The desktop-env-v1.0.3 source release has the same code.\n\nRelated reports: issue #853 is the same mistake in the separate UI-TARS 1.5 converter, and its fix did not touch DART. Issue #1017 covers DART's step-budget stop, not action conversion. A commenter on PR #1020 reports the same press branch in the Mano agent.\n\nFix: PR #1020 is open and removes the press branch. Pengxiang-Li, who wrote the DART integration, said there that press is not in DART's action space, that the model is unlikely to emit it, and that the branch can be removed. That account is a contributor, not a repository maintainer.\n\nReproduction: the script below was run in a python:3.12-bookworm container at the 1.0.3 release (9d6f711d), main (61d031b5) and the pull request head (f846cc57). It uses the real DART converter, DartAgent.predict and the real evaluate function, with a stubbed model reply, environment and task metric.\n\n- Release and main: press(key='enter') and press(key='arrowleft') raised UnboundLocalError, and predict returned FAIL. That FAIL scored 1 on an infeasible task, and 0 on a feasible task whose metric was stubbed to pass.\n- Pull request head: both produced code with only an \"Unrecognized action type: press\" comment. It scored 0 on the infeasible task.\n- Control: hotkey(key='enter') converted correctly at all three commits.\n\nLimits: the shipped DART script does not currently reach this code. It uses run_single_example, which passes vm_ip to DartAgent.reset, and that call raised TypeError at all three commits. The wrong score is therefore shown in the agent and evaluator, not in a full shipped run. No live model or desktop VM was used.\n\nThe result matches the claim.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=2 --memory=2048m python:3.12-bookworm bash -s <<'OD_REPLAY'\nset -eu\npip -q install --root-user-action=ignore openai backoff google-api-core numpy pillow requests 2>/dev/null &\nREL=9d6f711d234b84cbff1b5199211610baa03b000c\nMAIN=61d031b59b60e8fa350181fbcb522d116552a789\nHEAD=f846cc57a68fb918ea636f2b603af9b107e976f0\nfor s in $REL $MAIN $HEAD; do\n  mkdir -p /w/$s\n  curl -fsSL https://codeload.github.com/xlang-ai/OSWorld/tar.gz/$s | tar xz -C /w/$s --strip-components=1 &\ndone\nwait\ncat > /tmp/replay.py <<'PY'\nimport ast, io, logging, sys, types\nsys.path.insert(0, sys.argv[1])\nfrom PIL import Image\nfrom mm_agents.dart_gui import utils as u\nfrom mm_agents import dart_gui_agent as d\nlogging.disable(logging.CRITICAL)\n\ndef convert(text):\n    p = u.parse_action_to_structure_output(text, factor=1000, origin_resized_height=1080,\n        origin_resized_width=1920, model_type=\"qwen25vl\")\n    try:\n        return repr(u.parsing_response_to_pyautogui_code(p, image_height=1080, image_width=1920))\n    except Exception as e:\n        return f\"{type(e).__name__}: {e}\"\n\n# The real DesktopEnv.evaluate, without importing the VM providers.\ntree = ast.parse(open(sys.argv[1] + \"/desktop_env/desktop_env.py\").read())\nfn = next(n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == \"DesktopEnv\"\n          for n in c.body if getattr(n, \"name\", \"\") == \"evaluate\")\nns = {\"logger\": logging.getLogger(\"x\")}\nexec(compile(ast.Module([fn], []), \"desktop_env.py\", \"exec\"), ns)\n\ndef score(action, func):\n    env = types.SimpleNamespace(evaluator={\"func\": func, \"result\": {\"type\": \"stub\"}}, action_history=[action], enable_proxy=False,\n        metric=lambda *a, **k: 1.0, result_getter=lambda *a: \"ok\", metric_options={},\n        setup_controller=types.SimpleNamespace(setup=lambda *a: True))\n    return ns[\"evaluate\"](env)\n\nbuf = io.BytesIO(); Image.new(\"RGB\", (1920, 1080)).save(buf, \"PNG\")\nfor act in (\"press(key='enter')\", \"press(key='arrowleft')\", \"hotkey(key='enter')\"):\n    text = \"Thought: x.\\nAction: \" + act\n    a = d.DartAgent.__new__(d.DartAgent)\n    a.__dict__.update(base_messages=[1], observations=[], actions=[], history_responses=[], max_trajectory_length=50,\n        action_parse_res_factor=1000, model_type=\"qwen25vl\", max_pixels=u.MAX_PIXELS, min_pixels=u.MIN_PIXELS,\n        input_swap=False, current_screenshot_path=None)\n    a._add_observation = a.observations.append\n    a._set_first_frame = a._add_image = lambda *x: None\n    a._add_text = lambda *x: None\n    a._build_messages = lambda: []\n    a._call_model = lambda m: text\n    out = a.predict(\"t\", {\"screenshot\": buf.getvalue()})[1]\n    print(act, \"| converter:\", convert(text))\n    print(\"   predict ->\", out, \"| infeasible score:\", score(out[-1], \"infeasible\"),\n          \"| feasible score, metric stubbed to 1:\", score(out[-1], \"stub\"))\ntry:\n    d.DartAgent.reset(a, vm_ip=\"127.0.0.1\"); print(\"reset(vm_ip=...) ok\")\nexcept TypeError as e:\n    print(\"reset(vm_ip=...) TypeError:\", e)\nPY\nfor s in $REL $MAIN $HEAD; do python /tmp/replay.py /w/$s > /tmp/$s.log 2>&1 & done; wait\nfor s in $REL $MAIN $HEAD; do echo \"== $s\"; tail -15 /tmp/$s.log; done\nOD_REPLAY\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "he-yufeng",
+    "association": "CONTRIBUTOR",
+    "source_url": "https://github.com/xlang-ai/OSWorld/issues/1019",
+    "reported_at": "2026-12-25T05:34:26Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "he-yufeng",
+      "source_url": "https://github.com/xlang-ai/OSWorld/pull/1020",
+      "reported_at": "2026-12-25T05:34:43Z"
+    }
+  ],
+  "issue_threads_open": true
+}

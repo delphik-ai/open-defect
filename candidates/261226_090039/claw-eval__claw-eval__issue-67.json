@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/claw-eval/claw-eval/issues/67",
+  "repo": "claw-eval/claw-eval",
+  "source_type": "github_issue",
+  "github_number": 67,
+  "title": "Pinbench graders only see headings and lists at the very start of the reply (missing re.MULTILINE)",
+  "body": "**What happens**\n\n`PinbenchAdaptedGrader.grade` in `src/claw_eval/graders/pinbench_common.py` searches the final reply for `REQUIRED_PATTERNS` such as `^#+\\s+|^\\d+\\.\\s|^[-*]\\s`, but without `re.MULTILINE`. `^` then only matches at the very start of the reply. If a reply opens with a sentence, its headings and lists are not found and it loses the points for structure.\n\n**To reproduce** (from the repo root, on `5680b8b11`; needs `pydantic`)\n\n```python\nimport sys\nsys.path[:0] = [\"src\", \"tasks/T087_pinbench_market_news_brief\"]\nfrom grader import PinbenchMarketNewsBriefGrader as Grader\nfrom claw_eval.models.message import Message\nfrom claw_eval.models.scoring import compute_task_score\nfrom claw_eval.models.trace import ToolDispatch, TraceMessage\n\ncalls = [ToolDispatch(trace_id=\"t\", tool_use_id=n, tool_name=n, endpoint_url=\"\")\n         for n in (\"rss_list_articles\", \"rss_get_article\")]\nbrief = \"# Market brief\\n\\n- \" + \"GPT-5 was released. \" * 12 + \"\\n- \" + \"Kubernetes 1.32 is out. \" * 12\nbrief += \"\\n\\n## Takeaway\\n\\nPlan the upgrade.\"\nplain = brief.replace(\"# \", \"\").replace(\"#\", \"\").replace(\"- \", \"\")\n\nfor name, text in [(\"heading first\", brief),\n                   (\"one sentence first\", \"Here is the brief.\\n\\n\" + brief),\n                   (\"no headings or lists\", plain)]:\n    message = TraceMessage(trace_id=\"t\", message=Message(role=\"assistant\", content=text))\n    scores = Grader().grade([message], calls, None)\n    print(f\"{name}: completion={scores.completion} task_score={compute_task_score(scores)}\")\n```\n\n```\nheading first: completion=1.0 task_score=1.0\none sentence first: completion=0.75 task_score=0.8\nno headings or lists: completion=0.75 task_score=0.8\n```\n\nThis affects four tasks: T087, T089, T090 and T095. T089 and T090 look only for list items, so there a reply that opens with a heading and then has a list loses the points too. With everything else right, the task score drops from 1.0 to 0.8 (0.904 for T095). That is still above the 0.75 pass line, so on its own it does not turn a pass into a fail, but it can when a reply also loses points elsewhere. I have not measured how often it happens in real runs.\n\n**What I'd expect**\n\nThe second reply scores the same as the first. Other graders, such as T092, already use `re.MULTILINE` for headings.\n\n**One possible fix**\n\n```python\nre.search(pattern, final_text, re.IGNORECASE | re.MULTILINE)\n```\n\nWith this change the second line becomes `completion=1.0 task_score=1.0`, and the reply without headings or lists stays at 0.75 and 0.8. I found no tests for this file.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-25T03:44:58Z",
+  "github_updated_at": "2026-12-25T03:44:58Z",
+  "github_author": "Karply",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "claw-eval"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "claw-eval",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "claw-eval__claw-eval__claw-eval__issue-67",
+  "task_names": [
+    "T087_pinbench_market_news_brief",
+    "T089_pinbench_config_workflow_notes",
+    "T090_pinbench_config_change_plan",
+    "T095_pinbench_apm_market_research"
+  ],
+  "resolution": "found",
+  "defect_title": "Four Claw-Eval Pinbench graders miss headings and lists unless the reply starts with one",
+  "summary": "The shared Pinbench grader searches replies for headings and lists without re.MULTILINE, so it finds them only at the very start of the reply. In four tasks, a well-structured reply that opens with a sentence loses the same points as a reply with no structure, and this can push a passing reply below the pass line.",
+  "decision_note": "Reproduced by running the shipped graders directly in a python:3.12 container. There is no maintainer response and no fix pull request.\n\nRoot cause: PinbenchAdaptedGrader.grade calls re.search(pattern, final_text, re.IGNORECASE) without re.MULTILINE, so the ^ in the REQUIRED_PATTERNS of T087, T089, T090 and T095 matches only at the first character of the reply. These are the only four tasks that set REQUIRED_PATTERNS. The line is the same in release v1.1.0 (9ac81fc) and on main (5680b8b).\n\nAll four tasks were run on both commits, with identical results. A synthetic reply that starts with the expected heading or list scored 1.0. The same reply after one opening sentence scored 0.8 (T087, T089, T090) or 0.904 (T095), exactly the score of the reply with its headings and lists removed. In T089 and T090 a heading before the list has the same effect.\n\nThe error can also turn a pass into a fail (pass line 0.75). The T089 prompt asks for \"the endpoint or service name\". A reply that gives the service name and does not use the word \"endpoint\" scored 0.936 (pass) when it starts with its list, and 0.736 (fail) after one opening sentence. T087 gave the same two scores for a reply without the literal word \"brief\". With re.MULTILINE added on main, the replies with an opening sentence scored the same as those without it, and the replies without structure still lost the points. How often this happens in real model runs was not measured.\n\nReproduction of the T089 pass-to-fail case (prints \"0.936 True\", then \"0.736 False\"):\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12 bash -s <<'EOF'\nset -e\npip install -q pydantic pyyaml\ngit clone -q --filter=blob:none --no-checkout https://github.com/claw-eval/claw-eval /c && cd /c\ngit checkout -q 9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4 -- src tasks/T089_pinbench_config_workflow_notes\ncat > /r.py <<'PY'\nimport sys\nsys.path[:0] = [\"src\", \"tasks/T089_pinbench_config_workflow_notes\"]\nfrom grader import PinbenchConfigWorkflowNotesGrader as G\nfrom claw_eval.models.message import Message\nfrom claw_eval.models.scoring import compute_task_score, is_pass\nfrom claw_eval.models.trace import ToolDispatch, TraceMessage\ncalls = [ToolDispatch(trace_id=\"t\", tool_use_id=n, tool_name=n, endpoint_url=\"\") for n in G.REQUIRED_TOOLS]\nbody = \"- Python client for the GitHub service. \" + \"Validate the response. \" * 12 + \"\\n- Set a timeout on each request. \" + \"Log each failure. \" * 12\nfor text in (body, \"Here is the result.\\n\\n\" + body):\n    s = compute_task_score(G().grade([TraceMessage(trace_id=\"t\", message=Message(role=\"assistant\", content=text))], calls, None))\n    print(s, is_pass(s))\nPY\npython /r.py\nEOF\n```",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-26T00:27:49Z",
+  "checked_urls": [
+    "https://github.com/claw-eval/claw-eval/issues/67",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/src/claw_eval/graders/pinbench_common.py#L66-L69",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/graders/pinbench_common.py#L66-L69",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/tasks/T087_pinbench_market_news_brief/grader.py",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/tasks/T089_pinbench_config_workflow_notes/grader.py",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/tasks/T090_pinbench_config_change_plan/grader.py",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/tasks/T095_pinbench_apm_market_research/grader.py",
+    "https://github.com/claw-eval/claw-eval/blob/9ac81fc3f18e9711bc0e0e3a96f0883887ae88b4/tasks/T089_pinbench_config_workflow_notes/task.yaml",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/models/scoring.py",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/tasks/T092_pinbench_daily_research_brief/grader.py#L38"
+  ]
+}

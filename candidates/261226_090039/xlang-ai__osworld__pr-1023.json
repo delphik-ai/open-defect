@@ -1,0 +1,60 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/1023",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 1023,
+  "title": "fix(vlc): score the four colour stops VLC displays",
+  "body": "## Why\n\n[Task d06f0d4d](https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vlc/d06f0d4d-2cd5-4ede-8de9-598629438c6e.json) awards full credit for `qt-slider-colours=0;0;0`. Only one stop is black. [VLC fills missing channels with 255](https://github.com/videolan/vlc/blob/73e31014b1995e972797e26c57fd915fb1a0d845/modules/gui/qt/util/input_slider.cpp#L648-L687), leaving three white stops.\n\n## What changed\n\nCheck the twelve channels VLC uses. Each must be between 0 and 99. The old scorer grouped values with `zip`, which silently dropped incomplete triples and checked extra stops that VLC ignores. Exact matching stays unchanged.\n\n## Verification\n\n- Replayed the task with controlled config files through the Linux getter and evaluator. With one black stop the score changed from 1 to 0. Four black stops still score 1, and a fourth stop with a channel at 100 still scores 0.\n- 35 tests passed across the config, malformed submission, local file and fullscreen suites. Guest file transport and restart were simulated. I did not run the VLC GUI.\n\nThe human contributor is responsible for design and review. Codex (GPT-6.3 Astra) handled execution.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/desktop_env/evaluators/metrics/vlc.py b/desktop_env/evaluators/metrics/vlc.py\nindex 6ce34b91b..03cc473fb 100644\n--- a/desktop_env/evaluators/metrics/vlc.py\n+++ b/desktop_env/evaluators/metrics/vlc.py\n@@ -534,25 +534,9 @@ def check_qt_slider_colours(actual_config_path, rule):\n             else:\n                 return 0\n         elif rule['type'] == 'blackish':\n-            def is_color_blackish(rgb_values, threshold=100):\n-                # decide if the color is blackish\n-                return all(value < threshold for value in rgb_values)\n-\n-            def parse_qt_slider_colours(colours_string):\n-                # parse the string of colours into a list of RGB tuples\n-                values = [int(x) for x in colours_string.split(';')]\n-                colors = list(zip(values[0::3], values[1::3], values[2::3]))\n-                return colors\n-\n-            colors = parse_qt_slider_colours(qt_slider_colours)\n-\n-            # check if all colors are blackish\n-            for color in colors:\n-                if is_color_blackish(color):\n-                    pass\n-                else:\n-                    return 0\n-            return 1\n+            # VLC uses four RGB stops and fills missing channels with 255.\n+            channels = qt_slider_colours.split(';', 12)[:12]\n+            return int(len(channels) == 12 and all(0 <= int(c) < 100 for c in channels))\n \n     except FileNotFoundError:\n         logger.error(\"VLC configuration file not found.\")\ndiff --git a/tests/test_vlcrc_active_assignments.py b/tests/test_vlcrc_active_assignments.py\nindex e53008ae0..5bfcfc927 100644\n--- a/tests/test_vlcrc_active_assignments.py\n+++ b/tests/test_vlcrc_active_assignments.py\n@@ -182,6 +182,22 @@ def test_whitespace_only_hotkey_is_unset(self):\n                     self.score(\"check_global_key_play_pause\",\n                                {\"expected_global_key_play_pause\": 0}, text), 1)\n \n+    def test_blackish_slider_checks_all_four_rgb_stops(self):\n+        for channels, expected in (\n+            ([0], 0),\n+            ([0] * 3, 0),\n+            ([0] * 11, 0),\n+            ([0] * 11 + [-1], 0),\n+            ([99] * 12, 1),\n+            ([0] * 11 + [100], 0),\n+            ([0] * 12 + [255] * 3, 1),\n+        ):\n+            with self.subTest(channels=channels):\n+                colours = \";\".join(map(str, channels))\n+                self.assertEqual(\n+                    self.score(\"check_qt_slider_colours\", {\"type\": \"blackish\"},\n+                               f\"qt-slider-colours={colours}\\n\"), expected)\n+\n     def test_slider_match_keeps_value_whitespace_normalization(self):\n         colours = \"0;0;0;0;0;0;0;0;0;0;0;0\"\n         self.assertEqual(\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-25T11:33:39Z",
+  "github_updated_at": "2026-12-25T11:33:39Z",
+  "github_author": "ningsiyuan1024",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-1023",
+  "task_names": [
+    "vlc/d06f0d4d-2cd5-4ede-8de9-598629438c6e"
+  ],
+  "resolution": "fixing",
+  "defect_title": "OSWorld VLC slider-colour task gives full credit when the volume slider still fades to white",
+  "summary": "An OSWorld VLC task asks for a black-ish volume slider. VLC builds the slider from four colours (twelve numbers) and fills any missing numbers with 255, which is white. The scorer checks only the complete colours present in the setting, so `0;0;0` gets full credit even though VLC draws a slider that fades from grey to white. Open PR #1023 requires all twelve numbers to be dark.",
+  "decision_note": "The task is in the public task list of v0.1.0, v0.1.16, desktop-env-v1.0.3 and the default branch (61d031b5), with the same instruction and the same `blackish` rule: make the volume slider \"black-ish\". The scorer's colour logic is also the same in all four.\n\nVLC draws the slider as a gradient with four RGB stops, read from twelve numbers in `qt-slider-colours`. When fewer than twelve are given, VLC fills the rest with 255. The scorer groups whatever numbers are present into triples, drops an incomplete triple, and passes if every remaining triple is below 100. So `0;0;0` passes, although the other three stops are white. A single `0` also passes, because no complete triple is left to check.\n\nThe scorer also checks numbers after the twelfth, which the VLC source never reads. A black slider followed by extra bright numbers scores 0. This is the same mismatch in the other direction, and a less likely answer.\n\nReproduction (two containers):\n- Scorer: the real functions from each version were run on small vlcrc files. All three releases and the default branch gave 1 to `0;0;0`, to `0` and to eleven zeros. They gave 0 to an unedited config and 1 to twelve zeros. PR head e62f2d99 gives 0 to the three short values and still gives 1 to twelve zeros.\n- VLC 3.0.16 on Ubuntu 22.04: with `0;0;0` the filled part of the slider goes from grey (100,100,100) to white (255,255,255). With twelve zeros every sampled pixel is (0,0,0).\nThis matches the claim. The value was written straight to vlcrc; the preferences dialog and the full OSWorld desktop VM were not run.\n\nThree other reports cover this task with other root causes: PR #742 (commented settings were read as active), issue #568 (missing vlcrc) and issue #934 (malformed files). None is about short colour lists. PR #1023 is open with no comments or reviews.\n\nScorer:\n\n```bash\ndocker run --rm -i python:3.11-slim bash -s <<'OD_SCORE'\npip -q install --disable-pip-version-check --root-user-action=ignore requests 2>/dev/null\ncat > /t.py <<'PY'\nimport ast, logging, os, re, tempfile, requests\nrevs = {\"v0.1.0\": \"b1fc026bc46f5aa40c1882a7d119be2196cf5a47\", \"v0.1.16\": \"0c5fbb8be4c60264133acef8032977bd6143e335\",\n        \"v1.0.3\": \"9d6f711d234b84cbff1b5199211610baa03b000c\", \"main\": \"61d031b59b60e8fa350181fbcb522d116552a789\",\n        \"PR 1023\": \"e62f2d99b717a5648c035916c57e15f9dc0b93dc\"}\ncases = {\"no edit\": None, \"0;0;0\": \"0;0;0\", \"0\": \"0\", \"11 zeros\": \";\".join(\"0\" * 11), \"12 zeros\": \";\".join(\"0\" * 12),\n         \"4th stop 255\": \"0;0;0;0;0;0;0;0;0;255;255;255\", \"12 zeros + 255;255;255\": \";\".join(\"0\" * 12) + \";255;255;255\"}\nfor name, sha in revs.items():\n    r = requests.get(f\"https://raw.githubusercontent.com/xlang-ai/OSWorld/{sha}/desktop_env/evaluators/metrics/vlc.py\"); r.raise_for_status()\n    # keep only the scorer and its vlcrc parser, so the audio/video libraries are not needed\n    keep = [n for n in ast.parse(r.text).body if isinstance(n, ast.FunctionDef) and n.name in (\"check_qt_slider_colours\", \"_vlcrc_active_value\")]\n    ns = {\"logger\": logging.getLogger(\"x\"), \"os\": os, \"re\": re}\n    exec(compile(ast.Module(keep, []), \"vlc.py\", \"exec\"), ns)\n    for c, v in cases.items():\n        with tempfile.NamedTemporaryFile(\"w\", delete=False) as f:\n            f.write(\"[qt]\\n\" + (f\"qt-slider-colours={v}\\n\" if v else \"#qt-slider-colours=153;210;153;20;210;20;255;199;15;245;39;29\\n\"))\n        print(f\"{name:8} {c:24} score={ns['check_qt_slider_colours'](f.name, {'type': 'blackish'})}\")\nPY\npython -I /t.py\nOD_SCORE\n```\n\nVLC rendering:\n\n```bash\ndocker run --rm -i --platform linux/amd64 ubuntu:22.04 bash -s <<'OD_GUI'\nexport DEBIAN_FRONTEND=noninteractive\napt-get update -qq >/dev/null\napt-get install -y -qq --no-install-recommends vlc-bin vlc-plugin-qt vlc-plugin-base xvfb imagemagick >/dev/null 2>&1\nuseradd -m u\ncat > /shot.sh <<'S'\nexport HOME=/tmp/h$1 XDG_RUNTIME_DIR=/tmp/h$1 DISPLAY=:$((50+$1)); mkdir -p $HOME/.config/vlc\nprintf '[qt]\\nqt-slider-colours=%s\\n' \"$2\" > $HOME/.config/vlc/vlcrc\nXvfb $DISPLAY -screen 0 800x600x24 >/dev/null 2>&1 & sleep 2\nvlc --no-qt-privacy-ask --no-video-title-show >/dev/null 2>&1 & sleep 12\nimport -window root /tmp/s$1.png\necho \"$2 -> slider pixels, left to right:\" $(for x in 625 635 645 655 660; do convert /tmp/s$1.png -format \"%[pixel:p{$x,503}]\" info:; echo; done)\nS\nsu u -c 'vlc --version 2>/dev/null | head -1; bash /shot.sh 1 \"0;0;0\" & bash /shot.sh 2 \"0;0;0;0;0;0;0;0;0;0;0;0\" & sleep 25'\nOD_GUI\n```",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-26T00:29:42Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/1023",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/vlc/d06f0d4d-2cd5-4ede-8de9-598629438c6e.json",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/desktop_env/evaluators/metrics/vlc.py#L518-L562",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/vlc.py#L436-L482",
+    "https://github.com/xlang-ai/OSWorld/blob/0c5fbb8be4c60264133acef8032977bd6143e335/desktop_env/evaluators/metrics/vlc.py#L304-L347",
+    "https://github.com/xlang-ai/OSWorld/blob/b1fc026bc46f5aa40c1882a7d119be2196cf5a47/desktop_env/evaluators/metrics/vlc.py#L304-L347",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json",
+    "https://github.com/xlang-ai/OSWorld/blob/e62f2d99b717a5648c035916c57e15f9dc0b93dc/desktop_env/evaluators/metrics/vlc.py",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/videolan/vlc/blob/73e31014b1995e972797e26c57fd915fb1a0d845/modules/gui/qt/util/input_slider.cpp#L648-L687",
+    "https://github.com/videolan/vlc/blob/3.0.16/modules/gui/qt/util/input_slider.cpp#L618-L624",
+    "https://github.com/xlang-ai/OSWorld/pull/742",
+    "https://github.com/xlang-ai/OSWorld/issues/568",
+    "https://github.com/xlang-ai/OSWorld/issues/934"
+  ]
+}

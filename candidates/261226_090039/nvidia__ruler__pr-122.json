@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/NVIDIA/RULER/pull/122",
+  "repo": "nvidia/ruler",
+  "source_type": "github_pr",
+  "github_number": 122,
+  "title": "Vary RULERv1 QA document positions deterministically per question",
+  "body": "Fixes #121 using the per-question generator suggested by @Rlonglong. Previously, restarting the same shuffle for every question put SQuAD's gold passage in slot 19 of 20 on every sample. The local shuffle now uses the seed plus the question index (including `pre_samples`). At a given seed, index and document count, the permutation is independent of earlier sizing probes or retries. The shuffle does not advance the distractor sampler's RNG.\n\n**Verification**\n\nI ran the [standalone position check](https://github.com/Lazarus-coder/RULER/blob/7bd79c47d3a42c4cd6f03ad5717f39440c1b0590/check_qa_order.py) on db43f92 and 28b3995, using the first 500 examples of each dataset from the project download script, Python 3.12 and seed 42.\n\n| Task at 20 documents | Distinct placements before | After |\n| --- | ---: | ---: |\n| SQuAD gold paragraph | 1 | 20 |\n| HotpotQA supplied context paragraphs as a set | 3 | 498 |\n\nThe HotpotQA counts concern the question's full context set, which includes distractors. They do not identify individual supporting facts.\n\nI also ran `qa.py` with the base template, `cl100k_base` (tiktoken 0.14.0), 4,096 tokens and 32 reserved for generation. For example, all 470 SQuAD prompts containing 26 documents had the same gold slot before the change. They now span all 26. Both experiments preserved the ordered questions, answers and per-question document multisets on these inputs. Repeated CLI generation produced identical records. I separately checked offset 73 with reversed calls and intervening size probes.\n\n**Archived prompts**\n\nIn a [separate replay](https://github.com/Lazarus-coder/RULER/tree/e424fe885051b7b84ad00f26aa40a9cd92ca874c/qa-position-audit) of the same 500 SQuAD questions at three lengths, all annotated answers started in the last quarter of the stored context on 500 rows at 4K, 1 at 8K and 36 at 16K (character offsets). Length and evidence position change together. The replay also reproduces 20 KVPress and 18 ManifoldKV QA scores. The prediction logs omit the contexts, so they cannot establish the effect of the new shuffle.\n\n**Comparability**\n\nThis intentionally changes the QA inputs. The README points to the previous revision for reproduction. Regenerate both sides of comparisons with the same version, settings and chunk layout. No model inference was run, and the effect on published scores remains unknown.\n\nPrepared with Codex.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/README.md b/README.md\nindex e546bfd..267a6fe 100644\n--- a/README.md\n+++ b/README.md\n@@ -61,6 +61,7 @@ This repository contains code for our paper [RULER: What’s the Real Context Si\n     - EXAONE 4.0 results are reported by authors from this [paper](https://arxiv.org/pdf/2507.11407).\n \n ## ✅ Updates\n+- RULERv1 `qa_1` and `qa_2` now shuffle documents per question. For comparisons, regenerate both runs in fresh data directories. To reproduce the earlier fixed shuffle, use [db43f92](https://github.com/NVIDIA/RULER/tree/db43f92ff634bbce1c33d1fb15858aec4bba509a) with the original settings.\n - Please follow [rulerv1-ns](https://github.com/NVIDIA/RULER/tree/rulerv1-ns) branch to use our latest pipeline for RULERv1 evaluation.\n - Please follow [rulerv2-ns](https://github.com/NVIDIA/RULER/tree/rulerv2-ns) branch to use our latest pipeline for RULERv2 evaluation.\n \ndiff --git a/scripts/data/synthetic/qa.py b/scripts/data/synthetic/qa.py\nindex d71cf03..8511038 100644\n--- a/scripts/data/synthetic/qa.py\n+++ b/scripts/data/synthetic/qa.py\n@@ -140,7 +140,8 @@ def generate_input_output(index, num_docs):\n         repeats = (num_docs + len(DOCS) - 1) // len(DOCS)  # Ceiling division\n         all_docs = (DOCS * repeats)[:num_docs]\n \n-    random.Random(args.random_seed).shuffle(all_docs)\n+    # Vary evidence positions by question without consuming the distractor sampler's RNG.\n+    random.Random(args.random_seed + index).shuffle(all_docs)\n \n     context = '\\n\\n'.join([DOCUMENT_PROMPT.format(i=i+1, document=d) for i, d in enumerate(all_docs)])\n     input_text = args.template.format(\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-25T19:58:22Z",
+  "github_updated_at": "2026-12-25T20:15:11Z",
+  "github_author": "Lazarus-coder",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "ruler"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "ruler",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "ruler__nvidia__ruler__issue-121",
+  "task_names": [
+    "qa_1",
+    "qa_2"
+  ],
+  "resolution": "fixing",
+  "summary": "Open pull request that fixes the fixed evidence position in RULER's QA tasks. It seeds the document shuffle in qa.py with the seed plus the question index, so qa_1 and qa_2 evidence no longer lands in the same document slots for every sample. In a before/after run on qa_1, the gold paragraph went from one slot per document count to many, with the same questions and documents.",
+  "decision_note": "Attribution: the pull request changes scripts/data/synthetic/qa.py, the generator RULER uses for qa_1 (SQuAD) and qa_2 (HotpotQA), and says it fixes issue #121. That issue is the canonical source of the existing record ruler__nvidia__ruler__issue-121, and the root cause is the same: random.Random(args.random_seed).shuffle(all_docs) restarts the same shuffle for every question, so the question's own paragraphs always land in the same slots for a given document count.\n\nFix: the one changed line in qa.py seeds the shuffle with args.random_seed + index. The README gains a note on comparability with earlier data. The pull request is open and unmerged, with no maintainer comment or review, and the default branch (db43f92f) still has the fixed seed, so the resolution is fixing.\n\nReproduction: generated qa_1 with cl100k_base, 100 samples per length, at db43f92f (before) and at the pull request head 28b3995a (after).\n- 4096, before: the gold paragraph is in slot 24 of 26 (86 rows) or 15 of 16 (14 rows), and starts in the last 25% of the prompt characters in 100/100 rows. After: 26 distinct slots in the 26-document rows, 8 in the 16-document rows, and 16/100 rows in the last 25%.\n- 8192, before: slot 26 in all 100 rows (54 or 44 documents), 0/100 in the last 25%. After: 34 and 32 distinct slots, 15/100 in the last 25%.\n- At both lengths the answers and the set of documents in each prompt are the same before and after in 100/100 rows, so only the order changes.\nThis matches the claim. qa_2 was not regenerated for this review; it goes through the same changed line. The pull request's own 500-question counts and its replay of archived KVPress and ManifoldKV scores were not rerun and are not relied on.\n\nReproduction command:\n\n```bash\ndocker run -i --rm python:3.11 bash -s <<'EOF'\npip -q install tiktoken tenacity pyyaml nltk numpy tqdm\ngit clone -q https://github.com/NVIDIA/RULER /pre; cd /pre; git fetch -q origin pull/122/head; git checkout -q db43f92ff634bbce1c33d1fb15858aec4bba509a\ncurl -sL https://rajpurkar.github.io/SQuAD-explorer/dataset/dev-v2.0.json -o scripts/data/synthetic/json/squad.json\ncp -r /pre /post; git -C /post checkout -q 28b3995a0916ba38129e6aede16734ad4776c36d\nfor v in pre post; do for L in 4096 8192; do (cd /$v/scripts/data; python prepare.py --save_dir /o/$v/$L --benchmark synthetic --subset test --task qa_1 --tokenizer_path cl100k_base --tokenizer_type openai --max_seq_length $L --model_template_type base --num_samples 100 >/dev/null 2>&1); done; done\ncat >/chk.py <<'P'\nimport json,re,collections\nQ=[p[\"context\"] for d in json.load(open(\"/pre/scripts/data/synthetic/json/squad.json\"))[\"data\"] for p in d[\"paragraphs\"] for q in p[\"qas\"] if not q[\"is_impossible\"]]\nfor L in (4096,8192):\n  for v in (\"pre\",\"post\"):\n    slots=collections.defaultdict(collections.Counter); last=0\n    for i,l in enumerate(open(f\"/o/{v}/{L}/qa_1/test.jsonl\")):\n      t=json.loads(l)[\"input\"]; pos=t.index(Q[i]); n=len(re.findall(r\"(?m)^Document \\d+:$\",t))\n      slots[n][int(re.findall(r\"(?m)^Document (\\d+):$\",t[:pos])[-1])]+=1; last+=pos>=0.75*len(t)\n    print(L,v,{n:(sum(c.values()),\"rows\",len(c),\"distinct gold slots\") for n,c in slots.items()},\"in last 25%:\",last)\nP\npython /chk.py\nEOF\n```",
+  "reviewed_at": "2026-12-26T00:39:28Z",
+  "checked_urls": [
+    "https://github.com/NVIDIA/RULER/pull/122",
+    "https://github.com/NVIDIA/RULER/issues/121",
+    "https://github.com/NVIDIA/RULER/commit/28b3995a0916ba38129e6aede16734ad4776c36d",
+    "https://github.com/NVIDIA/RULER/blob/28b3995a0916ba38129e6aede16734ad4776c36d/scripts/data/synthetic/qa.py#L143-L144",
+    "https://github.com/NVIDIA/RULER/blob/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/data/synthetic/qa.py#L125-L150"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

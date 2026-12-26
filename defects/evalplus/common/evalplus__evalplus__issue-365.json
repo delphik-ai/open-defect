@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "evalplus__evalplus__evalplus__issue-365",
+  "benchmark_name": "evalplus",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "EvalPlus sanitizer deletes top-level functions and classes that have a decorator, so correct solutions fail",
+  "summary": "In EvalPlus v0.3.1 and on main, the Python sanitizer keeps only top-level nodes that are imports, plain function or class definitions, or assignments. tree-sitter wraps a decorated definition in a decorated_definition node, which matches none of these, so functions and classes under @lru_cache, @cache or @dataclass are deleted. Code generation sanitizes every model answer before scoring, so a correct HumanEval+ or MBPP+ answer that uses a top-level decorator loses its entry point or a helper and is scored as a failure. Open PR #367 keeps the decorated definitions.",
+  "canonical_source_url": "https://github.com/evalplus/evalplus/issues/365",
+  "evidence_urls": [
+    "https://github.com/evalplus/evalplus/issues/365",
+    "https://github.com/evalplus/evalplus/pull/367",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/sanitize.py#L110-L172",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/codegen.py#L89-L91",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/sanitize.py#L115-L177",
+    "https://github.com/evalplus/evalplus/blob/72a14a4118c61bf4914b18c3a13aaa42365a2041/evalplus/sanitize.py",
+    "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz",
+    "https://github.com/evalplus/mbppplus_release/releases/download/v0.2.0/MbppPlus.jsonl.gz",
+    "https://github.com/evalplus/evalplus/issues/337",
+    "https://github.com/evalplus/evalplus/pull/340",
+    "https://github.com/evalplus/evalplus/pull/360"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-25T03:28:16Z",
+  "last_reviewed_at": "2026-12-26T00:22:33Z",
+  "decision_note": "The sanitizer is shared by the HumanEval+ and MBPP+ code generation paths and is not tied to one task.\n\nSource: in the v0.3.1 release, extract_target_code_or_empty (evalplus/sanitize.py L123-L149) handles only import, class_definition, function_definition and assignment nodes and has no branch for decorated_definition. Main (26d6d00, L128-L154) has the same loop. codegen.py (L89-L91) passes every model answer through sanitize() and saves the result as the solution to be scored.\n\nThere is no maintainer comment. The claim can affect any task and was reproduced in the python:3.11-slim image with evalplus 0.3.1, using the released datasets and EvalPlus's own untrusted_check. On HumanEval/53, three correct programs (decorated entry point, decorated helper, @dataclass helper) pass base and plus tests as written, fail both after the v0.3.1 sanitizer, and pass both after the sanitizer from PR #367. A decorated entry point for Mbpp/404 gives the same result. An undecorated control passes in all three forms. This matches the claim. How often model answers contain top-level decorators was not measured.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.11-slim sh -ec 'python -m pip -q install evalplus==0.3.1 --no-deps && python -m pip -q install datasets wget tempdir appdirs tqdm termcolor psutil numpy multipledispatch tree-sitter==0.24.0 tree-sitter-python==0.23.6 && python -' <<'PY'\nimport gzip, json\nfrom urllib.request import urlopen\nfrom evalplus.data.mbpp import mbpp_deserialize_inputs\nfrom evalplus.eval import untrusted_check\nfrom evalplus.gen.util import trusted_exec\nfrom evalplus.sanitize import sanitize\n\nBASE = \"https://github.com/evalplus/\"\ndef load(url, task_id):\n    with urlopen(BASE + url, timeout=60) as r, gzip.open(r, \"rt\") as f:\n        return next(t for t in map(json.loads, f) if t[\"task_id\"] == task_id)\n\npatched = {}\nwith urlopen(\"https://raw.githubusercontent.com/evalplus/evalplus/72a14a4118c61bf4914b18c3a13aaa42365a2041/evalplus/sanitize.py\", timeout=60) as r:\n    exec(r.read(), patched)\n\ndef grade(dataset, task, code):\n    out = []\n    for part in (\"base_input\", \"plus_input\"):\n        inputs, entry = task[part], task[\"entry_point\"]\n        expected, times = trusted_exec(task[\"prompt\"] + task[\"canonical_solution\"], inputs, entry, record_time=True)\n        out.append(untrusted_check(dataset, code, inputs, entry, expected=expected, atol=task[\"atol\"], ref_time=times)[0])\n    return out\n\nhe = load(\"humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz\", \"HumanEval/53\")\nmb = load(\"mbppplus_release/releases/download/v0.2.0/MbppPlus.jsonl.gz\", \"Mbpp/404\")\nfor part in (\"base_input\", \"plus_input\"):\n    mb[part] = mbpp_deserialize_inputs(mb[\"task_id\"], mb[part])\n\ncases = [\n    (\"humaneval\", he, \"decorated entry point\", \"from functools import lru_cache\\n\\n@lru_cache(None)\\ndef add(x, y):\\n    return x + y\\n\"),\n    (\"humaneval\", he, \"decorated helper\", \"from functools import lru_cache\\n\\n@lru_cache(None)\\ndef helper(x, y):\\n    return x + y\\n\\ndef add(x, y):\\n    return helper(x, y)\\n\"),\n    (\"humaneval\", he, \"dataclass helper\", \"from dataclasses import dataclass\\n\\n@dataclass\\nclass Pair:\\n    x: int\\n    y: int\\n\\ndef add(x, y):\\n    p = Pair(x, y)\\n    return p.x + p.y\\n\"),\n    (\"humaneval\", he, \"undecorated control\", \"def add(x, y):\\n    return x + y\\n\"),\n    (\"mbpp\", mb, \"decorated entry point\", \"from functools import lru_cache\\n\\n@lru_cache(None)\\ndef minimum(a, b):\\n    return a if a <= b else b\\n\"),\n]\nfor ds, task, label, code in cases:\n    released = sanitize(code, task[\"entry_point\"])\n    fixed = patched[\"sanitize\"](code, task[\"entry_point\"])\n    print(task[\"task_id\"], \"|\", label, \"| original\", grade(ds, task, code), \"| v0.3.1\", grade(ds, task, released), \"| PR 367\", grade(ds, task, fixed))\n    print(\"   v0.3.1 output:\", repr(released))\nPY\n```\n\nRelated but different: PR #340 / issue #337 concerns undecorated generator helpers rejected by the return-statement check, and PR #360 concerns one-line spans in code_extract. Each needs a different change. PR #367 (head 72a14a4) fixes this defect but is open and unmerged.",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Karply",
+    "association": "NONE",
+    "source_url": "https://github.com/evalplus/evalplus/issues/365",
+    "reported_at": "2026-12-25T03:28:16Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "Lazarus-coder",
+      "source_url": "https://github.com/evalplus/evalplus/pull/367",
+      "reported_at": "2026-12-25T18:45:01Z"
+    }
+  ],
+  "issue_threads_open": true
+}

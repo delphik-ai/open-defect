@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/LiveCodeBench/LiveCodeBench/pull/180",
+  "repo": "livecodebench/livecodebench",
+  "source_type": "github_pr",
+  "github_number": 180,
+  "title": "Use each test case’s input for open(0) in the stdio judge",
+  "body": "Partially addresses #176 (the `open(0)` case).\n\n```python\nprint(sum(map(int, open(0).read().split())))\n```\n\nThis prints 5 for `2 3` in Python. The judge can give it a wrong answer because the wildcard imports in the preamble bind `open` when the solution is compiled. The mock installed by `call_method` for each test case arrives too late.\n\nRemove that preamble binding before importing the solution's own names. A bare `open` then resolves through builtins at call time. The regression test supplies a separate fallback input so it can detect the bug without reading the runner's stdin. It checks two different cases on the same compiled solution.\n\nCodex reproduced, implemented and tested this change on Python 3.12.\n\n- `python -m unittest discover -s tests -v` returned a wrong answer on main (0 instead of 5) and passed with the fix.\n- Compared seven small programs with standalone Python, covering `read`, `readline`, iteration over `open(0)`, ordinary input methods and an explicit import alias. All matched after the fix. A deliberately wrong answer still failed, and a call-based control passed.\n- Black and `git diff --check` passed. No model runs or leaderboard regrading.\n\nThe other cases reported in #176 are outside this change.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/lcb_runner/evaluation/testing_util.py b/lcb_runner/evaluation/testing_util.py\nindex ecc89474..56af6c30 100644\n--- a/lcb_runner/evaluation/testing_util.py\n+++ b/lcb_runner/evaluation/testing_util.py\n@@ -141,7 +141,9 @@ def make_function(code: str) -> str:\n         )\n         main_code = (\n             import_string\n-            + \"\\n\"\n+            # Drop the wildcard imports' binding so open(0) uses the\n+            # builtins.open mock installed by call_method for each case.\n+            + \"\\ndel open\\n\"\n             + ast.unparse(import_stmts)  # type: ignore\n             + \"\\n\"\n             + ast.unparse(function_ast)  # type: ignore\ndiff --git a/tests/test_grade_stdio.py b/tests/test_grade_stdio.py\nnew file mode 100644\nindex 00000000..a50c74b6\n--- /dev/null\n+++ b/tests/test_grade_stdio.py\n@@ -0,0 +1,17 @@\n+import unittest\n+from unittest.mock import mock_open, patch\n+\n+from lcb_runner.evaluation.testing_util import grade_stdio\n+\n+\n+class GradeStdioTest(unittest.TestCase):\n+    def test_open_zero_reads_each_test_case(self):\n+        # Keep any premature binding of open from reading the test runner's stdin.\n+        with patch(\"builtins.open\", mock_open(read_data=\"0 0\\n\")):\n+            results, metadata = grade_stdio(\n+                \"print(sum(map(int, open(0).read().split())))\",\n+                [\"2 3\\n\", \"10 20\\n\"],\n+                [\"5\\n\", \"30\\n\"],\n+                timeout=5,\n+            )\n+        self.assertEqual(results, [True, True], metadata)\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-25T16:20:35Z",
+  "github_updated_at": "2026-12-25T16:20:35Z",
+  "github_author": "zhaiziqi",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "livecodebench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "livecodebench",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "livecodebench__livecodebench__livecodebench__issue-176",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The LiveCodeBench stdin/stdout grader binds the real `open` in the submission module before it installs its per-test mock, so correct Python programs that read input with `open(0)` are rejected. This open PR removes that early binding and fixes the `open(0)` case of issue #176; the other cases of that issue remain.",
+  "decision_note": "Duplicate evidence for the existing record of issue #176, which already names `open(0)` among the standard input behaviors the shared grader breaks. PR #180 says it partially addresses #176 and changes only that case. The affected code is the LiveCodeBench code generation grader (`grade_stdio`), shared by all stdin/stdout problems, so the scope is benchmark_level.\n\nCause, read in the [grader on main](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/testing_util.py): `make_function` puts `from io import *` and `from builtins import *` ahead of the submission, which binds the real `open` in the submission module when it is compiled. `call_method` patches `builtins.open` later, for each test case, so a bare `open(0)` never reaches the mock and reads the judge process's own fd 0. The [PR head](https://github.com/LiveCodeBench/LiveCodeBench/blob/eb84b2a7e2b2fb9c589ed16217ef72a54c6bfaeb/lcb_runner/evaluation/testing_util.py) adds `del open` after those imports, so the name resolves through builtins at call time.\n\nReproduced in a python:3.12 container with NumPy 2.4.4 and the judge's stdin set to /dev/null. Every program was also run in standalone Python on the same inputs. The programs are synthetic; no dataset tasks or published model outputs were regraded.\n- main (28fef95): three correct `open(0)` programs were rejected: `read()` with -2 Wrong Answer (0 != 5), and `readline()` and iteration with -4 OSError(9, 'Bad file descriptor'). The OSError arises because all programs ran in one process and the first `open(0)` closed the real fd 0; it also shows that the real descriptor, not the mock, was being used. The `input()` control passed both cases.\n- PR #180 (eb84b2a): all three passed both test cases, the `input()` control still passed, and a deliberately wrong `open(0)` program was still rejected (6 != 5).\n- The other #176 cases tested (iteration over sys.stdin, `readlines()`, a module-level global) fail in the same way on main and on the PR head, so the PR is a partial fix.\n\nThe claim matches the observed result. The PR is open and unmerged with no comments or reviews, so the resolution is fixing and there is no maintainer judgment. Harbor was not used, so its preflight does not apply: the defect is in the upstream grader, which was run directly.\n\nReproduction command\n\n```bash\ndocker run --rm -i python:3.12 bash -s <<'SCRIPT'\npip install -q numpy==2.4.4 2>/dev/null\ncat > /tmp/r.py <<'PY'\nimport signal, subprocess, sys, urllib.request\nCASES = {\n \"open0_read\": (\"print(sum(map(int, open(0).read().split())))\", [\"2 3\\n\",\"10 20\\n\"], [\"5\\n\",\"30\\n\"]),\n \"open0_readline\": (\"a=int(open(0).readline())\\nprint(a*2)\", [\"4\\n\",\"7\\n\"], [\"8\\n\",\"14\\n\"]),\n \"open0_iter\": (\"print(sum(int(l) for l in open(0)))\", [\"1\\n2\\n\",\"5\\n6\\n\"], [\"3\\n\",\"11\\n\"]),\n \"input_control\": (\"a,b=map(int,input().split())\\nprint(a+b)\", [\"2 3\\n\",\"10 20\\n\"], [\"5\\n\",\"30\\n\"]),\n \"wrong_answer\": (\"print(sum(map(int, open(0).read().split()))+1)\", [\"2 3\\n\"], [\"5\\n\"]),\n \"stdin_iter\": (\"import sys\\nprint(sum(int(l) for l in sys.stdin))\", [\"1\\n2\\n\"], [\"3\\n\"]),\n \"stdin_readlines\": (\"import sys\\nprint(len(sys.stdin.readlines()))\", [\"1\\n2\\n\"], [\"2\\n\"]),\n \"global\": (\"ans=0\\ndef f():\\n    global ans\\n    ans+=int(input())\\nf()\\nprint(ans)\", [\"3\\n\"], [\"3\\n\"]),\n}\nfor label, sha in ((\"main\",\"28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24\"),(\"PR180\",\"eb84b2a7e2b2fb9c589ed16217ef72a54c6bfaeb\")):\n    src = urllib.request.urlopen(f\"https://raw.githubusercontent.com/LiveCodeBench/LiveCodeBench/{sha}/lcb_runner/evaluation/testing_util.py\").read().decode()\n    j = {}\n    exec(compile(src, \"testing_util.py\", \"exec\"), j)\n    signal.signal(signal.SIGALRM, j[\"timeout_handler\"])\n    for name,(code,ins,outs) in CASES.items():\n        ref = [subprocess.run([sys.executable,\"-c\",code],input=i,text=True,capture_output=True).stdout==o for i,o in zip(ins,outs)]\n        res, meta = j[\"grade_stdio\"](code, ins, outs, timeout=6)\n        print(label, name, \"python:\", ref, \"judge:\", res, meta.get(\"error\") or meta.get(\"error_message\"), flush=True)\nPY\npython /tmp/r.py </dev/null\nSCRIPT\n```",
+  "reviewed_at": "2026-12-26T00:31:59Z",
+  "checked_urls": [
+    "https://github.com/LiveCodeBench/LiveCodeBench/pull/180",
+    "https://github.com/LiveCodeBench/LiveCodeBench/pull/180/files",
+    "https://github.com/LiveCodeBench/LiveCodeBench/issues/176",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/testing_util.py",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/eb84b2a7e2b2fb9c589ed16217ef72a54c6bfaeb/lcb_runner/evaluation/testing_util.py",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/eb84b2a7e2b2fb9c589ed16217ef72a54c6bfaeb/tests/test_grade_stdio.py"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

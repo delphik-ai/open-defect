@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-1021",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "task_names": [
+    "thunderbird/5203d847-2572-4150-912a-03f062254390",
+    "thunderbird/9b7bc335-06b5-4cd3-9119-1a649c478509"
+  ],
+  "resolution": "fixing",
+  "title": "OSWorld Thunderbird filter grader keeps only a filter's last action and rejects correct filters with a second action",
+  "summary": "Two OSWorld Thunderbird tasks ask for a filter that moves discount emails to Promotions or forwards all incoming mail. The grader keeps only the last action saved in each filter, so a correct filter that also marks the mail read, flags it or tags it scores 0 when that extra action comes after the move or forward. The same actions in the opposite order score 1. PR #1021, which is open, checks each action with its own value.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/1021",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/1021",
+    "https://github.com/xlang-ai/OSWorld/commit/7365fd5bf010b01827162001fc5a97074ac04037",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/desktop_env/evaluators/metrics/thunderbird.py#L107-L143",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/thunderbird.py#L76-L135",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/test_all.json#L335-L337",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/thunderbird/5203d847-2572-4150-912a-03f062254390.json",
+    "https://github.com/xlang-ai/OSWorld/blob/61d031b59b60e8fa350181fbcb522d116552a789/evaluation_examples/examples/thunderbird/9b7bc335-06b5-4cd3-9119-1a649c478509.json",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/issues/815",
+    "https://github.com/xlang-ai/OSWorld/issues/998"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-25T05:53:07Z",
+  "last_reviewed_at": "2026-12-26T00:37:18Z",
+  "decision_note": "PR #1021 reports, and proposes a fix for, a false rejection in `check_thunderbird_filter`. The grader keeps one `action` and one `actionValue` per filter, so each later `action=` line in `msgFilterRules.dat` overwrites the earlier one. A filter saved as \"Move to folder\" then \"Mark read\" is compared as \"Mark read\" and scores 0.\n\nAffected tasks: thunderbird/5203d847 (move \"discount\" mail to Promotions) and thunderbird/9b7bc335 (forward all incoming mail). They are the only tasks on the default branch that use this grader, and both are in `test_all.json`.\n\nWhy such a filter is a correct submission: it still does the requested move or forward, and neither instruction forbids another action. The grader already accepts the same two actions in the opposite order, so the score depends only on the saved order. The Thunderbird 115 source confirms that `SaveRule` writes one `action=` line per action in list order, each with its own value, before `condition=`, and that `GetSortedActionList` runs a move after the other normal actions whatever the saved order.\n\nReproduction: the grader, `_match_record` and the shipped task rules of three commits were run in a python:3.12-slim container.\n- 9d6f711d (`desktop-env-v1.0.3`): move or forward alone scores 1.0, and so does Mark read followed by it. Move then Mark read, Move then Mark flagged, and Forward then Mark read all score 0.0.\n- 61d031b5 (default branch): the same scores. The PR's test file gives 6 failures, all for a second action after the move or forward.\n- 7365fd5b (PR head): every case scores 1.0 and all 8 tests pass.\n\nOn the release commit the PR's test file gives 32 failures. Six are this defect; the other 26 concern the incoming-mail trigger, a separate defect reported in issue #815.\n\nThis matches the claim. The filter files are synthetic and the grader ran in isolation. No desktop VM run was made. Command:\n\n```bash\ndocker run --rm -i python:3.12-slim python - <<'PY'\nimport os,subprocess,sys,urllib.request\nB=\"https://raw.githubusercontent.com/xlang-ai/OSWorld/\"\nH=\"7365fd5bf010b01827162001fc5a97074ac04037\"\nT=\"tests/test_thunderbird_incoming_filters.py\"\nE=\"evaluation_examples/examples/thunderbird/\"\nF=[\"desktop_env/evaluators/metrics/utils.py\",\"desktop_env/evaluators/metrics/thunderbird.py\",E+\"5203d847-2572-4150-912a-03f062254390.json\",E+\"9b7bc335-06b5-4cd3-9119-1a649c478509.json\"]\nX='''\nimport test_thunderbird_incoming_filters as t\nA={\"Move\":'action=\"Move to folder\"\\\\nactionValue=\"mailbox://nobody@Local%20Folders/Promotions\"\\\\n',\"Forward\":'action=\"Forward\"\\\\nactionValue=\"anonym-x2024@gmail.com\"\\\\n',\"Read\":'action=\"Mark read\"\\\\n',\"Flag\":'action=\"Mark flagged\"\\\\n'}\nfor k,s in ((\"5203d847\",\"Move\"),(\"5203d847\",\"Read Move\"),(\"5203d847\",\"Move Read\"),(\"5203d847\",\"Move Flag\"),(\"9b7bc335\",\"Forward\"),(\"9b7bc335\",\"Read Forward\"),(\"9b7bc335\",\"Forward Read\")):\n  r='name=\"x\"\\\\nenabled=\"yes\"\\\\ntype=\"17\"\\\\n'+\"\".join(A[a] for a in s.split())+'condition=\"'+t.CASES[k][2]+'\"\\\\n'\n  print(\" \",k,s,\"->\",t.IncomingFilterTests().score(k,r))\n'''\nfor c in (\"9d6f711d234b84cbff1b5199211610baa03b000c\",\"61d031b59b60e8fa350181fbcb522d116552a789\",H):\n  d=\"/tmp/\"+c[:8]+\"/\"\n  for f,r in [(f,c) for f in F]+[(T,H)]:\n    os.makedirs(os.path.dirname(d+f),exist_ok=True)\n    open(d+f,\"wb\").write(urllib.request.urlopen(B+r+\"/\"+f,timeout=60).read())\n  print(c[:8],flush=True)\n  subprocess.run([sys.executable,\"-c\",X],cwd=d+\"tests\")\n  o=subprocess.run([sys.executable,d+T],capture_output=True,text=True).stderr.splitlines()\n  print(*[\"  \"+l for l in o if l.startswith((\"Ran\",\"FAILED\",\"OK\",\"ERROR:\",\"FAIL:\"))],sep=\"\\n\",flush=True)\nPY\n```\n\nRelated reports: issue #815 is about manual-only filters being accepted, and issue #998 is about the grader raising on malformed files. Neither covers a filter with several actions.\n\nThe default branch still has the defect and PR #1021 is open and unmerged. The PR has no comments or reviews.",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "JYunth",
+    "association": "NONE",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/1021",
+    "reported_at": "2026-12-25T05:53:07Z"
+  },
+  "issue_threads_open": true
+}

@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/167",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 167,
+  "title": "Make seeded DROP prompts independent of worker scheduling",
+  "body": "DROP draws few-shot examples from a shared seeded RNG inside each worker. If a later question starts first, it can take the examples intended for an earlier question. With seed 42 and three synthetic questions, starting workers in reverse order gave the first question demos 3 and 2 instead of 1 and 0.\n\nDraw the examples in input order before dispatch, preserving the serial sequence and keeping model calls parallel. The extra storage is a list of references to the selected examples per question.\n\nThe offline unittest simulates reverse worker starts while returning results in input order. It failed before the patch and passes now. I also checked the same assignments with the serial path and a three-worker pool. I used a mock sampler, synthetic rows and a stand-in for the unavailable tqdm progress display. No model calls or benchmark runs.\n\nOpenAI Codex assisted with the reproduction, patch, tests and write-up.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/drop_eval.py b/drop_eval.py\nindex 6b587411..66bd961f 100644\n--- a/drop_eval.py\n+++ b/drop_eval.py\n@@ -255,9 +255,14 @@ def __init__(self, num_examples: int | None = None, train_samples_per_prompt: in\n \n     def __call__(self, sampler: SamplerBase) -> EvalResult:\n         rng = random.Random(self.seed)\n+        # Draw in input order so worker scheduling cannot change a question's examples.\n+        jobs = [\n+            (example, rng.sample(self.train_samples, self._train_samples_per_prompt))\n+            for example in self.test_samples\n+        ]\n \n-        def fn(example: dict[str, str]):\n-            stuffing = rng.sample(self.train_samples, self._train_samples_per_prompt)\n+        def fn(job: tuple[dict[str, str], list[dict[str, str]]]):\n+            example, stuffing = job\n \n             # prompt = \"\"\"TASK: Read the provided passage, then identify the correct answer to questions below.\"\"\"\n             prompt = \"\"\"You will be asked to read a passage and answer a question. Some examples of passages and Q&A are provided below.\"\"\"\n@@ -309,5 +314,5 @@ def fn(example: dict[str, str]):\n                         metrics={\"em_score\": em_score, \"f1_score\": f1_score},\n                     )\n \n-        results = common.map_with_progress(fn, self.test_samples)\n+        results = common.map_with_progress(fn, jobs)\n         return common.aggregate_results(results)\ndiff --git a/drop_eval_test.py b/drop_eval_test.py\nnew file mode 100644\nindex 00000000..d347e85a\n--- /dev/null\n+++ b/drop_eval_test.py\n@@ -0,0 +1,38 @@\n+import random\n+import re\n+import unittest\n+from unittest.mock import Mock, patch\n+\n+from . import common\n+from .drop_eval import DropEval\n+from .types import SamplerResponse\n+\n+\n+class DropPromptTest(unittest.TestCase):\n+    def test_examples_follow_input_order_even_if_workers_start_in_reverse(self):\n+        evaluation = DropEval.__new__(DropEval)\n+        evaluation.seed = 42\n+        evaluation._train_samples_per_prompt = 2\n+        evaluation.train_samples = [\n+            dict(context=f\"demo-{i}\", completion=\"1\", ref_text=\"1\") for i in range(10)\n+        ]\n+        evaluation.test_samples = [\n+            dict(context=f\"question-{i}\", completion=\"1\", ref_text=\"1\") for i in range(3)\n+        ]\n+        sampler = Mock()\n+        sampler._pack_message.side_effect = dict\n+        sampler.side_effect = lambda messages: SamplerResponse(\"Answer: 1\", messages, {})\n+\n+        def reverse_start(fn, items):\n+            return [fn(item) for item in reversed(items)][::-1]\n+\n+        with patch.object(common, \"map_with_progress\", reverse_start):\n+            result = evaluation(sampler)\n+\n+        self.assertEqual(len(result.convos), len(evaluation.test_samples))\n+        rng = random.Random(evaluation.seed)\n+        for question, convo in zip(evaluation.test_samples, result.convos):\n+            expected = rng.sample(evaluation.train_samples, 2)\n+            prompt = convo[0][\"content\"]\n+            self.assertIn(question[\"context\"], prompt)\n+            self.assertEqual(re.findall(r\"demo-\\d+\", prompt), [x[\"context\"] for x in expected])\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-25T03:04:17Z",
+  "github_updated_at": "2026-12-25T03:04:17Z",
+  "github_author": "WonderfulClaire",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #167 only changes drop_eval.py and adds drop_eval_test.py. In upstream main at 652c89d, DropEval.__call__ does draw few-shot examples from one shared seeded RNG inside the function that map_with_progress runs in a thread pool, so the source is consistent with the claim that worker scheduling can change which examples a question gets. The runner registers DropEval as the separate DROP benchmark, and it loads the DROP development split. The BrowseComp, HealthBench, MMLU (used for multilingual MMLU) and SimpleQA evaluators create their seeded RNG in the constructor, not in the per-question worker, so the reported mechanism does not reach the tracked benchmarks of this repository. The claim is therefore outside the current benchmark scope. This was a source read; the scheduling effect was not reproduced because it does not affect the scope decision. The PR is open and unmerged at head 6daa2b5, with no comments or reviews.",
+  "reviewed_at": "2026-12-26T00:21:41Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/167",
+    "https://github.com/openai/simple-evals/commit/6daa2b5ca112560eef55541fd20212b7b5d3ec35",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/drop_eval.py",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/common.py",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/browsecomp_eval.py",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_eval.py",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/mmlu_eval.py",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simpleqa_eval.py"
+  ]
+}
