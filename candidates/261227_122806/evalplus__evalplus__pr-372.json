@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/372",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 372,
+  "title": "Keep evaluation results beside samples when paths contain .jsonl",
+  "body": "With samples at `runs.jsonl/samples.jsonl`, replacing every occurrence of `.jsonl` also changes the directory. The evaluator misses an existing cache and can later try to save into a directory that does not exist. A repeated segment in the filename also breaks legacy cache lookup.\n\nStrip only the final suffix before forming either results filename. Keep the legacy cache preference, directory mode and explicit output override intact.\n\nBoth new unittest cases hit the dataset-loading guard before the fix. Both now load the intended temporary cache and report base pass@1 = 1.0 for the single passing fixture. I ran the evaluator and metric code in isolation with stubs for dataset, generation and console dependencies. No model or submitted code was run.\n\nPrepared with Codex assistance.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evalplus/evaluate.py b/evalplus/evaluate.py\nindex d4e1b91758..10d79ee933 100644\n--- a/evalplus/evaluate.py\n+++ b/evalplus/evaluate.py\n@@ -161,11 +161,12 @@ def evaluate(\n         result_path = os.path.join(samples, \"eval_results.json\")\n     else:\n         assert samples.endswith(\".jsonl\")\n-        # legacy compatibility\n-        if os.path.exists(samples.replace(\".jsonl\", \"_eval_results.json\")):\n-            result_path = samples.replace(\".jsonl\", \"_eval_results.json\")\n+        stem = samples[: -len(\".jsonl\")]\n+        legacy_path = stem + \"_eval_results.json\"\n+        if os.path.exists(legacy_path):\n+            result_path = legacy_path\n         else:\n-            result_path = samples.replace(\".jsonl\", \".eval_results.json\")\n+            result_path = stem + \".eval_results.json\"\n \n     if output_file is not None:\n         result_path = output_file\ndiff --git a/tests/test_evaluate_result_path.py b/tests/test_evaluate_result_path.py\nnew file mode 100644\nindex 0000000000..4151a760a5\n--- /dev/null\n+++ b/tests/test_evaluate_result_path.py\n@@ -0,0 +1,32 @@\n+import json\n+import tempfile\n+import unittest\n+from pathlib import Path\n+from unittest.mock import patch\n+\n+from evalplus.evaluate import evaluate\n+\n+\n+class TestResultPath(unittest.TestCase):\n+    def test_cached_results_in_jsonl_directory(self):\n+        self.check_cache(\"runs.jsonl\", \"samples.jsonl\", \"samples.eval_results.json\")\n+\n+    def test_legacy_cache_with_multiple_jsonl_segments(self):\n+        self.check_cache(\"runs\", \"a.jsonl.b.jsonl\", \"a.jsonl.b_eval_results.json\")\n+\n+    def check_cache(self, directory, filename, result_name):\n+        with tempfile.TemporaryDirectory() as root:\n+            folder = Path(root) / directory\n+            folder.mkdir()\n+            samples = folder / filename\n+            samples.touch()\n+            cached = {\"eval\": {\"HumanEval/0\": [{\"base_status\": \"pass\"}]}}\n+            (folder / result_name).write_text(json.dumps(cached))\n+\n+            with patch(\n+                \"evalplus.evaluate.get_human_eval_plus\",\n+                side_effect=AssertionError(\"cache miss\"),\n+            ):\n+                evaluate(dataset=\"humaneval\", samples=str(samples), base_only=True)\n+\n+            self.assertEqual(set(folder.iterdir()), {samples, folder / result_name})\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-27T03:09:02Z",
+  "github_updated_at": "2026-12-27T03:09:02Z",
+  "github_author": "WonderfulClaire",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "evalplus",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "evalplus__evalplus__evalplus__pr-372",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "EvalPlus evaluation crashes without saving results when a parent directory name contains .jsonl",
+  "summary": "The evaluator derives the results path by replacing every occurrence of `.jsonl` in the samples path, not only the final suffix. With samples at `runs.jsonl/samples.jsonl` it targets a directory that does not exist, so after grading every sample it raises FileNotFoundError and exits 1 without writing the results file. Every rerun grades again and fails the same way. The code is shared by HumanEval+ and MBPP+.",
+  "decision_note": "Attribution: evalplus/evaluate.py is the shared evaluator for the humaneval and mbpp datasets, so this is an EvalPlus benchmark-level defect. Source: v0.3.1 (latest release) builds result_path with samples.replace(\".jsonl\", \"_eval_results.json\"); the default branch at 26d6d00 does the same with \".eval_results.json\" and the legacy name. There is no maintainer statement or merged fix. The behavior was reproduced in a clean container:\n\n```bash\ndocker run --rm --platform linux/amd64 python:3.11-slim bash -c 'pip -q install evalplus==0.3.1 && mkdir runs.jsonl && python -c \"import json; from evalplus.data import get_human_eval_plus as g; open(\\\"runs.jsonl/samples.jsonl\\\",\\\"w\\\").writelines(json.dumps({\\\"task_id\\\":k,\\\"solution\\\":p[\\\"prompt\\\"]+p[\\\"canonical_solution\\\"]})+\\\"\\n\\\" for k,p in g(mini=True).items())\" && python -m evalplus.evaluate --dataset humaneval --samples runs.jsonl/samples.jsonl --mini'\n```\n\nObserved on v0.3.1 and on the default branch at 26d6d00 with HumanEval+ mini canonical solutions: samples in runs.jsonl/ are graded and pass@1 is printed, then open(result_path, \"w\") raises FileNotFoundError ('runs_eval_results.json/samples_eval_results.json' on v0.3.1, 'runs.eval_results.json/samples.eval_results.json' on the default branch), exit code 1, no results file; a second run fails the same way. Control: the same samples in runs/ exit 0, save the results file, and the second run loads it. With the head of PR 372 (3476150) the runs.jsonl/ case exits 0 and saves samples.eval_results.json beside the samples. The observed result matches the claim. The PR's second case, a legacy cache for a filename with a repeated .jsonl segment, was not run. Impact is limited to such paths, and the printed scores are not changed. No other EvalPlus, HumanEval+ or MBPP+ record has this root cause: issue-357 and pr-354 concern reuse of a cache made with other settings, and pr-355 is an EvalPerf crash when no task is profiled. PR 372 is open and the default branch still has the code.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-27T03:47:07Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/372",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/evaluate.py#L160-L171",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/evaluate.py#L366-L368",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/evaluate.py",
+    "https://github.com/evalplus/evalplus/commit/3476150db205a47cd274ad5104b90d13b7df6ec3",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1"
+  ]
+}

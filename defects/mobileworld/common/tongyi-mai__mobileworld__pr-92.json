@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mobileworld__tongyi-mai__mobileworld__pr-92",
+  "benchmark_name": "mobileworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "MobileWorld's eval server calls calculate_task_stats with an argument it does not accept, so score breakdowns are never stored and runs without a report file are marked failed",
+  "summary": "When a job ends, the MobileWorld eval server (`mw eval-server`) calls calculate_task_stats with a suite_family argument the function does not accept. The TypeError is caught and only logged, so the GUI-only, user-interaction and MCP breakdown is never stored. A job that stopped before writing its eval_report file is marked failed with no score, even when its tasks have results: a rebuilt GPT-5.5 run with 159 finished tasks and 88 passes gets no counts at all. PR #92 removes the argument and is open.",
+  "canonical_source_url": "https://github.com/Tongyi-MAI/MobileWorld/pull/92",
+  "evidence_urls": [
+    "https://github.com/Tongyi-MAI/MobileWorld/pull/92",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/6a23cefb5a9a89bb6f812d4231766fe6d1eace3e/src/mobile_world/core/eval_server/worker.py#L165-L221",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/6a23cefb5a9a89bb6f812d4231766fe6d1eace3e/src/mobile_world/core/eval_server/worker.py#L246",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/6a23cefb5a9a89bb6f812d4231766fe6d1eace3e/src/mobile_world/core/log_viewer/utils.py#L397",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/6a23cefb5a9a89bb6f812d4231766fe6d1eace3e/src/mobile_world/core/eval_server/routes.py",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/6a23cefb5a9a89bb6f812d4231766fe6d1eace3e/src/mobile_world/core/subcommands/eval.py",
+    "https://github.com/Tongyi-MAI/MobileWorld/commit/b60e16a9c2b64480293e842b79e9380c70dcef97",
+    "https://github.com/Tongyi-MAI/MobileWorld/commit/60c345815a8254f77a396a5c065913bae17aac9e",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/6a23cefb5a9a89bb6f812d4231766fe6d1eace3e/site/trajs/gpt-5.5.json.gz",
+    "https://github.com/Tongyi-MAI/MobileWorld/blob/6a23cefb5a9a89bb6f812d4231766fe6d1eace3e/site/trajs/claude-opus-4.7.json.gz",
+    "https://github.com/Tongyi-MAI/MobileWorld/issues/86",
+    "https://github.com/Tongyi-MAI/MobileWorld/pull/90"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-27T01:18:31Z",
+  "last_reviewed_at": "2026-12-27T03:43:07Z",
+  "decision_note": "worker.py calls calculate_task_stats(log_dir, suite_family=\"mobile_world\"), but the function only takes log_root, so every call raises TypeError. The except block logs a warning and the code falls back to eval_report_*.json. The bad call was added with the eval server in b60e16a9 and is still on main (6a23cefb). The repository has no tagged releases, so the default branch is the shipped version.\n\nThis is a separate root cause from issue #86 (wrong denominators inside calculate_task_stats): the eval server never gets the function's output because of this TypeError. PR #90, which fixes #86, leaves this call alone.\n\nReproduced on main and on the PR head (60c34581) with the repository's own published trajectories, rebuilt as log directories. The job-finish code in worker.py was run directly, with tmux, container cleanup and the job database stubbed. No emulator, model or web page was run.\n- Main, no report file (as when a run stops before writing it): GPT-5.5 (159 finished tasks, 88 passed) and Claude-Opus-4.7 (158 finished, 92 passed) are both marked failed, with no counts or rate.\n- Main, with a report file built from the same results: completed, 88/159 = 55.3% and 92/158 = 58.2%, but no category breakdown.\n- PR head, with or without the report: completed, 88/201 = 43.8% and 92/201 = 45.8%, with the breakdown stored (GPT-5.5: GUI-only 63.5%, user interaction 34.1%).\n- The PR's two new tests: 2 failed on main, 2 passed on the PR head.\nThis matches the PR's claims. The 201 denominator after the fix is the separate defect in issue #86.\n\nThe impact is limited to `mw eval-server`; `mw eval` and `mw logs results` do not use this call. PR #92 is open and unmerged with no comments or reviews, so there is no maintainer statement on it.\n\nTo reproduce, save the second block below as repro.sh and run the first:\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12-bookworm bash -s < repro.sh\n```\n\n```bash\ngit clone -q https://github.com/Tongyi-MAI/MobileWorld /mw; cd /mw; git fetch -q origin pull/92/head; git checkout -q 6a23cefb5a9a89bb6f812d4231766fe6d1eace3e; pip install -q uv 2>/dev/null; uv sync -q --frozen\ncat >/r.py <<'PY'\nimport gzip, json, os\nfor m in (\"gpt-5.5\", \"claude-opus-4.7\"):\n    for t, e in json.load(gzip.open(f\"site/trajs/{m}.json.gz\")).items():\n        if t == \"_meta\": continue\n        d = f\"/l/{m}/{t}\"; os.makedirs(d); json.dump({\"0\": {\"traj\": e[\"traj\"]}}, open(d + \"/traj.json\", \"w\"))\n        if e.get(\"result\"): open(d + \"/result.txt\", \"w\").write(e[\"result\"])\nPY\ncat >/s.py <<'PY'\nimport json, os, shutil\nfrom mobile_world.core.eval_server import worker as w\nfrom mobile_world.core.log_viewer.utils import calculate_task_stats\nsaved = {}\nw._tmux_session_exists = lambda s: False\nw._cleanup_containers = lambda *a: None\nw.db.get_job = lambda i: {\"status\": \"running\"}\nw.db.update_job = lambda i, **k: saved.update(k)\ndef job(d):\n    w.db.list_jobs = lambda status=None: [{\"id\": 1, \"tmux_session\": \"x\", \"container_prefix\": \"p\", \"log_dir\": d}]\n    w._check_running_jobs(); return {k: saved[k] for k in (\"status\", \"total_tasks\", \"successful_tasks\", \"success_rate\", \"scores_json\")}\nfor m in (\"gpt-5.5\", \"claude-opus-4.7\"):\n    d = \"/l/\" + m; s = calculate_task_stats(d)\n    print(m, \"folders\", len(os.listdir(d)), \"finished\", s[\"finished\"], \"success\", s[\"success\"])\n    print(\"  no report  :\", job(d))\n    r = \"/l/\" + m + \"_report\"; shutil.copytree(d, r, dirs_exist_ok=True)\n    json.dump({\"summary\": {\"total_tasks_with_results\": s[\"finished\"], \"successful_tasks\": s[\"success\"], \"overall_success_rate\": s[\"success\"] / s[\"finished\"]}}, open(r + \"/eval_report_1.json\", \"w\"))\n    print(\"  with report:\", job(r))\nPY\n.venv/bin/python /r.py\ngit show 60c345815a8254f77a396a5c065913bae17aac9e:tests/test_eval_server_parse_results.py >/test_p.py\nfor c in 6a23cefb5a9a89bb6f812d4231766fe6d1eace3e 60c345815a8254f77a396a5c065913bae17aac9e; do git checkout -q $c; echo \"== $(git rev-parse HEAD)\"; .venv/bin/python /s.py 2>&1 | grep -v INFO; uv run -q --with pytest python -m pytest -q /test_p.py 2>&1 | tail -5; done\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Lakshmi-Chakradhar-Vijayarao",
+    "association": "NONE",
+    "source_url": "https://github.com/Tongyi-MAI/MobileWorld/pull/92",
+    "reported_at": "2026-12-27T01:18:31Z"
+  },
+  "issue_threads_open": true
+}
