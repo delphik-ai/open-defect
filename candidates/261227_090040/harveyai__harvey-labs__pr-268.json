@@ -1,0 +1,48 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/pull/268",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_pr",
+  "github_number": 268,
+  "title": "[lab-core] Distinguish unscored tasks from zeros in the comparison heatmap",
+  "body": "Addresses the display issue in #260. Thanks to ronkagan for the reproducible example.\n\nThe global comparison can contain models evaluated on different subsets of tasks. The heatmap filled missing scores with a measured 0.00, giving both cells the same color and annotation. Mask the missing entries and mark them as gray N/A cells. Keep the existing zero penalty for row ordering so a sparse run does not move up the chart.\n\n## Verification\n\n- Replayed the example through `_aggregate_across_tasks` and `task_heatmap`. With task scores of 0.9/missing, 0.6/0.6 and 0.4/0.0, the second column used to read 0.60, 0.00, 0.00 in sorted order. It now reads 0.60, N/A, 0.00. Inspected the rendered chart and verified that only the missing cell is masked.\n- The regression failed before the change. `python -m pytest -q` on Python 3.12 passed 13,106 tests and 33 subtests, with 65 skips. The checkout included the task manifests and test fixtures, without the full document corpus. Live and Podman tests were disabled.\n- Locked Ruff and ty checks passed. Built the wheel, installed it in fresh Python 3.12 and 3.13 environments, ran `uv pip check` and passed all three package smoke tests on each.\n\nPrepared with assistance from OpenAI Codex.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/lab_core/evaluation/charts.py b/lab_core/evaluation/charts.py\nindex 31b9f89abb..38cb412def 100644\n--- a/lab_core/evaluation/charts.py\n+++ b/lab_core/evaluation/charts.py\n@@ -431,6 +431,7 @@ def task_heatmap(\n         task_labels: Ordered list of task names.\n         title: Chart title.\n     \"\"\"\n+    # Keep the zero penalty for ordering, but only color observed scores.\n     model_labels = sorted(\n         model_scores.keys(),\n         key=lambda m: np.mean([model_scores[m].get(t, 0) for t in task_labels]),\n@@ -439,7 +440,7 @@ def task_heatmap(\n \n     matrix = []\n     for model in model_labels:\n-        matrix.append([model_scores[model].get(t, 0) for t in task_labels])\n+        matrix.append([model_scores[model].get(t, np.nan) for t in task_labels])\n \n     matrix_np = np.array(matrix)\n \n@@ -462,6 +463,11 @@ def task_heatmap(\n         cbar_kws={\"label\": \"Score\", \"shrink\": 0.8},\n     )\n \n+    ax.grid(False)\n+    ax.set_facecolor(\"#eeeeee\")\n+    for row, col in np.argwhere(np.isnan(matrix_np)):\n+        ax.text(col + 0.5, row + 0.5, \"N/A\", ha=\"center\", va=\"center\", color=\"#666\")\n+\n     ax.set_title(title, fontsize=13, fontweight=\"bold\", pad=12)\n     ax.tick_params(axis=\"x\", rotation=45, labelsize=9)\n     ax.tick_params(axis=\"y\", labelsize=9)\ndiff --git a/tests/test_compare.py b/tests/test_compare.py\nindex 384a13c58a..1832b34fa8 100644\n--- a/tests/test_compare.py\n+++ b/tests/test_compare.py\n@@ -1,5 +1,6 @@\n import json\n \n+import numpy as np\n import pytest\n \n from lab_core.evaluation import charts\n@@ -315,3 +316,21 @@ def test_single_judge_aggregate_and_chart_remain_backward_compatible():\n         \"Criterion pass rate (diagnostic)\",\n     ]\n     charts.plt.close(figure)\n+\n+\n+def test_task_heatmap_distinguishes_unscored_tasks_from_measured_zeros():\n+    scores = {\"partial\": {\"a\": 0.9}, \"both\": {\"a\": 0.6, \"b\": 0.6}, \"zero\": {\"a\": 0.4, \"b\": 0.0}}\n+\n+    figure = charts.task_heatmap(model_scores=scores, task_labels=[\"a\", \"b\"])\n+    try:\n+        ax = figure.axes[0]\n+        assert [label.get_text() for label in ax.get_yticklabels()] == [\"both\", \"partial\", \"zero\"]\n+        values = ax.collections[0].get_array()\n+        assert values is not None\n+        mask = np.ma.getmaskarray(values).reshape(3, 2)\n+        assert mask[:, 1].tolist() == [False, True, False]\n+        labels = {text.get_position(): text.get_text() for text in ax.texts}\n+        assert labels[(1.5, 1.5)] == \"N/A\"\n+        assert labels[(1.5, 2.5)] == \"0.00\"\n+    finally:\n+        charts.plt.close(figure)\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-26T05:03:11Z",
+  "github_updated_at": "2026-12-26T05:03:13Z",
+  "github_author": "DX39062",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "harvey-lab",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "harvey-lab__harveyai__harvey-labs__issue-260",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "Open fix PR for the global task heatmap showing unscored tasks as 0.00. It masks the missing cells and labels them N/A, so they differ from measured zeros. It deliberately keeps counting missing tasks as zero when ordering the rows.",
+  "decision_note": "Benchmark: harvey-lab. The PR changes the shared comparison chart code, so the scope is benchmark_level. It says it addresses the display issue in https://github.com/harveyai/harvey-labs/issues/260, which is the canonical thread of the linked record, and it changes the same function, charts.task_heatmap.\n\nThe defect is still in v1.5.0, which is also the PR's base commit and the default branch head at review time: task_heatmap uses .get(t, 0) for both the row ordering and the cell values (https://github.com/harveyai/harvey-labs/blob/5f5ff55d1cf8d90bed61d290561912efa453da44/lab_core/evaluation/charts.py#L434-L442). The PR changes the cell value to NaN and writes N/A in the masked cells (https://github.com/harveyai/harvey-labs/blob/eb40364b86f61761b8da7ab02c874afdff313081/lab_core/evaluation/charts.py).\n\nReproduction (container run, no Harbor task involved, so the Harbor preflight was not run; the provider import is stubbed because the heatmap does not use it):\n\n```bash\ndocker run --rm -i python:3.12 bash -s <<'SH'\npip install -q matplotlib seaborn numpy\ncat > /tmp/r.py <<'PY'\nimport sys, types, importlib.util, urllib.request\nfor n in [\"lab_core\", \"lab_core.harness\", \"lab_core.harness.adapters\", \"lab_core.harness.adapters.providers\"]:\n    m = types.ModuleType(n); m.__path__ = []; sys.modules[n] = m\nm.bare_model_provider = lambda *a, **k: None\nfor sha in [\"5f5ff55d1cf8d90bed61d290561912efa453da44\", \"eb40364b86f61761b8da7ab02c874afdff313081\"]:\n    p = f\"/tmp/c_{sha[:7]}.py\"\n    urllib.request.urlretrieve(f\"https://raw.githubusercontent.com/harveyai/harvey-labs/{sha}/lab_core/evaluation/charts.py\", p)\n    s = importlib.util.spec_from_file_location(\"charts\", p); c = importlib.util.module_from_spec(s); s.loader.exec_module(c)\n    ax = c.task_heatmap({\"partial\": {\"a\": .9}, \"both\": {\"a\": .6, \"b\": .6}, \"zero\": {\"a\": .4, \"b\": 0.}}, [\"a\", \"b\"]).axes[0]\n    print(sha[:7], [t.get_text() for t in ax.get_yticklabels()], [(t.get_position(), t.get_text()) for t in ax.texts])\nPY\nMPLBACKEND=Agg python /tmp/r.py\nSH\n```\n\nObserved on the base commit: rows [both, partial, zero], and the unscored partial/b cell reads 0.00, the same as the measured zero/b cell. Observed on the PR head: same row order, partial/b reads N/A and zero/b still reads 0.00. This matches the claim.\n\nThe PR does not change the row ordering: a partial run is still ranked with its missing tasks counted as zero, which the author keeps on purpose so that a sparse run does not move up the chart. If the PR is merged, the display part of the linked record is fixed and the ordering part needs its own check. Resolution is fixing because the PR is open and not merged. There are no comments or reviews on the PR and no maintainer statement on the issue.",
+  "reviewed_at": "2026-12-27T00:54:42Z",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/pull/268",
+    "https://github.com/harveyai/harvey-labs/issues/260",
+    "https://github.com/harveyai/harvey-labs/blob/5f5ff55d1cf8d90bed61d290561912efa453da44/lab_core/evaluation/charts.py#L434-L442",
+    "https://github.com/harveyai/harvey-labs/blob/eb40364b86f61761b8da7ab02c874afdff313081/lab_core/evaluation/charts.py",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.5.0"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

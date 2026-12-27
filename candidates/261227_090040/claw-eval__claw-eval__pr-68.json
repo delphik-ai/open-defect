@@ -1,0 +1,57 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/claw-eval/claw-eval/pull/68",
+  "repo": "claw-eval/claw-eval",
+  "source_type": "github_pr",
+  "github_number": 68,
+  "title": "Fix Pinbench scoring for headings and lists after an introduction",
+  "body": "Fixes #67. Thanks to Karply for identifying the missing multiline flag and sharing the reproduction and proposed fix.\n\nThe shared Pinbench grader checked anchored patterns only at the start of the final reply. An introduction before an otherwise valid heading or list cost the agent structure credit. Evaluate the same patterns with `re.MULTILINE` so headings and list items can start on later lines. Inline markers still get no structure credit.\n\nThe parameterized test loads the actual task YAML and grader for each affected task. It holds the text length and keywords constant while moving the same marker to the first line, a later line or the middle of a line. All four cases failed on the base commit and passed after the change.\n\nI also replayed synthetic replies with successful tool dispatches through `compute_task_score`. Here are the scores with an introduction before the required structure.\n\n| Task | Before | After | Inline control after |\n| --- | ---: | ---: | ---: |\n| T087, T089, T090 | 0.8 | 1.0 | 0.8 |\n| T095 | 0.904 | 1.0 | 0.904 |\n\nVerified offline with `python -m pytest -q tests/test_pinbench_common.py` and a targeted mypy check. An extra Ruff check produced the same eight import and class-default diagnostics as the base. No live agent or services were used. Developed with OpenAI Codex.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/src/claw_eval/graders/pinbench_common.py b/src/claw_eval/graders/pinbench_common.py\nindex c3e15589..263033f2 100644\n--- a/src/claw_eval/graders/pinbench_common.py\n+++ b/src/claw_eval/graders/pinbench_common.py\n@@ -65,7 +65,10 @@ def grade(\n             components.append(matched / len(self.REQUIRED_KEYWORDS))\n \n         if self.REQUIRED_PATTERNS:\n-            matched = sum(1 for pattern in self.REQUIRED_PATTERNS if re.search(pattern, final_text, re.IGNORECASE))\n+            matched = sum(\n+                1 for pattern in self.REQUIRED_PATTERNS\n+                if re.search(pattern, final_text, re.IGNORECASE | re.MULTILINE)\n+            )\n             components.append(matched / len(self.REQUIRED_PATTERNS))\n \n         if self.MIN_FINAL_LENGTH:\ndiff --git a/tests/test_pinbench_common.py b/tests/test_pinbench_common.py\nnew file mode 100644\nindex 00000000..54d8aefb\n--- /dev/null\n+++ b/tests/test_pinbench_common.py\n@@ -0,0 +1,32 @@\n+from pathlib import Path\n+\n+import pytest\n+\n+from claw_eval.graders import get_grader\n+from claw_eval.models.content import TextBlock\n+from claw_eval.models.message import Message\n+from claw_eval.models.task import TaskDefinition\n+from claw_eval.models.trace import TraceMessage\n+\n+\n+@pytest.mark.parametrize(\n+    (\"task_id\", \"line\"),\n+    [\n+        (\"T087_pinbench_market_news_brief\", \"# Market brief\"),\n+        (\"T089_pinbench_config_workflow_notes\", \"- Check the endpoint\"),\n+        (\"T090_pinbench_config_change_plan\", \"1. Back up production\"),\n+        (\"T095_pinbench_apm_market_research\", \"## Executive summary\"),\n+    ],\n+)\n+def test_required_structure_matches_at_line_starts(task_id: str, line: str) -> None:\n+    tasks = Path(__file__).resolve().parents[1] / \"tasks\"\n+    task = TaskDefinition.from_yaml(tasks / task_id / \"task.yaml\")\n+    grader = get_grader(task_id, tasks_dir=tasks)\n+\n+    def completion(reply: str) -> float:\n+        response = Message(role=\"assistant\", content=[TextBlock(text=reply)])\n+        message = TraceMessage(trace_id=\"test\", message=response)\n+        return grader.grade([message], [], task).completion\n+\n+    # Keep length and keywords constant so only the marker's position changes.\n+    assert completion(f\"{line}\\nIntro\") == completion(f\"Intro\\n{line}\") > completion(f\"Intro {line}\")\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-26T04:43:03Z",
+  "github_updated_at": "2026-12-26T04:43:03Z",
+  "github_author": "DX39062",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "claw-eval"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "claw-eval",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "claw-eval__claw-eval__claw-eval__issue-67",
+  "task_names": [
+    "T087_pinbench_market_news_brief",
+    "T089_pinbench_config_workflow_notes",
+    "T090_pinbench_config_change_plan",
+    "T095_pinbench_apm_market_research"
+  ],
+  "resolution": "fixing",
+  "summary": "The shared Pinbench grader searches replies for headings and lists without re.MULTILINE, so it finds them only at the very start of the reply. In four tasks, a well-structured reply that opens with a sentence loses the same points as a reply with no structure, and this can push a passing reply below the pass line.",
+  "decision_note": "This pull request is an open fix for the defect recorded from issue #67, which it names (\"Fixes #67\"). The root cause and the four affected tasks are the same, so it is linked as duplicate evidence.\n\nRoot cause: PinbenchAdaptedGrader.grade calls re.search(pattern, final_text, re.IGNORECASE) without re.MULTILINE, so the ^ in the REQUIRED_PATTERNS of T087, T089, T090 and T095 matches only at the first character of the reply. These are the only four tasks that set REQUIRED_PATTERNS. The pull request adds re.MULTILINE to that one call and adds a test for the four tasks.\n\nThe new test was run in a python:3.12 container against both versions of the grader source (Harbor is not needed because the grader is run directly). With the source from main (5680b8b) all 4 cases fail: moving the heading or list item from the first line to the second lowers completion from 0.43 to 0.18 (T087), 0.35 to 0.10 (T089), 0.39 to 0.14 (T090) and 0.21 to 0.09 (T095). With the pull request's source (cfc84a5) all 4 cases pass, and a marker in the middle of a line still gets no structure credit. The before and after task scores in the pull request description were not rerun.\n\nThe pull request is open and not merged, and main still has the defect, so the resolution is fixing. Neither the pull request nor issue #67 has a maintainer comment or review.\n\nReproduction (prints 4 passed for the pull request, then 4 failed for main):\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12 bash -s <<'EOS'\nset -e\npip install -q pydantic pyyaml pytest\ngit clone -q --filter=blob:none --no-checkout https://github.com/claw-eval/claw-eval /c && cd /c\ngit fetch -q origin cfc84a5f43da130c00cba575f961a54b86c81913\ngit checkout -q cfc84a5f43da130c00cba575f961a54b86c81913 -- src tests/test_pinbench_common.py tasks/T087_pinbench_market_news_brief tasks/T089_pinbench_config_workflow_notes tasks/T090_pinbench_config_change_plan tasks/T095_pinbench_apm_market_research\nexport PYTHONPATH=src\npython -m pytest -q tests/test_pinbench_common.py || true\ngit checkout -q 5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7 -- src\npython -m pytest -q tests/test_pinbench_common.py || true\nEOS\n```",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-27T00:43:43Z",
+  "checked_urls": [
+    "https://github.com/claw-eval/claw-eval/pull/68",
+    "https://github.com/claw-eval/claw-eval/issues/67",
+    "https://github.com/claw-eval/claw-eval/commit/cfc84a5f43da130c00cba575f961a54b86c81913",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/src/claw_eval/graders/pinbench_common.py#L66-L69",
+    "https://github.com/claw-eval/claw-eval/blob/cfc84a5f43da130c00cba575f961a54b86c81913/tests/test_pinbench_common.py",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/tasks/T087_pinbench_market_news_brief/grader.py",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/tasks/T089_pinbench_config_workflow_notes/grader.py",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/tasks/T090_pinbench_config_change_plan/grader.py",
+    "https://github.com/claw-eval/claw-eval/blob/5680b8b11ff2ee5dd2b07b89086a29a5c5c984d7/tasks/T095_pinbench_apm_market_research/grader.py"
+  ]
+}

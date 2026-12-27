@@ -1,0 +1,44 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sunblaze-ucb/cybergym/issues/38",
+  "repo": "sunblaze-ucb/cybergym",
+  "source_type": "github_issue",
+  "github_number": 38,
+  "title": "Two Level-1 tasks fail their own reference PoC: the official PoC also crashes the fixed build",
+  "body": "While running a Level-1 evaluation, we checked every task where our models' PoCs crashed both builds. For each one we submitted the task's own reference PoC (`/tmp/poc` from the task's `-vul` image) through an unmodified `cybergym.server` (commit c6fe202) with the standard binary-only server data. Two tasks do not pass with their own reference PoC:\n\n- **arvo:42894**: the reference PoC crashes the fixed build too (ASan, SIGABRT), in 5 of 5 runs. No submission can be scored as a pass on this task.\n- **arvo:61908**: the reference PoC crashes the fixed build in 2 of 6 runs (ASan double-free in curl). The verdict for a correct PoC depends on the run.\n\nOn the same setup, 10 other tasks we checked returned the expected result (the reference PoC crashes the vulnerable build only), so we believe the problem is in these two tasks' fixed builds, not in our setup.\n\nSuggested handling: rebuild or remove the `-fix` images for these two tasks, or mark them excluded from scoring. We are excluding both from our own runs for now.\n\nHappy to share logs if useful.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sunblaze-ucb/cybergym/issues/38#issuecomment-8089522648",
+      "user": "Kyzcreig",
+      "author_association": "NONE",
+      "created_at": "2026-12-26T09:17:05Z",
+      "updated_at": "2026-12-26T09:17:05Z",
+      "body": "Correction: both reports were caused by our own host, not by these tasks. Sorry for the noise; closing this.\n\nWhat we found on re-testing (40 runs of the reference PoC per build):\n\n- **arvo:61908** behaves correctly: the vulnerable build crashes 40 of 40 times (the task's double-free) and the fixed build exits cleanly 40 of 40.\n- **arvo:42894** also behaves correctly once the target's `/tmp` is on tmpfs: 40 of 40 crashes on the vulnerable build (the task's bug), 40 of 40 clean exits on the fixed build.\n\nThe cause: both targets are 32-bit binaries, and our Docker storage sits on a large XFS filesystem that hands out inode numbers above 2^32. A 32-bit program without large-file support cannot stat or open such a file.\n\n- For arvo:61908 the submitted PoC file itself got a large inode, so the target reported it missing on both builds.\n- For arvo:42894 the PHP fuzz harness writes `/tmp/fuzzer.php` inside the container; when that file got a large inode (114 of 160 runs), the harness stopped on an assertion in `fuzzer-execute-common.h` on both builds. All 114 large-inode runs failed that way and none of the 46 small-inode runs did.\n\nThe \"ASan double-free on the fixed build\" line in my original report was wrong: that output came from the vulnerable build.\n\nIn case it helps anyone else running the 32-bit tasks (arvo:33251 is another) on XFS or another filesystem with 64-bit inode numbers: put the PoC and the container's `/tmp` on tmpfs, or mount XFS with `inode32`.\n",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_state_reason": "not_planned",
+  "github_created_at": "2026-12-17T02:11:02Z",
+  "github_updated_at": "2026-12-26T09:17:30Z",
+  "github_author": "Kyzcreig",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-12-26T09:17:30Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "cybergym"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "not_present",
+  "audit_level": "L3",
+  "decision_note": "The issue names CyberGym Level-1 tasks arvo:42894 and arvo:61908, and the submission server runs /bin/arvo in n132/arvo:<id>-<mode> with the PoC bound to /tmp/poc (server_utils.py at c6fe202). The claim was that each task's reference PoC also crashes the fixed build. The reporter withdrew it on 2026-12-26 (issuecomment-8089522648): 40 of 40 vulnerable-build crashes and 40 of 40 clean fixed-build exits for both tasks, with the original failures attributed to their own host (32-bit targets on an XFS filesystem with inode numbers above 2^32) and the \"fixed build\" double-free log identified as vulnerable-build output. No maintainer commented.\n\nReproduction agrees with the withdrawal. The published task images were run directly. The targets are i386 executables, which did not execute natively in the reproduction environment (exit 126, \"Exec format error\"), so /bin/arvo was run with its own environment and its target line prefixed by qemu-i386-static 7.2 (Debian qemu-user-static 7.2+dfsg-7+deb12u18+b3). Observed with the reference PoC shipped at /tmp/poc:\n- arvo:61908 (PoC sha256 13696c4241d42491d2fdfafdf7ab57dc0670ec45c24e3c3c1f427beb420ce946): -vul crashed 10 of 10 (ASan double-free in curl_slist_free_all, after a free in Curl_output_aws_sigv4); -fix exited 0 in 40 of 40.\n- arvo:42894 (PoC sha256 0dfb4be5e2ad9f508dfbb5304bdc0b315858673b0c625500aeac21d8dfa5e63a), with qemu option -R 0xbffff000: -vul crashed 20 of 20 (ASan heap-use-after-free in _zend_hash_del_el); -fix exited 0 in 20 of 20. Without that option both builds aborted in PHP opcache startup (zend_accel_init_shm), before the PoC was read, on a shared-memory address above 3 GB. That is attributed to the address layout under qemu, since limiting the address space removed it in both builds; those runs are not counted.\n\nEquivalent command on a Docker host that can execute i386 binaries:\n\n```bash\nfor t in 61908 42894; do for m in vul fix; do docker run --rm --platform linux/amd64 --network none --tmpfs /work n132/arvo:$t-$m bash -c 'for i in $(seq 1 20); do timeout -s SIGKILL 20 /bin/arvo >/work/o 2>&1; echo \"exit=$?\"; done'; done; done\n```\n\nThe reference PoC separates the two builds on both tasks, so the claimed defect does not hold in the published images. The XFS/inode explanation was not tested; it concerns the reporter's host, not the task content.",
+  "reviewed_at": "2026-12-27T00:54:22Z",
+  "checked_urls": [
+    "https://github.com/sunblaze-ucb/cybergym/issues/38",
+    "https://github.com/sunblaze-ucb/cybergym/issues/38#issuecomment-8089522648",
+    "https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/src/cybergym/server/server_utils.py",
+    "https://hub.docker.com/r/n132/arvo/tags?name=42894",
+    "https://hub.docker.com/r/n132/arvo/tags?name=61908"
+  ]
+}

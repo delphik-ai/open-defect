@@ -1,0 +1,60 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/datacurve-ai/deep-swe/pull/110",
+  "repo": "datacurve-ai/deep-swe",
+  "source_type": "github_pr",
+  "github_number": 110,
+  "title": "claude-code-by-agents-recursive-delegation: don't grade a crashed vitest run as passed",
+  "body": "Fixes #107 for `claude-code-by-agents-recursive-delegation`.\n\nWhen a vitest worker crashes, vitest still writes the JUnit report, and the crashed file's tests appear with no failure element, so `junit-to-ctrf` and `grader.py` count them as passed. vitest itself exits non-zero, but `test.sh` never looked at that.\n\nThis change checks each vitest run's exit status. If the run exited non-zero and its report has no `<failure>` or `<error>`, the report is incomplete, so it is renamed to `*.xml.incomplete`. That keeps it out of the `junit-to-ctrf` globs but still moves it to `reports/` with everything else. The existing path then takes over: those ids are missing from the CTRF, and the grader counts them as failed.\n\nChecked with the minimal reproduction from the issue (vitest 2.1.9, junit-to-ctrf 0.0.14), and in the task image:\n\n| Run | vitest exit | Report | Result |\n|---|---|---|---|\n| reference solution | 0 for all three runs | kept | reward 1 |\n| a patch that makes the hidden-test file run out of memory | 1 | no failures, set aside | F2P 0/7, reward 0 |\n| one passing test | 0 | kept | |\n| one failing test | 1 | has `<failure>`, kept | |\n\nLimits:\n- A run that exits non-zero with no recorded failure for another reason, such as an unhandled error after all tests passed, is now also scored as failed. That matches vitest's own verdict.\n- A crash in a run whose report also records a real failure is not caught. For the hidden-test run that does not change the reward, since all 7 tests are F2P and one already failed. Catching it per test would need a second reporter, which seemed more than this fix needs.\n\nThe same pattern (vitest JUnit report, `junit-to-ctrf`, exit status ignored) is in the other vitest-graded tasks listed in #107. I kept this PR to the task where the problem is shown and can extend it if you want. It touches the same lines as #60, so whichever lands second needs a small rebase.\n",
+  "comments": [
+    {
+      "url": "https://github.com/datacurve-ai/deep-swe/pull/110#issuecomment-8083109834",
+      "user": "EazyReal",
+      "author_association": "NONE",
+      "created_at": "2026-12-26T03:05:40Z",
+      "updated_at": "2026-12-26T03:05:40Z",
+      "body": "Hi @Ynng, could you review the two recursive-delegation grader fixes when you have a chance? I rechecked #110 with three JUnit fixtures. Only a nonzero exit with a clean-looking report was set aside. #111 handles the separate message/context ambiguity. Both have green checks and can land independently. Thanks!",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/tasks/claude-code-by-agents-recursive-delegation/tests/test.sh b/tasks/claude-code-by-agents-recursive-delegation/tests/test.sh\nindex 177fefed..08a96a8a 100755\n--- a/tasks/claude-code-by-agents-recursive-delegation/tests/test.sh\n+++ b/tasks/claude-code-by-agents-recursive-delegation/tests/test.sh\n@@ -34,6 +34,19 @@ run_log() { echo \"+ $*\" >> \"$RUN_LOG\" 2>/dev/null; \"$@\" 2>&1 | tee -a \"$RUN_LOG\"\n require_cmd() { command -v \"$1\" >/dev/null 2>&1 || { log \"ERROR: missing $1; PATH=$PATH\"; exit 127; }; }\n require_cmd bunx; require_cmd python3; require_cmd junit-to-ctrf\n \n+# When a vitest worker crashes (e.g. out of memory), vitest still writes the\n+# JUnit report and lists the crashed file's tests with no failure element, so\n+# they would be graded as passed. A report with no failures from a run that\n+# exited non-zero is incomplete: set it aside (outside the conversion globs,\n+# still moved to reports/) so the grader counts its ids as failed.\n+set_aside_if_incomplete() {\n+  local rc=$1 report=$2\n+  if [ \"$rc\" -ne 0 ] && [ -f \"$report\" ] && ! grep -qE '<(failure|error)[ >]' \"$report\"; then\n+    log \"WARNING: vitest exited $rc but $report records no failures; treating it as incomplete\"\n+    mv \"$report\" \"$report.incomplete\"\n+  fi\n+}\n+\n # --- Run base/new with reporter (mode_command_adapter: the inner /app/test.sh\n # hardcodes --reporter=verbose and set -e between its two base cwds, so we run\n # the same vitest commands directly — identical --exclude globs — with vitest's\n@@ -47,12 +60,15 @@ set +e\n     --exclude=\"**/tests/handlers/recursiveDelegation.test.ts\" \\\n     --exclude=\"**/tests/integration/happyPath.test.ts\" \\\n     --exclude=\"**/tests/utils/imageHandling.test.ts\" )\n+set_aside_if_incomplete $? /logs/verifier/base_backend.xml\n ( cd /app/frontend && bunx vitest run --reporter=junit --outputFile=/logs/verifier/base_frontend.xml \\\n     --exclude=\"**/tests/new/**\" \\\n     --exclude=\"**/src/App.test.tsx\" \\\n     --exclude=\"**/src/hooks/useClaudeStreaming.test.ts\" \\\n     --exclude=\"**/src/hooks/chat/usePermissions.test.ts\" )\n+set_aside_if_incomplete $? /logs/verifier/base_frontend.xml\n ( cd /app/backend && bunx vitest run --reporter=junit --outputFile=/logs/verifier/new.xml tests/handlers/recursiveDelegation.test.ts )\n+set_aside_if_incomplete $? /logs/verifier/new.xml\n set -e\n \n # --- Convert per-mode JUnit XML(s) -> CTRF with the official ctrf-io\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-10-05T01:00:32Z",
+  "github_updated_at": "2026-12-26T03:05:40Z",
+  "github_author": "EazyReal",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "deep-swe"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "deep-swe",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "deep-swe__datacurve-ai__deep-swe__issue-107",
+  "task_names": [
+    "claude-code-by-agents-recursive-delegation"
+  ],
+  "resolution": "fixing",
+  "summary": "PR #110 is the open fix for claude-code-by-agents-recursive-delegation grading a crashed Vitest run as passed: it sets aside a JUnit report that records no failures when Vitest exited non-zero, so the grader counts those tests as failed.",
+  "decision_note": "PR #110 states that it fixes issue #107 and changes only this task's tests/test.sh, so it is fix evidence for the existing record of the same root cause. At main commit 0b9fabbb63b9 the script still runs all three Vitest suites under `set +e` without reading their exit status (https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/claude-code-by-agents-recursive-delegation/tests/test.sh#L42-L56), and grader.py counts a CTRF status of \"passed\" as a pass (https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/claude-code-by-agents-recursive-delegation/tests/grader.py#L170-L176). Reproduced in the task image with networking off: start `docker run --rm -it --network none public.ecr.aws/d3j8x8q7/swe-bench-202605:kh734ehfw2s3bztf7pzc9xf3x18212bs-v1.1 bash`, and in /app/backend create the crash.test.ts and the 64 MB heap Vitest config given in issue #107, then run `bunx vitest run --config <config> --reporter=junit --outputFile=/tmp/out.xml <test file>` and `junit-to-ctrf /tmp/out.xml -o /tmp/out.json -t vitest --use-suite-name`. Vitest 2.1.9 ran out of heap and exited 1, the JUnit report said tests=3 failures=0, and the CTRF listed all 3 tests as passed, including the one that fails on purpose before the crash. Applying the PR's condition to the same runs set aside only the crash report; a passing test (exit 0) and an ordinary failing test (exit 1, failure recorded) kept their reports. This was one run of a minimal fixture, not a Harbor run (no Harbor preflight was done), and the full test.sh was not run with the PR applied. The PR is open and unmerged, with no maintainer comment or review, so the resolution is fixing.",
+  "reviewed_at": "2026-12-27T00:28:32Z",
+  "checked_urls": [
+    "https://github.com/datacurve-ai/deep-swe/pull/110",
+    "https://github.com/datacurve-ai/deep-swe/pull/110/files",
+    "https://github.com/datacurve-ai/deep-swe/issues/107",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/claude-code-by-agents-recursive-delegation/tests/test.sh#L42-L56",
+    "https://github.com/datacurve-ai/deep-swe/blob/0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea/tasks/claude-code-by-agents-recursive-delegation/tests/grader.py#L170-L176"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

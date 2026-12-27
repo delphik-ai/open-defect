@@ -1,0 +1,47 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/168",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 168,
+  "title": "Count repeated normalized spans in DROP exact match",
+  "body": "get_drop_metrics([\"red\", \"red\", \"blue\"], [\"red\", \"blue\", \"blue\"]) returned (1.0, 66.67). Comparing sets plus total lengths misses which span was repeated.\n\nCompare counts of normalized spans so order remains irrelevant and each occurrence must match. The example now returns (0.0, 66.67). This affects direct multi-span calls to the helper. The current single-string DROP evaluation path and F1 calculation are unchanged.\n\n**Compatibility with the DROP reference scorer.** This intentionally diverges from the [cited AllenNLP implementation](https://github.com/allenai/allennlp-reading-comprehension/blob/14fc0a424441de1b1c9cba8745f678df447b407f/allennlp_rc/eval/drop_eval.py#L137-L158) for direct multi-span calls where the normalized spans have the same distinct values and total length but different counts.\n\nI reproduced [TheOutlandsDev's example](https://github.com/openai/simple-evals/pull/168#issuecomment-8096371268) with predicted `[\"2\", \"2.0\", \"3\"]` and gold `[\"2.00\", \"3\", \"3.0\"]`. After normalization the prediction repeats 2 and the gold answer repeats 3. EM is 1.0 in AllenNLP and the base (652c89d), versus 0.0 here. Simple Evals F1 stays at 66.67. Reordered equivalent, missing-span and single-span controls agreed on EM across all three implementations.\n\nAdded tests for mismatched counts and reordered, normalized duplicates. The first failed on main. All five repository tests passed after the change with Python 3.13 and pytest --import-mode=importlib from the parent directory. I also compared exact match to sorted span equality for all 1,521 pairs of sequences of one to three spans from three distinct colors.\n\nImplemented and tested with Codex. Claude reviewed the counterexample and scope.",
+  "comments": [
+    {
+      "url": "https://github.com/openai/simple-evals/pull/168#issuecomment-8096371268",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-26T15:18:12Z",
+      "updated_at": "2026-12-26T15:18:12Z",
+      "body": "I checked compatibility with the [AllenNLP DROP scorer cited in `drop_eval.py`](https://github.com/allenai/allennlp-reading-comprehension/blob/14fc0a424441de1b1c9cba8745f678df447b407f/allennlp_rc/eval/drop_eval.py#L137-L158). I ran the normalization and exact-match code offline from that revision, PR base `652c89d`, and PR head `3ccf9f4`.\n\nA synthetic DROP annotation with gold spans `[\"2.00\", \"3\", \"3.0\"]` and predicted spans `[\"2\", \"2.0\", \"3\"]` scores EM 1.0 in AllenNLP and on the PR base, and 0.0 on the PR head. The three implementations agreed on the reordered-equivalent, missing-span, and single-span controls. This was an exact-match-only check with synthetic data.\n\nCould the PR description call out the intentional difference from the cited DROP reference scorer for direct multi-span calls? That would help anyone comparing those scores across implementations.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/drop_eval.py b/drop_eval.py\nindex 6b587411..e9f239a0 100644\n--- a/drop_eval.py\n+++ b/drop_eval.py\n@@ -9,6 +9,7 @@\n import random\n import re\n import string\n+from collections import Counter\n from typing import Any, Dict, List, Optional, Set, Tuple, Union\n \n import numpy as np\n@@ -161,7 +162,7 @@ def get_drop_metrics(\n     predicted_bags = _answer_to_bags(predicted)\n     gold_bags = _answer_to_bags(gold)\n \n-    if set(predicted_bags[0]) == set(gold_bags[0]) and len(predicted_bags[0]) == len(gold_bags[0]):\n+    if Counter(predicted_bags[0]) == Counter(gold_bags[0]):\n         exact_match = 1.0\n     else:\n         exact_match = 0.0\ndiff --git a/drop_eval_test.py b/drop_eval_test.py\nnew file mode 100644\nindex 00000000..e5e6447c\n--- /dev/null\n+++ b/drop_eval_test.py\n@@ -0,0 +1,13 @@\n+from .drop_eval import get_drop_metrics\n+\n+\n+def test_exact_match_counts_repeated_spans():\n+    predicted = [\"red\", \"red\", \"blue\"]\n+    gold = [\"red\", \"blue\", \"blue\"]\n+    assert get_drop_metrics(predicted, gold) == (0.0, 66.67)\n+\n+\n+def test_exact_match_ignores_order_after_normalization():\n+    predicted = (\"Blue\", \"the red\", \"RED\")\n+    gold = [\"red\", \"blue\", \"red\"]\n+    assert get_drop_metrics(predicted, gold) == (1.0, 100.0)\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-26T14:25:10Z",
+  "github_updated_at": "2026-12-26T17:36:54Z",
+  "github_author": "qi7777777777777-cyber",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "out_of_scope",
+  "audit_level": "L2",
+  "decision_note": "PR #168 changes only the exact-match comparison in get_drop_metrics in drop_eval.py and adds drop_eval_test.py. At upstream main 652c89d, the helper compares the set of normalized spans plus the total span count, so the source is consistent with the claim that two multi-span answers repeating different spans can score exact match 1.0. The only caller of the helper is drop_metric, used by DropEval, which the runner registers as the separate DROP benchmark and which loads the DROP development split. No BrowseComp, HealthBench, Multilingual MMLU or SimpleQA evaluator references this code, so the claim is outside the tracked benchmarks of this repository. Within DROP, drop_metric passes single strings, which become one span each, so the evaluation path does not reach the multi-span case either; the PR description says the same. This was a source read; the example scores were not re-run because they do not affect the scope decision. The PR is open and unmerged at head 3ccf9f4, with one non-maintainer comment and no reviews.",
+  "reviewed_at": "2026-12-27T00:56:12Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/168",
+    "https://github.com/openai/simple-evals/pull/168#issuecomment-8096371268",
+    "https://github.com/openai/simple-evals/commit/3ccf9f46d8ec7d097a8e73878b888264efa31637",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/drop_eval.py",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/simple_evals.py"
+  ]
+}

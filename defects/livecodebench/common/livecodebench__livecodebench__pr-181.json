@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "livecodebench__livecodebench__livecodebench__pr-181",
+  "benchmark_name": "livecodebench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "LiveCodeBench loses the timeout reason when an evaluation worker dies, and the resulting record breaks self-repair",
+  "summary": "When a LiveCodeBench code-generation worker hits the global timeout or exits early, the evaluator raises IndexError on an empty metadata list and records a generic error code -5 instead of the real cause. The submission still fails as it should, but the self-repair prompt builder does not accept code -5 and raises an error. The open pull request restores the timeout metadata, but self-repair still fails on these records.",
+  "canonical_source_url": "https://github.com/LiveCodeBench/LiveCodeBench/pull/181",
+  "evidence_urls": [
+    "https://github.com/LiveCodeBench/LiveCodeBench/pull/181",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/compute_code_generation_metrics.py#L29-L53",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/compute_code_generation_metrics.py#L83-L92",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/pass_k_utils.py#L27-L36",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/prompts/self_repair.py#L35-L61",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/runner/base_runner.py#L123-L171",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/README.md#L105-L110",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/c48f2136d1a610a58b46454afcc0c0059d426136/lcb_runner/evaluation/compute_code_generation_metrics.py#L42-L63"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-26T03:08:51Z",
+  "last_reviewed_at": "2026-12-27T00:46:36Z",
+  "decision_note": "When the evaluation worker is killed at the global timeout, or exits before publishing a result, `check_correctness` fills in a failed verdict but still reads `metadata_list[0]` from an empty list ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/compute_code_generation_metrics.py#L29-L53)). The caller catches the IndexError and records `[-2]` with error code -5, `TestRunnerError` ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/compute_code_generation_metrics.py#L83-L92)).\n\nCode-generation pass@k is not affected in the reproduced cases: the submission fails either way, because only positive results count ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/pass_k_utils.py#L27-L36)). The harm is in the documented self-repair scenario ([README](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/README.md#L105-L110)). Its prompt builder handles codes -1 to -4 and raises NotImplementedError for -5 ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/prompts/self_repair.py#L35-L61)). The runner builds every prompt before querying the model and does not catch the error ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/runner/base_runner.py#L123-L171)), so one such record stops the self-repair run.\n\nReproduction in a clean python:3.11 container on the default branch, with one synthetic test and no dataset tasks sampled: a correct program scored 1.0. A program that swallows the per-test timeout and one that calls `os._exit(1)` both returned `[-2]`, the IndexError metadata and code -5, and both made the self-repair prompt builder raise NotImplementedError. The full self-repair runner was not run, since it needs a model; its abort is read from source. The narrower case in the report, a worker exiting between the two list appends, was not reproduced.\n\nThe open PR removes the IndexError: at its head the same programs return `[-1]` with code -3 for the timeout and -5 for the early exit ([PR code](https://github.com/LiveCodeBench/LiveCodeBench/blob/c48f2136d1a610a58b46454afcc0c0059d426136/lcb_runner/evaluation/compute_code_generation_metrics.py#L42-L63)). It does not fully restore self-repair: the prompt builder then raised KeyError('inputs') for the timeout record and still raised NotImplementedError for the early exit.\n\nNo other LiveCodeBench record has this root cause. PR #103 concerns leftover processes and memory use. No maintainer has commented on this thread.\n\nReproduction command\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=2 --memory=2048m python:3.11 bash -s <<'E'\npip -q install numpy tqdm datasets pebble annotated-types anthropic==0.42.0 \"httpx<0.28\"\ngit clone -q https://github.com/LiveCodeBench/LiveCodeBench /w && cd /w && git checkout -q 28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24\ncat > /tmp/r.py <<'P'\nimport json\nfrom lcb_runner.evaluation.compute_code_generation_metrics import codegen_metrics\nfrom lcb_runner.prompts.self_repair import get_check_prompt\nS = {\"input_output\": json.dumps({\"inputs\": [\"1\\n\"], \"outputs\": [\"1\\n\"]})}\nG = {\"correct\": \"print(input())\",\n     \"global_timeout\": \"while True:\\n    try:\\n        while True: pass\\n    except Exception: pass\",\n     \"worker_crash\": \"import os\\nos._exit(1)\"}\nif __name__ == \"__main__\":\n    for name, code in G.items():\n        m, r, md = codegen_metrics([S], [[code]], k_list=[1], num_process_evaluate=1, timeout=6)\n        print(name, m[\"pass@1\"], dict(r), md[0][0])\n        try: print(name, \"repair prompt:\", repr(get_check_prompt(\"q\", r[0][0], md[0][0])))\n        except Exception as e: print(name, \"repair prompt raised\", type(e).__name__)\nP\nPYTHONPATH=/w python /tmp/r.py 2>/dev/null\nE\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "WonderfulClaire",
+    "association": "NONE",
+    "source_url": "https://github.com/LiveCodeBench/LiveCodeBench/pull/181",
+    "reported_at": "2026-12-26T03:08:51Z"
+  },
+  "issue_threads_open": null
+}

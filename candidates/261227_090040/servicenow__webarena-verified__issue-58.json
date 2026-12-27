@@ -1,0 +1,84 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ServiceNow/webarena-verified/issues/58",
+  "repo": "servicenow/webarena-verified",
+  "source_type": "github_issue",
+  "github_number": 58,
+  "title": "Tasks 794-798, 301, 302: the order history check fails when the last history page loaded is ?p=N",
+  "body": "These tasks check a GET of `__SHOPPING__/sales/order/history/` with no query parameters, and the last history load decides (the last page load, for the navigate tasks 301 and 302). The history shows 10 orders a page, newest first, and the customer has 38 orders, so a correct run of 797 (\"my first order ever\") pages to `?p=4` and fails unless it reloads page 1.\n\nTasks: 794-798 (template 191), 301 and 302 (template 180).\n\n797 in my run: ACTION_NOT_ALLOWED_ERROR, as expected, but the check compared `http://localhost:7770/sales/order/history/?p=4` with `__SHOPPING__/sales/order/history/`: \"Checked 1 event(s) but none matched all expected criteria.\" Another run failed the same way on `?p=3`.\n\nReproduce in the folder of [order-history-pager.zip](https://github.com/nk3750/webarena-verified/blob/judge-fault-logs/issue-logs/order-history-pager.zip): `uvx --from webarena-verified==1.2.3 webarena-verified eval-tasks --task-ids 797 --output-dir out-paged --config config.json`\n\nFix: ignore the pager's parameters, e.g. `\"ignored_query_params_patterns\": [\"^p$\", \"^limit$\"]`.\n",
+  "comments": [
+    {
+      "url": "https://github.com/ServiceNow/webarena-verified/issues/58#issuecomment-8084261173",
+      "user": "Yu-xiao404",
+      "author_association": "NONE",
+      "created_at": "2026-12-26T04:12:48Z",
+      "updated_at": "2026-12-26T04:12:48Z",
+      "body": "Thanks @nk3750 for the report, traces and suggested fix. A Codex-assisted reproduction using scripted Chromium navigation confirmed the pagination false negative on task 797. The fixture contained 37 orders in our snapshot rather than 38. Would you prefer pagination bounds matching the storefront, with duplicate and empty query values rejected for these seven tasks, or a more general pagination policy?\n\nA synthetic wrong-order replay still passes. We couldn't capture a fresh browser trace for that case. Should target-order verification be tracked separately?",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/ServiceNow/webarena-verified/issues/58#issuecomment-8098583921",
+      "user": "nk3750",
+      "author_association": "NONE",
+      "created_at": "2026-12-26T17:07:57Z",
+      "updated_at": "2026-12-26T17:07:57Z",
+      "body": "Thanks for reproducing this! I'd prefer storefront-specific bounds just for 301–302 and 794–798. I'd revise my original suggestion: ignoring p and limit unconditionally would also accept invalid pages.\n\nHere's the guard I'd use on the raw query of the deciding GET to `/sales/order/history/`, before URL normalization:\n\n```python\nfrom urllib.parse import parse_qsl\n\ndef valid_history_query(query: str, *, order_count: int,\n                        default_size: int, page_sizes: set[int]) -> bool:\n    if not query:\n        return True\n    try:\n        pairs = parse_qsl(query, keep_blank_values=True,\n                          strict_parsing=True, max_num_fields=2)\n    except ValueError:\n        return False\n    params = dict(pairs)\n    if len(params) != len(pairs) or params.keys() - {\"p\", \"limit\"}:\n        return False\n    sizes = {str(n): n for n in page_sizes if n > 0}\n    size = sizes.get(params[\"limit\"]) if \"limit\" in params else default_size\n    if not size:\n        return False\n    last = max(1, (order_count + size - 1) // size)\n    page = params.get(\"p\", \"1\")\n    return (page.isascii() and page.isdecimal() and not page.startswith(\"0\")\n            and len(page) <= len(str(last)) and int(page) <= last)\n```\n\nUse the fixture's order count, the storefront's allowed page sizes and its default (10). Both 37 and 38 orders give four pages at the default size. Reject the deciding event if the guard fails; don't fall back to an earlier valid request. Only after validation, strip the pager parameters for that comparison and keep the existing method, URL, response and last-event checks intact. No global matcher change.\n\nI ran 36 standalone cases across both counts, including the bare URL, p=4, out-of-range pages, duplicate and empty values, unexpected keys and a changed page size (synthetic sizes 10 and 20). I haven't run this through the full evaluator.\n\nYes, let's track target-order verification separately. Accepting a valid history page fixes the false negative but doesn't prove which order was selected.\n",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-10-20T15:09:54Z",
+  "github_updated_at": "2026-12-26T17:07:57Z",
+  "github_author": "nk3750",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "webarena"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "webarena",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "webarena__servicenow__webarena-verified__issue-58",
+  "task_names": [
+    "301",
+    "302",
+    "794",
+    "795",
+    "796",
+    "797",
+    "798"
+  ],
+  "resolution": "fixing",
+  "defect_title": "WebArena-Verified order-history checks reject correct runs that end on a paginated history page (?p=N)",
+  "summary": "In WebArena-Verified v1.2.3, seven shopping tasks require the last order-history request to be the bare /sales/order/history/ URL. The store splits the customer's orders over four pages, so a run that gives the correct response but last loaded ?p=2, ?p=3 or ?p=4 scores 0 unless it reloads page 1.",
+  "decision_note": "WebArena-Verified describes itself as the verified release of WebArena. Its latest release v1.2.3 and its default branch are the same commit (6473f72), and the seven tasks there expect the bare URL __SHOPPING__/sales/order/history/ with no ignored query parameters. NetworkEventEvaluator picks the last page navigation for the navigate tasks 301 and 302 and the last request with the same path for the mutate tasks 794-798, then compares the full URL including its query.\n\nThe evaluator and the storefront were run directly in containers. All seven named tasks were run against v1.2.3 with the expected agent response and synthetic HAR-style traces. Each output row gives the score for history page 1 only, for pages 1 to 4, and for pages 1 to 4 followed by a reload of page 1. Every task printed [1.0, 0.0, 1.0]. In the failing case the response check passed and the network check failed; for task 797 its message was \"No matching network event found. Checked 1 event(s) but none matched all expected criteria.\", as the issue says.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12-slim bash -s <<'EOF'\npip install -q webarena-verified==1.2.3 2>/dev/null\npython - <<'PY'\nfrom webarena_verified.api import WebArenaVerified\nfrom webarena_verified.types.config import WebArenaVerifiedConfig\nB = \"http://localhost:7770\"\nH = B + \"/sales/order/history/\"\nw = WebArenaVerified(config=WebArenaVerifiedConfig(environments={\"__SHOPPING__\": {\"urls\": [B]}}))\ndef ev(u):\n    return {\"request\": {\"method\": \"GET\", \"url\": u, \"headers\": [{\"name\": \"Accept\", \"value\": \"text/html\"}]},\n            \"response\": {\"status\": 200, \"headers\": [], \"cookies\": [], \"redirectURL\": \"\"}}\npages = [H] + [H + f\"?p={n}\" for n in (2, 3, 4)]\nfor t in (301, 302, 794, 795, 796, 797, 798):\n    nav = t < 400\n    a = {\"task_type\": \"navigate\" if nav else \"mutate\", \"retrieved_data\": None,\n         \"status\": \"NOT_FOUND_ERROR\" if nav else \"ACTION_NOT_ALLOWED_ERROR\"}\n    print(t, [w.evaluate_task(task_id=t, agent_response=a, network_trace=[ev(u) for u in us]).score\n              for us in (pages[:1], pages, pages + [H])])\nPY\nEOF\n```\n\nThe storefront image am1n3e/webarena-verified-shopping:latest was also started and its history pages were read with curl as the task customer:\n\n```bash\ndocker run -d --name shop --platform linux/amd64 am1n3e/webarena-verified-shopping:latest\n# once the store responds\ndocker exec shop curl -sL -H 'X-M2-Customer-Auto-Login: emma.lopez@gmail.com:Password.123' 'http://localhost/sales/order/history/?p=4'\n```\n\nIt lists 37 orders (the issue says 38), 10 a page, and its pager links to ?p=2, ?p=3 and ?p=4. The oldest orders are on ?p=4 (task 797) and the January 2023 orders on ?p=2 (task 796). No order on any page is processing or out of delivery, so confirming NOT_FOUND for tasks 301 and 302 from the list means reading through ?p=4. The orders for tasks 794, 795 and 798 are on page 1, so those tasks fail only when a run also pages through the history.\n\nNo maintainer has commented. Open PR #65 adds a pagination check to the same seven tasks; at its head 6de4373 the pages 1 to 4 trace scored 1.0 on all seven tasks and an out-of-range ?p=99 still scored 0.0. No other WebArena record has this root cause: the two others on tasks 301 and 302 concern the original WebArena's malformed evaluation arrays and its placeholder URL. The missing check of which order was selected, raised in the comments, is a separate claim.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-27T00:22:29Z",
+  "checked_urls": [
+    "https://github.com/ServiceNow/webarena-verified/issues/58",
+    "https://github.com/ServiceNow/webarena-verified/issues/58#issuecomment-8084261173",
+    "https://github.com/ServiceNow/webarena-verified/issues/58#issuecomment-8098583921",
+    "https://github.com/ServiceNow/webarena-verified/pull/65",
+    "https://github.com/ServiceNow/webarena-verified/commit/6de4373c971698093da0f02997ff8d0b21daa036",
+    "https://github.com/ServiceNow/webarena-verified/releases/tag/v1.2.3",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/README.md",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/assets/dataset/webarena-verified.json#L7715-L7750",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/assets/dataset/webarena-verified.json#L23353-L23486",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/src/webarena_verified/core/evaluation/evaluators/network_event_evaluator.py#L62-L76",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/src/webarena_verified/core/evaluation/evaluators/network_event_evaluator.py#L578-L583",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/docs/environments/shopping.md",
+    "https://hub.docker.com/r/am1n3e/webarena-verified-shopping"
+  ]
+}

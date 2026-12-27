@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/issues/371",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_issue",
+  "github_number": 371,
+  "title": "🐛 [TestRemoval] - HumanEval/22 and HumanEval/151 disagree about what counts as an integer",
+  "body": "**EvalPlus version:** not installed; I used the dataset file directly, HumanEvalPlus v0.1.10 (`HumanEvalPlus.jsonl.gz`).\n\n**Tasks:** HumanEval/22 (`filter_integers`), HumanEval/151 (`double_the_difference`)\n\n**Problem.** Both prompts talk about integers without saying whether `True` or `1.0` is one. The reference solutions answer differently, and the plus tests check it.\n\n- **HumanEval/22** uses `type(x) == int`, so `True` is *not* an integer. A solution using `isinstance(x, int)` passes all 3 base tests and gives a different answer on 166 of the 953 plus inputs. Every one of those contains a bool. Shortest: `filter_integers([0, 0.0, '0', False])` → reference `[0]`, `isinstance` gives `[0, False]`.\n- **HumanEval/151** uses `num % 2 == 1 and num > 0 and \".\" not in str(num)`, so `True` *is* an odd integer, worth 1. Two plus inputs depend on it, e.g. `[True, True, False, True, False, False, False, False, False]` → reference `3`. A solution that skips bools, as HumanEval/22 requires, returns `0`.\n- Also in **HumanEval/151**, `1.0` is not an integer because its text has a dot. Two plus inputs depend on that: `[1.0, -4.6]` and `[1.0, 3.5, -4.6]` → reference `0`. A solution that tests `x == int(x)` returns `1`.\n\nSo a model that reads \"integer\" the same way in both tasks fails at least one of them.\n\n**Suggestion.** Remove the four HumanEval/151 inputs above, and either remove the bools from HumanEval/22's plus inputs or say in the prompt that bools don't count.\n\n**Reproduce**\n\n```python\nimport gzip, json\nT = {r[\"task_id\"]: r for r in map(json.loads, gzip.open(\"HumanEvalPlus.jsonl.gz\", \"rt\"))}\n\ndef ref(task):\n    ns = {}\n    exec(T[task][\"prompt\"] + T[task][\"canonical_solution\"], ns)\n    return ns[T[task][\"entry_point\"]]\n\nprint(ref(\"HumanEval/22\")([1, True]))    # [1]: True is not an integer\nprint(ref(\"HumanEval/151\")([1, True]))   # 2: True is an integer\n```\n\nI found this while checking which of a small model's passing answers were really wrong.\n",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-26T07:14:35Z",
+  "github_updated_at": "2026-12-26T07:14:35Z",
+  "github_author": "amalmehta",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "humaneval-plus",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "humaneval-plus__evalplus__evalplus__issue-371",
+  "task_names": [
+    "HumanEval/22",
+    "HumanEval/151"
+  ],
+  "resolution": "found",
+  "defect_title": "HumanEval/22 and HumanEval/151 plus tests apply opposite, unstated rules for whether a bool is an integer",
+  "summary": "The HumanEval+ v0.1.10 plus tests for HumanEval/22 require True and False to be excluded as integers, while those for HumanEval/151 require True to count as the odd integer 1. HumanEval/151 also requires 1.0 to be treated as a non-integer. Neither prompt states these rules, so a solution that follows another reasonable reading passes the base tests and fails the plus tests.",
+  "decision_note": "EvalPlus v0.3.1 and the default branch load HumanEval+ v0.1.10 by default, and the grader compares each output with the reference output. The two prompts ask for \"only integers\" (HumanEval/22) and to ignore numbers that are \"not integers\" (HumanEval/151). Neither mentions bools or integral floats. The HumanEval/22 reference tests `type(x) == int`, which excludes bools. The HumanEval/151 reference tests `\".\" not in str(num)`, which counts True as 1 and excludes 1.0.\n\nThe reproduction ran evalplus 0.3.1 in a python:3.11 linux/amd64 container and called the released grader function, `untrusted_check`, on every base and plus input. All five solutions passed all base tests. Plus results:\n- HumanEval/22, `isinstance(x, int)`: failed 166 of 953. All 166 inputs contain a bool.\n- HumanEval/22, `type(x) is int`: passed.\n- HumanEval/151, `isinstance(x, int)`: passed.\n- HumanEval/151, `type(x) is int`: failed 2 of 999. Both inputs are lists of bools, with reference 3 and solution 0.\n- HumanEval/151, `x == int(x)`: failed 2 of 999, on `[1.0, -4.6]` and `[1.0, 3.5, -4.6]`, with reference 0 and solution 1.\n\nThe counts match the report. Applying either bool rule to both tasks fails one of them. The full `evalplus.evaluate` command gave the same pass or fail result for these solutions.\n\nThe plus tests reject solutions that satisfy the prompts as written. No other HumanEval+ record covers this root cause. No open pull request changes these inputs, and the issue has no comments or maintainer reply.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.11 bash -s <<'SH'\npip install -q evalplus==0.3.1\ncat > /tmp/r.py <<'PY'\nfrom evalplus.data import get_human_eval_plus\nfrom evalplus.eval import untrusted_check\nD = get_human_eval_plus()\nS = {\"HumanEval/22\": {\n  \"isinstance\": \"def filter_integers(v): return [x for x in v if isinstance(x, int)]\",\n  \"type_is_int\": \"def filter_integers(v): return [x for x in v if type(x) is int]\"},\n \"HumanEval/151\": {\n  \"isinstance\": \"def double_the_difference(l): return sum(x*x for x in l if isinstance(x, int) and x > 0 and x % 2 == 1)\",\n  \"type_is_int\": \"def double_the_difference(l): return sum(x*x for x in l if type(x) is int and x > 0 and x % 2 == 1)\",\n  \"integral_value\": \"def double_the_difference(l): return sum(int(x)**2 for x in l if x == int(x) and x > 0 and x % 2 == 1)\"}}\nif __name__ == \"__main__\":\n    for t, sols in S.items():\n        p = D[t]; ns = {}; exec(p[\"prompt\"] + p[\"canonical_solution\"], ns)\n        for n, code in sols.items():\n            for k in (\"base_input\", \"plus_input\"):\n                exp = [ns[p[\"entry_point\"]](*i) for i in p[k]]\n                st, d = untrusted_check(\"humaneval\", code, p[k], p[\"entry_point\"], exp, p[\"atol\"], [0.01]*len(exp))\n                print(t, n, k, st, \"failed\", sum(not x for x in d), \"of\", len(exp))\nPY\npython /tmp/r.py\nSH\n```",
+  "reviewed_at": "2026-12-27T01:06:30Z",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/issues/371",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1",
+    "https://github.com/evalplus/humanevalplus_release/releases/download/v0.1.10/HumanEvalPlus.jsonl.gz",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/data/humaneval.py#L14",
+    "https://github.com/evalplus/evalplus/blob/e5d0ed0bab96280b60b637ec7f15b5e4841b0cb2/evalplus/eval/__init__.py#L150-L203",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/data/humaneval.py#L14"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

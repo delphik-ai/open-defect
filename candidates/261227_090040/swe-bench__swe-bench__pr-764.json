@@ -1,0 +1,39 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/pull/764",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_pr",
+  "github_number": 764,
+  "title": "Keep the run report when a diagnostic log cannot be read",
+  "body": "#### Reference Issues/PRs\n\nFixes #763\n\n#### What does this implement/fix? Explain your changes.\n\nI found that a single unreadable log could prevent `make_run_report` from writing `results.json` after the harness had already read the grades. The infrastructure classification step checked that each log existed, but the read itself could still fail.\n\nI changed `classify_logs` to read each file directly. Missing logs are still skipped quietly. For other I/O errors it logs a warning and continues with the remaining files. This only affects the optional diagnostic logs. The code that reads grades and counts unresolved instances is unchanged.\n\n#### Any other comments?\n\nThe regression uses a directory in place of `test_output.txt` to trigger a read error even when tests run as root. On `02e7a74` it raised `PermissionError` on Windows and no summary was written. With the fix the report keeps the unresolved instance and picks up `container_unavailable` from `run_instance.log`.\n\nI ran the standalone reproduction from #763 and these checks on Windows with Python 3.11.5:\n\n- `pytest -q tests/test_infra_failure.py tests/test_reporting.py tests/test_task_repo.py tests/test_modal_task_repo.py` — 31 passed.\n- Ruff lint and format checks on both files, plus `git diff --check` — passed.\n\nI used local log fixtures. I didn't run a Docker evaluation. Codex assisted with investigation, implementation, testing and drafting this PR.",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/swebench/harness/infra_failure.py b/swebench/harness/infra_failure.py\nindex 33675b541..2acc50065 100644\n--- a/swebench/harness/infra_failure.py\n+++ b/swebench/harness/infra_failure.py\n@@ -15,6 +15,7 @@\n \n from __future__ import annotations\n \n+import logging\n import re\n from pathlib import Path\n \n@@ -77,10 +78,15 @@ def classify_text(text: str) -> tuple[str, str] | None:\n \n \n def classify_logs(*log_paths: str | Path) -> tuple[str, str] | None:\n-    \"\"\"Classify the concatenated contents of whichever log paths exist.\"\"\"\n+    \"\"\"Classify the concatenated contents of the readable logs.\"\"\"\n     chunks = []\n     for log_path in log_paths:\n         path = Path(log_path)\n-        if path.exists():\n+        try:\n             chunks.append(path.read_text(errors=\"replace\"))\n+        except FileNotFoundError:\n+            continue\n+        except OSError as exc:\n+            # Classification is advisory. Keep the grade and try the other logs.\n+            logging.getLogger(__name__).warning(\"Could not read %s: %s\", path, exc)\n     return classify_text(\"\\n\".join(chunks))\ndiff --git a/tests/test_infra_failure.py b/tests/test_infra_failure.py\nindex e254dcb89..1ab7151d6 100644\n--- a/tests/test_infra_failure.py\n+++ b/tests/test_infra_failure.py\n@@ -127,3 +127,22 @@ def test_genuine_failure_is_not_flagged(monkeypatch, tmp_path):\n     assert report[\"unresolved_ids\"] == [instance_id]\n     assert report[\"infra_failure_ids\"] == []\n     assert report[\"ambiguous_failure_ids\"] == []\n+\n+\n+def test_unreadable_log_does_not_block_the_run_report(monkeypatch, tmp_path, caplog):\n+    run_id = \"infra-unreadable\"\n+    predictions, dataset, instance_id = _write_run(\n+        monkeypatch, tmp_path, run_id, GENUINE_TEST_FAILURE\n+    )\n+    log_dir = tmp_path / \"logs\" / run_id / \"gold\" / instance_id\n+    # A directory at the log path forces a real read error even when running as root.\n+    (log_dir / LOG_TEST_OUTPUT).unlink()\n+    (log_dir / LOG_TEST_OUTPUT).mkdir()\n+    (log_dir / LOG_INSTANCE).write_text(\"Cannot connect to the Docker daemon\")\n+\n+    report = json.loads(make_run_report(predictions, dataset, run_id).read_text())\n+\n+    assert report[\"unresolved_ids\"] == [instance_id]\n+    assert report[\"infra_failure_ids\"] == [instance_id]\n+    assert report[\"failure_reasons\"] == {instance_id: \"container_unavailable\"}\n+    assert LOG_TEST_OUTPUT in caplog.text\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-26T13:18:04Z",
+  "github_updated_at": "2026-12-26T13:18:04Z",
+  "github_author": "pengmoubuaixuexi",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "rejected",
+  "audit_level": "L3",
+  "decision_note": "This open pull request proposes the fix for issue #763. The code behavior it changes is real, but it is missing tolerance for a host filesystem fault, not a benchmark defect. L3 reproduction, without Harbor (host-side Python only, so the Harbor preflight was not run): in a python:3.11-slim linux/amd64 container (docker run --rm -it python:3.11-slim bash), swebench==5.0.2 from PyPI and the pull request head (pip install https://github.com/SWE-bench/SWE-bench/archive/8b21b539d3ec08014c492c7df31cc7dda5febc46.tar.gz) were installed in separate virtual environments, and the script from #763 was run with a second, resolved instance added. With test_output.txt readable, and with it missing, both versions wrote the run report with identical resolved ids, unresolved ids and failure reasons. With test_output.txt replaced by a directory, 5.0.2 raised IsADirectoryError and wrote no report, while the pull request head logged a warning and wrote the same report as in the readable case. So the patch does what it says, and it changes nothing for logs that can be read or are absent. The failing state is made by hand: neither the pull request nor #763 names an evaluation run that produced it, and the author states that no Docker evaluation was run. In the source read, the local harness writes test_output.txt and report.json in the same evaluation with ordinary open(..., \"w\") calls, and it reads test_output.txt back to compute the grade before it writes report.json, so a normally graded instance has a readable log. The per-instance grade in report.json is not changed, the error is explicit, and no correct patch is rejected or wrong patch accepted. The claim does not meet the defect definition: the harness runs as written on the files it produces. The thread has no comments or reviews, so there is no maintainer judgment, and the pull request is unmerged. Issue #763, the same claim, was decided the same way. A report of a normal evaluation run that leaves such a log would change this decision.",
+  "reviewed_at": "2026-12-27T01:47:50Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/pull/764",
+    "https://github.com/SWE-bench/SWE-bench/issues/763",
+    "https://github.com/SWE-bench/SWE-bench/commit/8b21b539d3ec08014c492c7df31cc7dda5febc46",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/infra_failure.py#L79-L86",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/reporting.py#L86-L109",
+    "https://github.com/SWE-bench/SWE-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/harness/run_evaluation.py#L366-L413",
+    "https://pypi.org/project/swebench/5.0.2/"
+  ]
+}
