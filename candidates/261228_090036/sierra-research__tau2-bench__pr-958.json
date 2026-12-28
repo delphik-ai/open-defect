@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/958",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 958,
+  "title": "perf: reuse task metrics across trials when building results dataframes",
+  "body": "## Summary\n\n`Results.to_df()` scans the task list from the beginning for every simulation, then counts the same actions and assertions again for every trial. This makes the task lookup cost grow quadratically as a benchmark expands with a fixed number of trials per task.\n\n## Changes Made\n\n- Index the first occurrence of each task ID and calculate task metrics once per observed ID. Both dictionaries live only for the current call, so later edits to a task take effect on the next export.\n- Preserve row order, the first match for duplicate IDs, and the existing exception for a missing task. No new dependencies or changes to saved results.\n\n## Testing\n\n- The interleaved trial regression counted four metric extractions before the patch and two after it. It also checks column values, unused tasks and edits between exports.\n- `python -m pytest -q tests/test_results_format.py tests/test_checkpoint.py` passed 56 tests. Ruff check and format check passed across 709 Python files.\n- Timed five calls per version using the existing test fixture factories, with four empty-message trials per task and tasks in reverse order. Median export times were 26.44 → 8.93 ms for 500 tasks and 79.14 → 18.62 ms for 1,000 tasks. Pandas confirmed identical frames in each comparison. These are local CPU measurements of dataframe construction only.\n\n## Documentation\n\nNo public API or output changes. The lookup behavior is documented inline.\n\n## Checklist\n\n- [ ] Full core test suite (only the two relevant suites were run)\n- [x] Code follows style guidelines (Ruff commands run directly on Windows)\n- [x] New behavior covered by tests\n\nAI disclosure — Codex wrote the patch and tests and ran the local checks.\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/958#issuecomment-8129199470",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-12-27T20:00:15Z",
+      "updated_at": "2026-12-27T20:00:25Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nLocalized performance refactor of in-memory dataframe export with tests locking prior lookup and error behavior; no API or persisted results changes.\n\n**Overview**\nSpeeds up **`Results.to_df()`** by avoiding repeated task scans and **`_task_metrics`** work when many simulations share the same task (e.g. multiple trials).\n\nBefore each row re-walked `self.tasks` and recomputed metrics. The change builds a **first-match task index** and a **per-call `metrics_by_id` cache**, so each distinct `task_id` is resolved and measured once while row order and column values stay the same. Unknown task IDs still raise **`StopIteration`**; caches are not held across calls, so task edits show up on the next export.\n\nTests assert **`_task_metrics` is invoked once per unique task** across interleaved trials, check dataframe columns, and cover the missing-task error path.\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 0412141fef78812ca1a09e7d649c48f8264bc526. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/data_model/simulation.py b/src/tau2/data_model/simulation.py\nindex 834be08833..2fbcc8bf5a 100644\n--- a/src/tau2/data_model/simulation.py\n+++ b/src/tau2/data_model/simulation.py\n@@ -1533,11 +1533,22 @@ def _sim_to_row(sim: \"SimulationRun\", info: \"Info\") -> dict:\n \n     def to_df(self) -> pd.DataFrame:\n         \"\"\"Convert a Results object to a pandas DataFrame.\"\"\"\n+        tasks_by_id = {}\n+        for task in self.tasks:\n+            # Keep the first match, as in the original per-simulation lookup.\n+            tasks_by_id.setdefault(task.id, task)\n+\n+        metrics_by_id = {}\n         rows = []\n         for sim in self.simulations:\n             row = self._sim_to_row(sim, self.info)\n-            task = next(t for t in self.tasks if t.id == sim.task_id)\n-            row.update(self._task_metrics(task))\n+            if sim.task_id not in metrics_by_id:\n+                task = tasks_by_id.get(sim.task_id)\n+                if task is None:\n+                    # Preserve the previous next() lookup's failure for unknown tasks.\n+                    raise StopIteration\n+                metrics_by_id[sim.task_id] = self._task_metrics(task)\n+            row.update(metrics_by_id[sim.task_id])\n             rows.append(row)\n         return pd.DataFrame(rows)\n \ndiff --git a/tests/test_results_format.py b/tests/test_results_format.py\nindex 4d0c1fc6c0..395e5edca1 100644\n--- a/tests/test_results_format.py\n+++ b/tests/test_results_format.py\n@@ -4,6 +4,7 @@\n import json\n import multiprocessing\n from pathlib import Path\n+from unittest.mock import patch\n \n import pytest\n \n@@ -244,6 +245,38 @@ def test_dir_to_json(self, tmp_path, sample_results):\n         assert len(reloaded.simulations) == 2\n \n \n+def test_to_df_reuses_task_metrics_across_trials():\n+    first = _make_task(\"first\")\n+    first.evaluation_criteria.nl_assertions = [\"Confirm the booking\"]\n+    results = Results(\n+        info=_make_info(),\n+        tasks=[first, _make_task(\"second\"), _make_task(\"unused\"), _make_task(\"first\")],\n+        simulations=[\n+            _make_sim(\"second\"),\n+            _make_sim(\"first\"),\n+            _make_sim(\"second\", trial=1),\n+            _make_sim(\"first\", trial=1),\n+        ],\n+    )\n+\n+    with patch.object(Results, \"_task_metrics\", wraps=Results._task_metrics) as metrics:\n+        frame = results.to_df()\n+\n+    assert frame[\"task_id\"].tolist() == [\"second\", \"first\", \"second\", \"first\"]\n+    assert frame[\"trial\"].tolist() == [0, 0, 1, 1]\n+    assert frame[\"task_num_nl_assertions\"].tolist() == [0, 1, 0, 1]\n+    assert metrics.call_count == 2\n+\n+    first.evaluation_criteria.nl_assertions = []\n+    assert results.to_df()[\"task_num_nl_assertions\"].tolist() == [0, 0, 0, 0]\n+\n+\n+def test_to_df_unknown_task(sample_results):\n+    sample_results.simulations.append(_make_sim(\"unknown\"))\n+    with pytest.raises(StopIteration):\n+        sample_results.to_df()\n+\n+\n # ---- Streaming APIs ----\n \n \n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-27T20:00:02Z",
+  "github_updated_at": "2026-12-27T20:00:25Z",
+  "github_author": "linhongyu510",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Performance change, not a benchmark defect report. This open PR (head 0412141f) makes `Results.to_df()` look up each task through an index and compute its metrics once per call, instead of scanning the task list and recounting for every simulation. On the default branch (9daa383b), the existing code repeats that work but selects the same task (the first one with a matching ID) and derives the same column values, so the cost is export time, not a wrong score. The diff keeps the row order, the first match for duplicate IDs and the StopIteration raised for an unknown task ID. It changes only `simulation.py` and a test file, and no task, dataset, policy, tool, user simulator or evaluator file. The author also states that there are no output changes. The thread does not claim that a correct answer is rejected, a wrong one is accepted, a task cannot run, or the agent is given something it should not have. Two correctness reports that involve the same dataframe export, PR #916 (tasks without evaluation criteria) and issue #934 (infrastructure failures counted in pass^k), have different root causes, are separate threads and are not addressed by this diff. No maintainer has commented. The author's timing figures and tests were not rerun, because there is no defect claim for them to decide.",
+  "reviewed_at": "2026-12-28T01:12:16Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/958",
+    "https://github.com/sierra-research/tau2-bench/commit/0412141fef78812ca1a09e7d649c48f8264bc526",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/data_model/simulation.py#L1487-L1542",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/metrics/agent_metrics.py#L129-L165",
+    "https://github.com/sierra-research/tau2-bench/pull/916",
+    "https://github.com/sierra-research/tau2-bench/issues/934"
+  ]
+}

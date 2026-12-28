@@ -25,7 +25,7 @@
     "https://github.com/xlang-ai/OSWorld/issues/298"
   ],
   "audit_level": "L3",
-  "first_reported_at": "2026-12-22T10:35:49Z",
+  "first_reported_at": "2025-08-25T09:33:32Z",
   "last_reviewed_at": "2026-12-23T01:25:12Z",
   "decision_note": "The guest server and its /terminal endpoint are shared OSWorld code. The endpoint supplies the optional terminal observation (require_terminal, off by default) and the vm_terminal_output getter, which one published task uses for grading, the PHP line count task os/4127319a-8b79-4410-b58a-7a151e15f3d7.\n\nThe desktop-env 1.0.3 release (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/server/main.py#L338-L362) first checks that a GNOME Terminal frame is active, then serializes the whole desktop, every application included, only to select the focused terminal from the result. This has two consequences. An error while reading another application stops the loop over applications, and if GNOME Terminal comes later in the list its text is lost and the endpoint returns a null output with HTTP 200. The released controller passes that null on without a retry, and the task's matcher scores null as 0 (https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/general.py#L44-L66), so a correct answer on screen would be rejected. Other open applications also add their full traversal cost to the request. Separately, the handler calls rstrip() on the terminal node's text, which lxml reports as None when the terminal is empty, so an empty focused terminal returns HTTP 500.\n\nMaintainer Timothyxxx wrote and merged PR #982 (commit 9232f12e39d00920e67b6fbfa432e20a94f41c5a). It reads only active GNOME Terminal frames and returns an empty string for an empty terminal.\n\nReproduction (container run with simulated AT-SPI objects and the real Flask handler; no Harbor run). The script runs the upstream regression test against the parent's and the fix's main.py. It also runs a copy in which the unrelated application fails when its state is read. The sed on the loader is needed because the upstream test does not load the helper that the fix removed.\n\n```bash\ndocker run --rm -i python:3.11-bookworm bash -s <<'SH'\ngit clone -q --filter=blob:none https://github.com/xlang-ai/OSWorld /tmp/o && cd /tmp/o\nFIX=9232f12e39d00920e67b6fbfa432e20a94f41c5a; git checkout -q $FIX\npip install -q flask lxml pytest 2>/dev/null\nT=tests/test_calc_accessibility_viewport.py\n# let the test loader also load the helper that the fix removed\nsed -i 's/\"get_accessibility_tree\", \"_active/\"get_accessibility_tree\", \"_has_active_terminal\", \"_active/' $T\n# second copy: the unrelated application fails when its state is read\nsed 's/^    tabs = \\[Widget/    unrelated.getState = None\\n&/' $T > tests/test_broken_app.py\nfor ref in $FIX^ $FIX; do\n  git checkout -q $ref -- desktop_env/server/main.py; echo \"== $ref\"\n  python -m pytest -q -k terminal --tb=short $T tests/test_broken_app.py 2>&1 | grep -E '^E  |^FAILED|passed|failed'\ndone\nSH\n```\n\nObserved: 6 of 8 cases fail on the parent and all 8 pass on the fix. On the parent the unrelated application is traversed, the empty terminal gives HTTP 500, and with the failing application the output is null instead of \"54\". This matches the PR's claim. The same handler taken from the desktop-env-v1.0.3 tag gave the same null output and HTTP 500 in a second probe, and made 251,001 Calc cell lookups for one /terminal request when a simulated sheet with no visible cells in the scanned range was open. No live guest was run, so how often real runs hit these conditions was not measured.\n\nNo other OSWorld record covers /terminal. The records from PR #929 (missing AT-SPI attributes) and issue #185 (Calc viewport scan) concern faults inside the tree serializer that the /accessibility endpoint also uses. This record is about /terminal depending on unrelated applications and mishandling empty text. The record from PR #219 concerns the PHP task's match string. PR #982 references #316, #241 and #298 without claiming to resolve them: #316 asks for run_bash_script output to appear in the terminal, and #241 and #298 report general VM slowdown with no evidence tying them to this endpoint.\n\nThe fix is on the default branch. No release tag contains it yet, and existing guest images need the full server update to receive it.",
   "verdict": "defect",
@@ -34,10 +34,10 @@
   "verdict_at": "2026-12-22T10:41:46Z",
   "delphik_verdict": "defect",
   "reported_by": {
-    "login": "Timothyxxx",
-    "association": "MEMBER",
-    "source_url": "https://github.com/xlang-ai/OSWorld/pull/982",
-    "reported_at": "2026-12-22T10:35:49Z"
+    "login": "Hiroid",
+    "association": "CONTRIBUTOR",
+    "source_url": "https://github.com/xlang-ai/OSWorld/issues/316",
+    "reported_at": "2025-08-25T09:33:32Z"
   },
   "fix": {
     "repo": "xlang-ai/OSWorld",
@@ -143,5 +143,12 @@
       "text": "             \"get_accessibility_tree\"}"
     }
   ],
-  "issue_threads_open": true
+  "issue_threads_open": true,
+  "corroborated_by": [
+    {
+      "login": "Timothyxxx",
+      "source_url": "https://github.com/xlang-ai/OSWorld/pull/982",
+      "reported_at": "2026-12-22T10:35:49Z"
+    }
+  ]
 }

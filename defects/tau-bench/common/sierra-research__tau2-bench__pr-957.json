@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "tau-bench__sierra-research__tau2-bench__pr-957",
+  "benchmark_name": "tau-bench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "Resuming an unseeded τ-bench run repeats completed trials and skews pass^k",
+  "summary": "In τ-bench v2.0.0, a run configured through the Python API with seed=None draws new trial seeds each time it starts. On resume, the shared runner no longer recognizes completed trials, runs them again and saves both results. The duplicate trials change the reported pass^k. Runs with a fixed seed, including the default of 300, resume correctly.",
+  "canonical_source_url": "https://github.com/sierra-research/tau2-bench/pull/957",
+  "evidence_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/957",
+    "https://github.com/sierra-research/tau2-bench/commit/a2c0f0979e76ebcd2af2c6c789b6bddb1ce9edb7",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/data_model/run_config.py#L392-L398",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/cli.py#L189-L194",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/batch.py#L873-L875",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/batch.py#L949-L957",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/runner/checkpoint.py#L238-L244",
+    "https://github.com/sierra-research/tau2-bench/blob/989d3285ae669e49503324bdb9981bf14fccedeb/src/tau2/metrics/agent_metrics.py",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/runner/batch.py#L897-L898",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/runner/batch.py#L974",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/runner/checkpoint.py#L238-L244",
+    "https://github.com/sierra-research/tau2-bench/issues/853"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-27T17:20:43Z",
+  "last_reviewed_at": "2026-12-28T01:11:03Z",
+  "decision_note": "The shared run settings declare seed as Optional[int], so a Python caller can request an unseeded run. The tau2 run command defaults to 300 and only parses integers, so default CLI runs are not affected. For seed=None, prepare_batch draws new trial seeds on every start and skips only cells whose (trial, task, seed) key is in the checkpoint. try_resume builds those keys from the saved seeds, so completed cells normally do not match the new draws. The checkpoint saver uses the same key and therefore keeps the second result. The same code is on the default branch at 9daa383b5fe5.\n\nReproduced in a clean container on airline task 0 with two trials. The run uses the real batch, checkpoint and metric code; only the simulation call is mocked, so no model calls are needed. In the first session trial 0 passes and trial 1 is lost to an outage. The resumed session's new attempts fail. The correct outcome is one resumed call, trials [0, 1] and pass^1 of 1/2.\n\n- v2.0.0, seed=300 (control), JSON and directory checkpoints: one resumed call, trials [0, 1], pass^1 0.5.\n- v2.0.0, seed=None, both formats: two resumed calls, trials [0, 0, 1], pass^1 0.333.\n- Default branch, seed=None, both formats: same failure as v2.0.0.\n- PR #957 head, both seeds and both formats: one resumed call, trials [0, 1], pass^1 0.5.\n\nThis matches the PR's claim. The reproduction uses the upstream runner directly, not Harbor. PR #957 is open and has no maintainer statement. Issue #853 covers a different cause: operational settings in the conditions fingerprint reject a resume.\n\n```sh\ndocker run --rm -i --platform linux/amd64 --cpus 1 --memory 2048m python:3.12-bookworm bash -s <<'SH'\nset -eu\ngit init -q bench\ncd bench\nfor ref in 989d3285ae669e49503324bdb9981bf14fccedeb 9daa383b5fe51615248e320759c86a9e100ba5fa a2c0f0979e76ebcd2af2c6c789b6bddb1ce9edb7; do\ngit fetch -q --depth=1 https://github.com/sierra-research/tau2-bench.git $ref\ngit checkout -q FETCH_HEAD\npip install -q -e . 2>/dev/null\necho \"== $ref\"\nLITELLM_LOCAL_MODEL_COST_MAP=True python - <<'PY'\nimport uuid\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nfrom unittest.mock import patch\nfrom tau2.data_model.simulation import Results, RewardInfo, SimulationRun, TextRunConfig\nfrom tau2.metrics.agent_metrics import compute_metrics\nfrom tau2.runner.batch import run_tasks\nfrom tau2.runner.helpers import get_tasks\n\ntask = get_tasks(\"airline\", task_ids=[\"0\"])[0]\n\ndef session(path, fmt, seed, outcomes):\n    \"\"\"Run two trials; each outcome is a reward, or None for a crashed worker call.\"\"\"\n    calls = []\n    def fake(config, task, *, seed, **kwargs):\n        calls.append(seed)\n        reward = outcomes[len(calls) - 1]\n        if reward is None:\n            raise RuntimeError(\"simulated outage\")\n        return SimulationRun(id=str(uuid.uuid4()), task_id=task.id, seed=seed,\n            start_time=\"2026-01-01T00:00:00\", end_time=\"2026-01-01T00:00:01\", duration=1.0,\n            termination_reason=\"user_stop\", messages=[], reward_info=RewardInfo(reward=reward))\n    config = TextRunConfig(domain=\"airline\", llm_agent=\"openai/gpt-4.1\", llm_user=\"openai/gpt-4.1\",\n        num_trials=2, seed=seed, max_concurrency=1, max_retries=0, auto_resume=True, log_level=\"CRITICAL\")\n    with patch(\"tau2.runner.batch.run_single_task\", fake):\n        run_tasks(config, [task], save_path=path, results_format=fmt, console_display=False)\n    return len(calls)\n\nfor seed in (300, None):\n    for fmt in (\"json\", \"dir\"):\n        with TemporaryDirectory() as d:\n            path = Path(d) / \"run\" / \"results.json\"\n            session(path, fmt, seed, [1.0, None])          # trial 0 passes, trial 1 is lost\n            rerun = session(path, fmt, seed, [0.0, 0.0, 0.0])  # resume; new attempts fail\n            results = Results.load(path)\n            print(\"RESULT\", f\"seed={seed} {fmt}: resumed calls={rerun}, saved trials={sorted(s.trial for s in results.simulations)},\",\n                  f\"pass^k={compute_metrics(results).pass_hat_ks}\")\nPY\ndone\nSH\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Crpdim",
+    "association": "NONE",
+    "source_url": "https://github.com/sierra-research/tau2-bench/pull/957",
+    "reported_at": "2026-12-27T17:20:43Z"
+  },
+  "issue_threads_open": true
+}

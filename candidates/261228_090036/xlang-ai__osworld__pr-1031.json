@@ -1,0 +1,82 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/1031",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 1031,
+  "title": "fix(qwen3vl): run triple_click, hscroll and answer, do not drop them",
+  "body": "### Problem\n\nThe prompt in `mm_agents/qwen3vl_agent.py` describes `triple_click`, `hscroll` and `answer`, but `parse_response` has no branch for them and the `action` enum leaves them out. When the model picks one, the parser returns an empty action list and logs nothing, so the step is spent and the screen does not change. An `answer` does not end the task either.\n\n### Change\n\nThe three actions now do what `parse_base_response` in `mm_agents/qwen/actions.py` already does:\n\n| action | result |\n|---|---|\n| `triple_click` | `pyautogui.tripleClick(x, y)` |\n| `hscroll` | `pyautogui.scroll(pixels)`, as the prompt says (\"mapped to regular scroll\") |\n| `answer` | `DONE` |\n\nThe enum lists them too. That changes the prompt text, so scores from before and after are not strictly comparable. If you want to keep the prompt frozen, I can drop the enum line and leave only the parser.\n\n### Tests\n\nFour cases added to `tests/test_qwen_vl_terminate_status.py`. They fail on main and pass here, and the whole file passes (16 tests, offline). I have not run the benchmark with this change.",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/1031#issuecomment-8096242149",
+      "user": "er-fo",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-26T15:11:48Z",
+      "updated_at": "2026-12-26T15:11:48Z",
+      "body": "@Timothyxxx @hxaxd acceptance points:\n\n- `triple_click` (with and without a coordinate), `hscroll` and `answer` now produce an action instead of an empty list\n- the action enum lists all three, so the prompt text changes\n- the existing tests for the other actions pass unchanged\n\n`tests/test_qwen_vl_terminate_status.py`: 12 passed on main, 16 here. Offline set of UI-TARS checks: 107 passed on main, 111 here. No model or VM run.\n\n#1032, #1033 and #1034 are three more small parser fixes of the same kind. All four merge together without conflicts.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/1031#issuecomment-8124935564",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-27T16:24:23Z",
+      "updated_at": "2026-12-27T16:24:23Z",
+      "body": "Thanks for offering the parser-only version. Please keep the action enum and prompt unchanged in this PR so we can compare runs with the same model input. The three parser branches and the new regression tests look good. I reproduced the four failures on main and all 16 tests pass here.\n\nWe can address the prompt separately, including the line that describes `triple_click` as a simulated double-click while the implementation emits `pyautogui.tripleClick()`.",
+      "maintainer": true
+    },
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/pull/1031#issuecomment-8124990165",
+      "user": "er-fo",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-27T16:27:07Z",
+      "updated_at": "2026-12-27T16:27:07Z",
+      "body": "Done in 983c243: the enum is back to what main has, so the prompt text is unchanged and only the three parser branches and the tests remain. All 16 tests pass here.\n\nI can send the prompt part, with the enum and the `triple_click` line, as a separate PR if you want it.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mm_agents/qwen3vl_agent.py b/mm_agents/qwen3vl_agent.py\nindex 33c07e451..ea0203c47 100644\n--- a/mm_agents/qwen3vl_agent.py\n+++ b/mm_agents/qwen3vl_agent.py\n@@ -433,6 +433,16 @@ def process_tool_call(json_str: str) -> None:\n                         else:\n                             pyautogui_code.append(\"pyautogui.doubleClick()\")\n \n+                    elif action == \"triple_click\":\n+                        if \"coordinate\" in args:\n+                            x, y = args[\"coordinate\"]\n+                            adj_x, adj_y = adjust_coordinates(x, y)\n+                            pyautogui_code.append(\n+                                f\"pyautogui.tripleClick({adj_x}, {adj_y})\"\n+                            )\n+                        else:\n+                            pyautogui_code.append(\"pyautogui.tripleClick()\")\n+\n                     elif action == \"type\":\n                         text = args.get(\"text\", \"\")\n                         lines = text.split(\"\\n\")\n@@ -468,7 +478,7 @@ def process_tool_call(json_str: str) -> None:\n                         else:\n                             pyautogui_code.append(f\"pyautogui.press({keys_str})\")\n \n-                    elif action == \"scroll\":\n+                    elif action in (\"scroll\", \"hscroll\"):\n                         pixels = args.get(\"pixels\", 0)\n                         pyautogui_code.append(f\"pyautogui.scroll({pixels})\")\n \n@@ -484,6 +494,9 @@ def process_tool_call(json_str: str) -> None:\n                         )\n                         pyautogui_code.append(term_code)\n \n+                    elif action == \"answer\":\n+                        pyautogui_code.append(\"DONE\")\n+\n                     elif action == \"mouse_move\":\n                         if \"coordinate\" in args:\n                             x, y = args[\"coordinate\"]\ndiff --git a/tests/test_qwen_vl_terminate_status.py b/tests/test_qwen_vl_terminate_status.py\nindex af6e592ed..3da5db3c2 100644\n--- a/tests/test_qwen_vl_terminate_status.py\n+++ b/tests/test_qwen_vl_terminate_status.py\n@@ -198,6 +198,19 @@ def test_qwen_vl_headerless_tool_calls_cover_sentinels_and_pyautogui_fallback():\n         assert click_instr3 == \"Performing click action\" and click_code3\n \n \n+@pytest.mark.parametrize(\"arguments, expected\", [\n+    ({\"action\": \"triple_click\", \"coordinate\": [500, 500]}, \"pyautogui.tripleClick(960, 540)\"),\n+    ({\"action\": \"triple_click\"}, \"pyautogui.tripleClick()\"),\n+    ({\"action\": \"hscroll\", \"pixels\": -3}, \"pyautogui.scroll(-3)\"),\n+    ({\"action\": \"answer\", \"text\": \"42\"}, \"DONE\"),\n+])\n+def test_qwen3vl_runs_every_action_its_prompt_describes(arguments, expected):\n+    with _isolated_qwen_agents() as (_, Qwen3VLAgent):\n+        call = json.dumps({\"name\": \"computer_use\", \"arguments\": arguments})\n+        response = f\"<tool_call>{call}</tool_call>\"\n+        assert Qwen3VLAgent().parse_response(response, 1920, 1080)[1] == [expected]\n+\n+\n @pytest.mark.parametrize(\"preloaded\", [False, True])\n def test_qwen_parent_package_attributes_are_unchanged(monkeypatch, preloaded):\n     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-26T10:30:58Z",
+  "github_updated_at": "2026-12-27T16:30:17Z",
+  "github_author": "er-fo",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-27T16:30:17Z",
+  "github_merged_at": "2026-12-27T16:30:17Z",
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-1031",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "The prompt of the Qwen3-VL agent shipped with OSWorld describes triple_click, hscroll and answer, but the agent's parser did not handle them. When the model used one, no action ran and nothing was logged, the step was spent, and an answer did not end the episode. Merged PR #1031 adds the three actions to the parser and leaves the prompt unchanged.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/1031",
+    "at": "2026-12-27T16:30:17Z",
+    "login": "Timothyxxx",
+    "quote": null
+  },
+  "decision_note": "PR #1031 is the canonical source of the existing record for this defect, so it stays linked to that record. Since the last review the pull request was merged, on 2026-12-27, as commit 9dc6511f.\n\nBenchmark: Qwen3VLAgent and its runner, scripts/python/run_multienv_qwen3vl.py, are in the OSWorld repository and shipped in the desktop-env-v1.0.3 source release. The parser is shared by every task the agent runs, so the scope is benchmark level.\n\nRoot cause: the agent's system prompt describes triple_click, hscroll and answer, but parse_response had no branch for them and no fallback. Such a call gave an empty action list with no warning, and an answer did not end the episode.\n\nResolution is fixed. The merge adds a parser branch for each of the three actions and four regression test cases. Main at d8fa0799 has the same agent file as the merge commit. The latest release, desktop-env-v1.0.3, still has the defect.\n\nMaintainer judgment is defect. Timothyxxx (MEMBER) wrote that they reproduced the four test failures on main, and then merged the fix.\n\nLimits: at the maintainer's request the merge leaves the prompt unchanged, so the action enum still omits the three names. A model that follows the enum never triggered the fault. How often a model picks these actions, and the effect on scores, was not measured. In 1.0.3 the runner also stops earlier on the reset error of issue #391, so the fault is reachable through it only with the later fix from PR #841.\n\nReproduction: the agent file was run in a python:3.12-bookworm container with the model call replaced by a fixed reply.\n\n- At the 1.0.3 release (9d6f711d) and at the parent of the merge commit (007007cd), triple_click, hscroll and answer each gave [] with no warning.\n- At the merge commit (9dc6511f) and at main d8fa0799, they gave pyautogui.tripleClick(960, 540), pyautogui.scroll(-3) and DONE.\n- The controls double_click, scroll and terminate gave actions at all four commits.\n\nThis matches the claim and the fix. No live model, desktop VM or Harbor run was used, so the Harbor preflight does not apply.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=1 --memory=2048m python:3.12-bookworm bash -s <<'OD_QWEN3VL'\nset -eu\npip -q install pillow openai dashscope backoff requests google-api-core 2>&1 | grep -v notice || true\npython - <<'PY'\nimport io, json, logging, sys, types\nfrom urllib.request import urlopen\nfrom PIL import Image\nsys.modules[\"mm_agents\"] = types.ModuleType(\"mm_agents\")\nsys.modules[\"mm_agents.utils\"] = types.ModuleType(\"mm_agents.utils\")\nbase = \"https://raw.githubusercontent.com/xlang-ai/OSWorld/\"\nbuf = io.BytesIO(); Image.new(\"RGB\", (1920, 1080)).save(buf, format=\"PNG\")\nerrors = []\nclass H(logging.Handler):\n    def emit(self, r):\n        if r.levelno >= logging.WARNING: errors.append(r.getMessage())\nlog = logging.getLogger(\"repro\"); log.setLevel(logging.INFO); log.propagate = False; log.addHandler(H())\nfor sha in [\"9d6f711d234b84cbff1b5199211610baa03b000c\", \"007007cd5a117f2cf61f9f50fc3cef6405096f9e\", \"9dc6511f46a9205f61dd4779588ab8f72c16b712\", \"d8fa07996d58e6d0b88932502716d91b6feb3f6a\"]:\n    def load(path, name):\n        mod = types.ModuleType(name); sys.modules[name] = mod\n        exec(compile(urlopen(base + sha + \"/\" + path).read(), path, \"exec\"), mod.__dict__)\n        return mod\n    load(\"mm_agents/utils/qwen_vl_utils.py\", \"mm_agents.utils.qwen_vl_utils\")\n    m = load(\"mm_agents/qwen3vl_agent.py\", \"mm_agents.qwen3vl_agent\")\n    for args in [{\"action\": \"double_click\", \"coordinate\": [500, 500]}, {\"action\": \"scroll\", \"pixels\": -3},\n                 {\"action\": \"terminate\", \"status\": \"success\"}, {\"action\": \"triple_click\", \"coordinate\": [500, 500]},\n                 {\"action\": \"hscroll\", \"pixels\": -3}, {\"action\": \"answer\", \"text\": \"42\"}]:\n        a = m.Qwen3VLAgent(); a.reset(log); errors.clear(); seen = {}\n        def llm(payload, model):\n            seen[\"system\"] = payload[\"messages\"][0][\"content\"][0][\"text\"]\n            return \"Action: act\\n<tool_call>\\n\" + json.dumps({\"name\": \"computer_use\", \"arguments\": args}) + \"\\n</tool_call>\"\n        a.call_llm = llm\n        actions = a.predict(\"task\", {\"screenshot\": buf.getvalue()})[1]\n        name = args[\"action\"]\n        print(sha[:8], name, \"| described in prompt:\", \"* `%s`\" % name in seen[\"system\"], \"| in enum:\", '\"%s\"' % name in seen[\"system\"].split('\"enum\"')[1].split(\"]\")[0], \"| actions:\", actions, \"| warnings:\", errors, flush=True)\nPY\nOD_QWEN3VL\n```",
+  "reviewed_at": "2026-12-28T00:55:41Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/1031",
+    "https://github.com/xlang-ai/OSWorld/pull/1031#issuecomment-8124935564",
+    "https://github.com/xlang-ai/OSWorld/commit/9dc6511f46a9205f61dd4779588ab8f72c16b712",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/qwen3vl_agent.py#L149-L177",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/qwen3vl_agent.py#L387-L498",
+    "https://github.com/xlang-ai/OSWorld/blob/007007cd5a117f2cf61f9f50fc3cef6405096f9e/mm_agents/qwen3vl_agent.py#L398-L510",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/mm_agents/qwen3vl_agent.py#L436-L498",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/tests/test_qwen_vl_terminate_status.py",
+    "https://github.com/xlang-ai/OSWorld/issues/391",
+    "https://github.com/xlang-ai/OSWorld/pull/841"
+  ]
+}

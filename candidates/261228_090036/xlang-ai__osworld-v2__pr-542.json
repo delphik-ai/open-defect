@@ -1,0 +1,54 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld-V2/pull/542",
+  "repo": "xlang-ai/osworld-v2",
+  "source_type": "github_pr",
+  "github_number": 542,
+  "title": "fix(controller): keep pyautogui import output out of command results",
+  "body": "Fixes #454.\r\n\r\n`execute_python_command` imports `pyautogui` before every command. When that import prints to stdout (python-xlib does this when it finds no xauthority), the text is mixed into the command's output. As a result, `get_vm_file_with_wildcard` reports existing files as no match, and `get_vm_platform` no longer returns `Linux`.\r\n\r\nThis redirects stdout to stderr during the import. I chose this over parsing the last line in the getter, as the issue suggests, because it fixes every caller of `execute_python_command`, and the warning stays available in stderr.\r\n\r\n**Scope:** the same prefix also runs agent actions. Only output printed while importing `pyautogui` moves to stderr. Output written directly by native code is not redirected.\r\n\r\n**Tests:** three new tests run the real guest command locally with a `pyautogui` stub that prints on import. All three fail on `main` and pass here. Full suite: 383 passed (`WEBSITE_HOST_SUFFIX` set to a placeholder). Not run in a live VM or on a Windows guest.\r\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/desktop_env/controllers/python.py b/desktop_env/controllers/python.py\nindex c9d23961..80ff54ff 100644\n--- a/desktop_env/controllers/python.py\n+++ b/desktop_env/controllers/python.py\n@@ -35,7 +35,10 @@\n \"\"\"\n \n PYAUTOGUI_PKGS_PREFIX = (\n-    \"import pyautogui; import time; import platform; \"\n+    # Import-time output goes to stderr so that stdout holds only the command's output.\n+    \"import contextlib, sys\\n\"\n+    \"with contextlib.redirect_stdout(sys.stderr): import pyautogui\\n\"\n+    \"import time; import platform; \"\n     \"pyautogui.FAILSAFE = False; \"\n     \"_osworld_shift_chars = '~!@#$%^&*()_+' + chr(123) + chr(125) + '|:\\\"<>?'; \"\n     \"_osworld_linux_shift_chars = '~!@#$%^&*()_+' + chr(123) + chr(125) + '|:\\\">?'; \"\ndiff --git a/tests/test_guest_import_output.py b/tests/test_guest_import_output.py\nnew file mode 100644\nindex 00000000..debc874a\n--- /dev/null\n+++ b/tests/test_guest_import_output.py\n@@ -0,0 +1,76 @@\n+import json\n+import os\n+import subprocess\n+import sys\n+from pathlib import Path\n+from types import SimpleNamespace\n+\n+import pytest\n+\n+from desktop_env.controllers import python as controller_module\n+from desktop_env.controllers.python import PythonController\n+from desktop_env.evaluators.getters.file import get_vm_file_with_wildcard\n+\n+XAUTH_WARNING = \"Xlib.xauth: warning, no xauthority details available\"\n+\n+\n+@pytest.fixture\n+def controller(tmp_path, monkeypatch):\n+    \"\"\"Run guest commands locally, with a pyautogui stub that prints on import.\"\"\"\n+    stub_dir = tmp_path / \"stub\"\n+    stub_dir.mkdir()\n+    (stub_dir / \"pyautogui.py\").write_text(f\"print({XAUTH_WARNING!r})\\n\")\n+\n+    def post(url, headers, data, timeout):\n+        command = json.loads(data)[\"command\"]\n+        completed = subprocess.run(\n+            [sys.executable, *command[1:]],\n+            capture_output=True,\n+            text=True,\n+            env={**os.environ, \"PYTHONPATH\": str(stub_dir)},\n+            timeout=30,\n+        )\n+        body = {\n+            \"output\": completed.stdout,\n+            \"error\": completed.stderr,\n+            \"returncode\": completed.returncode,\n+        }\n+        return SimpleNamespace(\n+            status_code=200, text=json.dumps(body), json=lambda: body\n+        )\n+\n+    monkeypatch.setattr(controller_module.requests, \"post\", post)\n+    return PythonController(vm_ip=\"guest\", server_port=5000)\n+\n+\n+def test_import_output_goes_to_stderr(controller):\n+    result = controller.execute_python_command(\"print(0)\\nprint(1)\")\n+\n+    assert result[\"returncode\"] == 0\n+    assert result[\"output\"].splitlines() == [\"0\", \"1\"]\n+    assert XAUTH_WARNING in result[\"error\"]\n+\n+\n+def test_vm_platform_ignores_import_output(controller):\n+    expected = subprocess.check_output(\n+        [sys.executable, \"-c\", \"import platform; print(platform.system())\"], text=True\n+    ).strip()\n+\n+    assert controller.get_vm_platform() == expected\n+\n+\n+def test_wildcard_getter_finds_files_despite_import_output(\n+    controller, tmp_path, monkeypatch\n+):\n+    guest = tmp_path / \"guest\"\n+    guest.mkdir()\n+    for name in (\"a.txt\", \"b.txt\"):\n+        (guest / name).write_text(name)\n+    monkeypatch.setattr(controller, \"get_file\", lambda path: Path(path).read_bytes())\n+    env = SimpleNamespace(controller=controller, cache_dir=str(tmp_path / \"cache\"))\n+\n+    [files] = get_vm_file_with_wildcard(\n+        env, {\"path\": [str(guest / \"*.txt\")], \"dest\": [\"report\"], \"multi\": True}\n+    )\n+\n+    assert sorted(Path(f).name for f in files) == [\"a.txt\", \"b.txt\"]\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-27T20:02:55Z",
+  "github_updated_at": "2026-12-27T20:33:50Z",
+  "github_author": "dafu-wu",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld-v2__issue-454",
+  "task_names": [
+    "v2/028"
+  ],
+  "resolution": "fixing",
+  "summary": "When PyAutoGUI's Xlib import prints warnings on the guest's stdout, the OSWorld V2 wildcard getter cannot parse the file list that follows, so task 028 can score zero for correct booking files. This open pull request sends import-time output to stderr, which restores the file list and the platform string.",
+  "decision_note": "This open pull request states that it fixes issue #454, the canonical source of the linked record, and it targets the same root cause: text that PyAutoGUI's Xlib import prints on stdout is mixed into the output of `execute_python_command`, so `get_vm_file_with_wildcard` cannot parse the JSON file list. The canonical record already holds an L3 reproduction in which OSWorld V2.1 task 028 drops from 1.0 to 0.0 for the same submission.\n\nThe default branch (https://github.com/xlang-ai/OSWorld-V2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/controllers/python.py#L37-L45) still imports `pyautogui` with stdout open, and the getter (https://github.com/xlang-ai/OSWorld-V2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/evaluators/getters/file.py#L205-L220) still parses the whole buffer. The pull request head (https://github.com/xlang-ai/OSWorld-V2/commit/3b235567e94241c68a2263468b043d57a4f3e6db) redirects stdout to stderr during that import only.\n\nReproduction in a clean container with real pyautogui 0.9.54 and python-xlib 0.33 on Xvfb, using the command prefix from each revision. With a populated Xauthority file, both revisions return four glob matches and platform `Linux`. With an empty Xauthority file, the default branch output fails JSON parsing and the platform string contains two Xlib warnings before `Linux`; the pull request head returns four matches and `Linux`, with the warnings in stderr. All commands exit 0. This matches the claim. The Harbor preflight does not apply because no Harbor task was run. The official provider VM was not run, so how often the condition occurs there remains unknown. The pull request is not merged and has no maintainer comment or review, so the resolution is fixing.\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.11-slim-bookworm sh -s <<'OD_SCRIPT'\nset -eu\napt-get update -qq\napt-get install -y -qq xvfb xauth libtk8.6 >/dev/null\npip -q install pyautogui==0.9.54 python-xlib==0.33\nxvfb-run -a -s '-screen 0 640x480x24 -ac' python - <<'PY'\nimport ast, json, os, subprocess, sys, tempfile\nfrom urllib.request import urlopen\nd = tempfile.mkdtemp()\nfor n in 'abcd': open(f'{d}/{n}.json', 'w').close()\nempty = d + '/empty-auth'; open(empty, 'w').close()\ngood = os.environ['XAUTHORITY']\nglobcmd = f\"import glob; import json; print(json.dumps(glob.glob('{d}/*.json')))\"\nplatcmd = \"import platform; print(platform.system())\"\nfor label, sha in [('main', 'd1f4b375a118065825e157b940282bcde0af6cd5'), ('pr542', '3b235567e94241c68a2263468b043d57a4f3e6db')]:\n    src = urlopen(f'https://raw.githubusercontent.com/xlang-ai/OSWorld-V2/{sha}/desktop_env/controllers/python.py', timeout=60).read()\n    prefix = next(ast.literal_eval(n.value) for n in ast.parse(src).body if isinstance(n, ast.Assign) and n.targets[0].id == 'PYAUTOGUI_PKGS_PREFIX')\n    for auth_label, auth in [('populated', good), ('empty', empty)]:\n        def run(c):\n            return subprocess.run([sys.executable, '-c', prefix.format(command=c)], capture_output=True, text=True, env={**os.environ, 'XAUTHORITY': auth})\n        g, p = run(globcmd), run(platcmd)\n        try: matches = len(json.loads(g.stdout.strip()))\n        except ValueError as e: matches = f'parse error: {e}'\n        print(label, auth_label, 'rc', g.returncode, p.returncode, '| glob matches:', matches, '| platform:', repr(p.stdout.strip()), '| xauth warning in stderr:', 'Xlib.xauth' in g.stderr, flush=True)\nPY\nOD_SCRIPT\n```",
+  "reviewed_at": "2026-12-28T01:14:33Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld-V2/pull/542",
+    "https://github.com/xlang-ai/OSWorld-V2/issues/454",
+    "https://github.com/xlang-ai/OSWorld-V2/issues/454#issuecomment-5738434677",
+    "https://github.com/xlang-ai/OSWorld-V2/commit/3b235567e94241c68a2263468b043d57a4f3e6db",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/controllers/python.py#L37-L45",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/controllers/python.py#L658-L685",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/controllers/python.py#L1012-L1016",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/d1f4b375a118065825e157b940282bcde0af6cd5/desktop_env/evaluators/getters/file.py#L205-L220",
+    "https://github.com/xlang-ai/OSWorld-V2/blob/3b235567e94241c68a2263468b043d57a4f3e6db/desktop_env/controllers/python.py"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

@@ -1,0 +1,55 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/simple-evals/pull/169",
+  "repo": "openai/simple-evals",
+  "source_type": "github_pr",
+  "github_number": 169,
+  "title": "Batch HealthBench bootstrap means to reduce time and peak memory",
+  "body": "HealthBench computes a bootstrap standard deviation for each aggregated metric. The old implementation converted the input list at each draw, retained 1,000 arrays, then converted each sample back to a list for a scalar mean.\n\nConvert the input once and draw batches of 50 rows. Reduce each row before clipping its mean to [0, 1]. Only the means survive each batch. This keeps the global NumPy random stream and the 1,000 resamples used by the evaluator.\n\n### Validation\n\n- Added a seeded reference test with values outside both clipping bounds and a check on the next random draw. All 4 repository tests passed with pytest --import-mode=importlib from the parent directory.\n- 60 paired runs across five lengths plus 16 integer, boolean and floating-point cases matched for both the statistic and the following random draw.\n- Windows, Python 3.13.14, NumPy 2.5.5. Median milliseconds over 12 alternating runs against 652c89d. Synthetic scores; timings cover only bootstrap_std, excluding model calls.\n\n| Scores | Base | PR | Speedup |\n|---:|---:|---:|---:|\n|50|15.586|0.652|23.89x|\n|500|49.454|2.615|18.91x|\n|5000|409.029|66.936|6.11x|\n\nFor 5,000 scores, a separate tracemalloc run with seed 17 measured 38.50 vs 2.97 MiB peak traced allocations inside the function.\n\n<details><summary>Reproduce from the parent of a checkout named healthbench-perf</summary>\n\n```python\nimport importlib, subprocess, time, statistics, json\nfrom pathlib import Path\nimport numpy as np\nm = importlib.import_module(\"healthbench-perf.healthbench_eval\")\nns = vars(m).copy()\nexec(subprocess.check_output([\"git\",\"-C\",\"healthbench-perf\",\"show\",\"652c89d:healthbench_eval.py\"]),ns)\nfns = [ns[\"_compute_clipped_stats\"],m._compute_clipped_stats]\nresults = {}\nfor n in (1, 7, 50, 500, 5000):\n    xs = np.random.default_rng(7).uniform(-1,1,n).tolist()\n    times = [[],[]]\n    for i in range(12):\n        outputs = []\n        for j in (i%2, 1-i%2):\n            np.random.seed(i)\n            start = time.perf_counter_ns()\n            v = fns[j](xs,\"bootstrap_std\")\n            times[j].append((time.perf_counter_ns()-start)/1e6)\n            outputs.append((v,np.random.random()))\n        assert outputs[0]==outputs[1], (n,i,outputs)\n    a,b = map(statistics.median,times)\n    print(n,round(a,4),round(b,4),round(a/b,2),flush=True)\n    results[n]=times\n```\n</details>\n\nImplemented and tested with Codex, with Claude assisting review.\r\n",
+  "comments": [
+    {
+      "url": "https://github.com/openai/simple-evals/pull/169#issuecomment-8106715176",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-26T23:47:49Z",
+      "updated_at": "2026-12-26T23:47:49Z",
+      "body": "I checked the aggregation path at base `652c89d` and PR head `967bded` using NumPy 2.2.6. I ran `_aggregate_get_clipped_mean()` on five synthetic examples with sparse metrics and one missing top-line score. That produced four bootstrap groups with sample counts of 1, 2, 3, and 4.\n\nFor seeds `0`, `42`, and `2026`, the complete `EvalResult` and NumPy RNG state after aggregation matched exactly. That includes the top-line score, sample counts, bootstrap standard deviations, and example metadata. Each aggregation made 4,000 calls to `np.random.choice` on the base and 80 on the PR, while drawing 1,000 resamples per metric group on both.\n\nA small aggregation-level regression could check that sparse metrics leave the shared RNG in the same state across consecutive groups. This used synthetic data only. I didn’t run HealthBench inference or collect timing measurements.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/openai/simple-evals/pull/169#issuecomment-8112687840",
+      "user": "qi7777777777777-cyber",
+      "author_association": "NONE",
+      "created_at": "2026-12-27T05:17:50Z",
+      "updated_at": "2026-12-27T05:18:47Z",
+      "body": "Thanks @TheOutlandsDev for checking the aggregation path and suggesting this regression. Added in f81ca8b and refined in ed49b07. Five synthetic results with sparse metrics and a missing top-line score produce groups of sizes 2, 4, 1 and 3 in first-seen order. The test compares the score, all metric means, sample counts and bootstrap standard deviations against one unbatched reference stream. It also checks the complete NumPy RNG state after aggregation and restores the original state.\n\nAll five tests passed on both NumPy 2.2.6 and 2.5.5. I checked seeds 0, 42 and 2026 against both the base and optimized aggregators. Locally, the regression caught an extra random draw, sorting groups by name or count, and moving the score group to the end. No model inference was needed.\r\n",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/healthbench_eval.py b/healthbench_eval.py\nindex 858a142b..9c4c463d 100644\n--- a/healthbench_eval.py\n+++ b/healthbench_eval.py\n@@ -229,11 +229,14 @@ def _compute_clipped_stats(\n     elif stat == \"n_samples\":\n         return len(values)\n     elif stat == \"bootstrap_std\":\n-        bootstrap_samples = [np.random.choice(values, len(values)) for _ in range(1000)]\n+        # Bound temporary storage while drawing the same 1000 resamples in row order.\n+        data = np.asarray(values)\n+        batch_size = 50\n         bootstrap_means = [\n-            _compute_clipped_stats(list(s), \"mean\") for s in bootstrap_samples\n+            np.random.choice(data, size=(batch_size, len(data))).mean(axis=1)\n+            for _ in range(1000 // batch_size)\n         ]\n-        return np.std(bootstrap_means)\n+        return np.std(np.clip(np.concatenate(bootstrap_means), 0, 1))\n     else:\n         raise ValueError(f\"Unknown {stat =}\")\n \ndiff --git a/healthbench_eval_test.py b/healthbench_eval_test.py\nindex cbe62dd0..7cd633d3 100644\n--- a/healthbench_eval_test.py\n+++ b/healthbench_eval_test.py\n@@ -1,8 +1,13 @@\n+import numpy as np\n+\n from .healthbench_eval import (\n     RubricItem,\n+    _aggregate_get_clipped_mean,\n+    _compute_clipped_stats,\n     calculate_length_adjusted_score,\n     calculate_score,\n )\n+from .types import SingleEvalResult\n \n \n def test_calculate_score():\n@@ -38,5 +43,55 @@ def test_calculate_length_adjusted_score():\n     ) < 1e-12\n \n \n+def test_bootstrap_std_preserves_clipping_and_random_stream():\n+    values = [-2.0, -0.25, 0.5, 1.0, 3.0]\n+    reference = np.random.RandomState(42)\n+    means = [reference.choice(values, len(values)).mean() for _ in range(1000)]\n+    expected = np.std(np.clip(means, 0, 1))\n+\n+    state = np.random.get_state()\n+    try:\n+        np.random.seed(42)\n+        assert _compute_clipped_stats(values, \"bootstrap_std\") == expected\n+        assert np.random.random() == reference.random()\n+    finally:\n+        np.random.set_state(state)\n+\n+\n+def test_aggregate_sparse_metrics_preserves_shared_random_stream():\n+    results = [\n+        SingleEvalResult(score=0.0, metrics={\"b\": -1.0}),\n+        SingleEvalResult(score=None, metrics={\"a\": 0.5, \"c\": 0.25}),\n+        SingleEvalResult(score=0.5, metrics={\"b\": 2.0}),\n+        SingleEvalResult(score=1.0, metrics={\"c\": 0.75}),\n+        SingleEvalResult(score=0.25, metrics={\"c\": 1.25}),\n+    ]\n+    # First-seen order differs from sorting by name or sample count.\n+    groups = {\n+        \"b\": [-1.0, 2.0],\n+        \"score\": [0.0, 0.5, 1.0, 0.25],\n+        \"a\": [0.5],\n+        \"c\": [0.25, 0.75, 1.25],\n+    }\n+    reference = np.random.RandomState(42)\n+    expected = {}\n+    for name, values in groups.items():\n+        means = [reference.choice(values, len(values)).mean() for _ in range(1000)]\n+        expected[name] = np.clip(np.mean(values), 0, 1)\n+        expected[f\"{name}:n_samples\"] = len(values)\n+        expected[f\"{name}:bootstrap_std\"] = np.std(np.clip(means, 0, 1))\n+\n+    state = np.random.get_state()\n+    try:\n+        np.random.seed(42)\n+        actual = _aggregate_get_clipped_mean(results)\n+        np.testing.assert_equal(np.random.get_state(), reference.get_state())\n+    finally:\n+        np.random.set_state(state)\n+\n+    assert actual.score == expected.pop(\"score\")\n+    assert actual.metrics == expected\n+\n+\n if __name__ == \"__main__\":\n     test_calculate_score()\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-26T17:42:09Z",
+  "github_updated_at": "2026-12-27T05:18:47Z",
+  "github_author": "qi7777777777777-cyber",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "browsecomp",
+    "healthbench",
+    "mmmlu",
+    "simpleqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The thread is about HealthBench: the PR changes only the bootstrap_std branch of _compute_clipped_stats in healthbench_eval.py, plus tests. It is a time and memory optimization and does not claim a wrong result. The current code at 652c89d draws 1,000 resamples, clips each resample mean to [0, 1] and takes the standard deviation; the PR draws the same resamples in batches of 50 and applies the same clipping. The two bootstrap_std code paths, copied into a standalone script and run with NumPy 2.2.6 on uniform(-1, 1) scores (lengths 1, 7, 50, 500 and 5000; seeds 0, 42 and 2026), gave identical values and an identical next random draw in all 15 cases. The headline score uses the separate mean branch, which the PR does not touch. The author reports about 409 ms and 38.5 MiB for 5,000 scores on the current code (not re-measured here), a cost that does not stop the evaluation from running. No correct submission is rejected, no wrong one is accepted, and nothing fails to run, so this is outside benchmark defect scope. Issue 109 questions whether this standard deviation is the right error bar for the published graph; that is a different claim, and this PR does not change the statistic.",
+  "reviewed_at": "2026-12-28T00:56:30Z",
+  "checked_urls": [
+    "https://github.com/openai/simple-evals/pull/169",
+    "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/healthbench_eval.py",
+    "https://github.com/openai/simple-evals/commit/ed49b076fd2bbdf89f38819bda6c91e0874532a4",
+    "https://github.com/openai/simple-evals/issues/109"
+  ]
+}

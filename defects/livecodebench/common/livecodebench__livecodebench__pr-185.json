@@ -1,0 +1,41 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "livecodebench__livecodebench__livecodebench__pr-185",
+  "benchmark_name": "livecodebench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "LiveCodeBench test output prediction cuts multi-line assertions to one line and fails correct answers",
+  "summary": "LiveCodeBench's test output prediction scenario keeps only one line of the model's assertion. A correct answer whose assertion is wrapped over several lines is cut to an incomplete fragment and scored as wrong. An open pull request extracts and scores the complete assertion.",
+  "canonical_source_url": "https://github.com/LiveCodeBench/LiveCodeBench/pull/185",
+  "evidence_urls": [
+    "https://github.com/LiveCodeBench/LiveCodeBench/pull/185",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/utils/extraction_utils.py#L20-L25",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/compute_test_output_prediction_metrics.py#L39-L75",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/runner/scenario_router.py#L97-L106",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/README.md#L120-L125",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/benchmarks/test_output_prediction.py",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/de0000e05bdbc8e1b67925ab200a1de6a29dd520/lcb_runner/utils/extraction_utils.py",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/de0000e05bdbc8e1b67925ab200a1de6a29dd520/lcb_runner/evaluation/compute_test_output_prediction_metrics.py",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/de0000e05bdbc8e1b67925ab200a1de6a29dd520/tests/test_output_prediction.py",
+    "https://huggingface.co/datasets/livecodebench/test_generation/blob/6f3ac40bbecf81eba15899139d279b077f2816fd/test.parquet",
+    "https://github.com/LiveCodeBench/LiveCodeBench/issues/175",
+    "https://github.com/LiveCodeBench/LiveCodeBench/pull/182"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-27T13:43:21Z",
+  "last_reviewed_at": "2026-12-28T01:05:52Z",
+  "decision_note": "LiveCodeBench's test output prediction scenario ([README](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/README.md#L120-L125)) asks the model to complete an assertion. `extract_test_output_code` keeps only the last line that starts with `assert` ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/utils/extraction_utils.py#L20-L25)), and `check_testcase_output` again reduces a multi-line prediction to one line ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/compute_test_output_prediction_metrics.py#L39-L75)). An assertion wrapped over several lines becomes a fragment such as `assert solve([1, 2]) == [`, which does not parse and is scored False.\n\nReproduced in a clean python:3.11 container. The run used all 442 problems of the public test_generation dataset, with synthetic responses built from the reference answers; no model was called.\n\nDefault branch (28fef95):\n- Correct answer on one line: 442 of 442 correct.\n- Same correct answer with the list wrapped over several lines: 0 of 40 correct (the 40 problems whose answer is a non-empty list).\n- Same correct answer with the call arguments wrapped: 0 of 442 correct.\n- The PR's example: pass@1 0.0 and pass@2 0.0.\n\nPR head (de0000e):\n- The same three sets score 442 of 442, 40 of 40 and 442 of 442.\n- A wrapped wrong answer still scores 0 of 442.\n- The PR's example scores pass@1 0.5 and pass@2 1.0.\n- The PR's 6 tests pass; on the default branch 5 of them fail.\n\nThis matches the claim. How often real model responses wrap the assertion was not measured. The PR is open, with no comments or reviews.\n\nNo other record has this root cause. The PR also replaces `eval` with `ast.literal_eval`, the separate concern reported in issue #175. PR #182 concerns backtick handling in the code-generation extractor, a different function.\n\nReproduction command\n\n````bash\ndocker run --rm -i --platform linux/amd64 --cpus=2 --memory=4096m python:3.11 bash -s <<'E'\npip -q install numpy tqdm datasets pebble annotated-types pytest pandas pyarrow 2>/dev/null\ngit clone -q https://github.com/LiveCodeBench/LiveCodeBench /w && cd /w\ngit fetch -q origin pull/185/head:pr185\ncurl -sSL -o /tmp/t.parquet https://huggingface.co/datasets/livecodebench/test_generation/resolve/6f3ac40bbecf81eba15899139d279b077f2816fd/test.parquet\ncat > /tmp/r.py <<'P'\nimport json, pandas as pd\nfrom lcb_runner.utils.extraction_utils import extract_test_output_code as ex\nfrom lcb_runner.evaluation.compute_test_output_prediction_metrics import test_output_metrics\nF = \"```\"\nR = [[\"assert solve([1, 2]) == [\\n    [2, 1],\\n    [1, 2],\\n]\", \"assert solve([1, 2]) == []\"]]\ng = [[ex(f\"{F}python\\n{x}\\n{F}\") for x in R[0]]]\nm, r = test_output_metrics([{\"output\": \"[[2, 1], [1, 2]]\"}], g, k_list=[1, 2])\nprint(\"PR example\", g, r, \"pass@1\", float(m[\"pass@1\"]), \"pass@2\", float(m[\"pass@2\"]))\nd = pd.read_parquet(\"/tmp/t.parquet\")\nS, one, many, arg, ind, wrong = [], [], [], [], [], []\nlists = []\nfor _, q in d.iterrows():\n    t = json.loads(q[\"test\"])[0]\n    v = json.loads(t[\"output\"])\n    a = \", \".join(t[\"input\"].split(\"\\n\")); f = q[\"function_name\"]\n    S.append({\"output\": t[\"output\"]}); lists.append(isinstance(v, list) and len(v) > 0)\n    w = \"[\\n\" + \"\".join(f\"    {x!r},\\n\" for x in v) + \"]\" if lists[-1] else repr(v)\n    wrap = lambda s: [ex(f\"{F}python\\n{s}\\n{F}\")]\n    one.append(wrap(f\"assert {f}({a}) == {v!r}\"))\n    many.append(wrap(f\"assert {f}({a}) == {w}\"))\n    arg.append(wrap(f\"assert {f}(\\n    {a}\\n) == {v!r}\"))\n    wrong.append(wrap(f\"assert {f}({a}) == [\\n    'wrong',\\n]\"))\ndef run(n, G, keep=None):\n    k = [i for i in range(len(S)) if keep is None or keep[i]]\n    m, r = test_output_metrics([S[i] for i in k], [G[i] for i in k], k_list=[1])\n    print(n, \"correct\", sum(x[0][0] for x in r.values()), \"of\", len(k), \"pass@1\", float(m[\"pass@1\"]))\nprint(\"problems\", len(S), \"non-empty list answers\", sum(lists))\nrun(\"one-line answer\", one)\nrun(\"one-line answer, list problems\", one, lists)\nrun(\"wrapped list answer, list problems\", many, lists)\nrun(\"wrapped argument\", arg)\nrun(\"wrapped wrong answer\", wrong)\nP\nfor c in 28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24 pr185; do\n  git checkout -q $c; echo \"== $c $(git rev-parse HEAD)\"; PYTHONPATH=/w python /tmp/r.py 2>&1 | grep -v 'it/s'\ndone\npython -m pytest -q tests/test_output_prediction.py 2>&1 | tail -5\ncp tests/test_output_prediction.py /tmp/; git checkout -q 28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24\nPYTHONPATH=/w python -m pytest -q /tmp/test_output_prediction.py 2>&1 | tail -9\nE\n````",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "linhongyu510",
+    "association": "NONE",
+    "source_url": "https://github.com/LiveCodeBench/LiveCodeBench/pull/185",
+    "reported_at": "2026-12-27T13:43:21Z"
+  },
+  "issue_threads_open": true
+}

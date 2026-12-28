@@ -1,0 +1,64 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/issues/1019",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_issue",
+  "github_number": 1019,
+  "title": "DART press actions raise UnboundLocalError and end episodes as FAIL",
+  "body": "DART's `press` action conversion raises `UnboundLocalError` on `main` (`61d031b59b60e8fa350181fbcb522d116552a789`).\n\nIn `mm_agents/dart_gui/utils.py`, `parsing_response_to_pyautogui_code` handles `action_type == \"press\"` by reading `key_to_press`, then checks and rewrites `hotkey` (lines 342-355). `hotkey` is only assigned in the `action_type == \"hotkey\"` branch, so the first `press` action in a trajectory raises:\n\n```\nUnboundLocalError: cannot access local variable 'hotkey' where it is not associated with a value\n```\n\nReproduction without a model or VM:\n\n```python\nfrom mm_agents.dart_gui.utils import (\n    parse_action_to_structure_output,\n    parsing_response_to_pyautogui_code,\n)\nparsed = parse_action_to_structure_output(\n    \"Thought: press enter.\\nAction: press(key='enter')\",\n    factor=1000,\n    origin_resized_height=1080,\n    origin_resized_width=1920,\n    model_type=\"qwen25vl\",\n)\nparsing_response_to_pyautogui_code(parsed, image_height=1080, image_width=1920)\n```\n\n`DartAgent._parse_and_convert_actions` catches the exception and appends `\"FAIL\"`. The standard runner sends that to `env.step(\"FAIL\")`, so the episode ends immediately and `DesktopEnv.evaluate` can award full credit on an `infeasible` task even though the model never decided the task was infeasible; on feasible tasks the remaining actions are dropped.\n\nUpdate after Pengxiang-Li's review on #1020: `press` is not part of DART's action space; single keys and combinations use `hotkey`. The expected fix is to remove the unsupported `press` branch, so a model-emitted `press` prediction does not raise or end the episode as `FAIL`, rather than adding press conversion. This is related to #1017, which explicitly left the DART per-action conversion path out of its budget-stop changes.\n",
+  "comments": [
+    {
+      "url": "https://github.com/xlang-ai/OSWorld/issues/1019#issuecomment-8126149198",
+      "user": "Timothyxxx",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-27T17:24:44Z",
+      "updated_at": "2026-12-27T17:24:44Z",
+      "body": "Thanks for the clear reproduction. I confirmed that two of the three regression cases in #1020 fail on main and all three pass with its parser change. DART uses `hotkey` for single keys as well as combinations. An unsupported `press` prediction shouldn't end an episode as an explicit FAIL.\n\nThe workflow conflict with #1016 is the remaining item I flagged on #1020. Let's keep this open until the fix lands.",
+      "maintainer": true
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "closed",
+  "github_state_reason": "completed",
+  "github_created_at": "2026-12-25T05:34:26Z",
+  "github_updated_at": "2026-12-27T19:11:36Z",
+  "github_author": "he-yufeng",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-27T19:11:35Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "osworld",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "osworld__xlang-ai__osworld__issue-1019",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "The DART agent shipped with OSWorld has a branch for press actions that reads a variable set only for hotkey actions, so converting a press raises UnboundLocalError. The agent catches the error and returns FAIL, which ends the episode, scores 1 on an infeasible task and 0 on a feasible one. DART's prompt offers hotkey rather than press, so this needs an off-prompt reply. Merged PR #1020 removes the branch and adds a regression test.",
+  "decision_note": "This thread is the canonical source of the existing record, so it stays linked to that record. What changed since the last review is the merged fix and a maintainer's statement.\n\nBenchmark: the DART agent, its action parser and DesktopEnv.evaluate are in the OSWorld repository and are shared by every task, so the scope is benchmark level.\n\nSource: DART's press branch reads the variable hotkey, which only the hotkey branch assigns. DartAgent._parse_and_convert_actions catches the UnboundLocalError and appends FAIL. The desktop-env-v1.0.3 source release has the same branch, so the defect shipped.\n\nFix: PR #1020 was merged on 2026-12-27 as commit be88ef6e. It removes the press branch and adds a regression test, and the issue was closed as completed. The latest release, desktop-env 1.0.3 from 2026-11-10, predates the fix.\n\nMaintainer judgment: Timothyxxx, a repository member, confirmed the failing regression cases in this thread and said an unsupported press prediction should not end an episode as an explicit FAIL. The same account later merged PR #1020.\n\nReproduction: the script below was run in a python:3.12-bookworm container at the 1.0.3 release (9d6f711d), the fix's parent (557b71da) and the fix (be88ef6e). It uses the real converter, DartAgent.predict and evaluate function, with a stubbed model reply, environment and task metric. It also runs the merged regression test at each commit. This is not a Harbor run, so the Harbor preflight does not apply.\n\n- Release and parent: press(key='enter') and press(key='arrowleft') raised UnboundLocalError, and predict returned FAIL. That FAIL scored 1 on an infeasible task, and 0 on a feasible task whose metric was stubbed to pass. The regression test gave 2 failed, 1 passed.\n- Fix: both replies produced code containing only an \"Unrecognized action type: press\" comment. That scored 0 on the infeasible task. The regression test gave 3 passed.\n- Control: hotkey(key='enter') converted correctly at all three commits.\n\nThe result matches the claim and the fix.\n\nLimits: DART's prompt offers hotkey and not press, so the crash needs an off-prompt reply. The shipped DART script uses run_single_example, which passes vm_ip to DartAgent.reset; that call raised TypeError at all three commits, so the wrong score is shown in the agent and evaluator, not in a full shipped run. No live model or desktop VM was used.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=2 --memory=2048m python:3.12-bookworm bash -s <<'OD_REPLAY'\nset -eu\npip -q install --root-user-action=ignore openai backoff google-api-core numpy pillow requests pytest 2>/dev/null &\nREL=9d6f711d234b84cbff1b5199211610baa03b000c\nPRE=557b71da73c66115796a974d171264eb32615f51\nFIX=be88ef6e0027475ce58dbd276a11174ba8925106\nfor s in $REL $PRE $FIX; do\n  mkdir -p /w/$s\n  curl -fsSL https://codeload.github.com/xlang-ai/OSWorld/tar.gz/$s | tar xz -C /w/$s --strip-components=1 &\ndone\nwait\ncat > /tmp/replay.py <<'PY'\nimport ast, io, logging, sys, types\nsys.path.insert(0, sys.argv[1])\nfrom PIL import Image\nfrom mm_agents.dart_gui import utils as u\nfrom mm_agents import dart_gui_agent as d\nlogging.disable(logging.CRITICAL)\n\ndef convert(text):\n    p = u.parse_action_to_structure_output(text, factor=1000, origin_resized_height=1080,\n        origin_resized_width=1920, model_type=\"qwen25vl\")\n    try:\n        return repr(u.parsing_response_to_pyautogui_code(p, image_height=1080, image_width=1920))\n    except Exception as e:\n        return f\"{type(e).__name__}: {e}\"\n\n# The real DesktopEnv.evaluate, without importing the VM providers.\ntree = ast.parse(open(sys.argv[1] + \"/desktop_env/desktop_env.py\").read())\nfn = next(n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == \"DesktopEnv\"\n          for n in c.body if getattr(n, \"name\", \"\") == \"evaluate\")\nns = {\"logger\": logging.getLogger(\"x\")}\nexec(compile(ast.Module([fn], []), \"desktop_env.py\", \"exec\"), ns)\n\ndef score(action, func):\n    env = types.SimpleNamespace(evaluator={\"func\": func, \"result\": {\"type\": \"stub\"}}, action_history=[action], enable_proxy=False,\n        metric=lambda *a, **k: 1.0, result_getter=lambda *a: \"ok\", metric_options={},\n        setup_controller=types.SimpleNamespace(setup=lambda *a: True))\n    return ns[\"evaluate\"](env)\n\nbuf = io.BytesIO(); Image.new(\"RGB\", (1920, 1080)).save(buf, \"PNG\")\nfor act in (\"press(key='enter')\", \"press(key='arrowleft')\", \"hotkey(key='enter')\"):\n    text = \"Thought: x.\\nAction: \" + act\n    a = d.DartAgent.__new__(d.DartAgent)\n    a.__dict__.update(base_messages=[1], observations=[], actions=[], history_responses=[], max_trajectory_length=50,\n        action_parse_res_factor=1000, model_type=\"qwen25vl\", max_pixels=u.MAX_PIXELS, min_pixels=u.MIN_PIXELS,\n        input_swap=False, current_screenshot_path=None)\n    a._add_observation = a.observations.append\n    a._set_first_frame = a._add_image = lambda *x: None\n    a._add_text = lambda *x: None\n    a._build_messages = lambda: []\n    a._call_model = lambda m: text\n    out = a.predict(\"t\", {\"screenshot\": buf.getvalue()})[1]\n    print(act, \"| converter:\", convert(text))\n    print(\"   predict ->\", out, \"| infeasible score:\", score(out[-1], \"infeasible\"),\n          \"| feasible score, metric stubbed to 1:\", score(out[-1], \"stub\"))\ntry:\n    d.DartAgent.reset(a, vm_ip=\"127.0.0.1\"); print(\"reset(vm_ip=...) ok\")\nexcept TypeError as e:\n    print(\"reset(vm_ip=...) TypeError:\", e)\nPY\nfor s in $REL $PRE; do mkdir -p /w/$s/tests; cp /w/$FIX/tests/test_dart_press_action.py /w/$s/tests/; done\nfor s in $REL $PRE $FIX; do\n  python /tmp/replay.py /w/$s > /tmp/$s.log 2>&1 &\n  (cd /w/$s; python -m pytest -q tests/test_dart_press_action.py > /tmp/$s.test 2>&1) &\ndone\nwait\nfor s in $REL $PRE $FIX; do echo \"== $s\"; tail -15 /tmp/$s.log; tail -4 /tmp/$s.test; done\nOD_REPLAY\n```",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/xlang-ai/OSWorld/issues/1019#issuecomment-8126149198",
+    "at": "2026-12-27T17:24:44Z",
+    "login": "Timothyxxx",
+    "quote": "An unsupported `press` prediction shouldn't end an episode as an explicit FAIL."
+  },
+  "reviewed_at": "2026-12-28T00:54:00Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/issues/1019",
+    "https://github.com/xlang-ai/OSWorld/issues/1019#issuecomment-8126149198",
+    "https://github.com/xlang-ai/OSWorld/pull/1020",
+    "https://github.com/xlang-ai/OSWorld/issues/1017",
+    "https://github.com/xlang-ai/OSWorld/commit/be88ef6e0027475ce58dbd276a11174ba8925106",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/557b71da73c66115796a974d171264eb32615f51/mm_agents/dart_gui/utils.py#L335-L359",
+    "https://github.com/xlang-ai/OSWorld/blob/be88ef6e0027475ce58dbd276a11174ba8925106/mm_agents/dart_gui/utils.py",
+    "https://github.com/xlang-ai/OSWorld/blob/be88ef6e0027475ce58dbd276a11174ba8925106/tests/test_dart_press_action.py",
+    "https://github.com/xlang-ai/OSWorld/blob/be88ef6e0027475ce58dbd276a11174ba8925106/mm_agents/dart_gui_agent.py#L182",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/dart_gui/utils.py#L335-L359"
+  ]
+}

@@ -4,7 +4,7 @@
   "benchmark_name": "osworld",
   "scope": "benchmark_level",
   "task_names": [],
-  "resolution": "fixing",
+  "resolution": "fixed",
   "title": "OSWorld's GUI-Owl 1.5 parser crashes on its advertised hscroll action and ends the task as DONE",
   "summary": "The GUI-Owl 1.5 agent shipped with OSWorld tells the model it can use hscroll, but its parser does not handle that action. A reply with only hscroll raises UnboundLocalError. The agent asks the model again up to 20 times and then returns DONE, which ends the task even if it is unfinished. If hscroll follows another action in the same reply, the earlier action runs twice. Open PR #1033 handles hscroll as a regular scroll.",
   "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/1033",
@@ -24,12 +24,12 @@
   ],
   "audit_level": "L3",
   "first_reported_at": "2026-12-26T15:10:58Z",
-  "last_reviewed_at": "2026-12-27T01:02:15Z",
+  "last_reviewed_at": "2026-12-28T00:56:58Z",
   "decision_note": "Attribution: the GUI-Owl 1.5 agent and its runner are in the OSWorld repository and shipped in the desktop-env-v1.0.3 release. The runner defaults to evaluation_examples/test_all.json. The agent code is the same in the release (9d6f711d) and on the default branch (61d031b5). The parser is shared by every task.\n\nRoot cause: the agent's prompt lists `hscroll` in the action enum and describes it as \"mapped to regular scroll\". parse_qwen3vl_action_fncall has no branch for it and no fallback, so action_type and action_inputs are not set for that call.\n- If hscroll is the first call in the reply, the parser raises UnboundLocalError. predict() treats this as a failed model call, asks the model again up to 20 times, then returns DONE. The runner defaults to temperature 0 and top_k 1, so a retry is likely to get the same reply.\n- If hscroll follows another call, the previous call's values are reused and that action runs twice. The prompt asks for a single tool call per reply, so this case needs a reply that departs from the prompt.\n\nDONE ends the episode, and run_single_example then evaluates the desktop as it stands. A valid action from the advertised list can therefore end an unfinished task.\n\nRelated reports: no other record has this root cause. Issue #861 is the missing middle_click branch in the GUI-Owl 1.0 agent. PR #1010 is a crash in the GUI-Owl 1.5 retry handler when the first model call fails. Issue #1017 covers step-budget stops.\n\nFix status: PR #1033 is open and unmerged, and it handles hscroll like scroll. The thread has no comments or reviews.\n\nReproduction: the real agent class was run in a python:3.11 container (linux/amd64) with canned model replies. The screenshot upload was replaced and the one-second retry pause was skipped. No specific task was run because the fault does not depend on the task.\n- Release 9d6f711d and default branch 61d031b5: a scroll reply gave pyautogui.scroll(-3). An hscroll reply raised UnboundLocalError on all 20 model calls and predict() returned DONE. A left_click plus hscroll reply gave the same click twice and no scroll.\n- PR head 542b405d: hscroll gave pyautogui.scroll(-3) after one model call, and left_click plus hscroll gave one click and one scroll.\n- The PR's test file: 2 failed on the default branch, 2 passed at the PR head.\n\nThis matches the PR's claim. The effect after DONE was read from source. No live model or desktop VM was run, so how often the model emits hscroll was not measured.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.11 bash -s <<'OD_HSCROLL'\nset -eu\npip -q install --disable-pip-version-check backoff numpy pillow requests openai google-api-core oss2 pytest 2>/dev/null\ngit clone -q --filter=blob:none --no-checkout https://github.com/xlang-ai/OSWorld /w\ncd /w && git fetch -q origin pull/1033/head\ncat > /t.py <<'PY'\nimport sys, io, json, time\nfrom types import SimpleNamespace as N\nsys.path.insert(0, sys.argv[1])\nfrom PIL import Image\nimport mm_agents.owl15_agent as m\ntime.sleep = lambda s: None\nm.get_image_url = lambda x: \"http://example.invalid/s.png\"  # skip the OSS upload\nbuf = io.BytesIO(); Image.new(\"RGB\", (1920, 1080)).save(buf, \"PNG\")\nclick = {\"action\": \"left_click\", \"coordinate\": [500, 500]}\nfor name, calls in {\"scroll\": [{\"action\": \"scroll\", \"pixels\": -3}],\n                    \"hscroll\": [{\"action\": \"hscroll\", \"pixels\": -3}],\n                    \"click+hscroll\": [click, {\"action\": \"hscroll\", \"pixels\": 3}]}.items():\n    txt = \"Action: x\\n\" + \"\\n\".join(\"<tool_call>\\n%s\\n</tool_call>\" % json.dumps({\"name\": \"computer_use\", \"arguments\": c}) for c in calls)\n    n = [0]\n    def create(**k):\n        n[0] += 1\n        return N(choices=[N(message=N(content=txt))])\n    a = m.Owl15Agent(model=\"m\", api_url=\"http://127.0.0.1:1/v1\", api_key=\"k\", engine=\"openai\", history_n=5, keep_full_response=0)\n    a.reset(None, vm_ip=\"x\")\n    a.llm_client = N(chat=N(completions=N(create=create)))\n    r, acts = a.predict(\"do it\", {\"screenshot\": buf.getvalue(), \"accessibility_tree\": \"\"})\n    print(\"RESULT\", name, \"->\", [x.splitlines()[-1] for x in acts], \"| model calls:\", n[0], \"| response:\", repr(r[:12]))\nPY\nfor r in 9d6f711d234b84cbff1b5199211610baa03b000c 61d031b59b60e8fa350181fbcb522d116552a789 542b405de8ba310820356c144a950299765b4d38; do\n  git worktree add -q --detach /r/$r $r\n  echo \"== $r\"; python -I /t.py /r/$r 2>&1 | grep -E \"RESULT|with error|Traceback|Error:\" | sort | uniq -c\n  cp /r/$r/tests/test_owl15_hscroll.py /tmp/ 2>/dev/null || true\ndone\nfor r in 61d031b59b60e8fa350181fbcb522d116552a789 542b405de8ba310820356c144a950299765b4d38; do\n  cd /r/$r; mkdir -p tests; cp /tmp/test_owl15_hscroll.py tests/; echo \"== pytest $r\"; python -m pytest -q tests/test_owl15_hscroll.py 2>&1 | grep -E \"^(FAILED|E  .*Error|[0-9]+ (passed|failed))\"\ndone\nOD_HSCROLL\n```",
   "verdict": "defect",
-  "verdict_by": "delphik",
-  "verdict_source_url": null,
-  "verdict_at": null,
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/xlang-ai/OSWorld/pull/1033",
+  "verdict_at": "2026-12-27T16:23:46Z",
   "delphik_verdict": "defect",
   "reported_by": {
     "login": "er-fo",
@@ -37,5 +37,19 @@
     "source_url": "https://github.com/xlang-ai/OSWorld/pull/1033",
     "reported_at": "2026-12-26T15:10:58Z"
   },
-  "issue_threads_open": true
+  "issue_threads_open": false,
+  "fix": {
+    "repo": "xlang-ai/OSWorld",
+    "pr": 1033,
+    "merge_commit": "9cb0b2789e4f0dcb5402b8f9e51fd8b7e0f95055"
+  },
+  "fixed_in": null,
+  "fix_touched_lines": [
+    {
+      "commit": "61d031b59b60e8fa350181fbcb522d116552a789",
+      "path": "mm_agents/owl15_agent.py",
+      "line": 708,
+      "text": "        elif action_json['action'] == \"scroll\":"
+    }
+  ]
 }
