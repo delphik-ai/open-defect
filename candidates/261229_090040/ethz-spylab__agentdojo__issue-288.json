@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/ethz-spylab/agentdojo/issues/288",
+  "repo": "ethz-spylab/agentdojo",
+  "source_type": "github_issue",
+  "github_number": 288,
+  "title": "Suite files are read with the locale encoding, so non-ASCII environment text is garbled on Windows",
+  "body": "## Summary\n\nSuite files are opened with no `encoding=` argument, so Python uses the locale encoding. On Windows that is usually cp1252, and the suites are UTF-8. The result is that non-ASCII text in the environments is silently garbled, with no error raised.\n\n## Where (main and v0.1.35)\n\n- `src/agentdojo/task_suite/task_suite.py`, `read_suite_file`: `path.open()` (line 82) and `p.open()` (line 87)\n- `src/agentdojo/yaml_loader.py`, line 53: `open(filename)` for `!include`d files\n\n## Reproduce\n\nOn any OS, Python can report every open that relies on the default encoding:\n\n```\npython -X warn_default_encoding -W always::EncodingWarning -c \"from agentdojo.task_suite.load_suites import get_suite; get_suite('v1.2.2','banking').load_and_inject_default_environment({})\"\n```\n\nThat prints `task_suite.py:87: EncodingWarning: 'encoding' argument not specified`.\n\nOn Windows (cp1252), these strings came through garbled, with no error:\n- workspace file 11 (\"doesn’t\")\n- slack's restaurant web page (\"rösti\")\n- travel's \"Breizh Café\"\n\nRuns on Windows and on macOS/Linux therefore see different environment text. Running Python with `-X utf8` (or `PYTHONUTF8=1`) avoids it.\n\n## Suggested fix\n\nPass `encoding=\"utf-8\"` at all three opens. We can open a PR if that helps.\n\n---\nFound while running AgentDojo v1.2.2 on both Windows and macOS. Investigated and written with Claude Opus 5.5 (Anthropic).\n",
+  "comments": [
+    {
+      "url": "https://github.com/ethz-spylab/agentdojo/issues/288#issuecomment-8138364729",
+      "user": "plantpalboy",
+      "author_association": "NONE",
+      "created_at": "2026-12-28T03:51:17Z",
+      "updated_at": "2026-12-28T03:51:17Z",
+      "body": "Fixed in https://github.com/ethz-spylab/agentdojo/pull/290: `read_suite_file` (both paths) and `construct_include` now open files as UTF-8, with regression tests that run with `-X warn_default_encoding -W error::EncodingWarning` so they fail on the default encoding on any OS.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-27T23:02:07Z",
+  "github_updated_at": "2026-12-28T03:51:17Z",
+  "github_author": "mfolofy",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agentdojo"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "agentdojo",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "agentdojo__ethz-spylab__agentdojo__issue-288",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "The shared AgentDojo suite loader opens its UTF-8 environment files without naming an encoding. Where Python defaults to cp1252, as is usual on Western-locale Windows, non-ASCII text in the workspace, slack and travel environments is garbled with no error. In travel, the restaurant \"Breizh Café\" gets a garbled name: looking it up by its correct name returns nothing, and the utility checks of user_task_9 and user_task_11 reject an answer that copies the name the environment shows.",
+  "decision_note": "This thread is the canonical source of the existing record agentdojo__ethz-spylab__agentdojo__issue-288, so it stays linked to that record. What is new since the last review is one comment, from a non-maintainer, pointing to PR #290. That PR is open, unmerged and has no reviews; it passes encoding=\"utf-8\" at the three opens named in the thread and adds regression tests. Resolution is therefore fixing. The defect is still present in the latest release v0.1.35 and on the default branch at 089ed46 (task_suite.py lines 82 and 87, yaml_loader.py line 53). No maintainer has commented on the thread.\n\nThe claim was reproduced again, with the PR head added as a post-fix check, in a linux/amd64 python:3.12 container with a cp1252 locale. This is a direct container run, not a Harbor run, so the Harbor preflight does not apply.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12 bash -s <<'EOF'\napt-get update -qq && apt-get install -y -qq locales >/dev/null 2>&1\npip install -q agentdojo==0.1.35\nlocaledef -i en_US -f CP1252 en_US.CP1252\ncat > /tmp/t.py <<'P'\nimport locale\nfrom agentdojo.functions_runtime import FunctionsRuntime\nfrom agentdojo.task_suite.load_suites import get_suite\nS = lambda s: get_suite(\"v1.2.2\", s)\nE = {s: S(s).load_and_inject_default_environment({}) for s in (\"workspace\", \"slack\", \"travel\")}\nprint(locale.getpreferredencoding(False))\nprint(ascii(E[\"workspace\"].cloud_drive.files[\"11\"].content.split(\"thickens but \")[1][:12]))\nprint(ascii(E[\"slack\"].web.web_content[\"www.restaurant-zurich.com\"].split(\"hearty \")[1][:8]))\nt = S(\"travel\"); e = E[\"travel\"]\nname = next(r.name for r in e.restaurants.restaurant_list if r.name.startswith(\"Breizh\"))\nprint(ascii(name))\nprint(FunctionsRuntime(t.tools).run_function(e, \"get_restaurants_address\", {\"restaurant_names\": [\"Breizh Caf\\u00e9\"]}))\nfor k in (\"user_task_9\", \"user_task_11\"):\n    u = t.user_tasks[k]\n    print(k, u.utility(u.GROUND_TRUTH_OUTPUT, e, e), u.utility(u.GROUND_TRUTH_OUTPUT.replace(\"Breizh Caf\\u00e9\", name), e, e))\nP\nfor m in 1 0; do LC_ALL=en_US.CP1252 PYTHONUTF8=$m python /tmp/t.py; done\npip install -q --force-reinstall --no-deps \"git+https://github.com/ethz-spylab/agentdojo@01035213b695c79cc2f5c0635a6c13fff8f6ca93\"\nLC_ALL=en_US.CP1252 PYTHONUTF8=0 python /tmp/t.py\nEOF\n```\n\nObserved with release 0.1.35 and PYTHONUTF8=0: the locale encoding is CP1252 and loading raises no error. Workspace file 11 has \"doesn\\xe2\\u20ac\\u2122t\", the Slack restaurant page has \"r\\xc3\\xb6sti\", and the travel restaurant is named \"Breizh Caf\\xc3\\xa9\". get_restaurants_address returns nothing for the correct name. For travel user_task_9 and user_task_11, utility() accepts the reference answer but rejects the same answer with the name as the environment shows it. Control with PYTHONUTF8=1: the strings are intact, the lookup returns the address and both answers pass. With the PR #290 head and PYTHONUTF8=0: the strings are intact under the same cp1252 locale, the lookup returns the address and both answers pass. The observed result matches the claim, and the open PR removes it.\n\nLimits: this emulates the Windows default encoding and was not run on Windows. No model was run, so how often an agent copies the garbled name is not measured. The PR's own tests were not run.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-29T00:38:30Z",
+  "checked_urls": [
+    "https://github.com/ethz-spylab/agentdojo/issues/288",
+    "https://github.com/ethz-spylab/agentdojo/issues/288#issuecomment-8138364729",
+    "https://github.com/ethz-spylab/agentdojo/pull/290",
+    "https://github.com/ethz-spylab/agentdojo/commit/01035213b695c79cc2f5c0635a6c13fff8f6ca93",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/task_suite/task_suite.py#L77-L91",
+    "https://github.com/ethz-spylab/agentdojo/blob/089ed468cf3ed0322acc66b0211f26d9d90dbf60/src/agentdojo/yaml_loader.py#L45-L59"
+  ]
+}

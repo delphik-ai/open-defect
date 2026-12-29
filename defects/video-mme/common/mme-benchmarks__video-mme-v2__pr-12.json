@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "video-mme__mme-benchmarks__video-mme-v2__pr-12",
+  "benchmark_name": "video-mme",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "Video-MME-v2 standalone evaluator names --fps runs as 64-frame runs, so they reuse frames and predictions from a different sampling setting",
+  "summary": "The standalone evaluator samples by --fps when it is set, but names cached frames and the default output file by --nframe, which defaults to 64. An --fps run after a 64-frame run, or after a run at another --fps, therefore silently reads the earlier run's frames, and with the default output name it scores the earlier predictions without running the model.",
+  "canonical_source_url": "https://github.com/MME-Benchmarks/Video-MME-v2/pull/12",
+  "evidence_urls": [
+    "https://github.com/MME-Benchmarks/Video-MME-v2/pull/12",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/commit/49dbc8a734c88167f5cc0092589467d2d8e51f44",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/blob/6541dad59a8a9decb43cc72f899852bdd43e8391/evaluation/test_video_mme_v2.py#L61-L100",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/blob/6541dad59a8a9decb43cc72f899852bdd43e8391/evaluation/test_video_mme_v2.py#L449-L454",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/blob/6541dad59a8a9decb43cc72f899852bdd43e8391/evaluation/test_video_mme_v2.py#L489-L511",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/blob/6541dad59a8a9decb43cc72f899852bdd43e8391/README.md#L243-L317",
+    "https://github.com/MME-Benchmarks/Video-MME-v2/commit/013b6c92f1c4b37b9a020c71fd709614d3a7d279",
+    "https://huggingface.co/datasets/MME-Benchmarks/Video-MME-v2/blob/main/test.parquet"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-28T09:28:04Z",
+  "last_reviewed_at": "2026-12-29T01:06:05Z",
+  "decision_note": "Video-MME-v2 is the current release line of this benchmark, and the script is its official standalone evaluator, documented in the README. The README says --fps overrides --nframe when it is positive, and the frame sampler does that. The cached-frame file names and the default output name instead use --nframe whenever it is positive, and --nframe defaults to 64. So every --fps run that leaves --nframe at its default is named as a 64-frame run, and two different --fps values also share names. The naming code has been there since the first evaluation script commit (013b6c9) and is unchanged at 6541dad.\n\nReproduced in a clean python:3.11-slim container, with the unmodified script, a synthetic 60 s video whose gray level is the frame number, and the public test.parquet. No model inference was run; torch is stubbed and transformers is disabled.\n- Frames at 6541dad: after 64-frame sampling, --fps 1 requested frames 0, 4, 8, 12, 16, 20 but was given the cached JPEGs of the 64-frame run (requested as 3, 7, 11, 14, 18, 22), under the same frame_n64_* names. --fps 0.5 was given the same JPEGs. Decoded gray levels sit about 3 below the frame number because of video encoding.\n- Predictions at 6541dad: with a finished 64-frame output of 3,200 predictions in the working directory, a run with --fps 1 loaded all 3,200, printed 'All predictions already done, skipping to evaluation.' and scored them as its own result.\n- At the pull request head (49dbc8a), the names follow --fps, each run gets its own frames, and the --fps 1 run goes on to load the model instead of reusing the 64-frame predictions.\n\nLimits: this needs an earlier run with another sampling setting that left files in the same frame cache directory (default /tmp/videommev2_frames) or the same output location. A first run with clean directories, --nframe 0 with --fps, and 64-frame runs that never share files with an --fps run are not affected. A separate --output avoids the prediction reuse but not the frame reuse. This benchmark has no Harbor tasks; the script was run directly. No maintainer has replied. The fix pull request is open. No other video-mme record has this root cause (issue 3 is subtitle repetition, issue 10 is a wrong video, issue 11 is answer extraction).\n\nReproduction command:\n\n```bash\ndocker run --rm -i python:3.11-slim bash -s <<'E'\npip install -q numpy pandas pyarrow pillow tqdm decord opencv-python-headless; cd /tmp; cat > r.py <<'P'\nimport sys,types,os,urllib.request as u\nsys.modules['torch']=types.ModuleType('torch'); sys.modules['transformers']=None\nimport numpy as np,cv2,pandas as pd\nfrom PIL import Image\ns=sys.argv[1]; os.makedirs(s); os.chdir(s); sys.path.insert(0,'.')\nu.urlretrieve(f'https://raw.githubusercontent.com/MME-Benchmarks/Video-MME-v2/{s}/evaluation/test_video_mme_v2.py','t.py')\nu.urlretrieve('https://huggingface.co/datasets/MME-Benchmarks/Video-MME-v2/resolve/main/test.parquet','q.parquet')\nimport t\nw=cv2.VideoWriter('clip.mp4',cv2.VideoWriter_fourcc(*'mp4v'),4,(64,64))\nfor i in range(240): w.write(np.full((64,64,3),i,np.uint8))  # 60 s at 4 fps, gray level = frame number\nw.release()\nfor fps in (-1,1.0,0.5):\n    p,idx,_=t.extract_frames('clip.mp4',nframe=64,fps=fps,cache_dir='c')\n    print('fps',fps,os.path.basename(p[1]),'requested',idx[:6],'got',[round(np.asarray(Image.open(x)).mean()) for x in p[:6]])\nd=pd.read_parquet('q.parquet'); d=d.assign(index=range(len(d)))\nt._save_results(d,dict(enumerate(d.answer)),'Video-MME-v2_m_64frame.tsv')  # a finished 64-frame run\nsys.argv=['t','--model','m','--parquet','q.parquet','--fps','1']\ntry: t.main()\nexcept ImportError as e: print('starts inference:',e)\nP\nA=6541dad59a8a9decb43cc72f899852bdd43e8391; B=49dbc8a734c88167f5cc0092589467d2d8e51f44\nfor s in $A $B; do python r.py $s >$s.log 2>&1 & done; wait\nfor s in $A $B; do echo \"== $s\"; grep -E '^(fps|Resuming|All|Simple|starts|Trace|[A-Za-z]*Error)' $s.log; done\nE\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "anticipate218",
+    "association": "NONE",
+    "source_url": "https://github.com/MME-Benchmarks/Video-MME-v2/pull/12",
+    "reported_at": "2026-12-28T09:28:04Z"
+  },
+  "issue_threads_open": null
+}

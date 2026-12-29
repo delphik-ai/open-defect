@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "terminal-bench-3-4__harbor-framework__terminal-bench__pr-3125",
+  "benchmark_name": "terminal-bench-3-4",
+  "scope": "task_specific",
+  "task_names": [
+    "medical-claims-processing"
+  ],
+  "resolution": "fixing",
+  "title": "The medical-claims-processing reseed endpoint silently deletes claim decisions that were already submitted",
+  "summary": "The medical-claims-processing instructions tell agents to call POST /api/admin/reseed to rerun flag generation after changing the engine. The endpoint deletes the whole workspace database, including decisions already submitted, and returns only a success status. The next submission then overwrites the exported decisions file with just the decisions made since the reseed. An agent that submits correct decisions, reseeds and submits another case scores 0. Terminal-Bench 3.0, 4.0 and 4.1 all ship this behavior. Open PR #3125 keeps the decisions across a reseed.",
+  "canonical_source_url": "https://github.com/harbor-framework/terminal-bench/pull/3125",
+  "evidence_urls": [
+    "https://github.com/harbor-framework/terminal-bench/pull/3125",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/medical-claims-processing/environment/workspace/backend/db/seed.py#L56-L61",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/medical-claims-processing/environment/workspace/backend/api/routes.py#L124-L215",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/medical-claims-processing/environment/workspace/backend/api/routes.py#L274-L279",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/medical-claims-processing/instruction.md",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/medical-claims-processing/tests/checks.py#L153-L169",
+    "https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/medical-claims-processing/solution/oracle.py",
+    "https://github.com/harbor-framework/terminal-bench/blob/2b0442c3c583b710ca8da14c8e601b99f2f1f244/tasks/medical-claims-processing/environment/workspace/backend/db/seed.py#L56-L61",
+    "https://github.com/harbor-framework/terminal-bench/blob/452bf305c6daa62fc59061d22133a7cbc7c1572e/tasks/medical-claims-processing/environment/workspace/backend/db/seed.py#L56-L61",
+    "https://github.com/harbor-framework/terminal-bench/blob/9b10a685411bc3ec1cd0c6e1d4f3d3842b50c189/tasks/medical-claims-processing/environment/workspace/backend/db/seed.py#L56-L61",
+    "https://github.com/harbor-framework/terminal-bench/commit/02fd17b326b999cd2baecb20658d3acf8a15a4a2"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-28T18:15:46Z",
+  "last_reviewed_at": "2026-12-29T01:38:20Z",
+  "decision_note": "The PR changes tasks/medical-claims-processing, which is in the Terminal-Bench 3/4 set. The database deletion in seed_data() is the same at the v3.0.0, v4.0.0 and v4.1.0 tags, and the task directory on the default branch (9b10a68) is identical to v4.1.0.\n\nSource at v4.1.0: seed_data() unlinks the SQLite file, which also holds the decisions and line_decisions tables. The reseed endpoint only calls seed_data() and returns {\"status\": \"reseeded\"}. submit_decision rewrites /shared/decisions.json from the database after every submission, and the verifier grades that file. The instruction describes reseed as the way to \"rerun flag generation\" and does not say that it removes submitted decisions.\n\nReproduction: the shipped workspace backend and the task's own verifier (tests/test.sh, harbor-rewardkit 0.2.4) were run directly in a python:3.13-slim container, with the oracle's fixed engine installed and the ground-truth decisions submitted through the API. This was not a Harbor run. Results at v4.1.0:\n- All 10 R-* cases submitted: 116 lines exported, reward 1.\n- Reseed after that: the API lists 0 decisions, but the exported file is unchanged, so reward stays 1.\n- R-010 submitted again after the reseed: only 1 case (7 lines) exported, reward 0, with R-001 to R-009 failing.\n- 9 cases submitted, reseed, then the 10th: only 1 case exported, reward 0.\nAt the PR head (02fd17b) the same four steps all give reward 1. The observed result matches the PR's description.\n\nA shorter command that shows the data loss at v4.1.0, using placeholder decisions and no grading:\n\n```bash\ndocker run --rm -i python:3.13-slim bash -s <<'EOF'\napt-get update -qq && apt-get install -y -qq git >/dev/null 2>&1\ngit clone -q --depth 1 -b v4.1.0 https://github.com/harbor-framework/terminal-bench /tb\npip install -q fastapi==0.115.6 uvicorn==0.34.0 sqlalchemy==2.0.36 pydantic==2.10.4 httpx\nW=/tb/tasks/medical-claims-processing/environment/workspace; mkdir -p /shared/engine; cp -r $W/shared_seed/* /shared/; cp $W/engine_buggy.py /shared/engine/engine.py\ncd $W/backend; export SHARED_DIR=/shared DATA_DIR=$W/data PYTHONPATH=/shared/engine:$W/backend\npython -c 'import json\nfrom fastapi.testclient import TestClient\nfrom api.main import app\nwith TestClient(app) as c:\n    def sub(i): c.post(f\"/api/cases/{i}/decision\", json={\"overall_decision\":\"rejection\",\"line_decisions\":[{\"pos\":1,\"decision\":\"reject\",\"amount_reimbursed\":0}]}).raise_for_status()\n    n=lambda: (len(c.get(\"/api/decisions\").json()), len(json.load(open(\"/shared/decisions.json\"))))\n    [sub(i) for i in range(12,21)]; print(\"9 submitted\", n())\n    print(c.post(\"/api/admin/reseed\").json(), n())\n    sub(21); print(\"10th submitted\", n())'\nEOF\n```\n\nIt prints (decisions in the API, cases in the exported file): 9 submitted (9, 9); after reseed (0, 9); 10th submitted (1, 1).\n\nLimits: the loss affects the score only when something is submitted after the reseed. An agent that finishes the engine first, as the oracle does, is not affected, and GET /api/decisions shows the loss to an agent that checks it. It is still a defect because correct submissions made through the documented API are dropped without warning and the run is graded as wrong.\n\nNo other medical-claims-processing record has this root cause. The PR is open and unmerged with no maintainer comment or review.",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "kkkyr1e",
+    "association": "CONTRIBUTOR",
+    "source_url": "https://github.com/harbor-framework/terminal-bench/pull/3125",
+    "reported_at": "2026-12-28T18:15:46Z"
+  },
+  "issue_threads_open": null
+}

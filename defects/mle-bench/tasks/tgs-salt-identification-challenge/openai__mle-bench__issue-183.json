@@ -1,0 +1,50 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mle-bench__openai__mle-bench__issue-183",
+  "benchmark_name": "mle-bench",
+  "scope": "task_specific",
+  "task_names": [
+    "tgs-salt-identification-challenge"
+  ],
+  "resolution": "fixing",
+  "title": "tgs-salt-identification-challenge grader scores an empty mask as a full-image mask, giving credit for missed salt when salt covers more than half the image",
+  "summary": "The tgs-salt-identification-challenge grader gives credit to an empty predicted mask when the true mask covers more than half the image. iou_metric has no early return for an empty prediction against a non-empty truth, so the all-zero mask goes through np.histogram with two bins. numpy places the constant value 0 in the upper (foreground) bin, and the prediction is treated as covering the whole image; its IoU becomes the salt fraction. The task description defines IoU as intersection over union, so the score should be 0. On the 4,000 labelled Kaggle training masks, from which MLE-bench draws its test set, 931 of 2,438 salt images give credit for an empty mask and 163 give full credit. An all-empty submission over those rows scores 0.523 instead of 0.391. PR #184 adds the missing check and is open.",
+  "canonical_source_url": "https://github.com/openai/mle-bench/issues/183",
+  "evidence_urls": [
+    "https://github.com/openai/mle-bench/issues/183",
+    "https://github.com/openai/mle-bench/pull/184",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/tgs-salt-identification-challenge/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/tgs-salt-identification-challenge/prepare.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/tgs-salt-identification-challenge/description.md",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/tgs-salt-identification-challenge/checksums.yaml",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/utils.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/splits/split75.txt",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/splits/medium.txt",
+    "https://github.com/openai/mle-bench/commit/a0e3b23ac1cdab36de3ee903104f119f05880d6b",
+    "https://github.com/openai/mle-bench/commit/43ff59fc570ab4e63a8021dc37edc39f55a61a11",
+    "https://github.com/ybabakhin/kaggle_salt_bes_phalanx/blob/2f81d4dd8d50a01579e5f7650259dde92c5c3b8d/data/train.csv"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-28T19:13:18Z",
+  "last_reviewed_at": "2026-12-29T01:42:35Z",
+  "decision_note": "openai/mle-bench holds only MLE-bench, and tgs-salt-identification-challenge is a current task (listed in experiments/splits/split75.txt and medium.txt). No other mle-bench record covers this task or this root cause. PR #184, by the same author, is the proposed fix for this issue.\n\nSource: at HEAD 3f3a50b15ed3a7362562dd3153bae373dde8f4d5, iou_metric returns early only when the true mask is empty. The task's files have not changed since the initial commit a0e3b23ac1cdab36de3ee903104f119f05880d6b. The grader accepts blank rle_mask values (fillna and rle_decode turn them into an empty mask), so a normal submission reaches this path.\n\nThe reporter has author association NONE, and neither the issue nor PR #184 has a comment or review. The claim is about the grader function, so it was called directly, without a Harbor run. mlebench.grade_helpers and mlebench.utils were stubbed; grade.py and the competition utilities are the repository's own files, at HEAD and at PR #184 head 43ff59fc570ab4e63a8021dc37edc39f55a61a11.\n\nCommand, with the script below saved as repro.py (also run with numpy==2.1.3, same results):\n\n```bash\ndocker run --rm -i python:3.11-slim sh -c 'pip install -q numpy==1.26.4 pandas==2.2.3 scikit-learn==1.5.2 scipy==1.14.1 && python -' < repro.py\n```\n\nObserved, matching the claim:\n- Full true mask against an empty prediction, as in the issue: 1.0 at HEAD, 0.0 with PR #184.\n- Kaggle train.csv, 4,000 rows: 1,562 without salt, 2,438 with salt. An empty mask gets credit on 931 salt images (salt fraction from 0.5002 up) and a full 1.0 on 163. No mask in this file covers the entire image; the highest fraction is 0.9999.\n- grade() of an all-empty submission on those rows: 0.522825 at HEAD, 0.3905 with PR #184. Submitting the true masks scores 1.0 with both.\n- Over 2,000 random 1,000-row samples (the size of the task's test set), the all-empty score is inflated by 0.106 to 0.161, mean 0.132.\n\nLimits: train.csv came from a public copy of the Kaggle file, not from Kaggle. Running the task's split on it gave a test.csv whose MD5 differs from checksums.yaml, so the exact official test rows were not reproduced and the figures above are for the full labelled set and random samples of it. A full check would need the Kaggle competition download. The effect on submissions other than all-empty ones was not measured.\n\nThe defect is present at HEAD and PR #184 is open and unmerged.\n\nrepro.py:\n\n```python\nimport sys,types,logging,urllib.request,warnings,io\nwarnings.filterwarnings(\"ignore\")\nimport numpy as np,pandas as pd\nR=\"https://raw.githubusercontent.com/openai/mle-bench/\"\nB=\"3f3a50b15ed3a7362562dd3153bae373dde8f4d5\"\nget=lambda u:urllib.request.urlopen(u).read().decode()\ndef mod(n,**k):\n    m=types.ModuleType(n);m.__dict__.update(k);sys.modules[n]=m;return m\nmod(\"mlebench\");mod(\"mlebench.competitions\")\nmod(\"mlebench.grade_helpers\",InvalidSubmissionError=type(\"InvalidSubmissionError\",(Exception,),{}))\nmod(\"mlebench.utils\",get_logger=logging.getLogger)\nu=mod(\"mlebench.competitions.utils\");exec(get(R+B+\"/mlebench/competitions/utils.py\"),u.__dict__)\nP=\"/mlebench/competitions/tgs-salt-identification-challenge/grade.py\"\ndef load(c):\n    d={};exec(get(R+c+P),d);return d\nold=load(B);new=load(\"43ff59fc570ab4e63a8021dc37edc39f55a61a11\")\nprint(\"numpy\",np.__version__)\nprint(\"issue script: HEAD\",old[\"iou_metric\"](np.ones((101,101),bool),np.zeros((101,101),bool)),\"PR184\",new[\"iou_metric\"](np.ones((101,101),bool),np.zeros((101,101),bool)))\nt=pd.read_csv(io.StringIO(get(\"https://raw.githubusercontent.com/ybabakhin/kaggle_salt_bes_phalanx/2f81d4dd8d50a01579e5f7650259dde92c5c3b8d/data/train.csv\")))\ne=t.assign(rle_mask=\"\")\nprint(\"all 4000: HEAD grade(empty)\",old[\"grade\"](e,t),\"PR184\",new[\"grade\"](e,t),\"HEAD truth\",old[\"grade\"](t,t),\"PR184 truth\",new[\"grade\"](t,t))\nT=[u.rle_decode(r,height=101,width=101) for r in t.rle_mask.fillna(\"\")]\nz=np.zeros((101,101),bool);s=np.array([old[\"iou_metric\"](x,z) for x in T]);c=np.array([new[\"iou_metric\"](x,z) for x in T]);f=np.array([x.mean() for x in T])\nprint(\"no salt\",(f==0).sum(),\"salt\",(f>0).sum(),\"credited\",((s>0)&(f>0)).sum(),\"full credit\",((s==1)&(f>0)).sum(),\"max frac\",f.max(),\"min credited frac\",f[(s>0)&(f>0)].min())\nrng=np.random.default_rng(0);d=[(lambda i:s[i].mean()-c[i].mean())(rng.choice(4000,1000,False)) for _ in range(2000)]\nprint(\"inflation over 2000 random 1000-row samples min/mean/max\",min(d),np.mean(d),max(d))\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "alibb007",
+    "association": "NONE",
+    "source_url": "https://github.com/openai/mle-bench/issues/183",
+    "reported_at": "2026-12-28T19:13:18Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "alibb007",
+      "source_url": "https://github.com/openai/mle-bench/pull/184",
+      "reported_at": "2026-12-28T19:13:21Z"
+    }
+  ],
+  "issue_threads_open": true
+}

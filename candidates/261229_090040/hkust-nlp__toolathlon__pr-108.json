@@ -1,0 +1,56 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/hkust-nlp/Toolathlon/pull/108",
+  "repo": "hkust-nlp/toolathlon",
+  "source_type": "github_pr",
+  "github_number": 108,
+  "title": "fix(experiments-recordings): keep the best score across overlapping runs",
+  "body": "I reproduced the scoring issue in [#98, section 3.2](https://github.com/hkust-nlp/Toolathlon/issues/98#issuecomment-6263679036). When two runs share a name, a lower score from the second history can overwrite a higher score at the same step. Reversing the histories then changes which Notion answers the grader accepts.\r\n\r\nI kept the maximum for each benchmark at each step across the combined histories. Each available benchmark still counts once in the step average. This change only covers aggregation.\r\n\r\nIn the regression test, the original grader returned an ArcAgI1 maximum of 0.5 and chose step 20 in one order. Both orders now return 0.75 and choose step 10 with an average of 0.625.\r\n\r\nOn Windows, all 11 Python tests under `tests/` passed with unittest on Python 3.12.11 and 3.13.5, and with pytest on 3.12.11. I also checked 2,400 permutations of synthetic histories against an independent reference. Mismatches dropped from 1,460 to zero, and 400 non-overlapping controls passed on both versions. The new test passes Ruff lint and format checks. The grader has the same 85 existing Ruff findings before and after this change. I did not run the shell tests, live W&B or Notion calls, models, or container workflows.\r\n\r\nI used OpenAI Codex to investigate, implement and test this change and draft the PR.\r\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/tasks/finalpool/experiments-recordings/evaluation/main.py b/tasks/finalpool/experiments-recordings/evaluation/main.py\nindex c253120f..d78d61bb 100644\n--- a/tasks/finalpool/experiments-recordings/evaluation/main.py\n+++ b/tasks/finalpool/experiments-recordings/evaluation/main.py\n@@ -157,7 +157,9 @@ def aggregate_best_by_benchmark_and_best_step(rows: List[Dict], headers: List[st\n                     val = float(row[key])\n                     best_val = val if best_val is None else max(best_val, val)\n             if best_val is not None:\n-                step_metric_values[step][h] = best_val\n+                # Same-named runs can report the same benchmark at the same step.\n+                metrics = step_metric_values[step]\n+                metrics[h] = max(metrics.get(h, best_val), best_val)\n \n     best_per_bench: Dict[str, float] = {}\n     for h in headers:\ndiff --git a/tests/test_experiments_recordings.py b/tests/test_experiments_recordings.py\nnew file mode 100644\nindex 00000000..18e1aff8\n--- /dev/null\n+++ b/tests/test_experiments_recordings.py\n@@ -0,0 +1,26 @@\n+import sys\n+import unittest\n+from importlib import import_module\n+from unittest.mock import patch\n+\n+\n+class TestExperimentsRecordings(unittest.TestCase):\n+    def test_overlapping_runs_keep_each_benchmarks_best_score_per_step(self):\n+        # The grader adds its directory to sys.path to import debug_notion.\n+        with patch.object(sys, \"path\", sys.path.copy()):\n+            grader = import_module(\n+                \"tasks.finalpool.experiments-recordings.evaluation.main\"\n+            )\n+\n+        aggregate = grader.aggregate_best_by_benchmark_and_best_step\n+        headers = [\"Run Name\", \"ArcAgI1\", \"GPQA\", \"Best Step (Average)\"]\n+        arc = \"val-core/simulation__arcagi1/acc/mean@1\"\n+        gpqa = \"val-core/stem__gpqa/acc/mean@1\"\n+        first_run = [{\"__step__\": 10, arc: 0.75}, {\"__step__\": 20, arc: 0.5}]\n+        second_run = [{\"__step__\": 10, arc: 0.25, gpqa: 0.5}]\n+\n+        for rows in (first_run + second_run, second_run + first_run):\n+            with self.subTest(rows=rows):\n+                scores, best = aggregate(rows, headers)\n+                self.assertEqual(scores, {\"ArcAgI1\": 0.75, \"GPQA\": 0.5})\n+                self.assertEqual(best, (10, 0.625))\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-28T07:37:10Z",
+  "github_updated_at": "2026-12-28T07:37:10Z",
+  "github_author": "anticipate218",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "toolathlon"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "toolathlon",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "toolathlon__hkust-nlp__toolathlon__pr-108",
+  "task_names": [
+    "experiments-recordings"
+  ],
+  "resolution": "fixing",
+  "defect_title": "The experiments-recordings grader overwrites higher scores when same-named W&B runs share a step",
+  "summary": "The task asks for the highest score per benchmark across all runs with the same name, but the grader keeps only the last value it reads when two of those runs report the same benchmark at the same step. On the live W&B data, the reference for one of the two graded run names is too low for CodeIO or ArcAgI1, depending on run order, so a table with the true maximum scores is rejected. PR #108 keeps the maximum and is open.",
+  "decision_note": "The Toolathlon-Verified release (June 30, 2026) and the current default branch both contain the defect. docs/task.md says to treat runs with the same name as one run and to list the highest score for each benchmark. In evaluation/main.py, scan_history_rows_for_runs concatenates the histories, and line 160 of aggregate_best_by_benchmark_and_best_step assigns step_metric_values[step][h] = best_val, which replaces any value an earlier run gave for that step. The per-benchmark maximum and the best step are then computed from the overwritten values.\n\nRegression test:\n\n```bash\ndocker run --rm python:3.12 bash -c 'pip -q install requests; git clone -q https://github.com/hkust-nlp/Toolathlon /t; cd /t; git fetch -q origin pull/108/head; git checkout -q bcd0bb6c1b598d80f907364f718dddf04c29619d; python -m unittest tests.test_experiments_recordings; git checkout -q 702e7ff5a0c49c341097642e42218431fca19018 -- tasks/finalpool/experiments-recordings/evaluation/main.py; python -m unittest tests.test_experiments_recordings'\n```\n\nThe test passes with the PR grader and fails with the default-branch grader, which returns an ArcAgI1 maximum of 0.5 instead of 0.75.\n\nLive data: the W&B project mbzuai-llm/Guru is readable without credentials through https://api.wandb.ai/graphql. The full histories of all runs with the two graded names were passed to the graders' own aggregation functions at the release, default-branch and PR revisions. The name 341943-guru92k-cliphigh-qwen32b-Qwen2.5-32B-think has four runs (qdm5cwl6, 9mmkwskw, ihdboejo, it75fa5k). At step 170, it75fa5k reports ArcAgI1 0.13 and ihdboejo reports 0.09. The true maximums are ArcAgI1 0.13 and CodeIO 0.24. Over the 24 possible run orders, the release and default-branch graders produce four different references. Newest-first order gives CodeIO 0.225 and oldest-first order gives ArcAgI1 0.115. In both orders, the default-branch compare_with_notion rejects a table holding the true maximums. The PR grader gives the true maximums in all 24 orders. Best Step was 350(0.590) in every order, so the observed effect is on the benchmark columns. The other graded name has one run and is unaffected.\n\nThe observed result matches the PR's description. The Notion read was not exercised, and no Harbor run was done because the defect is in the grader's aggregation function. The same defect was reported earlier in section 3.2 of a comment on issue #98; the record for that issue covers the container socket exposure. The three other experiments-recordings records cover Best Step precision and stale reads, passes when database discovery fails, and the crash after a successful comparison. No maintainer has commented on this root cause in the PR.",
+  "reviewed_at": "2026-12-29T01:04:49Z",
+  "checked_urls": [
+    "https://github.com/hkust-nlp/Toolathlon/pull/108",
+    "https://github.com/hkust-nlp/Toolathlon/issues/98#issuecomment-6263679036",
+    "https://github.com/hkust-nlp/toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/README.md",
+    "https://github.com/hkust-nlp/toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/experiments-recordings/docs/task.md",
+    "https://github.com/hkust-nlp/toolathlon/blob/702e7ff5a0c49c341097642e42218431fca19018/tasks/finalpool/experiments-recordings/evaluation/main.py#L98-L186",
+    "https://github.com/hkust-nlp/toolathlon/blob/c6ec95acf225397e61698ea666fb883d8f03912c/tasks/finalpool/experiments-recordings/evaluation/main.py#L134-L186",
+    "https://github.com/hkust-nlp/toolathlon/blob/bcd0bb6c1b598d80f907364f718dddf04c29619d/tasks/finalpool/experiments-recordings/evaluation/main.py",
+    "https://github.com/hkust-nlp/toolathlon/blob/bcd0bb6c1b598d80f907364f718dddf04c29619d/tests/test_experiments_recordings.py",
+    "https://wandb.ai/mbzuai-llm/Guru",
+    "https://github.com/hkust-nlp/Toolathlon/issues/101"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

@@ -1,0 +1,61 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/rdi-berkeley/agents-last-exam/issues/156",
+  "repo": "rdi-berkeley/agents-last-exam",
+  "source_type": "github_issue",
+  "github_number": 156,
+  "title": "BPMN L3: writable routing outputs can remain unbound after the fixture completion changes",
+  "body": "Task: `business_finance/bpmn_category_governance_restructuring_l3`, ALE v1.1, main at 2e91edd3.\n\nFollowing #126, we still saw the evaluator abort before completing a user task with `Evaluator fixture has no declared outcome for legal task`. Examples included `team_executes_plan` with `out_replan_needed` and `compliance_signal_check` with `complianceHandled`.\n\n### Minimal binding-level reproduction\n\nIn [test_bpmn_l3_runtime.py](https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tests/tasks/test_bpmn_l3_runtime.py#L143-L186), try the following small graph:\n\n```python\nxml = b\"\"\"<process id=\"zMBCategoryGovernance_modified_L3\" xmlns:flowable=\"http://flowable.org/bpmn\">\n  <userTask id=\"team_executes_plan\"><extensionElements>\n    <flowable:formProperty id=\"out_replan_needed\" type=\"boolean\" writable=\"true\"/>\n  </extensionElements></userTask>\n  <exclusiveGateway id=\"gate\"/>\n  <sequenceFlow id=\"s\" sourceRef=\"team_executes_plan\" targetRef=\"gate\"/>\n  <endEvent id=\"done\"/>\n  <sequenceFlow id=\"e\" sourceRef=\"gate\" targetRef=\"done\">\n    <conditionExpression>${out_replan_needed == false}</conditionExpression>\n  </sequenceFlow>\n</process>\"\"\"\nb = runtime.Bindings(xml)\nv = b.task_values(\"team_executes_plan\", 1, {})\nprint(b.unbound_routing_outputs(\"team_executes_plan\", v))\n```\n\nI isolated the current binding methods with a stub graph exposing the immediate condition variable. The result was `[\"out_replan_needed\"]`. Using `out_execution_needs_replan` instead yielded no unbound output. The [normal completion defaults](https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/bpmn_category_governance_restructuring_l3/scripts/runtime_validation.py#L250-L289) only recognize the latter normalized key. Similarly, a reassessment outcome sets the compliance flag on the reassessment task but does not supply it on a separate compliance signal task. The [runtime check](https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/bpmn_category_governance_restructuring_l3/scripts/runtime_validation.py#L610-L614) then raises an evaluation error. I did not rerun a full Flowable deployment for this report.\n\nCould the task specify the supported naming and ownership of these outputs? For equivalent outputs, please consider explicit, role-scoped aliases backed by scenario values, including adverse scenarios. If a binding violates the task contract, please return a candidate-specific diagnostic. Unknown outcomes should not be guessed from a candidate's branch conditions.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-28T12:21:46Z",
+  "github_updated_at": "2026-12-28T12:21:46Z",
+  "github_author": "lyl980403",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agents-last-exam"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "agents-last-exam",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "agents-last-exam__rdi-berkeley__agents-last-exam__issue-156",
+  "task_names": [
+    "business_finance/bpmn_category_governance_restructuring_l3"
+  ],
+  "resolution": "found",
+  "defect_title": "BPMN category governance (Level 3) evaluator aborts without a score when a task declares a routing output it has no value for, even if the variable is initialized",
+  "summary": "The ALE v1.1 evaluator for the Level 3 BPMN category governance task stops with an evaluation error, and gives no score, when a user task declares a writable output that the next gateway reads and the evaluator has no value for it. It does this even when the variable already has a default value in the running process. In a reproduction on Flowable 6.5.0, a reduced process that set the compliance latch to false on the compliance signal task was aborted, although it completed and passed the scenario assertions once that check was disabled. Unlisted names such as out_replan_needed trigger the same abort instead of a scored failure.",
+  "decision_note": "Attribution: the thread names ALE v1.1 and the task, which is in the v1.1 task list (selected_tasks/full.txt line 7). The check is already in the v1.1 freeze commit 1ba385a and is unchanged in effect at 2e91edd3, the current main. No fix PR or maintainer reply exists.\n\nSource: run_case() raises EvaluationError when a task declares a writable property that a following gateway reads and the evaluator has no value of its own for it (runtime_validation.py lines 291-326 and 610-614). The check looks only at the values about to be submitted for that task. It ignores process variables that already exist, including the defaults that the evaluator itself loads at process start (lines 215-231). The error is re-raised out of run_suite() and evaluate(), so the lifecycle records a failed evaluation with no score, not a score of 0.\n\nContract: main.py line 199 names out_execution_needs_replan and says that other unspecified routing decisions are not guessed. It does not say that declaring another writable routing output, or giving the compliance latch a default on compliance_signal_check, prevents scoring. task_prompt.md lines 171 and 257 tell the agent to give gateway variables default/initial values.\n\nReproduction on Flowable 6.5.0 (image flowable/flowable-rest:6.5.0, engine 6.5.0.6): the evaluator's own deploy() and run_case() ran published scenarios N01 (normal) and C01 (compliance crisis) on a reduced process with the task's IDs, a crisis sub-process, a latch gateway and a replan gateway. The only evaluator edit was the REST prefix used to read back the deployed file (/service/ in this image instead of /process-api/). The evaluator was run directly.\n- Control (latch default on the draft task, out_execution_needs_replan): both scenarios pass.\n- complianceHandled, default=\"false\", declared on compliance_signal_check: both abort with \"Evaluator fixture has no declared outcome for legal task compliance_signal_check: ['complianceHandled']\". With only that check disabled, both complete and pass every scenario assertion.\n- replan_needed, default=\"false\", on team_executes_plan: the same abort, and both pass with the check disabled.\n- out_replan_needed without a default, as in the issue: the same abort. With the check disabled, Flowable reports an unknown property, which the evaluator already records as a scored failure of the submission. Not supplying this value is consistent with the prompt; what is wrong here is the missing score.\nThe observed aborts match the claim. The first two results show that the check also stops processes that run correctly.\n\nLimits: the reduced process is not a complete submission and was not put through the static topology checks. An upstream test (test_missing_declared_fixture_outcome_remains_an_evaluator_error) expects this abort for a latch on the preceding task without a default; it does not cover an initialized variable and is not a maintainer statement in this thread.\n\nBinding-level reproduction, run with `docker run --rm -i python:3.12 bash -s` and this script on stdin:\n\n```bash\npip -q install requests 2>/dev/null; B=https://raw.githubusercontent.com/rdi-berkeley/agents-last-exam/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/bpmn_category_governance_restructuring_l3/scripts; cd /tmp; for f in runtime_validation evaluate_L3; do python -c \"import sys,urllib.request as u;u.urlretrieve(sys.argv[1],sys.argv[2])\" $B/$f.py $f.py; done; python - <<'PY'\nimport runtime_validation as r\ndef go(task, var, default=''):\n    x = f'''<process id=\"zMBCategoryGovernance_modified_L3\" xmlns:flowable=\"http://flowable.org/bpmn\"><userTask id=\"{task}\"><extensionElements><flowable:formProperty id=\"{var}\" type=\"boolean\" writable=\"true\" {default}/></extensionElements></userTask><exclusiveGateway id=\"g\"/><endEvent id=\"e\"/><sequenceFlow id=\"a\" sourceRef=\"{task}\" targetRef=\"g\"/><sequenceFlow id=\"b\" sourceRef=\"g\" targetRef=\"e\"><conditionExpression>${{{var} == false}}</conditionExpression></sequenceFlow></process>'''\n    b = r.Bindings(x.encode()); s = {}\n    print(task, var, \"initial:\", b.initial_values(s), \"unbound:\", b.unbound_routing_outputs(task, b.task_values(task, 1, s)))\ngo(\"team_executes_plan\", \"out_execution_needs_replan\")\ngo(\"team_executes_plan\", \"out_replan_needed\")\ngo(\"compliance_signal_check\", \"complianceHandled\", 'default=\"false\"')\nPY\n```\n\nOutput: out_execution_needs_replan has no unbound output; out_replan_needed is unbound; complianceHandled is unbound although the evaluator's initial values contain complianceHandled=False.\n\nNo other record has this root cause: the others for this task cover the starter Compose stack and the static grading of coordination tasks, labels and design-decision sections. PR #126 added fixture values for the original tasks and left this check in place.",
+  "reviewed_at": "2026-12-29T01:31:15Z",
+  "checked_urls": [
+    "https://github.com/rdi-berkeley/agents-last-exam/issues/156",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/bpmn_category_governance_restructuring_l3/scripts/runtime_validation.py#L215-L326",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/bpmn_category_governance_restructuring_l3/scripts/runtime_validation.py#L610-L614",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/bpmn_category_governance_restructuring_l3/main.py#L199",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/1ba385afe5df7f30e0ae47c80b52f2da0b493645/tasks/business_finance/bpmn_category_governance_restructuring_l3/scripts/runtime_validation.py#L540",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/selected_tasks/full.txt#L7",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/ale_run/orchestration/lifecycle.py#L524-L558",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tests/tasks/test_bpmn_l3_runtime.py",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tests/tasks/test_business_clinical_audit_repairs.py#L113",
+    "https://github.com/rdi-berkeley/agents-last-exam/pull/126",
+    "https://huggingface.co/datasets/agents-last-exam/agents-last-exam-data/blob/e9a2674a62f7d8069f136e642c10e8d8e9979dbf/tasks/business_finance/bpmn_category_governance_restructuring_l3/base/input/task_prompt.md",
+    "https://huggingface.co/datasets/agents-last-exam/agents-last-exam-data/blob/e9a2674a62f7d8069f136e642c10e8d8e9979dbf/tasks/business_finance/bpmn_category_governance_restructuring_l3/base/input/starter_project/test_scenarios_L3.json",
+    "https://huggingface.co/datasets/agents-last-exam/agents-last-exam-data/blob/e9a2674a62f7d8069f136e642c10e8d8e9979dbf/tasks/business_finance/bpmn_category_governance_restructuring_l3/base/input/starter_project/business_rules_L3.md",
+    "https://huggingface.co/datasets/agents-last-exam/agents-last-exam-data/blob/e9a2674a62f7d8069f136e642c10e8d8e9979dbf/tasks/business_finance/bpmn_category_governance_restructuring_l3/base/input/starter_project/stakeholder_artifacts/regulator_email_thread.md",
+    "https://hub.docker.com/r/flowable/flowable-rest"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

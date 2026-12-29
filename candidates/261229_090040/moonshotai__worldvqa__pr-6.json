@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/MoonshotAI/WorldVQA/pull/6",
+  "repo": "moonshotai/worldvqa",
+  "source_type": "github_pr",
+  "github_number": 6,
+  "title": "Read the judge's final label without scoring words from its explanation",
+  "body": "## Summary\n\nThe evaluator checks for the word Correct anywhere in the reply. A judge that writes “Correct answer is blue” in its reasoning and then “Label: Incorrect” currently awards a point.\n\nRead the last explicit Label field, accepting the prompt's quoted and Markdown forms and plain standalone verdicts. The original full reply remains in judge_reason.\n\n## Test Plan\n\n- `python -m unittest discover -s tests -p test_judge_label.py -v` reproduced false credit and a missed formatted label on the base. Both tests pass with the fix.\n- Used a mock judge to check Incorrect and Unattempted after a conflicting explanation, repeated labels, case variations, quoted labels and a bare verdict. No model or dataset download.\n\n**AI assistance**\n\n**Tool(s) used:** Codex\n\n**How you used it:** Codex assisted with debugging, implementing the fix, writing regression tests, and running validation.\n\n☐ 人工审阅及责任确认",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/eval/eval.py b/eval/eval.py\nindex cb4c18d..cc4aeff 100644\n--- a/eval/eval.py\n+++ b/eval/eval.py\n@@ -291,11 +291,19 @@ def judge_response(self, line, prediction, judge_model):\n                 temperature=0.0\n             )\n             \n-            # Parse judgment\n-            if \"Correct\" in judge_result_str:\n+            # The explanation may quote other labels. Use the last explicit\n+            # label, falling back to a standalone verdict.\n+            verdict = judge_result_str.strip()\n+            for reply_line in reversed(judge_result_str.splitlines()):\n+                field, separator, value = reply_line.replace(\"**\", \"\").partition(\":\")\n+                if separator and field.strip().lower() == \"label\":\n+                    verdict = value.strip()\n+                    break\n+            verdict = verdict.strip('\"\\'*.').lower()\n+            if verdict == \"correct\":\n                 judge_result = 1\n                 answer_category = \"correct\"\n-            elif \"Unattempted\" in judge_result_str:\n+            elif verdict == \"unattempted\":\n                 judge_result = 0\n                 answer_category = \"unattempted\"\n             else:\ndiff --git a/tests/test_judge_label.py b/tests/test_judge_label.py\nnew file mode 100644\nindex 0000000..178b12a\n--- /dev/null\n+++ b/tests/test_judge_label.py\n@@ -0,0 +1,25 @@\n+import unittest\n+from unittest.mock import Mock\n+\n+from eval.eval import WorldVQA\n+\n+\n+class JudgeLabelTests(unittest.TestCase):\n+    def grade(self, reply):\n+        benchmark = WorldVQA.__new__(WorldVQA)\n+        judge = Mock()\n+        judge.generate.return_value = reply\n+        return benchmark.judge_response({\"question\": \"Color?\", \"answer\": \"blue\"}, \"red\", judge)\n+\n+    def test_explanation_does_not_override_label(self):\n+        for label in (\"Incorrect\", \"Unattempted\"):\n+            reply = f\"Reason: Correct answer is blue.\\nLabel: {label}\"\n+            result = self.grade(reply)\n+            self.assertEqual(result[\"judge_result\"], 0)\n+            self.assertEqual(result[\"answer_category\"], label.lower())\n+            self.assertEqual(result[\"judge_reason\"], reply)\n+\n+    def test_last_label_and_standalone_answers(self):\n+        for reply in (\"Correct\", \"**Label**: correct\", 'Label: \"Correct\"', \"Label: Incorrect\\nLabel: Correct\"):\n+            self.assertEqual(self.grade(reply)[\"judge_result\"], 1)\n+        self.assertEqual(self.grade(\"Not Correct\")[\"judge_result\"], 0)\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-28T17:50:54Z",
+  "github_updated_at": "2026-12-28T17:50:54Z",
+  "github_author": "cdzdd",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "worldvqa"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "worldvqa",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "worldvqa__moonshotai__worldvqa__pr-6",
+  "task_names": [],
+  "resolution": "fixing",
+  "defect_title": "WorldVQA scores an answer as correct when the judge labels it Incorrect but its explanation contains the word \"Correct\"",
+  "summary": "The WorldVQA judge prompt asks for an explanation followed by a final label, but the evaluator awards the point if the case-sensitive string \"Correct\" appears anywhere in the judge's reply. A reply such as \"Evaluation: Correct answer is blue... Label: Incorrect\" is therefore scored as correct, and so is an Unattempted label with the same wording in its explanation. A lowercase \"Label: correct\" is scored as incorrect.",
+  "decision_note": "Attribution: the repository holds only WorldVQA, and the code is its official evaluator at the current default branch (d8dded9da924). Source: the judge prompt requires an \"Evaluation\" explanation before the \"Label\" (https://github.com/MoonshotAI/WorldVQA/blob/d8dded9da9243dc27e1b4ab023863f5ce377a97d/eval/eval.py#L46-L49), while judge_response tests `\"Correct\" in judge_result_str` on the whole reply before looking at any other label (https://github.com/MoonshotAI/WorldVQA/blob/d8dded9da9243dc27e1b4ab023863f5ce377a97d/eval/eval.py#L294-L303). \"Incorrect\" alone does not match because the test is case-sensitive; a capitalized \"Correct\" in the explanation does. No maintainer has commented. This was reproduced with the real judge_response and a stubbed judge reply. It is not a Harbor task. Command:\n\n```bash\ndocker run --rm -i python:3.11 bash -s <<'EOF'\npip install -q pandas numpy tqdm requests\ngit clone -q https://github.com/MoonshotAI/WorldVQA.git /w && cd /w/eval\ngit checkout -q d8dded9da9243dc27e1b4ab023863f5ce377a97d\npython -c \"\nfrom types import SimpleNamespace as N\nfrom eval import WorldVQA\nw = WorldVQA.__new__(WorldVQA)\nfor label in ('Incorrect', 'Unattempted'):\n    reply = 'Evaluation: Correct answer is blue, the model said red. Label: ' + label\n    print(label, w.judge_response({'question': 'Color?', 'answer': 'blue'}, 'red', N(generate=lambda m, temperature: reply)))\n\"\nEOF\n```\n\nObserved: both replies, labeled Incorrect and Unattempted, return judge_result 1 and answer_category correct, which matches the claim. In a separate run on the same commit, a reply labeled Incorrect without \"Correct\" in its explanation returned 0, and \"Label: correct\" in lowercase returned 0. At the pull request head (ec92c621593a), replies with a plain \"Label:\" line were scored by that label. However, the pull request does not recognize the numbered form shown in the prompt: \"2. **Label**: Correct\" returned 0 there, against 1 on the base, so the proposed fix is incomplete. Not measured: how often the default judge gpt-oss-120b writes a capitalized \"Correct\" in the explanation of a non-Correct label; that would need a full run with a judge endpoint. The only other WorldVQA record concerns the reference answer of item 999, a different root cause. The pull request is open and unmerged.",
+  "reviewed_at": "2026-12-29T01:39:19Z",
+  "checked_urls": [
+    "https://github.com/MoonshotAI/WorldVQA/pull/6",
+    "https://github.com/MoonshotAI/WorldVQA/blob/d8dded9da9243dc27e1b4ab023863f5ce377a97d/eval/eval.py#L46-L49",
+    "https://github.com/MoonshotAI/WorldVQA/blob/d8dded9da9243dc27e1b4ab023863f5ce377a97d/eval/eval.py#L294-L303",
+    "https://github.com/MoonshotAI/WorldVQA/commit/ec92c621593a5eccdeac2f6bb158d5305001a390",
+    "https://github.com/MoonshotAI/WorldVQA/issues/1"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

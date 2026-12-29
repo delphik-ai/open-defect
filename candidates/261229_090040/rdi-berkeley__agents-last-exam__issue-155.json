@@ -1,0 +1,59 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/rdi-berkeley/agents-last-exam/issues/155",
+  "repo": "rdi-berkeley/agents-last-exam",
+  "source_type": "github_issue",
+  "github_number": 155,
+  "title": "A/B report judge rejects verbatim numbers before commas and recommendations phrased as “shipping”",
+  "body": "Task: `business_finance/digital_marketing_ab_test_analysis_1`, ALE v1.1, main at 2e91edd3.\n\nI reproduced two cases in the current [check_claims](https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/digital_marketing_ab_test_analysis_1/report_judge.py#L80-L101) using the public test fixture. These are specific to the text Judge introduced in #128. They do not require relaxing the exact numeric lexeme check or changing the expected business decision.\n\n### Minimal regression tests\n\nAdd these to [test_digital_marketing_ab_report_judge.py](https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tests/tasks/test_digital_marketing_ab_report_judge.py#L28-L73), using its existing fixtures, with no model calls:\n\n```python\ndef test_lift_followed_by_punctuation(check_claims, claims):\n    claims[\"primary_lift\"][0][\"evidence\"] = \"Lift 3.40, in points.\"\n    assert check_claims(report_for(claims), claims)\n\ndef test_recommendation_inflection(check_claims, claims):\n    claims[\"recommendation\"][0][\"evidence\"] = \"We recommend shipping the treatment.\"\n    assert check_claims(report_for(claims), claims)\n```\n\nI ran the function and fixture bodies in isolation. The first raises `Judge number lacks exact report evidence` even though the extracted string is exactly `3.40`. Changing the quote to `Lift 3.40 points.` passes. The second raises `Invalid recommendation claim` with decision `ship`, while `Ship` passes. Both quotes are present verbatim in their respective reports. The [caller](https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/digital_marketing_ab_test_analysis_1/report_judge.py#L187-L196) wraps either exception as `Report judge failed`, leaving the whole evaluation unscored.\n\nCould the boundary check distinguish sentence punctuation from a thousands separator, and could the recommendation rubric and validator agree on inflected decision language? Please keep rejecting partial matches inside larger numbers, dropped signs, changed lexemes and unrelated quotes. An extraction retry alone cannot make a verbatim quote contain a standalone word that the author never used.",
+  "comments": [],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-28T12:21:44Z",
+  "github_updated_at": "2026-12-28T12:21:44Z",
+  "github_author": "lyl980403",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "agents-last-exam"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "agents-last-exam",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "agents-last-exam__rdi-berkeley__agents-last-exam__issue-155",
+  "defect_title": "A/B test report judge aborts scoring when a verbatim quote has a comma after the number or says \"shipping\"",
+  "task_names": [
+    "business_finance/digital_marketing_ab_test_analysis_1"
+  ],
+  "resolution": "fixing",
+  "summary": "In the ALE v1.1 task business_finance/digital_marketing_ab_test_analysis_1, the code that validates the LLM judge's extracted claims rejects some exact quotes from a correct report. A number followed by a comma (\"Lift 3.40, in points.\") fails the number check, and a recommendation quote that says \"shipping\" fails because only the standalone words \"ship\" and \"hold\" are accepted. Either case raises an error that aborts the evaluation, so the submission gets no score, including for its other two files. PR #158, still open, fixes both checks.",
+  "decision_note": "Attribution: the task is in the v1.1 task list (selected_tasks/full.txt line 9), and the default branch is still at 2e91edd3, the commit the issue cites. Cause: check_claims in report_judge.py (lines 80-101) requires that no comma follow the quoted number, and requires \\b(?:ship|hold)\\b in the recommendation quote. judge_report (lines 187-196) turns either ValueError into JudgeInfrastructureError, and evaluate() in main.py (lines 279-286) does not catch it, so no score is returned even though the report is worth only 0.2 of the total. Reproduction: run in a python:3.12 linux/amd64 container with no model calls. On 2e91edd3 the control passes, the comma quote raises \"Judge number lacks exact report evidence\", and the shipping quote raises \"Invalid recommendation claim\". On the PR #158 head (9f1c5d29) all three pass. This matches the issue. A separate run called judge_report with a stubbed model response and got JudgeInfrastructureError for both cases, for \"3,122, per arm\", and for a report that contains \"Decision: ship.\" when the judge quotes only its \"We recommend shipping the treatment.\" sentence. Limits: the comma failure depends on the quote the judge returns; a quote that stops at the number passes. No live judge was called, so how often this happens was not measured. The prompt asks for the word \"ship\" or \"hold\" in the Recommendation section, so a report that only says \"shipping\" does not follow it literally. The comma case and the \"Decision: ship.\" case do not depend on that. PR #128 (commit 447a93e0) added this judge. Issue #124 and PR #63 cover the earlier text-matching verifier, so their root cause is different. PR #158 is open and says it fixes #155. There is no maintainer statement in the thread.\n\nCommand, with the script below on standard input:\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12 bash -s\n```\n\nScript:\n\n```bash\ngit clone -q https://github.com/rdi-berkeley/agents-last-exam /ale && cd /ale && git fetch -q origin pull/158/head && pip install -q httpx openai python-dotenv 2>/dev/null\nfor r in 2e91edd3cd26baa35a38127c90c8e5241dfbe62f 9f1c5d290ac325027ac9e2d4fe66764d98e6a179; do git checkout -q $r; echo $r; python - <<'PY'\nfrom tasks.business_finance.digital_marketing_ab_test_analysis_1.report_judge import check_claims\nfor lift, rec in [(\"Lift 3.40 points.\", \"Ship it.\"), (\"Lift 3.40, in points.\", \"Ship it.\"), (\"Lift 3.40 points.\", \"We recommend shipping it.\")]:\n    c = {\"sample_size\": [{\"number\": \"3,122\", \"unit\": \"per_arm\", \"evidence\": \"3,122 per arm\"}], \"primary_lift\": [{\"number\": \"3.40\", \"unit\": \"percentage_points\", \"direction\": \"increase\", \"evidence\": lift}], \"recommendation\": [{\"decision\": \"ship\", \"evidence\": rec}], \"unresolved_conflicts\": []}\n    try: print(lift, rec, check_claims(\"3,122 per arm\\n\" + lift + \"\\n\" + rec, c, sample_bounds=(3100, 3140), expected_lift=0.034, expected_recommendation=\"ship\"))\n    except ValueError as e: print(lift, rec, \"ValueError:\", e)\nPY\ndone\n```",
+  "reviewed_at": "2026-12-29T01:17:53Z",
+  "checked_urls": [
+    "https://github.com/rdi-berkeley/agents-last-exam/issues/155",
+    "https://github.com/rdi-berkeley/agents-last-exam/pull/158",
+    "https://github.com/rdi-berkeley/agents-last-exam/commit/9f1c5d290ac325027ac9e2d4fe66764d98e6a179",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/digital_marketing_ab_test_analysis_1/report_judge.py#L80-L101",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/digital_marketing_ab_test_analysis_1/report_judge.py#L187-L196",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/digital_marketing_ab_test_analysis_1/main.py#L160-L166",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tasks/business_finance/digital_marketing_ab_test_analysis_1/main.py#L279-L286",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/tests/tasks/test_digital_marketing_ab_report_judge.py",
+    "https://github.com/rdi-berkeley/agents-last-exam/blob/2e91edd3cd26baa35a38127c90c8e5241dfbe62f/selected_tasks/full.txt#L9",
+    "https://github.com/rdi-berkeley/agents-last-exam/commit/447a93e0679656dd271aa88f6e4a1bf00ab90374",
+    "https://github.com/rdi-berkeley/agents-last-exam/pull/128",
+    "https://github.com/rdi-berkeley/agents-last-exam/issues/124",
+    "https://github.com/rdi-berkeley/agents-last-exam/pull/63"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

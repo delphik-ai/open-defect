@@ -1,0 +1,77 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/nuprl/MultiPL-E/pull/204",
+  "repo": "nuprl/multipl-e",
+  "source_type": "github_pr",
+  "github_number": 204,
+  "title": "Respect optional tuple fields in C# and Java expected values",
+  "body": "Fixes #195.\n\nI reproduced both false negatives on `982def08` using correct implementations of `HumanEval_136_largest_smallest_integers`. C# failed 9 of 11 assertions because `Tuple.Create` inferred `long` for present values. Java failed the first assertion because it expected `Optional.of(Optional.empty())`. When both fields were present, Java wrapped the whole pair.\n\nThe translators now use the declared return annotation for optional fields in expected tuples, including the examples in prompts. C# casts each optional field to its declared type. Java preserves empty values and wraps present fields individually.\n\n### Verification\n\n- I compiled and ran the same handwritten answers on Windows with .NET Framework C# 4.8 (`/d:DEBUG` with an assertion listener) and JDK 11 (`-ea`, javatuples 1.2). Both correct answers now pass all 11 assertions. A deliberately wrong answer still fails in each language.\n- I regenerated HumanEval and MBPP for C#, Java, C++ and Scala with `prepare_prompts_for_hfhub.py`. Across 24 configurations and 5,650 generated rows, only the eight C# and Java variants of HumanEval 136 changed. Each configuration translated the same set of problems as before.\n- Four of five local regression tests failed on the base commit. All five passed after the fix, including mixed optional and required fields, tuple arguments and an optional pair. `git diff --check` passed.\n\n<details>\n<summary>Reproduce the regression from dataset_builder</summary>\n\n```python\nfrom pathlib import Path\nfrom generic_translator import translate_prompt_and_tests\nfrom humaneval_to_cs import Translator as CSharp\nfrom humaneval_to_java import Translator as Java\n\nsource = Path(\"../datasets/originals-with-cleaned-doctests/HumanEval_136_largest_smallest_integers.py\")\nfor translator, example, expected in [\n    (CSharp(), \"Tuple.Create((Nullable<long>)(null), (Nullable<long>)(1L))\",\n     \"Tuple.Create((Nullable<long>)(-2L), (Nullable<long>)(1L))\"),\n    (Java(), \"Pair.with(Optional.empty(), Optional.of(1l))\",\n     \".equals(Pair.with(Optional.of(-2l), Optional.of(1l)))\"),\n]:\n    prompt, tests = translate_prompt_and_tests(source, translator, \"transform\", \"reworded\")\n    assert example in prompt and expected in tests, translator.file_ext()\n```\n\n</details>\n\nI ran `pass_k.py` on fixed answers only. I didn't run model sampling, the Podman evaluator or a full benchmark, so I have no estimate of model accuracy. I used OpenAI Codex to investigate, implement and test this change and prepare the PR.",
+  "comments": [
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/204#issuecomment-8135560180",
+      "user": "arjunguha",
+      "author_association": "MEMBER",
+      "created_at": "2026-12-28T01:29:10Z",
+      "updated_at": "2026-12-28T01:29:10Z",
+      "body": "Sorry, I'm not going to accept PRs at this point. It's a pain, and this is really minor.",
+      "maintainer": true
+    },
+    {
+      "url": "https://github.com/nuprl/MultiPL-E/pull/204#issuecomment-8137504460",
+      "user": "anticipate218",
+      "author_association": "NONE",
+      "created_at": "2026-12-28T03:07:29Z",
+      "updated_at": "2026-12-28T03:07:29Z",
+      "body": "Thanks for letting me know. I’ll hold off on further PRs here.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/dataset_builder/generic_translator.py b/dataset_builder/generic_translator.py\nindex 324faee6ea..6affbdd077 100644\n--- a/dataset_builder/generic_translator.py\n+++ b/dataset_builder/generic_translator.py\n@@ -11,7 +11,7 @@\n from typing import List\n \n \n-def translate_expr(translator, py_expr: ast.AST):\n+def translate_expr(translator, py_expr: ast.AST, *, is_expected=False):\n     \"\"\"\n     Translates a Python expression to Language L.\n     \"\"\"\n@@ -26,7 +26,10 @@ def translate_expr(translator, py_expr: ast.AST):\n         case ast.List(elts=elts):\n             return translator.gen_list([translate_expr(translator, e) for e in elts])\n         case ast.Tuple(elts=elts):\n-            return translator.gen_tuple([translate_expr(translator, e) for e in elts])\n+            elements = [translate_expr(translator, e) for e in elts]\n+            if is_expected and hasattr(translator, \"gen_expected_tuple\"):\n+                return translator.gen_expected_tuple(elements)\n+            return translator.gen_tuple(elements)\n         case ast.Set(elts=elts):\n             return translator.gen_set([translate_expr(translator, e) for e in elts])\n         case ast.Dict(keys=keys, values=values):\n@@ -115,7 +118,7 @@ def translate_func_decl(self, doctest_transformation: str) -> str | None:\n                         output = ast.parse(doclist[1].strip()).body[0].value\n                         transl_funccall = translate_expr(\n                             self.translator, funcCall)\n-                        transl_output = translate_expr(self.translator, output)\n+                        transl_output = translate_expr(self.translator, output, is_expected=True)\n                         if hasattr(self.translator, \"finalize\"):\n                             transl_funccall = self.translator.finalize(\n                                 transl_funccall, \"lhs\")\n@@ -232,7 +235,7 @@ def check():\n             ):\n                 try:\n                     left = translate_expr(translator, left)\n-                    right = translate_expr(translator, right)\n+                    right = translate_expr(translator, right, is_expected=True)\n                     if hasattr(translator, \"finalize\"):\n                         left = translator.finalize(left, \"lhs\")\n                         right = translator.finalize(right, \"rhs\")\ndiff --git a/dataset_builder/humaneval_to_cpp.py b/dataset_builder/humaneval_to_cpp.py\nindex d0651821a4..96ea007b01 100644\n--- a/dataset_builder/humaneval_to_cpp.py\n+++ b/dataset_builder/humaneval_to_cpp.py\n@@ -326,6 +326,21 @@ def gen_optional(self, types, elem):\n         '''Generate C++ std::option<T>()'''\n         return self.gen_optional_type(types) + \"(\" + elem + \")\"\n \n+    def gen_typed_tuple(self, elements, optional_field):\n+        \"\"\"Type optional fields from the return annotation, even when all are present.\"\"\"\n+        match self.ret_ann:\n+            case ast.Subscript(value=ast.Name(id=\"Tuple\"), slice=ast.Tuple(elts=fields)):\n+                if self.tuple_has_ellipsis or len(fields) != len(elements):\n+                    return self.gen_tuple(elements)\n+                values = []\n+                for field, (value, _) in zip(fields, elements):\n+                    match field:\n+                        case ast.Subscript(value=ast.Name(id=\"Optional\")):\n+                            value = optional_field(field, value)\n+                    values.append(value)\n+                return self.gen_make_tuple(\", \".join(values)), ast.Tuple([t for _, t in elements])\n+        return self.gen_tuple(elements)\n+\n     def gen_tuple(self, t: List[Tuple[str, ast.Expr]]) -> Tuple[str, ast.Tuple]:\n         \"\"\"Translate a tuple with elements t\n         A tuple (x, y, z) translates to make_tuple{ x, y, z }\ndiff --git a/dataset_builder/humaneval_to_cs.py b/dataset_builder/humaneval_to_cs.py\nindex 60367b446c..6b6754f2c4 100644\n--- a/dataset_builder/humaneval_to_cs.py\n+++ b/dataset_builder/humaneval_to_cs.py\n@@ -93,6 +93,12 @@ def gen_optional(self, elem_type, elem):\n         if elem == self.none_type:\n             return \"(\" + self.optional_type + \"<%s>\" % elem_type + \")\" + elem\n         return elem\n+\n+    def gen_expected_tuple(self, elements):\n+        # Tuple.Create infers its type arguments from the values, including non-null ones.\n+        return self.gen_typed_tuple(\n+            elements, lambda field, value: f\"({self.translate_pytype(field)})({value})\"\n+        )\n     \n     def gen_union(self, elems):\n         raise Exception(\"C# do not support union\")\ndiff --git a/dataset_builder/humaneval_to_java.py b/dataset_builder/humaneval_to_java.py\nindex c3ded9f8cf..6e20b105ab 100644\n--- a/dataset_builder/humaneval_to_java.py\n+++ b/dataset_builder/humaneval_to_java.py\n@@ -79,10 +79,12 @@ def gen_optional_type(self, types):\n         return self.optional_type + \"<%s>\" % self.box_type(types)\n \n     def gen_optional(self, types, elem):\n-        '''Generate Optional as \n-            `Optional.of`\n-        '''\n-        return f\"{self.make_optional}(%s)\"%elem\n+        if elem == self.none_type:\n+            return elem\n+        return f\"{self.make_optional}({elem})\"\n+\n+    def gen_expected_tuple(self, elements):\n+        return self.gen_typed_tuple(elements, self.gen_optional)\n \n     def gen_tuple_type(self, elem_types):\n         '''Generate Pair<T1, T2>'''\n@@ -210,6 +212,10 @@ def update_type(self, right: Tuple[ast.Expr, str], expected_type: Tuple[str]) ->\n         if self.is_primitive_type(expected_type) and self.translate_pytype(right[1]) != expected_type:\n             return f\"({expected_type}){right[0]}\"\n \n+        # Pair.with already has the expected Optional fields.\n+        if expected_type.startswith(f\"{self.tuple_type}<\") and right[0].startswith(self.make_tuple):\n+            return super().update_type(right, expected_type)\n+\n         if expected_type.find(self.optional_type) != -1 and right[0].find(self.none_type) == -1:\n             return self.gen_optional('', right[0])\n         \n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-27T10:20:26Z",
+  "github_updated_at": "2026-12-28T03:07:29Z",
+  "github_author": "anticipate218",
+  "github_author_association": "NONE",
+  "github_closed_at": "2026-12-28T01:28:20Z",
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "multipl-e"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "multipl-e",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "multipl-e__nuprl__multipl-e__issue-195",
+  "task_names": [
+    "HumanEval_136_largest_smallest_integers"
+  ],
+  "resolution": "found",
+  "summary": "PR #204 proposed a fix for the C# expected values of HumanEval_136_largest_smallest_integers, casting each optional tuple field to Nullable<long> so that Tuple.Create yields the declared tuple type and correct solutions pass Equals. A maintainer closed it without merging, so the default branch still generates the wrong values. The PR also covered the separate Java Optional.of defect in the same task.",
+  "decision_note": "PR #204 says it fixes issue #195, the canonical source of the linked C# defect: Tuple.Create infers long instead of Nullable<long> for present values, so Tuple.Equals rejects a correct answer. The task and root cause are the same, so this thread is evidence for that record. The PR also addresses the Java half of issue #195, recorded separately as multipl-e__nuprl__multipl-e__issue-47; a candidate can link only one record. Resolution: the PR was closed unmerged on 2026-12-28, the default branch is still at 982def0 with the defect, and no other pull request in the repository that would fix it is open, so resolution is found (it was fixing while the PR was open). Maintainer judgment: arjunguha wrote that they are not accepting PRs at this point and called this \"really minor\". That is about priority and whether to take the PR, and does not say whether the generated expected values are right or wrong, so it is recorded as none. Reproduction: the cs and java translators were run from dataset_builder in python:3.12-slim with translate_prompt_and_tests(path, translator, \"transform\", \"reworded\") on datasets/originals-with-cleaned-doctests/HumanEval_136_largest_smallest_integers.py, at 982def0 and at PR head 20de7c7. Each program was completed with a body returning the largest negative and smallest positive value. C#: docker run --rm --network none -v \"$PWD:/w\" -w /w mono:6.12 sh -c \"csc /d:DEBUG -r:System.Numerics.dll HumanEval_136.cs /out:t.exe && MONO_TRACE_LISTENER=Console.Error mono t.exe\". The correct body fails 9 of 11 assertions at 982def0 and none at the PR head. Java, with javatuples-1.2.jar from Maven Central: docker run --rm --network none -v \"$PWD:/w\" -w /w eclipse-temurin:17-jdk sh -c \"javac -cp javatuples-1.2.jar Problem.java && java -ea -cp javatuples-1.2.jar:. Problem\". The correct body stops with AssertionError at the first assertion at 982def0 and exits 0 at the PR head. A wrong body that ignores the value 1 still fails at the PR head in both languages. This matches the claim. No Harbor run was used, so the Harbor preflight does not apply. The PR claim that regenerating 24 configurations changes no other problem was not rerun.",
+  "reviewed_at": "2026-12-29T00:46:03Z",
+  "checked_urls": [
+    "https://github.com/nuprl/MultiPL-E/pull/204",
+    "https://github.com/nuprl/MultiPL-E/issues/195",
+    "https://github.com/nuprl/MultiPL-E/issues/47",
+    "https://github.com/nuprl/MultiPL-E/commit/20de7c7d8935a3d7c4ca24d9dedbfbe664bd961c",
+    "https://github.com/nuprl/MultiPL-E/blob/982def08a2032df42e47603936d4dda520e6290d/dataset_builder/humaneval_to_cs.py",
+    "https://github.com/nuprl/MultiPL-E/blob/982def08a2032df42e47603936d4dda520e6290d/dataset_builder/humaneval_to_java.py",
+    "https://github.com/nuprl/MultiPL-E/blob/982def08a2032df42e47603936d4dda520e6290d/dataset_builder/humaneval_to_cpp.py",
+    "https://github.com/nuprl/MultiPL-E/blob/20de7c7d8935a3d7c4ca24d9dedbfbe664bd961c/dataset_builder/generic_translator.py",
+    "https://github.com/nuprl/MultiPL-E/blob/20de7c7d8935a3d7c4ca24d9dedbfbe664bd961c/dataset_builder/humaneval_to_cs.py",
+    "https://github.com/nuprl/MultiPL-E/blob/20de7c7d8935a3d7c4ca24d9dedbfbe664bd961c/dataset_builder/humaneval_to_java.py",
+    "https://github.com/nuprl/MultiPL-E/blob/20de7c7d8935a3d7c4ca24d9dedbfbe664bd961c/dataset_builder/humaneval_to_cpp.py",
+    "https://github.com/nuprl/MultiPL-E/blob/982def08a2032df42e47603936d4dda520e6290d/datasets/originals-with-cleaned-doctests/HumanEval_136_largest_smallest_integers.py",
+    "https://github.com/nuprl/MultiPL-E/pull/204#issuecomment-8135560180"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

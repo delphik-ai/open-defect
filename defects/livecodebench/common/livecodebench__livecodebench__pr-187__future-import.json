@@ -1,0 +1,37 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "livecodebench__livecodebench__livecodebench__pr-187__future-import",
+  "benchmark_name": "livecodebench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "LiveCodeBench fails correct Python solutions that start with a from __future__ import",
+  "summary": "LiveCodeBench's code-generation grader inserts its own imports before each submission. A correct solution that starts with `from __future__ import annotations` then raises a SyntaxError and is scored as failed, on both the standard I/O and function-call paths. An open pull request keeps the `__future__` import first.",
+  "canonical_source_url": "https://github.com/LiveCodeBench/LiveCodeBench/pull/187",
+  "evidence_urls": [
+    "https://github.com/LiveCodeBench/LiveCodeBench/pull/187",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/testing_util.py#L27",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/testing_util.py#L122-L151",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/testing_util.py#L229-L235",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/testing_util.py#L480-L504",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/compute_scores.py#L104-L123",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/pass_k_utils.py#L4-L23",
+    "https://github.com/LiveCodeBench/LiveCodeBench/blob/880abafebdb5c51152838e70a0a79dd8b1f72eb5/lcb_runner/evaluation/testing_util.py"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-28T05:50:09Z",
+  "last_reviewed_at": "2026-12-29T01:00:01Z",
+  "decision_note": "LiveCodeBench's code-generation grader puts a fixed block of imports ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/testing_util.py#L27)) in front of every submission. The standard I/O path does this in `make_function` ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/testing_util.py#L122-L151)) and the function-call path in `grade_call_based` ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/testing_util.py#L229-L235)). Python requires `from __future__` imports to come first, so a valid program that starts with one becomes a SyntaxError. `run_test` catches the error and returns `[-4]` ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/testing_util.py#L480-L504)), which scores the submission as failed.\n\nReproduced in a clean python:3.11 container with the official `codegen_metrics`. The programs and tests were synthetic; no dataset tasks were sampled and no model was called.\n\nDefault branch (28fef95):\n- Correct programs without the import: pass@1 1.0 on both paths.\n- The same programs with `from __future__ import annotations`: pass@1 0.0 on both paths, with \"from __future__ imports must occur at the beginning of the file\". A docstring before the import gives the same failure on the standard I/O path.\n\nPR head (880abaf):\n- All of these correct programs score 1.0 ([PR code](https://github.com/LiveCodeBench/LiveCodeBench/blob/880abafebdb5c51152838e70a0a79dd8b1f72eb5/lcb_runner/evaluation/testing_util.py)).\n- Wrong programs with the import still score 0.0.\n- The PR's 10 tests pass; on the default branch 8 of them fail.\n\nThis matches the claim. How often real model responses use a `__future__` import was not measured. The PR is open, with no comments or reviews. No other LiveCodeBench record has this root cause; the records for issues #160, #167 and #176 concern how the grader replaces input, output and globals.\n\nThe PR also reports a second, separate problem. `compute_scores` prints Pass@k for k above the number of samples ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/compute_scores.py#L104-L123)), where the estimator returns 1.0 ([source](https://github.com/LiveCodeBench/LiveCodeBench/blob/28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24/lcb_runner/evaluation/pass_k_utils.py#L4-L23)). The same run confirmed it: three problems with 10 failed samples each printed 0.0 for Pass@1, 5 and 10, but 1.0 for Pass@25 to Pass@200. The PR head omits those lines.\n\nReproduction command\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=2 --memory=2048m python:3.11 bash -s <<'E'\npip -q install numpy tqdm datasets pebble annotated-types pytest 2>/dev/null\ngit clone -q https://github.com/LiveCodeBench/LiveCodeBench /base\ncd /base && git fetch -q origin pull/187/head && git worktree add -q /pr 880abafebdb5c51152838e70a0a79dd8b1f72eb5 && git checkout -q 28fef95ea8c9f7a547c8329f2cd3d32b92c1fa24\ncat > /tmp/r.py <<'P'\nimport json\nfrom lcb_runner.evaluation.compute_code_generation_metrics import codegen_metrics\nIO = {\"input_output\": json.dumps({\"inputs\": [\"21\\n\", \"0\\n\"], \"outputs\": [\"42\\n\", \"0\\n\"]})}\nFN = {\"input_output\": json.dumps({\"inputs\": [\"[2, 3]\", \"[10, -4]\"], \"outputs\": [\"5\", \"6\"], \"fn_name\": \"add\"})}\nF = \"from __future__ import annotations\\n\"\nio = \"def f(x: int) -> int:\\n    return x * 2\\nprint(f(int(input())))\\n\"\nfn = \"class Solution:\\n    def add(self, a: list[int]) -> int:\\n        return sum(a)\\n\"\nC = [(\"stdio plain\", IO, io), (\"stdio future\", IO, F + io), (\"stdio docstring+future\", IO, '\"\"\"doc\"\"\"\\n' + F + io),\n     (\"stdio future, wrong answer\", IO, F + io.replace(\"* 2\", \"* 3\")),\n     (\"call plain\", FN, fn), (\"call future\", FN, F + fn), (\"call future, wrong answer\", FN, F + fn.replace(\"sum(a)\", \"0\"))]\nif __name__ == \"__main__\":\n    for n, s, c in C:\n        compile(c, \"standalone\", \"exec\")\n        m, r, md = codegen_metrics([s], [[c]], k_list=[1], num_process_evaluate=1, timeout=6)\n        e = json.loads(md[0][0]) if isinstance(md[0][0], str) else md[0][0]\n        print(f\"{n}: pass@1={float(m['pass@1'])} results={r[0][0]} {e.get('error_message', '')}\")\nP\npython - <<'P'\nimport json\njson.dump([{\"contest_date\": \"2024-01-01T00:00:00\", \"difficulty\": d, \"platform\": \"x\", \"graded_list\": [False] * 10, \"pass@1\": 0.0} for d in (\"easy\", \"medium\", \"hard\")], open(\"/tmp/e.json\", \"w\"))\nP\ncp /pr/tests/test_future_imports_and_scores.py /tmp/\nfor d in base pr; do\n  cd /$d; export PYTHONPATH=/$d; echo \"== $d $(git rev-parse HEAD)\"\n  python /tmp/r.py 2>/dev/null\n  python -m lcb_runner.evaluation.compute_scores --eval_all_file /tmp/e.json 2>&1 | grep -v -E '^(Easy|Medium|Hard)'\n  python -m pytest -q -p no:cacheprovider /tmp/test_future_imports_and_scores.py 2>&1 | tail -11\ndone\nE\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "JackybigW",
+    "association": "NONE",
+    "source_url": "https://github.com/LiveCodeBench/LiveCodeBench/pull/187",
+    "reported_at": "2026-12-28T05:50:09Z"
+  },
+  "issue_threads_open": null
+}
