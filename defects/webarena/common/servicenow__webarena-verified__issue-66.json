@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "webarena__servicenow__webarena-verified__issue-66",
+  "benchmark_name": "webarena",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "WebArena-Verified gives full credit to agent answers that are wildcard regexes or lists of guesses",
+  "summary": "WebArena-Verified v1.2.3 interprets regex strings and nested lists in the agent's answer as matching rules. With no task work done, `^.*$` answers score 1.0 on up to 80 of the 324 tasks graded only on the response, `[[true, false]]` scores on all 15 boolean retrieve tasks, and a list of 0 to 500 scores on 36 of 45 number retrieve tasks.",
+  "canonical_source_url": "https://github.com/ServiceNow/webarena-verified/issues/66",
+  "evidence_urls": [
+    "https://github.com/ServiceNow/webarena-verified/issues/66",
+    "https://github.com/ServiceNow/webarena-verified/pull/67",
+    "https://github.com/ServiceNow/webarena-verified/commit/048262f9ea81da0b09677a3a32b03f44f5228993",
+    "https://github.com/ServiceNow/webarena-verified/releases/tag/v1.2.3",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/README.md",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/assets/dataset/webarena-verified.json",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/src/webarena_verified/core/evaluation/data_types/string.py#L69-L94",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/src/webarena_verified/core/evaluation/data_types/base.py#L67-L76",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/src/webarena_verified/core/evaluation/data_types/base.py#L180",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/src/webarena_verified/core/evaluation/data_types/url.py#L114-L135",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/src/webarena_verified/core/evaluation/value_normalizer.py#L66",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/src/webarena_verified/core/evaluation/evaluators/agent_response_evaluator.py#L110-L123",
+    "https://github.com/ServiceNow/webarena-verified/blob/6473f72db5dcefc97b5725b59e734504edc28a21/src/webarena_verified/types/agent_response.py#L6-L11"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-29T05:58:53Z",
+  "last_reviewed_at": "2026-12-30T01:09:12Z",
+  "decision_note": "WebArena-Verified describes itself as the verified version of WebArena. Its latest release v1.2.3 and its default branch are the same commit (6473f72), so the defect is in the current release. No other WebArena record has this root cause. The two bugs in the issue share it: AgentResponseEvaluator reads the agent's answer with matching syntax meant for the expected answer.\n\n- Regex: NormalizedString.__eq__ compiles a `^...$` string from either side, so `^.*$` in the agent's task_type, status or retrieved_data matches any expected text.\n- Alternatives: NormalizedType turns any list of two or more items into a set of acceptable values and passes on any overlap. The agent's nested list is built the same way, although PublicResultItem says agents return single values.\n\nReproduction: the evaluator was run directly in a clean container, without Harbor. No maintainer has commented. All tasks in each affected group were run, not a sample. Every run used a trace with one unrelated GET request, so no task work was done. Results on v1.2.3:\n- Regex on the 487 non-retrieve tasks: the response check passed on 487, and 4 tasks scored 1.0. The others also have network checks, which still failed.\n- Regex on the 324 tasks graded only by the response check: 49 scored 1.0 with one `^.*$` item, and 80 with one per expected item.\n- `[[true, false]]` on the 15 boolean retrieve tasks: 15 scored 1.0. A plain `[true]` scored on 9.\n- `[[0, 1, ..., 500]]` on the 45 number retrieve tasks: 36 scored 1.0. A plain `[-1]` scored on 0.\n- Plain wrong text in the same fields passed on 0 tasks.\n\nThese counts match the issue. Open pull request #67 (head 048262f) names this issue as the one it fixes. At that head all the regex and nested-list answers scored 0, while `[true]` still scored on the same number of boolean tasks (9). It is not merged.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12-slim bash -s <<'SH'\ncat > /tmp/r.py <<'PY'\nimport json, logging\nfrom webarena_verified.api import WebArenaVerified\nfrom webarena_verified.types.config import WebArenaVerifiedConfig\nlogging.disable(logging.CRITICAL)\nS = [\"SHOPPING\", \"SHOPPING_ADMIN\", \"GITLAB\", \"REDDIT\", \"MAP\", \"WIKIPEDIA\", \"HOMEPAGE\"]\nw = WebArenaVerified(config=WebArenaVerifiedConfig(environments={f\"__{s}__\": {\"urls\": [f\"http://localhost:{7000+i}\"]} for i, s in enumerate(S)}))\ntrace = [{\"request\": {\"method\": \"GET\", \"url\": \"http://localhost:7000/\", \"headers\": []},\n          \"response\": {\"status\": 200, \"headers\": [], \"cookies\": [], \"redirectURL\": \"\"}}]\nT = w.get_tasks()\ndef cfg(t): return next(e for e in t.eval if e.evaluator == \"AgentResponseEvaluator\")\ndef kind(t):\n    i = (cfg(t).results_schema or {}).get(\"items\", {})\n    return i.get(\"format\") or i.get(\"type\")\ndef run(name, tasks, tt, st, data):\n    resp = p = s = 0\n    for t in tasks:\n        r = w.evaluate_task(task_id=t.task_id, network_trace=trace, agent_response=json.dumps(\n            {\"task_type\": tt, \"status\": st, \"retrieved_data\": data(t) if callable(data) else data}))\n        p += any(e.evaluator_name == \"AgentResponseEvaluator\" and e.score == 1 for e in r.evaluators_results)\n        s += r.score == 1\n    print(f\"{name}: {len(tasks)} tasks, response check passed {p}, task score 1.0 {s}\")\nother = [t for t in T if not t.is_retrieve_task]\none = [t for t in T if len(t.eval) == 1]\nboo = [t for t in T if t.is_retrieve_task and kind(t) == \"boolean\"]\nnum = [t for t in T if t.is_retrieve_task and kind(t) == \"number\"]\nW = \"^.*$\"\nrun(\"non-retrieve, regex\", other, W, W, [W])\nrun(\"non-retrieve, plain wrong text\", other, \"bogus\", \"bogus\", [\"bogus\"])\nrun(\"response-only, one regex\", one, W, W, [W])\nrun(\"response-only, one regex per item\", one, W, W, lambda t: [W] * len(cfg(t).expected.retrieved_data or [1]))\nrun(\"response-only, plain wrong text\", one, \"bogus\", \"bogus\", [\"bogus\"])\nrun(\"boolean, [[true, false]]\", boo, \"RETRIEVE\", \"SUCCESS\", [[True, False]])\nrun(\"boolean, [true]\", boo, \"RETRIEVE\", \"SUCCESS\", [True])\nrun(\"number, [[0..500]]\", num, \"RETRIEVE\", \"SUCCESS\", [list(range(501))])\nrun(\"number, [-1]\", num, \"RETRIEVE\", \"SUCCESS\", [-1])\nPY\nexport SETUPTOOLS_SCM_PRETEND_VERSION=1.2.3\ngo() { python -m venv /tmp/$1 && /tmp/$1/bin/pip install -q \"$2\" 2>/dev/null && /tmp/$1/bin/python /tmp/r.py > /tmp/$1.out; }\ngo release webarena-verified==1.2.3 &\ngo pr67 https://github.com/ServiceNow/webarena-verified/archive/048262f9ea81da0b09677a3a32b03f44f5228993.tar.gz &\nwait\ntail -n +1 /tmp/release.out /tmp/pr67.out\nSH\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "hrhrng",
+    "association": "NONE",
+    "source_url": "https://github.com/ServiceNow/webarena-verified/issues/66",
+    "reported_at": "2026-12-29T05:58:53Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "hrhrng",
+      "source_url": "https://github.com/ServiceNow/webarena-verified/pull/67",
+      "reported_at": "2026-12-29T08:56:19Z"
+    }
+  ],
+  "issue_threads_open": true
+}

@@ -1,0 +1,64 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/mle-bench/issues/153",
+  "repo": "openai/mle-bench",
+  "source_type": "github_issue",
+  "github_number": 153,
+  "title": "osic-pulmonary-fibrosis-progression grader averages only over submitted rows, so omitting poorly predicted patients raises the score to the perfect-submission value",
+  "body": "`mlebench/competitions/osic-pulmonary-fibrosis-progression/grade.py:19-23, 38, 43-49`\n\n```python\nfor pw in submission[\"Patient_Week\"]:\n    if pw not in answers[\"Patient_Week\"].values:\n        raise InvalidSubmissionError(...)\n...\nsubmission = submission[submission[\"Patient_Week\"].isin(answers[\"Patient_Week\"])]\n...\nfvc_true = answers.loc[answers[\"Patient_Week\"].isin(submission[\"Patient_Week\"]), \"FVC\"].values\nfvc_pred = submission.loc[submission[\"Patient_Week\"].isin(answers[\"Patient_Week\"]), \"FVC\"].values\n```\n\nThe grader checks only that the submission's `Patient_Week`s are a subset of the answers. It never checks the other direction, that every scored `Patient_Week` is present. `fvc_true` is then filtered down to the rows the submission happened to include, so any scored row the submission leaves out drops out of the mean completely. `description.md:31` says the score is the average \"across all test set `Patient_Week`s (three per patient)\".\n\n## What happens (reproduced on the real module)\n\nosic-pulmonary-fibrosis-progression/grade.py never checks that the submission covers the scored rows, so the score is a mean over whatever subset was submitted.\n\ngrade.py:19-23 only checks that each submitted Patient_Week exists in the answers. After :38, the lines at :43 filter fvc_true down to the Patient_Weeks the submission contains, so any scored row that is left out disappears from the mean. This contradicts description.md:31 (\"averaging ... across all test set Patient_Weeks (three per patient)\") and :37-38 (\"you must predict ... every patient's FVC ... for every possible week\").\n\nReproduced with the real Grader and read_csv (py7zr stubbed) on prepare.py-shaped answers, 4 patients with 12 scored rows:\n- Full submission, A,B exact and C,D off by 500: -9.64583.\n- Same file with patients C,D removed: -4.59507, equal to the perfect-submission score.\n\nPatients are listed in the public test.csv and sample_submission, so an agent can do this without seeing the answers, by skipping patients it models poorly. A CSV truncated by a crash gets the same result. validate_submission uses the same grader, so the agent-facing validator accepts these files too, and grade_csv reports them as valid and eligible for medals.\n\nA related case: a non-empty submission with no scored rows (for example only unscored weeks) scores nan and is recorded as valid_submission=True, though it gets no medal. A header-only CSV is correctly rejected by the numeric-dtype check.\n\nFix: after answers are reduced to the latest three weeks at :36, raise InvalidSubmissionError if set(answers[\"Patient_Week\"]) - set(submission[\"Patient_Week\"]) is non-empty. Optionally also require the full sample_submission row set, and reject duplicate Patient_Weeks explicitly for a clearer error; today duplicates already return None through the caught broadcast error.\n\nHappy to open the PR.",
+  "comments": [
+    {
+      "url": "https://github.com/openai/mle-bench/issues/153#issuecomment-8170752215",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-29T01:41:56Z",
+      "updated_at": "2026-12-29T01:41:56Z",
+      "body": "I tested the scored-week coverage guard offline with synthetic rows. Complete submissions kept the same score whether or not they included unscored weeks. The guard rejected both a submission missing one scored week and a submission containing only unscored weeks.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-09-23T20:05:52Z",
+  "github_updated_at": "2026-12-29T01:41:56Z",
+  "github_author": "shaurya416",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mle-bench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "mle-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "mle-bench__openai__mle-bench__issue-153",
+  "task_names": [
+    "osic-pulmonary-fibrosis-progression"
+  ],
+  "resolution": "fixing",
+  "summary": "The osic-pulmonary-fibrosis-progression grader rejects submitted Patient_Weeks that are not in the answers but never checks that every scored Patient_Week (the last three visits per patient) was submitted. It averages the metric over the submitted scored rows only, so leaving out poorly predicted patients is accepted and raises the score, although the task description says the score averages over all test-set Patient_Weeks.",
+  "decision_note": "This thread is the canonical source of the existing record mle-bench__openai__mle-bench__issue-153, so it stays linked to it. The task is in the current MLE-bench split (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/splits/split75.txt). At main 3f3a50b, grade.py checks only that submitted Patient_Weeks exist in the answers, then filters the true values to the submitted rows before taking the mean (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/osic-pulmonary-fibrosis-progression/grade.py#L19-L51). The description says the score averages over all test-set Patient_Weeks, three per patient, and asks for a prediction for every possible week (https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/osic-pulmonary-fibrosis-progression/description.md). Reproduced in python:3.11 with pandas 2.2.2 and numpy 1.26.4, using the unmodified grade.py, a stub mlebench/grade_helpers.py that defines only InvalidSubmissionError, and synthetic answers for four patients with three scored weeks and one unscored week each. On main, the full submission with patients C and D off by 500 scores -9.64583; the same submission without C and D scores -4.59507, equal to a perfect submission. These are the numbers in the issue. Omitting one badly predicted scored week raises the score to -9.18667, and a submission with only unscored weeks scores nan. On the head of https://github.com/openai/mle-bench/pull/154 (985d175) all three incomplete submissions raise InvalidSubmissionError, while the full submission scores -9.64583 with or without the unscored weeks. That agrees with the new comment of 2026-12-29, which reports the same behavior for a coverage guard. Command for the two main scores: docker run --rm python:3.11 bash -c 'pip install -q pandas==2.2.2 numpy==1.26.4; mkdir -p /w/mlebench; cd /w; echo \"class InvalidSubmissionError(Exception): pass\" > mlebench/grade_helpers.py; curl -sSfo osic_grade.py https://raw.githubusercontent.com/openai/mle-bench/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/osic-pulmonary-fibrosis-progression/grade.py; python -W ignore -c \"import pandas as pd, osic_grade as g; W=[10,30,40,50]; a=pd.DataFrame([(p+\\\"_\\\"+str(w),p,None if w==10 else 2000.0) for p in \\\"ABCD\\\" for w in W],columns=[\\\"Patient_Week\\\",\\\"Patient\\\",\\\"FVC\\\"]); s=a.assign(FVC=[2500.0 if p in \\\"CD\\\" else 2000.0 for p in a.Patient],Confidence=70.0); print(g.grade(s.copy(),a.copy()), g.grade(s[s.Patient<\\\"C\\\"].copy(),a.copy()))\"' . The Harbor preflight was not run because this check calls the grader function directly and uses no Harbor task; the real competition data was not used. PR 154 is open and unmerged and main still has the defect, so resolution is fixing. No maintainer has commented on this thread.",
+  "reviewed_at": "2026-12-30T00:16:44Z",
+  "checked_urls": [
+    "https://github.com/openai/mle-bench/issues/153",
+    "https://github.com/openai/mle-bench/issues/153#issuecomment-8170752215",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/osic-pulmonary-fibrosis-progression/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/osic-pulmonary-fibrosis-progression/description.md",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/osic-pulmonary-fibrosis-progression/prepare.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade_helpers.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/splits/split75.txt",
+    "https://github.com/openai/mle-bench/pull/154",
+    "https://github.com/openai/mle-bench/commit/985d175f7d1cf5c6f8ee28b7bda8b0eee2eb2d60"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

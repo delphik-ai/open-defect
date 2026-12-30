@@ -1,0 +1,407 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "automationbench__zapier__automationbench__pr-2",
+  "benchmark_name": "automationbench",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "AutomationBench api_fetch fails valid API requests that carry query parameters in the URL",
+  "summary": "In AutomationBench versions through 1.0.6, the shared api_fetch tool did not read query parameters written in the URL. Gmail and Google Drive requests such as GET .../messages?q=from:Jordan returned a 404 \"No handler\" error, and Salesforce queries failed with \"Missing query parameter 'q'\", although the same requests worked with the separate params argument. Release 1.5.0 merges the URL query string into params.",
+  "canonical_source_url": "https://github.com/zapier/AutomationBench/pull/2",
+  "evidence_urls": [
+    "https://github.com/zapier/AutomationBench/pull/2",
+    "https://github.com/zapier/AutomationBench/blob/97b902fb62c4e887394fbdf380f855980c869510/automationbench/tools/api/fetch.py",
+    "https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/automationbench/tools/api/fetch.py#L171-L349",
+    "https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/automationbench/tools/api/routes/salesforce.py",
+    "https://github.com/zapier/AutomationBench/commit/fb615e8bbc888babc155908e20d8d0279b8521c8",
+    "https://github.com/zapier/AutomationBench/blob/fb615e8bbc888babc155908e20d8d0279b8521c8/automationbench/tools/api/fetch.py#L157",
+    "https://github.com/zapier/AutomationBench/blob/fb615e8bbc888babc155908e20d8d0279b8521c8/tests/test_api_fetch.py#L395",
+    "https://github.com/zapier/AutomationBench/blob/e1d85becb7390225abee492e154712c9a2566098/automationbench/tools/api/fetch.py",
+    "https://github.com/zapier/AutomationBench/issues/14",
+    "https://github.com/zapier/AutomationBench/pull/13"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-04-29T11:42:24Z",
+  "last_reviewed_at": "2026-12-30T00:09:24Z",
+  "decision_note": "PR #2 reports that the shared api_fetch tool fails when the agent writes query parameters in the URL, the normal form of a REST request, and proposes merging them into params. The defect shipped in the public release line. It is in version 0.1.1 (https://github.com/zapier/AutomationBench/blob/97b902fb62c4e887394fbdf380f855980c869510/automationbench/tools/api/fetch.py) and still in 1.0.6 (https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/automationbench/tools/api/fetch.py#L171-L349). There, static-prefix routes such as Gmail and Drive keep the query string in the internal path, so no route matches. Dynamic-host routes such as Salesforce use only the URL path and drop the query string, so the handler never receives q.\n\nReproduction in a clean linux/amd64 container, sending each request once with params and once with the query in the URL. In 1.0.6 the params form succeeded for all three services. The URL form returned 404 \"No handler for GET gmail/v1/users/me/messages?q=from:Jordan\" for Gmail, 404 \"No handler for GET drive/v3/files?pageSize=5\" for Drive, and \"Missing query parameter 'q'\" for Salesforce v61.0. This matches the reported Gmail and Salesforce failures. In 1.5.0.1 both forms returned the same successful responses. The calls ran directly against api_fetch, and no task was graded.\n\nRelease 1.5.0 fixed this in commit https://github.com/zapier/AutomationBench/commit/fb615e8bbc888babc155908e20d8d0279b8521c8 by adding _url_query_params, which merges the URL query into params with explicit params taking precedence (https://github.com/zapier/AutomationBench/blob/fb615e8bbc888babc155908e20d8d0279b8521c8/automationbench/tools/api/fetch.py#L157). The same commit added regression tests in TestUrlQueryString (https://github.com/zapier/AutomationBench/blob/fb615e8bbc888babc155908e20d8d0279b8521c8/tests/test_api_fetch.py#L395). One of them notes that Salesforce used to drop the query string. PR #2 itself is still open and has no comments or reviews.\n\n1.0.6 documents params as a separate argument. The simulator stands in for real REST APIs that accept a query string in the URL, and the maintainer has since fixed the behavior.\n\nThe PR's second claim is that object-valued params and body are rejected. The 1.0.6 function accepts a dict, as the run shows for params. The reported rejection happened in an external MCP client that enforced the string annotation.\n\nOther AutomationBench reports have different root causes: issue #14 covers advertised endpoints without routes, and PR #13 covers JSON null input.\n\nReproduction command\n\n```bash\ndocker run --rm --platform linux/amd64 python:3.13-bookworm sh -c 'set -eu\ncat >/probe.py <<'\\''PY'\\''\nimport json\nfrom automationbench.schema.world import WorldState\nfrom automationbench.tools.api.fetch import api_fetch\nG = \"https://gmail.googleapis.com/gmail/v1/users/me/messages\"\nD = \"https://www.googleapis.com/drive/v3/files\"\nS = \"https://acme.my.salesforce.com/services/data/v61.0/query\"\nfor url, query, params in [\n    (G, \"q=from:Jordan\", {\"q\": \"from:Jordan\"}),\n    (D, \"pageSize=5\", {\"pageSize\": \"5\"}),\n    (S, \"q=SELECT+Id+FROM+Contact\", {\"q\": \"SELECT Id FROM Contact\"}),\n]:\n    print(\"params\", api_fetch(WorldState(), \"GET\", url, params=json.dumps(params)))\n    print(\"inline\", api_fetch(WorldState(), \"GET\", url + \"?\" + query))\nprint(\"dict params\", api_fetch(WorldState(), \"GET\", G, params={\"q\": \"from:Jordan\"}))\nPY\npip install -q uv\nprobe() {\n  mkdir \"/$1\"\n  curl -fsSL \"https://codeload.github.com/zapier/AutomationBench/tar.gz/$1\" | tar -xz -C \"/$1\" --strip-components=1\n  cd \"/$1\"\n  uv run -q --locked --no-dev python - < /probe.py\n}\nfor rev in 6d210543b7a046f0f451c828cd2dadef774276eb e1d85becb7390225abee492e154712c9a2566098; do\n  probe \"$rev\" > \"/$rev.log\" 2>&1 &\ndone\nwait\ntail -n +1 /*.log'\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/zapier/AutomationBench/commit/fb615e8bbc888babc155908e20d8d0279b8521c8",
+  "verdict_at": "2026-12-12T01:36:42Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "AdarshGoel2001",
+    "association": "CONTRIBUTOR",
+    "source_url": "https://github.com/zapier/AutomationBench/pull/2",
+    "reported_at": "2026-04-29T11:42:24Z"
+  },
+  "fix": {
+    "repo": "zapier/AutomationBench",
+    "pr": null,
+    "merge_commit": "fb615e8bbc888babc155908e20d8d0279b8521c8"
+  },
+  "fixed_in": "1.5.0",
+  "fix_touched_lines": [
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 19,
+      "text": "| Sales      | 100   | CRM, lead management, cross-app workflows                               |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 20,
+      "text": "| Marketing  | 100   | Campaigns, ad performance, content ops, brand monitoring                |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 21,
+      "text": "| Operations | 100   | Facility management, project tracking, vendor workflows, compliance     |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 22,
+      "text": "| Support    | 100   | Ticket routing, SLA monitoring, knowledge base, multi-platform helpdesk |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 23,
+      "text": "| Finance    | 100   | AP/AR, expenses, reporting, bookkeeping                                 |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 24,
+      "text": "| HR         | 100   | Recruitment, employee onboarding, time off, payroll                     |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 32,
+      "text": "This repository ships the **public** task set. The **official** AutomationBench leaderboard at [zapier.com/benchmarks](https://zapier.com/benchmarks) is scored on a separate, held-out private task set per domain. The private set follows a similar task distribution and assertion framework as the publ"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 34,
+      "text": "Also note that private tasks are sometimes made even harder in version updates to keep the benchmark around the same top score when fixing bugs to help the benchmark be challenging and useful for longer. When we make changes that affect scores, we try to rerun all models on the benchmark and update "
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 36,
+      "text": "Pass rates on the 600-task **public** benchmark (100 tasks/domain across sales, marketing, operations, support, finance, and HR), each model run at its highest available reasoning effort:"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 38,
+      "text": "| Model            | Reasoning Effort | Pass Rate |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 39,
+      "text": "| ---------------- | ---------------- | --------- |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 40,
+      "text": "| Claude Opus 5    | max              | 50.3%     |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 41,
+      "text": "| Kimi K3          | max              | 46.67%    |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 42,
+      "text": "| Claude Fable 5   | max              | 46.17%    |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 43,
+      "text": "| GPT-5.6 Sol      | max              | 45.83%    |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 44,
+      "text": "| Gemini 3.6 Flash | high             | 45.00%    |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 45,
+      "text": "| Claude Opus 4.8  | max              | 41.00%    |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 46,
+      "text": "| Gemini 3.5 Flash | high             | 38.33%    |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 47,
+      "text": "| GPT-5.6 Terra    | max              | 37.17%    |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "README.md",
+      "line": 48,
+      "text": "| Claude Sonnet 5  | max              | 34.67%    |"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 63,
+      "text": "# RetryingOpenAIChatCompletionsClient), which is what makes the proxy/alpha path"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 210,
+      "text": "def _record_model_call(state: Any, elapsed_s: float, native_response: Any) -> None:"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 256,
+      "text": "    # Anthropic: usage.cache_read_input_tokens. Unlike OpenAI, Anthropic's"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 257,
+      "text": "    # usage.input_tokens EXCLUDES cache reads/writes, so track those separately"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 258,
+      "text": "    # for export to add back into the input total (\"extra_input_tokens\")."
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 262,
+      "text": "        cw = getattr(u, \"cache_creation_input_tokens\", None) or 0"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 263,
+      "text": "        p[\"extra_input_tokens\"] = p.get(\"extra_input_tokens\", 0) + int(cr) + int(cw)"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 303,
+      "text": "class StreamingAnthropicClient(AnthropicMessagesClient):"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 369,
+      "text": "        # Enable interleaved thinking so the model thinks between tool calls,"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 370,
+      "text": "        # not just on turn 0 of the agentic loop."
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 375,
+      "text": "                \"anthropic-beta\": \"interleaved-thinking-2025-05-14\","
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 386,
+      "text": "                _record_model_call(state, time.monotonic() - t0, response)"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 388,
+      "text": "            except (anthropic.APIConnectionError, anthropic.APITimeoutError):"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 406,
+      "text": "class OpenAIResponsesClient(Client[AsyncOpenAI, list[dict], Any, dict]):"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 407,
+      "text": "    \"\"\"Client for the OpenAI Responses API (supports reasoning_effort + tools).\"\"\""
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 524,
+      "text": "        call_kwargs = self.build_call_kwargs(prompt, model, sampling_args, tools, **kwargs)"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 676,
+      "text": "class GeminiInteractionsClient(Client[httpx.AsyncClient, list[dict], dict, dict]):"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 746,
+      "text": "                for tc in msg.tool_calls or []:"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 870,
+      "text": "                retry_after = resp.headers.get(\"retry-after\")"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/clients.py",
+      "line": 871,
+      "text": "                await asyncio.sleep("
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/__init__.py",
+      "line": 56,
+      "text": "    \"\"\"Get a combined dataset from multiple domains.\"\"\""
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/__init__.py",
+      "line": 60,
+      "text": "    if len(datasets) == 1:"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/__init__.py",
+      "line": 61,
+      "text": "        return datasets[0]"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/__init__.py",
+      "line": 62,
+      "text": "    return concatenate_datasets(datasets)"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 1,
+      "text": "# Copyright 2026 Zapier, Inc."
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 2,
+      "text": "# SPDX-License-Identifier: MIT"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 3,
+      "text": ""
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 4,
+      "text": "\"\"\"Shared helpers for domain noise generators."
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 5,
+      "text": ""
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 6,
+      "text": "Fairness rule: noise belongs in DATA/transactional worksheets, never in"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 7,
+      "text": "reference/lookup/policy worksheets. A reference table holds fixed config the agent"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 8,
+      "text": "reads BY KEY (tier premiums, SLA targets, approver routing, scoring weights); adding"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 9,
+      "text": "noise rows there either collides with a real key or creates ambiguity, making a"
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 10,
+      "text": "correct solution's lookup wrong. So the injectors skip these worksheets entirely."
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 11,
+      "text": "\"\"\""
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 12,
+      "text": ""
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 13,
+      "text": "_REFERENCE_WS_TOKENS = ("
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 14,
+      "text": "    \"tier\","
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 15,
+      "text": "    \"target\","
+    },
+    {
+      "commit": "4a8e1061254004d9dac807054eed33fad7d1ff14",
+      "path": "automationbench/domains/_noise_util.py",
+      "line": 16,
+      "text": "    \"polic\","
+    }
+  ],
+  "issue_threads_open": true
+}

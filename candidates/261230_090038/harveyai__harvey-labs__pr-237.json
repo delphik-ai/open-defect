@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harveyai/harvey-labs/pull/237",
+  "repo": "harveyai/harvey-labs",
+  "source_type": "github_pr",
+  "github_number": 237,
+  "title": "Reserve exact matches before matching renamed deliverables",
+  "body": "## Summary\n\nWhen a renamed deliverable is processed first, fuzzy matching can take the file that belongs to a later exact match. Both rubric checks can then receive the same document.\n\n```text\nreserve all exact filename matches\nmatch unresolved deliverables against unclaimed files\n```\n\n## Evidence\n\n- On current main (`0837899`), the regression failed when the renamed opinion was processed first. Both deliverable orders passed with the patch.\n- In the local Trajectory Cookbook replay, one failing hash seed sent the wrong document to 51 of 78 criteria. With the fix, all 78 received the correct document. The replay used the public rubric and a recording judge stub.\n\n## Merge Danger\n\nReversible change scoped to deliverable matching. Exact matches take priority over fallback matching regardless of iteration order.\n",
+  "comments": [
+    {
+      "url": "https://github.com/harveyai/harvey-labs/pull/237#issuecomment-8203350221",
+      "user": "calvinqi",
+      "author_association": "COLLABORATOR",
+      "created_at": "2026-12-29T23:27:52Z",
+      "updated_at": "2026-12-29T23:27:52Z",
+      "body": "WATER WATER WATER",
+      "maintainer": true
+    }
+  ],
+  "linked_pr_diff": "diff --git a/lab_core/evaluation/scoring.py b/lab_core/evaluation/scoring.py\nindex 9da6936b90..e307b83a95 100644\n--- a/lab_core/evaluation/scoring.py\n+++ b/lab_core/evaluation/scoring.py\n@@ -310,13 +310,17 @@ def _match_deliverables(deliverables_map: dict, actual_files: list[str], output_\n \n     Returns a new map with the same keys but resolved filenames.\n     \"\"\"\n-    resolved = {}\n-    used = set()\n+    actual_file_names = set(actual_files)\n+    # Reserve exact matches before a fuzzy match can claim one.\n+    resolved = {\n+        name: expected\n+        for name, expected in deliverables_map.items()\n+        if expected in actual_file_names\n+    }\n+    used = set(resolved.values())\n \n     for name, expected in deliverables_map.items():\n-        if expected in actual_files:\n-            resolved[name] = expected\n-            used.add(expected)\n+        if name in resolved:\n             continue\n \n         expected_ext = Path(expected).suffix.lower()\ndiff --git a/tests/test_scoring.py b/tests/test_scoring.py\nindex 4b71eba263..940174ee46 100644\n--- a/tests/test_scoring.py\n+++ b/tests/test_scoring.py\n@@ -487,6 +487,23 @@ def test_exact_match(self):\n         )\n         assert result == {\"memo\": \"memo.docx\"}\n \n+    @pytest.mark.parametrize(\"deliverable_order\", [(\"opinion\", \"memo\"), (\"memo\", \"opinion\")])\n+    def test_fuzzy_match_does_not_claim_an_exact_match(self, deliverable_order):\n+        expected = {\n+            \"opinion\": \"closing-legal-opinion.docx\",\n+            \"memo\": \"opinion-issues-memo.docx\",\n+        }\n+\n+        resolved = _match_deliverables(\n+            {name: expected[name] for name in deliverable_order},\n+            [\"opinion-issues-memo.docx\", \"signed-facility-letter.docx\"],\n+        )\n+\n+        assert resolved == {\n+            \"opinion\": \"signed-facility-letter.docx\",\n+            \"memo\": \"opinion-issues-memo.docx\",\n+        }\n+\n     def test_hyphen_vs_underscore(self):\n         \"\"\"case-chronology.xlsx should match case_chronology.xlsx via extension (single file).\"\"\"\n         result = _match_deliverables(\n",
+  "github_state": "closed",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-01T05:17:46Z",
+  "github_updated_at": "2026-12-29T23:27:52Z",
+  "github_author": "agocharbhatia",
+  "github_author_association": "CONTRIBUTOR",
+  "github_closed_at": "2026-12-29T23:27:23Z",
+  "github_merged_at": "2026-12-29T23:27:23Z",
+  "candidate_benchmark_names": [
+    "harvey-lab"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "harvey-lab",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "harvey-lab__harveyai__harvey-labs__pr-237",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "Through v1.5.0, the shared Harvey LAB scorer can match a renamed deliverable to a file that exactly matches another deliverable. Depending on processing order, the judge then receives the same document for both, and the renamed document goes ungraded. PR #237 reserves exact matches first; it is merged on the default branch but not yet in a release.",
+  "decision_note": "This thread is the canonical source of the existing record harvey-lab__harveyai__harvey-labs__pr-237, so it stays linked to that record. What is new: the pull request was approved and merged, so the resolution moves from fixing to fixed.\n\nRoot cause: the shared scorer builds its map of expected filenames from a set and resolves exact and fuzzy matches in one pass. A renamed deliverable that is processed first can claim a file that exactly matches another deliverable, and the exact branch then accepts the same file again. [v1.0](https://github.com/harveyai/harvey-labs/blob/1da4750171bc5a534960b3d82d15ba7fd2cf653f/evaluation/scoring.py#L135-L157) already had this single pass, and the latest release, [v1.5.0](https://github.com/harveyai/harvey-labs/blob/5f5ff55d1cf8d90bed61d290561912efa453da44/lab_core/evaluation/scoring.py#L311-L342), still has it.\n\nReproduction: the command below ran score_rubric from v1.5.0 and from the merge commit on python:3.12-bookworm (linux/amd64), with the released 78-criterion rubric of [draft-closing-legal-opinion-for-secured-credit-facility](https://github.com/harveyai/harvey-labs/blob/5f5ff55d1cf8d90bed61d290561912efa453da44/tasks/banking-finance/draft-closing-legal-opinion-for-secured-credit-facility/task.json) and a stub judge that records its input. The memo was saved under its expected name and the opinion as signed-facility-letter.docx. Under v1.5.0, hash seeds 3, 4 and 5 sent the wrong document to 51 of 78 criteria, and seeds 0, 1, 2, 6 and 7 sent none. With the fix, all eight seeds gave every criterion the right document. This matches the claim, including the 51 of 78 count. No judge model was called, so the effect on scores was not measured. The Harbor preflight was not run because this check uses no Harbor task.\n\nResolution: PR #237 was merged on 2026-12-29 as [a58670b2](https://github.com/harveyai/harvey-labs/commit/a58670b211c16de8dff24910099589485debbfc8), which reserves all exact matches before fuzzy matching and adds a regression test for both orders. The fix is on the default branch but not yet in a release; v1.5.0 predates it.\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12-bookworm bash -s <<'SH'\nset -eu\nold=5f5ff55d1cf8d90bed61d290561912efa453da44\nnew=a58670b211c16de8dff24910099589485debbfc8\nraw=https://raw.githubusercontent.com/harveyai/harvey-labs\ncurl -fsSL \"$raw/$old/lab_core/sandbox/install_pandoc.sh\" | sh >/dev/null 2>&1 &\npython -m pip -q install \"https://github.com/harveyai/harvey-labs/archive/$old.tar.gz\" python-docx==1.2.0 2>&1 | tail -2\nwait\ncurl -fsSL \"$raw/$old/lab_core/evaluation/scoring.py\" -o /tmp/scoring_v150.py\ncurl -fsSL \"$raw/$new/lab_core/evaluation/scoring.py\" -o /tmp/scoring_fixed.py\ncurl -fsSL \"$raw/$old/tasks/banking-finance/draft-closing-legal-opinion-for-secured-credit-facility/task.json\" -o /tmp/task.json\ncat > /tmp/repro.py <<'PY'\nimport contextlib, io, json, os, sys, tempfile\nfrom pathlib import Path\nfrom docx import Document\nsys.path.insert(0, \"/tmp\")\nimport scoring_v150, scoring_fixed\nout = Path(tempfile.mkdtemp(), \"output\"); out.mkdir()\nfor name, text in ((\"opinion-issues-memo.docx\", \"MEMO TEXT\"), (\"signed-facility-letter.docx\", \"OPINION TEXT\")):\n    d = Document(); d.add_paragraph(text); d.save(out / name)\nwant = {\"closing-legal-opinion.docx\": \"OPINION TEXT\", \"opinion-issues-memo.docx\": \"MEMO TEXT\"}\ncriteria = json.load(open(\"/tmp/task.json\"))[\"criteria\"]\nclass Judge:\n    def evaluate_from_file(self, prompt_name, variables):\n        key = (variables[\"criterion_title\"], variables[\"match_criteria\"])\n        self.seen[key] = variables[\"agent_output\"]\n        return {\"verdict\": \"pass\", \"reasoning\": \"\"}\nfor label, m in ((\"v1.5.0\", scoring_v150), (\"PR #237\", scoring_fixed)):\n    j = Judge(); j.seen = {}\n    with contextlib.redirect_stdout(io.StringIO()):\n        m.score_rubric(criteria, out.parent, j, \"t\", 1)\n    wrong = sum(any(want[n] not in j.seen[(c[\"title\"], c[\"match_criteria\"])] for n in c[\"deliverables\"]) for c in criteria)\n    print(f\"seed {os.environ['PYTHONHASHSEED']} {label}: {wrong} of {len(criteria)} criteria got the wrong document\")\nPY\nseq 0 7 | xargs -P 4 -I{} env PYTHONHASHSEED={} python /tmp/repro.py | sort\nSH\n```",
+  "reviewed_at": "2026-12-30T00:46:08Z",
+  "checked_urls": [
+    "https://github.com/harveyai/harvey-labs/pull/237",
+    "https://github.com/harveyai/harvey-labs/pull/237#pullrequestreview-6552870226",
+    "https://github.com/harveyai/harvey-labs/commit/a58670b211c16de8dff24910099589485debbfc8",
+    "https://github.com/harveyai/harvey-labs/blob/a58670b211c16de8dff24910099589485debbfc8/lab_core/evaluation/scoring.py#L311-L346",
+    "https://github.com/harveyai/harvey-labs/blob/5f5ff55d1cf8d90bed61d290561912efa453da44/lab_core/evaluation/scoring.py#L299-L357",
+    "https://github.com/harveyai/harvey-labs/blob/1da4750171bc5a534960b3d82d15ba7fd2cf653f/evaluation/scoring.py#L135-L157",
+    "https://github.com/harveyai/harvey-labs/blob/5f5ff55d1cf8d90bed61d290561912efa453da44/tasks/banking-finance/draft-closing-legal-opinion-for-secured-credit-facility/task.json",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.5.0",
+    "https://github.com/harveyai/harvey-labs/pull/270"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/harveyai/harvey-labs/pull/237",
+    "at": "2026-12-29T23:27:23Z",
+    "login": "calvinqi",
+    "quote": null
+  }
+}

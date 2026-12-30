@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/google-deepmind/eval_hub/issues/14",
+  "repo": "google-deepmind/eval_hub",
+  "source_type": "github_issue",
+  "github_number": 14,
+  "title": "MRCR v2 can return three samples with sample_limit=1",
+  "body": "With three groups of two replies in a single transcript, `generate_queries_and_answers` returns three rows when I ask for one. At 38 groups of eight replies, a limit of 75 returns 103.\n\nThe [limit check](https://github.com/google-deepmind/eval_hub/blob/d5637d5cfb420a040ad550b2125c6aa23f71f9e4/eval_hub/mrcr_v2/mrcr_utils.py#L936-L992) runs after the append and breaks only the inner loop. Each remaining group contributes another row. There's a separate question in the [bucket loop](https://github.com/google-deepmind/eval_hub/blob/d5637d5cfb420a040ad550b2125c6aa23f71f9e4/eval_hub/mrcr_v2/mrcr_utils.py#L1043-L1084). It passes the full budget to each transcript, so two transcripts with two replies each can give four samples for a budget of three.\n\nI reproduced the first case at `d5637d5` with no model calls.\n\n```python\nfrom eval_hub.mrcr_v2 import mrcr_utils as m\n\ngroups = {\n    i: dict(\n        follow_up_base_prompt_format=f\"User: Prepend tag{i:09d} to the {{index_name}} poem\",\n        seeds=[dict(text=x, token_count=1) for x in (\"a\", \"b\")],\n        context_positions_of_seeds=[(0, 1), (1, 2)],\n        index_positions_of_seeds=[0, 1],\n    )\n    for i in range(3)\n}\nrows = m.generate_queries_and_answers(\n    groups, \"a b \", 2, 2, 1, False, lambda s: ([0], 1)\n)\nprint(len(rows))\n```\n\n[Regression test, proposed diff and results](https://gist.github.com/Kapersky1337/511a2d0f7a3be655bd78e8858968ad38). Moving the guard to the start of the inner loop keeps the existing group shuffles. Passing the remaining bucket budget then gave the requested count in all 120 test configurations, up from 58. With the deterministic tokenizer, each bucket kept the same first rows and the final Python random state matched upstream.\n\nIs `samples_per_bucket` intended as an exact size or a minimum? The per-transcript maximum can be fixed independently either way.\n\nZeel Patel",
+  "comments": [
+    {
+      "url": "https://github.com/google-deepmind/eval_hub/issues/14#issuecomment-8180167794",
+      "user": "unnati10mishra-prog",
+      "author_association": "NONE",
+      "created_at": "2026-12-29T08:57:32Z",
+      "updated_at": "2026-12-29T08:57:32Z",
+      "body": "I’d like to tackle the per-transcript limit if it’s still open. Could you assign that part to me?\n\nI’d use the three-group example as a regression test and stop both loops in `generate_queries_and_answers` once the limit is reached. I’d check a limit of one, a limit that falls partway through the next group, and a limit larger than the available samples. With a fixed seed, I’d also compare the selected rows against the start of an uncapped run. I’d leave the separate `samples_per_bucket` decision out of this change.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-12T23:38:37Z",
+  "github_updated_at": "2026-12-29T08:57:33Z",
+  "github_author": "Kapersky1337",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mrcr"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "mrcr",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "mrcr__google-deepmind__eval_hub__issue-14",
+  "task_names": [],
+  "resolution": "found",
+  "summary": "The MRCR v2 generator can exceed its documented per-transcript sample maximum. generate_queries_and_answers checks sample_limit only after appending a row and breaks only the inner seed loop, so each later nonempty query group adds one more row.",
+  "decision_note": "Issue #14 is the canonical thread of the existing record mrcr__google-deepmind__eval_hub__issue-14, so it stays linked to that record. The only new activity since the record was made is a comment of 2026-12-29 in which a contributor who is not a repository maintainer offers to fix the per-transcript limit. No maintainer has commented.\n\nAttribution: the issue names MRCR v2 and links eval_hub/mrcr_v2/mrcr_utils.py. The MRCR v2 README offers the generator for making new MRCR instances.\n\nSource: generate_queries_and_answers documents sample_limit as \"The maximum number of samples to generate for this transcript\". The check follows the append and its break leaves only the seed loop. The code is in the MRCR v2 release commit 67b7fd2 and is still on the default branch at d5637d5. No pull request in the repository changes it (PR #9 concerns hash-prefix scoring), so the resolution is found.\n\nReproduction: the unmodified module at d5637d5 was run in a python:3.12-slim linux/amd64 container with synthetic query groups and a stub tokenizer. Three groups of two replies with limit 1 returned 3 rows, and 38 groups of eight replies with limit 75 returned 103 rows, both matching the report. Controls behaved as documented: one group of eight with limit 5 returned 5 rows, and three groups of two returned 6 rows for limits 6 and 100. This is a direct Python run, so the Harbor preflight does not apply, and no benchmark tasks were sampled because the function is shared generator code.\n\nLimits: this concerns generated datasets. Whether the published CSV files were affected was not checked. Whether samples_per_bucket is meant as an exact size or a minimum is an open question in the thread and is not part of this decision; the bucket case was not rerun here.\n\nReproduction command:\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12-slim bash <<'EOF'\nset -e\npip install -q pandas 2>&1 | tail -1\npython - <<'PY'\nimport urllib.request\nu=\"https://raw.githubusercontent.com/google-deepmind/eval_hub/d5637d5cfb420a040ad550b2125c6aa23f71f9e4/eval_hub/mrcr_v2/mrcr_utils.py\"\nurllib.request.urlretrieve(u,\"/tmp/mrcr_utils.py\")\nimport sys; sys.path.insert(0,\"/tmp\")\nimport mrcr_utils as m\ndef run(g,s,limit):\n    groups={i:dict(follow_up_base_prompt_format=f\"User: Prepend tag{i:09d} to the {{index_name}} poem\",\n      seeds=[dict(text=str(k),token_count=1) for k in range(s)],\n      context_positions_of_seeds=[(k,k+1) for k in range(s)],\n      index_positions_of_seeds=list(range(s))) for i in range(g)}\n    return len(m.generate_queries_and_answers(groups,\"a b \",2,s,limit,False,lambda x:([0],1)))\nfor g,s,l in [(3,2,1),(38,8,75),(1,8,5),(3,2,6),(3,2,100)]:\n    print(\"groups\",g,\"seeds\",s,\"limit\",l,\"rows\",run(g,s,l))\nPY\nEOF\n```",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-30T00:46:00Z",
+  "checked_urls": [
+    "https://github.com/google-deepmind/eval_hub/issues/14",
+    "https://github.com/google-deepmind/eval_hub/issues/14#issuecomment-8180167794",
+    "https://github.com/google-deepmind/eval_hub/commit/67b7fd29b2205ee0a3226e0d3e5d74140a253b42",
+    "https://github.com/google-deepmind/eval_hub/commit/d5637d5cfb420a040ad550b2125c6aa23f71f9e4",
+    "https://github.com/google-deepmind/eval_hub/blob/67b7fd29b2205ee0a3226e0d3e5d74140a253b42/eval_hub/mrcr_v2/mrcr_utils.py",
+    "https://github.com/google-deepmind/eval_hub/blob/d5637d5cfb420a040ad550b2125c6aa23f71f9e4/eval_hub/mrcr_v2/README.md#instructions",
+    "https://github.com/google-deepmind/eval_hub/blob/d5637d5cfb420a040ad550b2125c6aa23f71f9e4/eval_hub/mrcr_v2/mrcr_utils.py#L921-L997",
+    "https://github.com/google-deepmind/eval_hub/blob/d5637d5cfb420a040ad550b2125c6aa23f71f9e4/eval_hub/mrcr_v2/mrcr_utils.py#L1016-L1085",
+    "https://github.com/google-deepmind/eval_hub/pull/9"
+  ]
+}

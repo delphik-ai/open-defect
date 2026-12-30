@@ -1,0 +1,49 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "mcp-atlas__scaleapi__mcp-atlas__issue-131",
+  "benchmark_name": "mcp-atlas",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "MCP-Atlas scorer leaves missing and unscored tasks out of the pass-rate denominator",
+  "summary": "The MCP-Atlas scorer drops tasks that have no row in the model output and excludes rows whose score is null from mean coverage and pass rates. Scoring an interrupted run, or one where the judge's reply breaks a row's scoring, can therefore report inflated results: 2 correct answers out of 10 tasks score 100% instead of 20%. Open PR #132 keeps every ground-truth task in the denominator.",
+  "canonical_source_url": "https://github.com/scaleapi/mcp-atlas/issues/131",
+  "evidence_urls": [
+    "https://github.com/scaleapi/mcp-atlas/issues/131",
+    "https://github.com/scaleapi/mcp-atlas/pull/132",
+    "https://github.com/scaleapi/mcp-atlas/commit/81ca69576d4e3d469fd15f321ff4db7b4520a657",
+    "https://github.com/scaleapi/mcp-atlas/commit/c64799a8e4056582c1220e82751c445862a33308",
+    "https://github.com/scaleapi/mcp-atlas/blob/a0b3c97962e5b5e5b5dd7c519cdd699e9804ac16/services/scoring/score_claims.py#L139-L171",
+    "https://github.com/scaleapi/mcp-atlas/blob/a0b3c97962e5b5e5b5dd7c519cdd699e9804ac16/services/scoring/score_claims.py#L474-L477",
+    "https://github.com/scaleapi/mcp-atlas/blob/a0b3c97962e5b5e5b5dd7c519cdd699e9804ac16/services/scoring/score_claims.py#L567-L571",
+    "https://github.com/scaleapi/mcp-atlas/blob/a0b3c97962e5b5e5b5dd7c519cdd699e9804ac16/services/scoring/score_claims.py#L630-L656",
+    "https://github.com/scaleapi/mcp-atlas/blob/a0b3c97962e5b5e5b5dd7c519cdd699e9804ac16/services/diagnostics/single_model_diagnostic.py#L944",
+    "https://github.com/scaleapi/mcp-atlas/blob/a0b3c97962e5b5e5b5dd7c519cdd699e9804ac16/run_eval.py#L174-L200",
+    "https://github.com/scaleapi/mcp-atlas/blob/a0b3c97962e5b5e5b5dd7c519cdd699e9804ac16/run_eval.py#L325-L341",
+    "https://github.com/scaleapi/mcp-atlas/blob/a0b3c97962e5b5e5b5dd7c519cdd699e9804ac16/README.md#L89-L133",
+    "https://huggingface.co/datasets/ScaleAI/MCP-Atlas"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-29T05:59:12Z",
+  "last_reviewed_at": "2026-12-30T01:24:37Z",
+  "decision_note": "score_claims.py is the scorer the MCP-Atlas README documents for the public 500-task dataset. The code has shipped since v2.0.0 (c64799a8) and is unchanged in this respect on main (a0b3c979). It is scoring code shared by the whole benchmark. No other MCP-Atlas record covers the score denominator.\n\nSource: merge_gtfa_with_model_data() inner-joins the ground truth with the model output, so a task with no output row disappears before scoring. CoverageEvaluator.evaluate() returns coverage_score None for a row without claims, and safe_evaluate() returns None when scoring a row raises. _compute_split_stats() then drops null scores and divides by the number that remain. The scorer's own log says rows with empty claims \"will score as 0\", and the diagnostic script divides its pass rate by all rows.\n\nHow it is reached: run_eval.py appends each row as its task finishes, so an interrupted run leaves a valid partial CSV. Scoring that file without resuming reports the pass rate over the finished tasks only; total_tasks shows the reduced count and no warning names the missing tasks. A judge reply that breaks the row's aggregation, such as a null confidence_level, reaches the second path.\n\nLimits of the claim: tasks that fail or time out inside a completed run_eval.py run are written as \"ERROR: ...\" rows and correctly score 0. Judge calls that exhaust their retries count as not_fulfilled. All 500 rows of the public dataset have extractable claims, so the empty-claims path needs a custom ground-truth file.\n\nReproduction on 2026-12-30 in a clean container (linux/amd64, python:3.12-bookworm): the unmodified scorer was run end to end with 10 ground-truth tasks, 2 of them answered correctly, against a local stand-in for the judge API that returns \"fulfilled\". On v2.0.0 and on main, 8 absent output rows gave total_tasks 2, mean_coverage 1.0 and pass_rate_0.75 100.0. Eight rows with empty claims, and eight rows with a null judge confidence_level, each gave total_tasks 10, valid_responses 2, mean_coverage 1.0 and pass_rate_0.75 100.0. The control with eight \"ERROR:\" rows gave 0.2 and 20.0. At the head of PR #132 (81ca6957) all four cases gave 0.2 and 20.0. This matches the issue's claim. No real judge model or agent run was used. The defect is in the repository's standalone scorer.\n\nPR #132 is open and unmerged. No maintainer has commented on the issue or the PR.\n\n```sh\ndocker run --rm -i --platform linux/amd64 python:3.12-bookworm bash -s <<'EOF'\nset -e\ngit clone -q https://github.com/scaleapi/mcp-atlas /w && cd /w\ngit fetch -q origin pull/132/head\ngit worktree add -q /main a0b3c97962e5b5e5b5dd7c519cdd699e9804ac16\ngit worktree add -q /v2 c64799a8e4056582c1220e82751c445862a33308\ngit worktree add -q /pr132 81ca69576d4e3d469fd15f321ff4db7b4520a657\npip install -q --disable-pip-version-check --root-user-action=ignore pandas aiohttp python-dotenv tenacity tqdm matplotlib nest-asyncio\ncat > /tmp/setup.py <<'PY'\nimport json\nimport pandas as pd\nfrom aiohttp import web\n\nclaims = '[\"The answer is forty two\"]'\nfor name, bad in ((\"gt\", \"\"), (\"gt_empty\", \"x\")):\n    pd.DataFrame([{\"TASK\": f\"t{i}\", \"PROMPT\": \"p\", \"GTFA_CLAIMS\": \"\" if bad and i > 1 else claims}\n                  for i in range(10)]).to_csv(f\"/tmp/{name}.csv\", index=False)\nfor name, n, other in ((\"missing\", 2, \"\"), (\"errors\", 10, \"ERROR: timeout after 1800s\"),\n                       (\"full\", 10, \"The answer is forty two\"), (\"badjudge\", 10, \"MALFORMED\")):\n    pd.DataFrame([{\"task_id\": f\"t{i}\", \"response\": \"The answer is forty two\" if i < 2 else other}\n                  for i in range(n)]).to_csv(f\"/tmp/{name}.csv\", index=False)\n\nasync def judge(request):\n    prompt = (await request.json())[\"messages\"][0][\"content\"]\n    verdict = {\"claim_text\": \"c\", \"coverage_outcome\": \"fulfilled\", \"justification\": \"ok\",\n               \"confidence_level\": None if \"MALFORMED\" in prompt else 0.9}\n    return web.json_response({\"choices\": [{\"message\": {\"content\": json.dumps(verdict)}}]})\n\napp = web.Application()\napp.router.add_post(\"/v1/chat/completions\", judge)\nweb.run_app(app, port=9999, print=None)\nPY\npython /tmp/setup.py & sleep 5\nexport EVAL_LLM_BASE_URL=http://localhost:9999 EVAL_LLM_API_KEY=x\nscore() {\n  python $1/services/scoring/score_claims.py --groundtruth-file /tmp/$2.csv --model-file /tmp/$3.csv \\\n    --model-name m --output-dir /tmp/out$1/$3 >/dev/null 2>&1\n  python -c 'import json,sys; d=json.load(open(sys.argv[3])); print(*sys.argv[1:3], *(f\"{k}={d[k]}\" for k in (\"total_tasks\",\"valid_responses\",\"mean_coverage\",\"pass_rate_0.75\")))' $1 $3 /tmp/out$1/$3/coverage_stats_m_all.json\n}\nfor v in /v2 /main /pr132; do\n  (score $v gt missing; score $v gt errors; score $v gt_empty full; score $v gt badjudge) &\n  pids=\"$pids $!\"\ndone\nwait $pids\nEOF\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "hrhrng",
+    "association": "NONE",
+    "source_url": "https://github.com/scaleapi/mcp-atlas/issues/131",
+    "reported_at": "2026-12-29T05:59:12Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "hrhrng",
+      "source_url": "https://github.com/scaleapi/mcp-atlas/pull/132",
+      "reported_at": "2026-12-29T08:57:43Z"
+    }
+  ],
+  "issue_threads_open": true
+}

@@ -1,0 +1,51 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/evalplus/evalplus/pull/375",
+  "repo": "evalplus/evalplus",
+  "source_type": "github_pr",
+  "github_number": 375,
+  "title": "Extract final Python code after a reasoning trace",
+  "body": "Fixes #297\r\n\r\nA longer draft in the reasoning trace can win the longest-valid-Python search over the final solution. The sanitizer now separates the answer first. For backends that omit the opening tag, it looks for a standalone closing marker and leaves valid Python alone.\r\n\r\nThe regression tests exercise tagged and closing-only responses, empty and one-line answers, and a literal closing tag inside a Python string. All 10 tests passed with python -m pytest -q tests. I also replayed the original Mbpp/61 text from the report and verified that the sanitized AST contains count_Substrings, without running the generated code.\r\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/evalplus/sanitize.py b/evalplus/sanitize.py\nindex 0206aa8188..95c2574dc9 100644\n--- a/evalplus/sanitize.py\n+++ b/evalplus/sanitize.py\n@@ -33,6 +33,21 @@ def code_extract(text: str) -> str:\n     ansi_escape = re.compile(r\"\\x1B(?:[@-Z\\\\-_]|\\[[0-?]*[ -/]*[@-~])\")\n     text = ansi_escape.sub(\"\", text)\n \n+    # A draft in the reasoning trace may be longer than the final answer.\n+    # Some backends strip the opening tag. In that case only recognize a\n+    # closing tag on its own line, not a string literal in the solution.\n+    answer = None\n+    if text.lstrip().startswith(\"<think>\") and \"</think>\" in text:\n+        answer = text.partition(\"</think>\")[2]\n+    elif \"</think>\" in text and not syntax_check(text):\n+        end = re.search(r\"(?m)^[ \\t]*</think>[ \\t]*\\r?$\", text)\n+        if end:\n+            answer = text[end.end() :]\n+    if answer is not None:\n+        text = answer.strip(\"\\r\\n\")\n+        if syntax_check(text):\n+            return text\n+\n     lines = text.split(\"\\n\")\n     longest_line_pair = (0, 0)\n     longest_so_far = 0\ndiff --git a/tests/test_treesitter_sanitizer.py b/tests/test_treesitter_sanitizer.py\nindex 49dd6656be..d64844417e 100644\n--- a/tests/test_treesitter_sanitizer.py\n+++ b/tests/test_treesitter_sanitizer.py\n@@ -36,6 +36,25 @@ def f(x):\n     )\n \n \n+def test_code_extract_after_thinking():\n+    draft = \"def solve():\\n    guess = 0\\n    return guess\"\n+    answer = \"def solve():\\n    return 42\"\n+    for prefix in (\"<think>\\n\", \"Trying a longer draft first:\\n\"):\n+        response = f\"{prefix}{draft}\\n</think>\\n\\n```python\\n{answer}\\n```\"\n+        assert code_extract(response) == answer\n+        assert sanitize(response, entrypoint=\"solve\") == answer\n+\n+    assert code_extract(f\"<think>{draft}</think>{answer}\") == answer\n+    assert code_extract(f\"{draft}\\n</think>\\n\") == \"\"\n+    assert code_extract(f\"{draft}\\n</think>\\ndef solve(): return 42\") == \"def solve(): return 42\"\n+\n+\n+def test_code_extract_preserves_literal_thinking_tag():\n+    code = 'def marker():\\n    return \"</think>\"'\n+    assert code_extract(code) == code\n+    assert code_extract(f\"```python\\n{code}\\n```\") == code\n+\n+\n def test_sanitize_simple():\n     icode = r\"\"\"Following is the code snippet:\n ```python\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-29T05:58:10Z",
+  "github_updated_at": "2026-12-29T06:11:10Z",
+  "github_author": "csking2001",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "evalplus",
+    "humaneval-plus",
+    "mbpp-plus"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "mbpp-plus",
+  "audit_level": "L3",
+  "scope": "benchmark_level",
+  "linked_defect_id": "mbpp-plus__evalplus__evalplus__issue-297",
+  "task_names": [],
+  "resolution": "fixing",
+  "summary": "Open PR #375 fixes the extraction failure reported in issue #297: the EvalPlus sanitizer picks the longest valid Python block from the reasoning and the answer together, so a longer draft in the reasoning can replace the final solution. The PR separates the text after </think> before extracting code.",
+  "decision_note": "The PR says it fixes #297 and changes the same function, code_extract() in evalplus/sanitize.py, so it is fix evidence for the existing MBPP+ record of that root cause. The record's MBPP+ attribution holds here: the PR body replays the Mbpp/61 response from #297. The failure is in shared response processing, so the scope is benchmark_level.\n\nReproduced in a python:3.12-slim container with evalplus 0.3.1 installed; Harbor was not used, so no Harbor preflight applies. The sanitizer from the default branch (26d6d00) and then the one from the PR head (4f80233) were run on three inputs: the original Mbpp/61 response from #297, and a short synthetic response with a longer draft in the reasoning, once with the opening <think> tag and once with only the closing tag. On the default branch, count_Substrings was missing from the sanitized Mbpp/61 response and the final answer was lost in both synthetic cases. With the PR's sanitizer, the entry point and both final answers were kept. The unmodified v0.3.1 sanitizer gave the same three failures as the default branch. This matches the claim.\n\nThe PR is open and unmerged, with no comments or reviews, so there is no maintainer judgment and the resolution is fixing.\n\ngh issue view 297 --repo evalplus/evalplus --json body --jq .body | docker run --rm -i python:3.12-slim sh -ec 'pip install -q evalplus==0.3.1 2>/dev/null; cat > /tmp/issue.txt; S=$(python -c \"import evalplus.sanitize as s; print(s.__file__)\"); for c in 26d6d00bb1fd0fa37f39c99d5290da67891d1c5e 4f80233b218ee6bc939f7e565ab66f4ea540c60f; do python -c \"import sys,urllib.request as u; open(sys.argv[2],\\\"wb\\\").write(u.urlopen(\\\"https://raw.githubusercontent.com/evalplus/evalplus/\\\"+sys.argv[1]+\\\"/evalplus/sanitize.py\\\").read())\" $c $S; echo $c; python -c \"$1\"; done' sh 'import ast\nfrom evalplus.sanitize import sanitize\nraw = ast.literal_eval(next(l for l in open(\"/tmp/issue.txt\") if l.startswith(\"aa = \"))[5:].strip())[\"solution\"]\nprint(\"Mbpp/61 entry point kept:\", \"def count_Substrings\" in sanitize(raw, \"count_Substrings\"))\ndraft = \"def solve():\\n    guess = 0\\n    return guess\"\nanswer = \"def solve():\\n    return 42\"\nfor tag in (\"<think>\\n\", \"\"):\n    out = sanitize(f\"{tag}{draft}\\n</think>\\n\\n```python\\n{answer}\\n```\", \"solve\")\n    print(\"opening tag present:\", bool(tag), \"final answer kept:\", out == answer)'",
+  "checked_urls": [
+    "https://github.com/evalplus/evalplus/pull/375",
+    "https://github.com/evalplus/evalplus/issues/297",
+    "https://github.com/evalplus/evalplus/commit/4f80233b218ee6bc939f7e565ab66f4ea540c60f",
+    "https://github.com/evalplus/evalplus/blob/4f80233b218ee6bc939f7e565ab66f4ea540c60f/evalplus/sanitize.py",
+    "https://github.com/evalplus/evalplus/blob/26d6d00bb1fd0fa37f39c99d5290da67891d1c5e/evalplus/sanitize.py#L31-L49",
+    "https://github.com/evalplus/evalplus/releases/tag/v0.3.1"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-30T01:24:39Z"
+}

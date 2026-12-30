@@ -1,0 +1,42 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/sierra-research/tau2-bench/pull/968",
+  "repo": "sierra-research/tau2-bench",
+  "source_type": "github_pr",
+  "github_number": 968,
+  "title": "perf: aggregate trial and success counts once for per-task pass^k",
+  "body": "## Summary\n\nget_tasks_pass_hat_k groups all trial rows and counts successes separately for each k. For 600 tasks with 16 trials this means 9,600 pandas group callbacks, although the two counts for each task are identical across k.\n\n## Changes Made\n\nCompute size and sum together once per task, then reuse the existing pass_hat_k formula for each k. Restrict the metadata reduction to its three action columns. The shortest task still determines which k values are reported and each task retains its own denominator. This concerns the estimator after the results dataframe is materialized, independently of the Results.to_df export in #958.\n\n## Testing\n\n- An uneven-trial regression checks both denominators and metadata with interleaved rows and duplicate index labels.\n- 64 tests passed across test_pass_hat_grouping.py, test_results_format.py and test_evaluate_trajectories.py.\n- For shuffled synthetic frames with 30 × 4, 250 × 8 and 600 × 16 trials, all 11,720 estimates matched the combination formula. For the largest frame the median of three local calls went from 217.6 to 23.6 ms on pandas 2.3.3. This measures the estimator with a prebuilt dataframe, excluding simulations and export.\n\n## Documentation\n\nNo interface, metric definitions or dependencies changed.\n\n## Checklist\n\n- [ ] Full make test suite (ran the three relevant modules above)\n- [x] Ruff check and format check passed across 710 files\n- [x] Regression coverage included\n\nOpenAI Codex assisted with development, tests, local measurements and this description.\n",
+  "comments": [
+    {
+      "url": "https://github.com/sierra-research/tau2-bench/pull/968#issuecomment-8178283760",
+      "user": "cursor[bot]",
+      "author_association": "NONE",
+      "created_at": "2026-12-29T07:37:32Z",
+      "updated_at": "2026-12-29T07:37:38Z",
+      "body": "## PR Summary\n\n<!-- CURSOR_SUMMARY -->\n**Low Risk**\nInternal pandas aggregation refactor with no API changes; a targeted test locks expected pass^k values and metadata.\n\n**Overview**\n**`get_tasks_pass_hat_k`** no longer runs a separate `groupby` + `apply` for every *k*. It aggregates trial **size** and success **sum** once per `task_id`, then builds each `pass^k` column from those counts with the existing `pass_hat_k` helper.\n\nTask metadata is joined via the same grouper, taking **first** only on the three action-count columns instead of a full-row `first()`.\n\nA new regression test covers uneven trial counts per task, shuffled rows, and duplicate DataFrame index labels so denominators and `pass^1`/`pass^2` stay correct (shortest task still caps which *k* columns appear).\n\n<sup>Reviewed by [Cursor Bugbot](https://cursor.com/bugbot) for commit 2c7efb8c5328262194d237ec2fa3df5c600ed1a6. Bugbot is set up for automated code reviews on this repo. Configure [here](https://www.cursor.com/dashboard/bugbot).</sup>\n<!-- /CURSOR_SUMMARY -->",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/src/tau2/metrics/agent_metrics.py b/src/tau2/metrics/agent_metrics.py\nindex f6959b005e..0751baa4ef 100644\n--- a/src/tau2/metrics/agent_metrics.py\n+++ b/src/tau2/metrics/agent_metrics.py\n@@ -173,20 +173,25 @@ def get_tasks_pass_hat_k(results: Results) -> pd.DataFrame:\n     df, max_k = get_metrics_df(results)\n     if df.empty or max_k == 0:\n         return pd.DataFrame()\n-    dfs = []\n-    for k in range(1, max_k + 1):\n-        res = df.groupby(\"task_id\")[\"success\"].apply(\n-            lambda df: pass_hat_k(len(df), df.sum(), k)\n-        )\n-        res.name = f\"pass^{k}\"\n-        dfs.append(res)\n-    df_pass_hat_k = pd.concat(dfs, axis=1)\n+    # Every k uses the same number of successes and trials per task.\n+    tasks = df.groupby(\"task_id\")\n+    counts = tasks[\"success\"].agg([\"size\", \"sum\"])\n+    df_pass_hat_k = pd.DataFrame(\n+        {\n+            f\"pass^{k}\": [\n+                pass_hat_k(trials, successes, k)\n+                for trials, successes in zip(counts[\"size\"], counts[\"sum\"])\n+            ]\n+            for k in range(1, max_k + 1)\n+        },\n+        index=counts.index,\n+    )\n     task_columns = [\n         \"task_num_agent_actions\",\n         \"task_num_user_actions\",\n         \"task_num_actions\",\n     ]\n-    df_task_infos = df.groupby(\"task_id\").first()[task_columns]\n+    df_task_infos = tasks[task_columns].first()\n     df_pass_hat_k = df_task_infos.join(df_pass_hat_k)\n     return df_pass_hat_k\n \ndiff --git a/tests/test_pass_hat_grouping.py b/tests/test_pass_hat_grouping.py\nnew file mode 100644\nindex 0000000000..41e4e3709b\n--- /dev/null\n+++ b/tests/test_pass_hat_grouping.py\n@@ -0,0 +1,31 @@\n+from unittest.mock import Mock\n+\n+import pandas as pd\n+import pytest\n+\n+from tau2.metrics.agent_metrics import get_tasks_pass_hat_k\n+\n+\n+def test_pass_hat_k_uses_each_tasks_trial_count_and_first_metadata():\n+    # The shorter task limits k to two. The other task still has three\n+    # trials in each denominator, even when the rows have duplicate indices.\n+    frame = pd.DataFrame(\n+        {\n+            \"task_id\": [\"b\", \"a\", \"b\", \"b\", \"a\"],\n+            \"termination_reason\": [\"user_stop\"] * 5,\n+            \"reward\": [1.0, 0.0, 1.0, 0.0, 1.0],\n+            \"info_num_trials\": [3] * 5,\n+            \"task_num_actions\": [7, 3, 7, 7, 3],\n+            \"task_num_agent_actions\": [5, 2, 5, 5, 2],\n+            \"task_num_user_actions\": [2, 1, 2, 2, 1],\n+        },\n+        index=[1, 1, 2, 3, 2],\n+    )\n+    results = Mock()\n+    results.to_df.return_value = frame\n+    scores = get_tasks_pass_hat_k(results)\n+    assert scores.index.tolist() == [\"a\", \"b\"]\n+    assert scores[\"task_num_actions\"].tolist() == [3, 7]\n+    assert scores[\"pass^1\"].tolist() == pytest.approx([1 / 2, 2 / 3])\n+    assert scores[\"pass^2\"].tolist() == pytest.approx([0, 1 / 3])\n+    assert \"pass^3\" not in scores\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-29T07:37:20Z",
+  "github_updated_at": "2026-12-29T07:37:38Z",
+  "github_author": "linhongyu510",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "tau-bench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "Performance refactor, not a benchmark defect. The PR changes only get_tasks_pass_hat_k (and adds a test): trial and success counts are aggregated once per task instead of once per k, and the metadata reduction is limited to three columns. It does not claim that any reported score is wrong, and says metric definitions are unchanged. Source read: the code on main at 9daa383b passes each task's own trial count and success count to the same pass_hat_k formula, so the old code already gives the values the new test expects from uneven trial counts. Checked by running get_metrics_df, get_tasks_pass_hat_k and pass_hat_k from the base commit 9daa383b and the PR head 2c7efb8c on 300 seeded synthetic frames (even and uneven trial counts, shuffled rows, duplicate index labels), with pandas 2.3.3 and 3.0.0: old and new outputs were identical in all 300 frames on both versions, and all 17,725 old estimates equalled C(successes,k)/C(trials,k). The timing figures in the PR were not re-measured; slower aggregation changes no grade. Separate pass^k reports about infrastructure-error exclusion (#493, #934) have a different root cause that this PR does not touch. No maintainer has commented on or reviewed the PR.",
+  "reviewed_at": "2026-12-30T01:21:01Z",
+  "checked_urls": [
+    "https://github.com/sierra-research/tau2-bench/pull/968",
+    "https://github.com/sierra-research/tau2-bench/commit/2c7efb8c5328262194d237ec2fa3df5c600ed1a6",
+    "https://github.com/sierra-research/tau2-bench/blob/9daa383b5fe51615248e320759c86a9e100ba5fa/src/tau2/metrics/agent_metrics.py#L113-L191"
+  ]
+}

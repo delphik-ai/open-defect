@@ -1,0 +1,65 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/mle-bench/issues/150",
+  "repo": "openai/mle-bench",
+  "source_type": "github_issue",
+  "github_number": 150,
+  "title": "text-normalization graders crash under pandas 3 (TypeError swallowed to score=None), silently failing valid submissions",
+  "body": "## Summary\n\nWith **pandas 3.0.3**, `grade_csv` / `mlebench grade-sample` on `text-normalization-challenge-english-language` (and the russian variant) fails on every valid submission. The competition grade_fn raises, `Grader.__call__` swallows the exception, and the report comes back with `score=None` / `valid_submission=False` — indistinguishable from a genuinely invalid submission, so benchmark harnesses record a silent no-grade for tasks the agent actually solved.\n\n```\nERROR:mlebench.grade_helpers:Unexpected error during grading: '<' not supported between instances of 'str' and 'float'. Check .../mlebench/competitions/text-normalization-challenge-english-language/grade.py:7\n```\n\nThe same submission grades fine (accuracy 0.99125) with pandas 2.3.3.\n\n## Root cause\n\n`competitions/text-normalization-challenge-english-language/grade.py::prepare_for_metric`:\n\n- `submission.sort_values(id_column)` / `answers.sort_values(id_column)` run **before any dtype coercion**; with pandas 3's changed `read_csv` type inference the frames can arrive with mixed str/float values in a column (e.g. missing tokens surviving as float NaN next to strings), and sorting/comparing mixed object values raises `TypeError: '<' not supported between instances of 'str' and 'float'`.\n- `astype(str)` is applied only to the **target** column, and only **after** the sort and the id equality check.\n- `grade_helpers.Grader.__call__` catches `Exception` and returns `None`, so the crash is invisible in the returned `CompetitionReport` (no error field — just `score=None`).\n\n## Repro\n\n```python\n# venv with pandas==3.0.3, mlebench==1.0.0, prepared en text-norm data\nfrom pathlib import Path\nfrom mlebench.registry import registry\nfrom mlebench.grade import grade_csv\nreg = registry.set_data_dir(Path('~/.cache/mle-bench/data').expanduser())\ncomp = reg.get_competition('text-normalization-challenge-english-language')\nrep = grade_csv(Path('submission.csv'), comp)   # any valid id,after submission\nprint(rep.score)  # None; ERROR log shows the swallowed TypeError\n```\n\n## Suggested fixes\n\n1. In `prepare_for_metric`, coerce **both** `id` and target columns to `str` (or read the frames with `dtype=str, keep_default_na=False`) *before* sorting/comparing — the metric is exact-match accuracy over strings, so this is semantics-preserving.\n2. In `Grader.__call__`, distinguish `InvalidSubmissionError` from unexpected grader crashes — surface the latter in the report (an `error` field) instead of returning a bare `None` score.\n\nHappy to send a PR for either. Downstream we currently work around it by re-grading through the python API with str-coerced frames when the CLI returns a null score for an existing submission.",
+  "comments": [
+    {
+      "url": "https://github.com/openai/mle-bench/issues/150#issuecomment-8168855873",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-29T00:14:55Z",
+      "updated_at": "2026-12-29T00:14:55Z",
+      "body": "I tested the shared grader offline with synthetic inputs on pandas 3.1.2. A DataFrame with explicitly mixed string and numeric IDs raised `TypeError` during sorting. The CSV fixtures sorted successfully under default inference. A separate `TypeError` occurred during scoring after inference turned the literal `NA` label into a missing value.\n\nReading with `dtype=str, keep_default_na=False` preserved leading zeros in IDs and the literal `NA` label. Pandas 3.0.3 was untested.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-07-09T14:57:15Z",
+  "github_updated_at": "2026-12-29T00:14:55Z",
+  "github_author": "juanpmcianci",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mle-bench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "mle-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "mle-bench__openai__mle-bench__issue-150",
+  "task_names": [
+    "text-normalization-challenge-english-language",
+    "text-normalization-challenge-russian-language"
+  ],
+  "resolution": "fixing",
+  "summary": "The English and Russian text-normalization graders rely on astype(str) to stringify missing tokens. The project allows pandas>=2.2, and under pandas 3 empty or NA tokens read from the CSV stay float NaN, so scikit-learn's accuracy_score raises TypeError on mixed labels. Grader.__call__ swallows the exception and reports score=None for a valid submission. Open PR #152 converts with to_numpy(dtype=str).",
+  "decision_note": "This thread is the canonical source of the existing record, so it stays linked to it. It was decided again because of one new comment (2026-12-29, not a maintainer), which reports that CSV fixtures sort successfully and that the TypeError occurs during scoring, after the literal NA label becomes a missing value. That agrees with the record's root cause; the issue body's attribution to sort_values does not hold for the CSV inputs tested. The repository maps only to mle-bench, and both competitions are named by the issue title or body. At the default branch 3f3a50b both graders still apply astype(str) and then to_numpy(), pyproject.toml declares pandas>=2.2 with no upper bound, and Grader.__call__ turns the exception into None. L3 reproduction (plain container; no Harbor run, so the Harbor preflight was not run): in `docker run --rm -it python:3.12-slim bash`, create one venv per version with `pip install pandas==<2.3.3|3.0.3|3.1.2> scikit-learn==1.9.0`; download mlebench/grade_helpers.py at 3f3a50b and both grade.py files at 3f3a50b and at PR #152 head 44ef62f; stub mlebench.utils with get_logger and an identity import_fn; read a quoted three-row id,after CSV (0_0 the, 0_1 <token>, 1_0 sat) with pd.read_csv(..., float_precision=\"round_trip\") as the answers and, in reversed row order, as the submission; run Grader(\"accuracy\", grade). Observed, identical for English and Russian: at 3f3a50b, pandas 2.3.3 scores 1.0 for the tokens cat, NA and empty; pandas 3.0.3 and 3.1.2 score 1.0 for cat but None for NA and empty, with \"TypeError: '<' not supported between instances of 'float' and 'str'\" raised from the accuracy_score call. Sorting by id succeeded in every CSV case. At the PR head all versions score 1.0 in all cases. This matches the claimed symptom. The comment's other observation, a TypeError when sorting an in-memory frame with mixed string and numeric ids, also occurs on pandas 2.3.3, so it is not the pandas 3 failure. The reporter's result on the prepared competition data (0.99125 on pandas 2.3.3, None on 3.0.3) was not reproduced because the data needs Kaggle credentials. No maintainer has commented on this issue. Resolution is fixing: PR #152 is open and not merged.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "reviewed_at": "2026-12-30T00:16:57Z",
+  "checked_urls": [
+    "https://github.com/openai/mle-bench/issues/150",
+    "https://github.com/openai/mle-bench/issues/150#issuecomment-8168855873",
+    "https://github.com/openai/mle-bench/pull/152",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/text-normalization-challenge-english-language/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/text-normalization-challenge-russian-language/grade.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/grade_helpers.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/utils.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/pyproject.toml",
+    "https://github.com/openai/mle-bench/commit/44ef62f44c669fc19f14b8f0f1c0461eacddd7a1"
+  ]
+}

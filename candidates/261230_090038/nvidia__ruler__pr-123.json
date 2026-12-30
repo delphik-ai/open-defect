@@ -1,0 +1,52 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/NVIDIA/RULER/pull/123",
+  "repo": "nvidia/ruler",
+  "source_type": "github_pr",
+  "github_number": 123,
+  "title": "Publish the merged prediction manifest before removing input chunks",
+  "body": "## Summary\n\naggregate_chunk deletes each prediction shard as it reads it. If a later read or the output write fails, a retry has already lost some or all of its inputs. Lexicographic sorting also places chunk 10 before chunk 2.\n\nOrder shards by their numeric suffix, stage the result in the same directory and replace the destination after write_manifest succeeds. Only then remove the consumed chunks.\n\n## Test Plan\n\n- Added `scripts/eval/test_aggregate_chunk.py`. On the base a simulated partial write left only a truncated output. The new code keeps the old file and all three inputs. The ordering test now returns 1, 2, 10.\n- Exercised the evaluation entry point with two synthetic tasks and 13 chunks each. Checked the merged manifests, summary and all 26 submission rows.\n- Local Windows run using a JSONL reader and the repository's manifest writer in place of NeMo's I/O module, with the NLTK resource check stubbed. No model or full benchmark run.\n\n**AI assistance**\n\n**Tool(s) used:** Codex\n\n**How you used it:** Codex assisted with debugging, implementing the fix, writing regression tests, and running validation.\n\n☐ 人工审阅及责任确认",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/scripts/eval/evaluate.py b/scripts/eval/evaluate.py\nindex 3cd5663..ad9425f 100644\n--- a/scripts/eval/evaluate.py\n+++ b/scripts/eval/evaluate.py\n@@ -26,6 +26,7 @@\n import re\n import os\n import argparse\n+import tempfile\n import nltk\n try:\n     nltk.data.find('tokenizers/punkt')\n@@ -159,11 +160,16 @@ def aggregate_chunk(folder):\n \n     for task, files in chunk_files_dict.items():\n         lines = []\n-        for file in sorted(files):\n-            file = os.path.join(folder, file)\n-            lines += read_manifest(file)\n-            os.remove(file) # Remove chunk files\n-        write_manifest(os.path.join(folder, f'{task}.jsonl'), lines)\n+        for file in sorted(files, key=lambda name: int(Path(name).stem.rsplit('-', 1)[1])):\n+            lines += read_manifest(os.path.join(folder, file))\n+\n+        # Keep the inputs and any previous result until the full write succeeds.\n+        with tempfile.TemporaryDirectory(dir=folder) as staging:\n+            merged = os.path.join(staging, f'{task}.jsonl')\n+            write_manifest(merged, lines)\n+            os.replace(merged, os.path.join(folder, f'{task}.jsonl'))\n+        for file in files:\n+            os.remove(os.path.join(folder, file))\n \n \n def main():\ndiff --git a/scripts/eval/test_aggregate_chunk.py b/scripts/eval/test_aggregate_chunk.py\nnew file mode 100644\nindex 0000000..3e6228c\n--- /dev/null\n+++ b/scripts/eval/test_aggregate_chunk.py\n@@ -0,0 +1,41 @@\n+import json\n+import sys\n+import tempfile\n+import unittest\n+from pathlib import Path\n+from unittest.mock import patch\n+\n+with patch.object(sys, \"argv\", [\"evaluate.py\", \"--data_dir\", \".\"]), patch(\"nltk.data.find\"):\n+    import evaluate\n+\n+\n+class AggregateChunkTest(unittest.TestCase):\n+    def setUp(self):\n+        temp = tempfile.TemporaryDirectory()\n+        self.addCleanup(temp.cleanup)\n+        self.root = Path(temp.name)\n+        self.output = self.root / \"qa.jsonl\"\n+        self.output.write_text('{\"index\": 0}\\n', encoding=\"utf-8\")\n+        for index in (1, 2, 10):\n+            path = self.root / f\"qa-{index}.jsonl\"\n+            path.write_text(json.dumps({\"index\": index}) + \"\\n\", encoding=\"utf-8\")\n+\n+    def snapshot(self):\n+        return {p.name: p.read_bytes() for p in self.root.iterdir()}\n+\n+    def test_failed_write_preserves_input_and_previous_result(self):\n+        def fail(path, rows):\n+            Path(path).write_text(\"partial\", encoding=\"utf-8\")\n+            raise OSError(\"write failed\")\n+\n+        before = self.snapshot()\n+        with patch.object(evaluate, \"write_manifest\", side_effect=fail):\n+            with self.assertRaises(OSError):\n+                evaluate.aggregate_chunk(self.root)\n+        self.assertEqual(self.snapshot(), before)\n+\n+    def test_publish_in_numeric_chunk_order(self):\n+        evaluate.aggregate_chunk(self.root)\n+        self.assertEqual(list(self.root.iterdir()), [self.output])\n+        rows = self.output.read_text(encoding=\"utf-8\").splitlines()\n+        self.assertEqual([json.loads(row)[\"index\"] for row in rows], [1, 2, 10])\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-29T01:50:46Z",
+  "github_updated_at": "2026-12-29T01:50:46Z",
+  "github_author": "cdzdd",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "ruler"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "audit_level": "L3",
+  "benchmark_name": "ruler",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "linked_defect_id": "ruler__nvidia__ruler__pr-123",
+  "resolution": "fixing",
+  "defect_title": "evaluate.py deletes prediction chunks before the merged file is written, so a rerun after a failure can score only the remaining samples",
+  "summary": "When predictions are split into chunks, aggregate_chunk in evaluate.py deletes each chunk file right after reading it and writes the merged file only at the end. If a later chunk cannot be read, the earlier chunks are already gone, and rerunning the evaluator after repairing that chunk reports a score over the remaining samples with no warning. In a reproduction with 130 samples in 5 chunks, the rerun scored 78 samples at 100.0 instead of 130 samples at 80.0. A failed merged write also loses predictions. Runs that are not split into chunks are unaffected.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  },
+  "decision_note": "The pull request changes scripts/eval/evaluate.py, the evaluator shared by all RULER tasks. The code is on the default branch (db43f92f) and dates from the first evaluation scripts (4f6507ee, 2024-04-25). Chunked prediction is a shipped option: call_api.py writes <task>-<chunk_idx>.jsonl when --chunk_amount is above 1. The default run.sh does not use it.\n\nRoot cause: aggregate_chunk calls os.remove on each chunk immediately after reading it and calls write_manifest only after the last one. Nothing checks that the chunk set is complete, so a rerun merges and scores whatever is left. No other RULER record has this root cause. There is no maintainer comment or review.\n\nReproduction: in python:3.11-slim (`docker run --rm -it python:3.11-slim bash`), with pandas, pyyaml, nltk and tqdm installed, evaluate.py, synthetic/constants.py and synthetic.yaml were taken unmodified from db43f92f and from the pull request head 41c90022. NeMo itself was not installed: its read_manifest and write_manifest were replaced by a stand-in with the same logic as NeMo v2.0.0 (read_manifest raises on an unparsable line). The input was 130 synthetic vt predictions; those in chunk 0 were wrong and the rest right. Command:\n\n```bash\npython evaluate.py --data_dir <folder with vt-0.jsonl, vt-1.jsonl, ...>\n```\n\n- Read failure, 5 chunks, last line of vt-2.jsonl cut off by 20 bytes. db43f92f: exit 1, vt-0 and vt-1 deleted. After restoring vt-2 and running the same command: exit 0, Score 100.0, Nulls 0/78. Pull request head: all 5 chunks kept, and the rerun gives the correct Score 80.0, Nulls 0/130.\n- Write failure, 5 chunks, 24 KiB file size limit (`ulimit -f 24`). db43f92f: all chunks deleted, only a truncated vt.jsonl left, and the rerun fails to parse it. Pull request head: all chunks kept, and the rerun gives 80.0 over 130.\n- Intact input, 13 chunks. Both revisions score 92.31 over 130. The lexicographic order (chunk 10 before chunk 2) changes only the row order of submission.csv, not the score.\n\nThe observed result matches the claim about lost inputs. It needs a failed first evaluation; an intact chunked run scores correctly. When the rerun follows lost chunks, the evaluator reports a wrong score over an incomplete set as a normal result. Pull request #123 is open and unmerged and the default branch still has the code.",
+  "reviewed_at": "2026-12-30T01:08:45Z",
+  "checked_urls": [
+    "https://github.com/NVIDIA/RULER/pull/123",
+    "https://github.com/NVIDIA/RULER/commit/41c90022e979fcf029b25641fc5cfe80c53163d9",
+    "https://github.com/NVIDIA/RULER/blob/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/eval/evaluate.py#L152-L166",
+    "https://github.com/NVIDIA/RULER/blob/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/pred/call_api.py#L225-L228",
+    "https://github.com/NVIDIA/RULER/blob/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/run.sh",
+    "https://github.com/NVIDIA/RULER/blob/db43f92ff634bbce1c33d1fb15858aec4bba509a/scripts/eval/synthetic/constants.py",
+    "https://github.com/NVIDIA/RULER/commit/4f6507ee054935417007791211b1f33e2fa2ab68",
+    "https://github.com/NVIDIA/NeMo/blob/v2.0.0/nemo/collections/asr/parts/utils/manifest_utils.py#L464-L498"
+  ]
+}

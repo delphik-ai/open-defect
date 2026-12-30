@@ -1,0 +1,148 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "harvey-lab__harveyai__harvey-labs__pr-181",
+  "benchmark_name": "harvey-lab",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixed",
+  "title": "The Harvey LAB grader hides Word tracked changes from the judge, so redlines read like clean rewrites",
+  "summary": "Through v1.3.0, the shared Harvey LAB grader accepted every tracked change before sending a .docx deliverable to the judge. Criteria that require a tracked-changes markup could not be checked, because a correct redline and a clean rewrite produced the same judge input. PR #181 made the grader show insertions and deletions by default, first released in v1.4.0.",
+  "canonical_source_url": "https://github.com/harveyai/harvey-labs/pull/181",
+  "evidence_urls": [
+    "https://github.com/harveyai/harvey-labs/pull/181",
+    "https://github.com/harveyai/harvey-labs/commit/4743403f52c1c1db75f3feb1c8f91fae1bd30296",
+    "https://github.com/harveyai/harvey-labs/blob/1da4750171bc5a534960b3d82d15ba7fd2cf653f/evaluation/scoring.py#L352-L354",
+    "https://github.com/harveyai/harvey-labs/blob/81d6a31b22d7c9f661cda4770cffcc12a5735dc2/lab_core/evaluation/scoring.py#L469-L560",
+    "https://github.com/harveyai/harvey-labs/blob/81d6a31b22d7c9f661cda4770cffcc12a5735dc2/lab_core/evaluation/run_eval.py#L102-L108",
+    "https://github.com/harveyai/harvey-labs/blob/580611b6af43152162546fffad8b0143938a397f/lab_core/evaluation/scoring.py#L444-L560",
+    "https://github.com/harveyai/harvey-labs/blob/81d6a31b22d7c9f661cda4770cffcc12a5735dc2/tasks/contracts/banking/account-control-agreement-counterparty-paper-review/scenario-01/task.json#L200-L204",
+    "https://github.com/harveyai/harvey-labs/releases/tag/v1.4.0",
+    "https://github.com/harveyai/harvey-labs/pull/269"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-10-06T03:43:06Z",
+  "last_reviewed_at": "2026-12-30T00:22:06Z",
+  "decision_note": "Root cause: through v1.3.0, the shared grader ran Pandoc with --track-changes=accept on every .docx unless a criterion set evaluation_options.include_docx_redlines. No task file in v1.3.0 sets that option, and the path for criteria without a deliverables list ignored it. [v1.0](https://github.com/harveyai/harvey-labs/blob/1da4750171bc5a534960b3d82d15ba7fd2cf653f/evaluation/scoring.py#L352-L354) already had the accept default, and [v1.3.0](https://github.com/harveyai/harvey-labs/blob/81d6a31b22d7c9f661cda4770cffcc12a5735dc2/lab_core/evaluation/scoring.py#L469-L560) still did.\n\nEffect: criterion C-040 of [account-control-agreement-counterparty-paper-review/scenario-01](https://github.com/harveyai/harvey-labs/blob/81d6a31b22d7c9f661cda4770cffcc12a5735dc2/tasks/contracts/banking/account-control-agreement-counterparty-paper-review/scenario-01/task.json#L200-L204) passes only if the redline is a tracked-changes markup and fails a clean rewrite. The judge received the same text for both, so it could not tell a correct submission from a wrong one.\n\nReproduction: the command below ran score_rubric from v1.3.0 and v1.4.0 on python:3.12-bookworm (linux/amd64) with Pandoc 3.11, using the real C-040 criterion and a stub judge that records its input. Under v1.3.0 a tracked redline and a clean rewrite gave identical judge input (\"Bank shall respond within two business days.\"), both with C-040 as shipped (no deliverables list) and with a deliverables list added. Under v1.4.0 the inputs differed: the tracked file showed [five] as a deletion and [two] as an insertion. This matches the claim. No judge model was called, so the effect on scores was not measured.\n\nFix: PR #181 was merged as [4743403f](https://github.com/harveyai/harvey-labs/commit/4743403f52c1c1db75f3feb1c8f91fae1bd30296) and first released in v1.4.0. The defect shipped in public releases v1.0 to v1.3.0.\n\nSeparate root cause: the December 2026 comments here concern the agent's read tool, which also accepted tracked changes. That is a different component (lab_core/sandbox/parsers/parse_doc.py), fixed by [PR #269](https://github.com/harveyai/harvey-labs/pull/269).\n\n```bash\ndocker run --rm -i --platform linux/amd64 python:3.12-bookworm bash -s <<'SH'\nset -eu\nold=81d6a31b22d7c9f661cda4770cffcc12a5735dc2\nnew=580611b6af43152162546fffad8b0143938a397f\nraw=https://raw.githubusercontent.com/harveyai/harvey-labs\npython -m pip -q install \"https://github.com/harveyai/harvey-labs/archive/$old.tar.gz\" python-docx==1.2.0 2>&1 | tail -2\ncurl -fsSL \"$raw/$old/lab_core/sandbox/install_pandoc.sh\" | sh >/dev/null 2>&1\ncurl -fsSL \"$raw/$old/lab_core/evaluation/scoring.py\" -o /tmp/scoring_v130.py\ncurl -fsSL \"$raw/$new/lab_core/evaluation/scoring.py\" -o /tmp/scoring_v140.py\ncurl -fsSL \"$raw/$old/tasks/contracts/banking/account-control-agreement-counterparty-paper-review/scenario-01/task.json\" -o /tmp/task.json\npandoc --version | head -1\ncat > /tmp/repro.py <<'PY'\nimport json, sys\nfrom pathlib import Path\nfrom docx import Document\nfrom docx.oxml import parse_xml\nsys.path.insert(0, \"/tmp\")\nimport scoring_v130, scoring_v140\nW = 'xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"'\nA = 'w:author=\"Counsel\" w:date=\"2026-01-01T00:00:00Z\"'\ndef make(kind):\n    out = Path(\"/tmp\", kind, \"output\"); out.mkdir(parents=True)\n    d = Document()\n    p = d.add_paragraph(\"Bank shall respond within \")\n    if kind == \"tracked\":\n        p._p.append(parse_xml(f'<w:del {W} w:id=\"1\" {A}><w:r><w:delText>five</w:delText></w:r></w:del>'))\n        p._p.append(parse_xml(f'<w:ins {W} w:id=\"2\" {A}><w:r><w:t>two</w:t></w:r></w:ins>'))\n    else:\n        p.add_run(\"two\")\n    p.add_run(\" business days.\")\n    d.save(out / \"redline.docx\")\n    return out.parent\nclass Judge:\n    def evaluate_from_file(self, prompt_name, variables):\n        self.seen = variables[\"agent_output\"]\n        return {\"verdict\": \"pass\", \"reasoning\": \"\"}\nc = next(c for c in json.load(open(\"/tmp/task.json\"))[\"criteria\"] if c[\"id\"] == \"C-040\")\nprint(\"C-040 deliverables:\", c.get(\"deliverables\"), \"| evaluation_options:\", c.get(\"evaluation_options\"))\nscoped = {**c, \"deliverables\": [\"redline.docx\"]}\nruns = {k: make(k) for k in (\"tracked\", \"clean\")}\nfor label, m in ((\"v1.3.0\", scoring_v130), (\"v1.4.0\", scoring_v140)):\n    for path, crit in ((\"full-output\", c), (\"scoped\", scoped)):\n        seen = {}\n        for kind, run in runs.items():\n            j = Judge(); m.score_rubric([crit], run, j, \"t\", 1); seen[kind] = j.seen\n        print(label, path, \"| same input for tracked and clean:\", seen[\"tracked\"] == seen[\"clean\"])\n        print(\"   tracked ->\", repr(seen[\"tracked\"]))\nPY\npython /tmp/repro.py\nSH\n```",
+  "verdict": "defect",
+  "verdict_by": "maintainer",
+  "verdict_source_url": "https://github.com/harveyai/harvey-labs/pull/181",
+  "verdict_at": "2026-11-05T04:52:40Z",
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "calvinqi",
+    "association": "COLLABORATOR",
+    "source_url": "https://github.com/harveyai/harvey-labs/pull/181",
+    "reported_at": "2026-10-06T03:43:06Z"
+  },
+  "fix": {
+    "repo": "harveyai/harvey-labs",
+    "pr": 181,
+    "merge_commit": "4743403f52c1c1db75f3feb1c8f91fae1bd30296"
+  },
+  "fixed_in": "v1.4.0",
+  "fix_touched_lines": [
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "docs/eval-strategies.md",
+      "line": 14,
+      "text": "4. For each criterion, the LLM judge reads only the relevant output files (scoped by the criterion's `deliverables` list) and evaluates whether the agent's work satisfies the `match_criteria`."
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "docs/eval-strategies.md",
+      "line": 29,
+      "text": "| `evaluation_options` | object | (Optional) Criterion-specific evaluation options, such as whether to include DOCX redlines |"
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "docs/tutorial.md",
+      "line": 182,
+      "text": "pandoc results/<run-id>/output/red-flag-memo.docx -t markdown --wrap=none | sed -n '1,80p'"
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "lab_core/evaluation/scoring.py",
+      "line": 444,
+      "text": "def _load_all_output(output_dir: Path) -> str:"
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "lab_core/evaluation/scoring.py",
+      "line": 464,
+      "text": "            content = read_deliverable_as_text(f)"
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "lab_core/evaluation/scoring.py",
+      "line": 530,
+      "text": "            full_output = _load_all_output(output_dir)"
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "lab_core/evaluation/scoring.py",
+      "line": 544,
+      "text": "                include_redlines = criterion.get(\"evaluation_options\", {}).get(\"include_docx_redlines\", False)"
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "lab_core/evaluation/scoring.py",
+      "line": 545,
+      "text": "                track_changes = DocxTrackChanges.ALL if include_redlines else DocxTrackChanges.ACCEPT"
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "tests/test_scoring.py",
+      "line": 185,
+      "text": "    def test_docx_redline_option_uses_track_changes_all(self, tmp_path, monkeypatch):"
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "tests/test_scoring.py",
+      "line": 186,
+      "text": "        \"\"\"Criteria can opt into reading redlines while default criteria read accepted text."
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "tests/test_scoring.py",
+      "line": 189,
+      "text": "        - Criteria without include_docx_redlines use pandoc track-changes=accept."
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "tests/test_scoring.py",
+      "line": 190,
+      "text": "        - Criteria with include_docx_redlines=true use pandoc track-changes=all."
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "tests/test_scoring.py",
+      "line": 194,
+      "text": "        criteria[1][\"evaluation_options\"] = {\"include_docx_redlines\": True}"
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "tests/test_scoring.py",
+      "line": 202,
+      "text": "        monkeypatch.setattr(\"lab_core.evaluation.scoring.pandoc_version\", lambda: \"3.11\")"
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "tests/test_scoring.py",
+      "line": 205,
+      "text": "        result = score_rubric(criteria, run_dir, judge, \"Test task\", parallel=1)"
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "tests/test_scoring.py",
+      "line": 208,
+      "text": "        assert commands[0][-1] == \"--track-changes=accept\""
+    },
+    {
+      "commit": "9e9fa7fe126103de1fceb2227b7c70bf59b67f73",
+      "path": "tests/test_scoring.py",
+      "line": 209,
+      "text": "        assert commands[1][-1] == \"--track-changes=all\""
+    }
+  ],
+  "issue_threads_open": null
+}

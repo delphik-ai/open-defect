@@ -1,0 +1,62 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/openai/mle-bench/pull/184",
+  "repo": "openai/mle-bench",
+  "source_type": "github_pr",
+  "github_number": 184,
+  "title": "Fix: tgs-salt grader gives an empty mask full credit when salt covers",
+  "body": "Fixes #183.\n\nReturn 0 in the TGS salt IoU metric when the prediction is empty and the true mask is not. Without this check, numpy's histogram binning counts the empty mask as foreground.\n\nThe script in the issue fails before this change and passes after it.",
+  "comments": [
+    {
+      "url": "https://github.com/openai/mle-bench/pull/184#issuecomment-8174477843",
+      "user": "TheOutlandsDev",
+      "author_association": "NONE",
+      "created_at": "2026-12-29T04:40:26Z",
+      "updated_at": "2026-12-29T13:12:07Z",
+      "body": "I wanted to see how the fix held up beyond the original example, so I asked Codex to test all 256 pairs of synthetic 2×2 masks offline with NumPy 2.2.6.\n\nThe base matched 251 of 256 expected scores. With alibb007’s fix, the PR head matched all 256. The mixed-batch score went from 0.75 to the expected 0.50, and two empty masks still scored 1.00 on both revisions.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/mlebench/competitions/tgs-salt-identification-challenge/grade.py b/mlebench/competitions/tgs-salt-identification-challenge/grade.py\nindex 8b08b458..bdf29f7a 100644\n--- a/mlebench/competitions/tgs-salt-identification-challenge/grade.py\n+++ b/mlebench/competitions/tgs-salt-identification-challenge/grade.py\n@@ -75,6 +75,11 @@ def iou_metric(y_true_in: ndarray, y_pred_in: ndarray) -> float:\n     if np.sum(y_true_in) == 0 and np.sum(y_pred_in) > 0:\n         return 0.0\n \n+    # An empty prediction misses the true object at every threshold. Without this check,\n+    # np.histogram puts the all-zero mask into the foreground bin and scores it as a match.\n+    if np.sum(y_true_in) > 0 and np.sum(y_pred_in) == 0:\n+        return 0.0\n+\n     labels = y_true_in\n     y_pred = y_pred_in\n \n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-28T19:13:21Z",
+  "github_updated_at": "2026-12-29T13:12:07Z",
+  "github_author": "alibb007",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "mle-bench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "mle-bench",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "mle-bench__openai__mle-bench__issue-183",
+  "task_names": [
+    "tgs-salt-identification-challenge"
+  ],
+  "resolution": "fixing",
+  "summary": "Open pull request that fixes issue #183. The tgs-salt-identification-challenge grader gives credit to an empty predicted mask when salt covers more than half the image, because np.histogram counts the all-zero mask as foreground. The change returns 0.0 when the prediction is empty and the true mask is not. Over all 256 pairs of 2x2 masks, the metric gives the expected score for 251 pairs before the change and for all 256 after it.",
+  "decision_note": "Same root cause as the existing record mle-bench__openai__mle-bench__issue-183, which already lists this pull request as evidence. The pull request is by the same author and says \"Fixes #183\". The task is in the current full set (experiments/splits/split75.txt).\n\nWhat is new since the last review is one comment from a non-maintainer, reporting a test of all 256 pairs of 2x2 masks: 251 correct before the change, 256 after. It supports the claim. There is no maintainer comment or review.\n\nSource: at HEAD 3f3a50b15ed3a7362562dd3153bae373dde8f4d5, iou_metric has no early return for an empty prediction against a non-empty truth, so the all-zero mask reaches np.histogram with two bins and is counted as foreground. The pull request (head 43ff59fc570ab4e63a8021dc37edc39f55a61a11) adds that check in grade.py and changes nothing else.\n\nAudit L3, because there is no social proof. The metric function was called directly, so no Harbor run was needed and l3:preflight was not run. grade.py was loaded at HEAD and at the pull request head; mlebench.grade_helpers and mlebench.utils were stubbed. The expected score was computed separately, as the share of the grader's IoU thresholds that the pair's IoU exceeds.\n\nCommand, with the script below saved as repro.py:\n\n```bash\ndocker run --rm -i python:3.11-slim sh -c 'pip install -q numpy==2.2.6 pandas==2.2.3 scikit-learn==1.5.2 scipy==1.14.1 && python -' < repro.py\n```\n\nObserved, matching the claim and the comment:\n- HEAD: 251 of 256 pairs match. The 5 mismatches all have an empty prediction and a true mask covering 3 or 4 of the 4 pixels; they score 0.5 or 1.0 instead of 0.0.\n- Pull request head: 256 of 256 match.\n- Two empty masks score 1.0 with both.\n- Full 101x101 true mask against an empty prediction: 1.0 at HEAD, 0.0 with the pull request.\n\nThe comment's mixed-batch score (0.75 to 0.50) was not checked, because its masks are not given.\n\nResolution is fixing: the defect is still at HEAD and the pull request is open and unmerged.\n\nrepro.py:\n\n```python\nimport sys,types,logging,urllib.request,warnings,itertools\nwarnings.filterwarnings(\"ignore\")\nimport numpy as np\nR=\"https://raw.githubusercontent.com/openai/mle-bench/\"\nB=\"3f3a50b15ed3a7362562dd3153bae373dde8f4d5\"\nget=lambda u:urllib.request.urlopen(u).read().decode()\ndef mod(n,**k):\n    m=types.ModuleType(n);m.__dict__.update(k);sys.modules[n]=m;return m\nmod(\"mlebench\");mod(\"mlebench.competitions\")\nmod(\"mlebench.grade_helpers\",InvalidSubmissionError=type(\"InvalidSubmissionError\",(Exception,),{}))\nmod(\"mlebench.utils\",get_logger=logging.getLogger)\nu=mod(\"mlebench.competitions.utils\");exec(get(R+B+\"/mlebench/competitions/utils.py\"),u.__dict__)\nP=\"/mlebench/competitions/tgs-salt-identification-challenge/grade.py\"\ndef load(c):\n    d={};exec(get(R+c+P),d);return d[\"iou_metric\"]\nold=load(B);new=load(\"43ff59fc570ab4e63a8021dc37edc39f55a61a11\")\ndef want(t,p):\n    if not t.any() and not p.any(): return 1.0\n    i=(t&p).sum()/(t|p).sum()\n    return float(np.mean([i>x for x in np.arange(0.5,1.0,0.05)]))\nM=[np.array(b,bool).reshape(2,2) for b in itertools.product([0,1],repeat=4)]\nprint(\"numpy\",np.__version__)\nfor n,f in ((\"HEAD\",old),(\"PR184\",new)):\n    bad=[(t,p) for t in M for p in M if abs(f(t,p)-want(t,p))>1e-9]\n    print(n,\"matches\",256-len(bad),\"mismatches\",[(t.astype(int).ravel().tolist(),p.astype(int).ravel().tolist(),float(f(t,p)),want(t,p)) for t,p in bad],\"empty/empty\",f(M[0],M[0]))\no=np.ones((101,101),bool);z=np.zeros((101,101),bool)\nprint(\"full truth vs empty: HEAD\",old(o,z),\"PR184\",new(o,z))\n```",
+  "reviewed_at": "2026-12-30T00:53:41Z",
+  "checked_urls": [
+    "https://github.com/openai/mle-bench/pull/184",
+    "https://github.com/openai/mle-bench/pull/184#issuecomment-8174477843",
+    "https://github.com/openai/mle-bench/issues/183",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/tgs-salt-identification-challenge/grade.py",
+    "https://github.com/openai/mle-bench/commit/43ff59fc570ab4e63a8021dc37edc39f55a61a11",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/mlebench/competitions/utils.py",
+    "https://github.com/openai/mle-bench/blob/3f3a50b15ed3a7362562dd3153bae373dde8f4d5/experiments/splits/split75.txt"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}

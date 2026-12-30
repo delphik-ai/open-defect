@@ -1,0 +1,78 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/harbor-framework/terminal-bench/issues/2950",
+  "repo": "harbor-framework/terminal-bench",
+  "source_type": "github_issue",
+  "github_number": 2950,
+  "title": "QC: test.sh always exits 0 — lint for exit-code/reward agreement",
+  "body": "### Summary\n\nEvery task's `tests/test.sh` ends with the same pattern: run pytest, then `echo 1` or `echo 0` into `/logs/verifier/reward.txt`. The script's exit status is therefore always 0, whatever pytest did. Harbor grades from the reward file, so Harbor is unaffected — but the exit status and the reward disagree, and any consumer that trusts the exit status (the universal convention for test scripts) silently records failing solutions as passes.\n\n### Evidence\n\nCensus of this repo: 15/15 sampled `legacy/*/tests/test.sh` files (104 total) end with the reward-echo pattern; the sampled tails are identical in shape (`else echo 0 > /logs/verifier/reward.txt; fi`).\n\nWe hit the failure mode ourselves: our Terminal-Bench harness originally trusted the exit code for its mid-run tool checks, and the checker \"passed\" every failing solution until we switched to reading reward.txt. Harbor's own verifier grades from the reward file (`src/harbor/verifier/verifier.py` parses reward.txt/reward.json), so making the exit status agree with pytest is safe for Harbor and correct for everyone else. Related mirror-image issue: harbor-framework/harbor#4313 (Harbor's TB mapper deriving reward from exit status).\n\n### Proposal\n\nPer CONTRIBUTING (\"open an issue before adding new checks\"), proposing before implementing:\n\n1. A lint rule in `scripts/lint/` (with tests in `test_terminal_bench_rules.py`): `test.sh` must exit with the test command's exit code after writing the reward file — i.e. capture pytest's code, write reward.txt as today, then `exit` with that code. Exit status and reward then always agree.\n2. The task template updated to the same shape, so new tasks start correct.\n3. Existing tasks migrated at maintainers' pace (task version bumps), or grandfathered until their next fix — maintainers' call.\n\nIf the direction looks right, I'm happy to send the QC PR (lint + tests + docs, separate from `tasks/` changes, per CONTRIBUTING) and test it against the census above.\n\n### AI use\n\nInvestigation (census, Harbor source check) done with AI assistance (Muse, Muse Spark) under my direction; I reviewed the evidence and this text.",
+  "comments": [
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2950#issuecomment-7904495056",
+      "user": "bosprimigenious",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-21T07:06:20Z",
+      "updated_at": "2026-12-21T07:06:20Z",
+      "body": "The live tasks are not one exit-status pattern, so a lint cannot assume every test.sh ends on the reward echo.\n\nks-solver-cpp writes reward 0 and exits 1 when the candidate fails. session-window-debug writes the reward and exits 0, and exits 2 when pytest itself does not finish normally. batched-eval-parity exits with pytest's status only when that status is not 0 or 1; a completed failure ends on the echo and exits 0.\n\nA rule that makes the script status equal the test status has to keep those infrastructure-failure exits. Otherwise a crashed verifier and a failed submission become the same signal. I have not censused every task.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2950#issuecomment-8083457124",
+      "user": "EZfan",
+      "author_association": "NONE",
+      "created_at": "2026-12-26T03:25:36Z",
+      "updated_at": "2026-12-26T03:25:36Z",
+      "body": "The distinction in the comment above matters for the lint. Live tasks do not share one exit pattern, and a crashed verifier must not look like a failed submission.\n\nA rule that keeps that distinction:\n1. When the test command finishes normally, the script status agrees with the reward: reward 1 with exit 0, reward 0 with exit 1.\n2. When the test command exits with a status other than 0 or 1, the script exits with that same status and does not rewrite it to 0 or 1.\n3. The reward file is still what Harbor grades, so this does not change Harbor's score.\n\nThat accepts ks-solver-cpp's failure exit, keeps batched-eval-parity's infrastructure exits, and flags session-window-debug, which writes the reward and then exits 0.\n\nScope: lint plus tests for those three shapes, and the task template. Existing tasks stay grandfathered unless maintainers want them migrated. The QC PR would stay separate from `tasks/` changes.\n\n@anujvaishnav proposed the check and offered the QC PR, so I would only implement this if maintainers want it and that PR is not already underway.",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2950#issuecomment-8202066002",
+      "user": "bosprimigenious",
+      "author_association": "CONTRIBUTOR",
+      "created_at": "2026-12-29T22:33:13Z",
+      "updated_at": "2026-12-29T22:33:13Z",
+      "body": "@EZfan I agree with the three rules. Two cases to include in the lint tests:\n\n- In `session-window-debug`, pytest can exit 0 and the script then sets `result=1` when the CTRF check fails. Keying rule 1 on the reward that is written, as you phrased it, handles that. Keying it on the raw pytest status would not.\n- RewardKit tasks such as `shadow-relay` run `python3 -I -m rewardkit /tests` under `set -euo pipefail` and then write `reward.txt` from `reward.json`. There is no 0/1 test status to compare, so the lint needs to treat that shape explicitly.\n\nI have not censused every task.\n\nComment drafted with Grok assistance.\n",
+      "maintainer": false
+    },
+    {
+      "url": "https://github.com/harbor-framework/terminal-bench/issues/2950#issuecomment-8204006862",
+      "user": "EZfan",
+      "author_association": "NONE",
+      "created_at": "2026-12-29T23:56:36Z",
+      "updated_at": "2026-12-29T23:56:36Z",
+      "body": "Thanks — agreed, I'll add both as explicit fixtures. For `session-window-debug`, rule 1 keys on the final written reward, not the raw pytest status: pytest exits 0, the CTRF check flips the result to 1, reward 0 is written, so the expected script exit is 1 (the current exit 0 is exactly what the lint should flag). For RewardKit tasks like `shadow-relay`, there's no 0/1 test status to compare, so the lint should classify that shape separately — check the rewardkit invocation and the reward.json → reward.txt conversion, and that failures propagate under `set -euo pipefail`, rather than synthesizing a test status. Still happy to implement this if maintainers want it and @anujvaishnav's QC PR isn't already underway.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": null,
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-06T19:40:51Z",
+  "github_updated_at": "2026-12-29T23:56:36Z",
+  "github_author": "anujvaishnav",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "terminal-bench-3-4"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The issue proposes a lint rule that makes the exit status of each task's tests/test.sh agree with the reward it writes. It does not report a wrong Terminal-Bench score: the author states that Harbor is unaffected, and the false passes described happened in the author's own harness, which read the exit status instead of the reward file. The source supports this. The README tells users to run the benchmark with Harbor. Harbor's verifier (read at commit 421c5f1) deletes old reward files, runs the test script without using its return code, takes the score from reward.json or reward.txt, and raises an error when neither exists. A script that writes reward 0 and exits 0 is therefore scored 0. The claim that every script exits 0 is also too broad. On the default branch at 9b10a68, ks-solver-cpp writes reward 0 and exits 1 on a failed check, while session-window-debug and batched-eval-parity write reward 0 and exit 0; all three exit nonzero without a reward when the test runner ends with a status other than 0 or 1. shadow-relay writes its reward with RewardKit and has no pytest status to compare. Harbor issue #4313 concerns a different path: the mapper that migrates Terminal-Bench 1 tasks derives the reward from the exit status. The four comments, none from a maintainer, only discuss how the proposed lint should treat verifier crashes, the CTRF check and RewardKit tasks; they add no claim of a wrong score. No maintainer has given a judgment. The mismatch does not make the benchmark reject a correct answer, accept a wrong one, fail to run as written, or give the agent anything it should not have, so it is outside benchmark defect scope. This was decided from source; no container run was made, because the mismatch is visible in the scripts and does not enter Harbor's score.",
+  "reviewed_at": "2026-12-30T00:43:19Z",
+  "checked_urls": [
+    "https://github.com/harbor-framework/terminal-bench/issues/2950",
+    "https://github.com/harbor-framework/terminal-bench/issues/2950#issuecomment-7904495056",
+    "https://github.com/harbor-framework/terminal-bench/issues/2950#issuecomment-8083457124",
+    "https://github.com/harbor-framework/terminal-bench/issues/2950#issuecomment-8202066002",
+    "https://github.com/harbor-framework/terminal-bench/issues/2950#issuecomment-8204006862",
+    "https://github.com/harbor-framework/terminal-bench/blob/9b10a685411bc3ec1cd0c6e1d4f3d3842b50c189/README.md",
+    "https://github.com/harbor-framework/terminal-bench/blob/9b10a685411bc3ec1cd0c6e1d4f3d3842b50c189/tasks/ks-solver-cpp/tests/test.sh",
+    "https://github.com/harbor-framework/terminal-bench/blob/9b10a685411bc3ec1cd0c6e1d4f3d3842b50c189/tasks/session-window-debug/tests/test.sh",
+    "https://github.com/harbor-framework/terminal-bench/blob/9b10a685411bc3ec1cd0c6e1d4f3d3842b50c189/tasks/batched-eval-parity/tests/test.sh",
+    "https://github.com/harbor-framework/terminal-bench/blob/9b10a685411bc3ec1cd0c6e1d4f3d3842b50c189/tasks/shadow-relay/tests/test.sh",
+    "https://github.com/harbor-framework/harbor/blob/421c5f123bf34be9ed7f2611e11c5d6d361144d1/src/harbor/verifier/verifier.py",
+    "https://github.com/harbor-framework/harbor/issues/4313"
+  ]
+}

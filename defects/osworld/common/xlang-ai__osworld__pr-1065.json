@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-1065",
+  "benchmark_name": "osworld",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "OSWorld's DART agent silently drops left and right scrolls that its prompt allows",
+  "summary": "The prompt of the DART agent shipped with OSWorld lets the model scroll left or right, but the code that turns replies into desktop commands handles only up and down. A horizontal scroll becomes an action with no scroll command and no error, so the model's valid action is not carried out. Open PR #1065 maps left and right to horizontal scrolling on Ubuntu.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/1065",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/1065",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/dart_gui/utils.py#L407-L431",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/mm_agents/dart_gui/utils.py#L381-L405",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/mm_agents/dart_gui/prompts.py#L17",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/mm_agents/dart_gui/prompts.py#L17",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/mm_agents/dart_gui_agent.py#L638-L672",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/lib_run_single.py",
+    "https://github.com/xlang-ai/OSWorld/blob/c5b2259d319700ed3b7d090ab9d5d2eb37ae9374/mm_agents/dart_gui/utils.py",
+    "https://github.com/xlang-ai/OSWorld/blob/c5b2259d319700ed3b7d090ab9d5d2eb37ae9374/tests/test_dart_horizontal_scroll.py",
+    "https://github.com/xlang-ai/OSWorld/pull/1034"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-29T15:55:17Z",
+  "last_reviewed_at": "2026-12-30T03:02:41Z",
+  "decision_note": "The DART agent, its prompts and its runner script are in the OSWorld repository, and the action converter is shared by every task the agent runs. The code shipped in the desktop-env-v1.0.3 source release.\n\nRoot cause: DART's prompt offers scroll with direction 'down or up or right or left', but the scroll branch of parsing_response_to_pyautogui_code in mm_agents/dart_gui/utils.py tests only for up and down. For right or left it adds no command and reports no error. The branch is the same in the release (9d6f711d) and on main (d8fa0799).\n\nRelated records: the record for PR #1034 is the same kind of mistake in the UI-TARS and Mano agents. DART has its own copy of the converter, which that merged fix did not change. The DART records for issues #1017 (step-budget stop) and #1019 (press action) have other causes.\n\nFix status: PR #1065 is open and unmerged, and main still has the defect. The pull request has no comments or reviews, so no maintainer has responded in this thread. A maintainer did merge the equivalent fix for the other agents in PR #1034.\n\nReproduction: the script below was run in a python:3.12-bookworm container on the release, main and the pull request head (c5b2259d). It uses the real DartAgent.predict, parser and converter with a stubbed model reply.\n\n- Release and main: right and left produced code with no pyautogui command, with and without a start point. Up and down produced pyautogui.scroll(5) and pyautogui.scroll(-5). The pull request's test file gave 43 failed, 5 passed; many of those failures only reflect the missing platform argument.\n- Pull request head, Ubuntu: right gave pyautogui.hscroll(5) and left gave pyautogui.hscroll(-5), with the start point when one was given. Up and down were unchanged. The test file gave 48 passed.\n\nThe result matches the claim, with one detail: the agent does not return an empty action list, as the pull request body says. It returns one action whose code contains no scroll command.\n\nLimits: with platform set to windows, the pull request still emits no scroll for right or left, by design. The shipped DART script uses run_single_example, which passes vm_ip to DartAgent.reset; that method does not accept it on main (read in source), so the defect is shown in the agent and not in a full shipped run. In the script, replies that contain literal <|box_start|> tokens fail to parse for all four directions at all three commits; that is unrelated to this defect. No live model or desktop VM was used, and the effect on scores was not measured.\n\n```bash\ndocker run --rm -i --platform linux/amd64 --cpus=2 --memory=2048m python:3.12-bookworm bash -s <<'OD_REPLAY'\nset -eu\npip -q install --root-user-action=ignore openai backoff google-api-core numpy pillow requests pytest 2>/dev/null &\nREL=9d6f711d234b84cbff1b5199211610baa03b000c\nMAIN=d8fa07996d58e6d0b88932502716d91b6feb3f6a\nHEAD=c5b2259d319700ed3b7d090ab9d5d2eb37ae9374\nfor s in $REL $MAIN $HEAD; do\n  mkdir -p /w/$s\n  (curl -fsSL https://codeload.github.com/xlang-ai/OSWorld/tar.gz/$s | tar xz -C /w/$s --strip-components=1) &\ndone\nwait\ncat > /tmp/replay.py <<'PY'\nimport io, logging, sys\nsys.path.insert(0, sys.argv[1])\nfrom PIL import Image\nfrom mm_agents.dart_gui import utils as u\nfrom mm_agents import dart_gui_agent as d\nlogging.disable(logging.CRITICAL)\nbuf = io.BytesIO(); Image.new(\"RGB\", (1920, 1080)).save(buf, \"PNG\")\nBOXES = {\"special-token box\": \"start_box='<|box_start|>(500,500)<|box_end|>', \", \"plain box\": \"start_box='(500,500)', \", \"no box\": \"\"}\nfor platform in (\"ubuntu\", \"windows\"):\n    for name, box in BOXES.items():\n        for way in (\"right\", \"left\", \"up\", \"down\"):\n            text = f\"Thought: x.\\nAction: scroll({box}direction='{way}')\"\n            a = d.DartAgent.__new__(d.DartAgent)\n            a.__dict__.update(platform=platform, base_messages=[1], observations=[], actions=[], history_responses=[],\n                max_trajectory_length=50, action_parse_res_factor=1000, model_type=\"qwen25vl\", max_pixels=u.MAX_PIXELS,\n                min_pixels=u.MIN_PIXELS, input_swap=False, current_screenshot_path=None)\n            a._add_observation = a.observations.append\n            a._set_first_frame = a._add_image = a._add_text = lambda *x: None\n            a._build_messages = lambda: []\n            a._call_model = lambda m: text\n            resp, out = a.predict(\"t\", {\"screenshot\": buf.getvalue()})\n            lines = [l for c in out for l in str(c).splitlines() if l.startswith(\"pyautogui.\")]\n            print(platform, \"|\", name, \"|\", way, \"|\", lines or (\"no command\" if \"import pyautogui\" in str(out) else (out, resp[-120:])))\nPY\none() {\n  cd /w/$1; [ $1 = $HEAD ] || cp /w/$HEAD/tests/test_dart_horizontal_scroll.py tests/\n  { echo \"== $1\"; python /tmp/replay.py /w/$1; python -m pytest -q --tb=no tests/test_dart_horizontal_scroll.py | tail -1; } > /tmp/$1.log 2>&1\n}\nfor s in $REL $MAIN $HEAD; do one $s & done; wait\ncat /tmp/$REL.log /tmp/$MAIN.log /tmp/$HEAD.log\nOD_REPLAY\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "Lxr-max",
+    "association": "CONTRIBUTOR",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/1065",
+    "reported_at": "2026-12-29T15:55:17Z"
+  },
+  "issue_threads_open": null
+}

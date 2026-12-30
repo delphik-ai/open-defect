@@ -1,0 +1,61 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/zapier/AutomationBench/pull/13",
+  "repo": "zapier/automationbench",
+  "source_type": "github_pr",
+  "github_number": 13,
+  "title": "`_coerce_to_dict`: validate `json.loads` result so the JSON string `\"null\"` can't crash route handlers",
+  "body": "Fixes #12. This fixes the `TypeError: 'NoneType' object is not a mapping` crash described\nin that issue (minimal repro there).\n\n**Change** (one function, `automationbench/tools/api/fetch.py`):\n\n`_coerce_to_dict` now validates the `json.loads` result:\n\n- JSON `null` → `{}` (matches the existing `None`/empty-string handling at the top of the\n  function);\n- other non-object JSON → `json.JSONDecodeError`, which the existing except-path in\n  `api_fetch` (fetch.py:317) converts to the structured\n  `{\"error\": {\"code\": 400, ...}}` response. We deliberately reuse `JSONDecodeError` so\n  that handler stays unchanged; a distinct error type would require widening the except\n  clause.\n\n**Behavior changes (all three):**\n\n1. `body=\"null\"` / `params=\"null\"`: raw `TypeError` crash on unpacking handlers → normal\n   successful routing, identical to passing `None`. On handlers that ignore the argument\n   (e.g. Gmail `messages.list` body), behavior is unchanged.\n2. Non-object JSON (e.g. `body=\"[1, 2]\"`) on unpacking handlers: raw `TypeError` crash →\n   structured 400 beginning `Invalid JSON: Expected a JSON object, got list` (the\n   `JSONDecodeError` position suffix follows).\n3. Non-object JSON on handlers that *ignore* the argument: previously silently succeeded;\n   now returns the same structured 400. This makes payload validation uniform across\n   services — the same validation the tool already applies to syntactically bad JSON —\n   rather than success depending on which handler happens to read the argument.\n\nScore-comparability note: changes 1–2 only affect calls that previously crashed; change 3\ntightens validation on a shape that was previously inert. Worth a line in release notes.\n\n**Tests** (conventions matched to `tests/test_api_fetch.py`):\n\n- `TestCoerceToDict.test_json_null_string_returns_empty`\n- `TestCoerceToDict.test_json_non_object_raises`\n- `TestApiFetch.test_drive_files_list_with_json_null_body` — end-to-end regression for\n  the reported crash (passes on an empty `WorldState()`).\n\nAll 39 tests in `tests/test_api_fetch.py` pass with the patch (36 existing unmodified +\n3 new). Full-suite run on a repo checkout still recommended before merge.\n\n**Scope note:** this PR deliberately does not touch two adjacent behaviors we observed —\nquery strings inlined in the URL 404-ing (already addressed by the open #2), and the\ntool-execution layer's default exception formatting that surfaces raw exception text (the\n`verifiers` `ToolEnv` default, not this repo). If #2 lands first, the only overlap is\ntest-file context; the `_coerce_to_dict` change is orthogonal to its diff.\n\n---\n\n**Test run** (fork checkout of `main` @ `4a8e106` with this patch applied; Python 3.13, env via `uv sync --dev`):\n\n- `uv run pytest tests/test_api_fetch.py -q` → **39 passed** (0.06s)\n- `uv run pytest -q` (full suite) → **1401 passed** (24.95s), no failures\n",
+  "comments": [
+    {
+      "url": "https://github.com/zapier/AutomationBench/pull/13#issuecomment-5283326595",
+      "user": "GithubX-F",
+      "author_association": "NONE",
+      "created_at": "2026-08-13T16:20:13Z",
+      "updated_at": "2026-08-13T16:20:13Z",
+      "body": "We ran into the same problem, and I think your solution makes a lot of sense.",
+      "maintainer": false
+    }
+  ],
+  "linked_pr_diff": "diff --git a/automationbench/tools/api/fetch.py b/automationbench/tools/api/fetch.py\nindex 883a6c90f..296c3959e 100644\n--- a/automationbench/tools/api/fetch.py\n+++ b/automationbench/tools/api/fetch.py\n@@ -68,7 +68,17 @@ def _coerce_to_dict(value) -> dict:\n         return {}\n     if isinstance(value, dict):\n         return value\n-    return json.loads(value)\n+    parsed = json.loads(value)\n+    if parsed is None:\n+        # \"null\" is valid JSON for \"no payload\"; models routinely send\n+        # params=\"null\" or body=\"null\" when a request has none. Treat it\n+        # like a missing value instead of crashing downstream handlers.\n+        return {}\n+    if not isinstance(parsed, dict):\n+        raise json.JSONDecodeError(\n+            f\"Expected a JSON object, got {type(parsed).__name__}\", str(value), 0\n+        )\n+    return parsed\n \n \n def _router_service(router) -> str:\ndiff --git a/tests/test_api_fetch.py b/tests/test_api_fetch.py\nindex 271741167..97b48a544 100644\n--- a/tests/test_api_fetch.py\n+++ b/tests/test_api_fetch.py\n@@ -29,6 +29,13 @@ def test_invalid_json_raises(self):\n         with pytest.raises(json.JSONDecodeError):\n             _coerce_to_dict(\"{bad json\")\n \n+    def test_json_null_string_returns_empty(self):\n+        assert _coerce_to_dict(\"null\") == {}\n+\n+    def test_json_non_object_raises(self):\n+        with pytest.raises(json.JSONDecodeError):\n+            _coerce_to_dict(\"[1, 2]\")\n+\n \n class TestUrlToInternalPath:\n     \"\"\"Tests for URL routing to internal paths.\"\"\"\n@@ -238,3 +245,18 @@ def test_valid_gmail_route(self):\n         )\n         # Should route to Gmail handler — not a 404\n         assert result.get(\"error\", {}).get(\"code\") != 404\n+\n+    def test_drive_files_list_with_json_null_body(self):\n+        \"\"\"Regression: body=\"null\" (the JSON encoding of null, as a string) must not\n+        crash routes that merge params and body, e.g. Drive files.list.\"\"\"\n+        world = WorldState()\n+        result = json.loads(\n+            api_fetch(\n+                world,\n+                \"GET\",\n+                \"https://www.googleapis.com/drive/v3/files\",\n+                params='{\"q\": \"name contains \\'report\\'\"}',\n+                body=\"null\",\n+            )\n+        )\n+        assert result.get(\"kind\") == \"drive#fileList\"\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-08-07T08:05:19Z",
+  "github_updated_at": "2026-12-29T08:50:42Z",
+  "github_author": "danshapiro",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "automationbench"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "duplicate_evidence",
+  "benchmark_name": "automationbench",
+  "audit_level": "L2",
+  "scope": "benchmark_level",
+  "linked_defect_id": "automationbench__zapier__automationbench__pr-13",
+  "task_names": [],
+  "resolution": "fixed",
+  "summary": "In AutomationBench 1.0.6, the shared api_fetch tool passed Python None to route handlers when an agent sent the JSON string \"null\" as params or body. Routes that unpack or read the argument, such as Google Drive files.list, raised a Python exception instead of returning an API response. Release 1.5.0 treats JSON null as an empty mapping.",
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "defect",
+    "source_url": "https://github.com/zapier/AutomationBench/commit/fb615e8bbc888babc155908e20d8d0279b8521c8",
+    "at": "2026-12-12T01:36:42Z",
+    "login": "sheparddw",
+    "quote": null
+  },
+  "decision_note": "This pull request is the canonical thread of the existing record, so it stays linked to that record.\n\nBenchmark: the repository hosts one benchmark, AutomationBench. The code is its shared API simulator, not one task.\n\nDefect in 1.0.6: _coerce_to_dict returned the raw json.loads result, so the string \"null\" became None (https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/automationbench/tools/api/fetch.py#L66-L71). Drive files.list then merges params and body with ** unpacking, which fails on None (https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/automationbench/tools/api/routes/google_drive.py).\n\nFix: this pull request is still open and unmerged, but the maintainer's 1.5.0 release commit fixes the same root cause (https://github.com/zapier/AutomationBench/commit/fb615e8bbc888babc155908e20d8d0279b8521c8). _coerce_to_dict now returns an empty mapping for JSON null, and other non-object JSON gets a structured 400 except on endpoints that accept such a body. The release also adds a Drive files.list regression test whose comment names the old crash (https://github.com/zapier/AutomationBench/blob/fb615e8bbc888babc155908e20d8d0279b8521c8/tests/test_api_fetch.py#L304-L329). The same code is in 1.5.0.1, the latest release and the head of the default branch (https://github.com/zapier/AutomationBench/blob/e1d85becb7390225abee492e154712c9a2566098/automationbench/tools/api/fetch.py#L88-L103).\n\nMaintainer judgment: no maintainer commented on this thread. The judgment is the maintainer's release commit that removed the root cause.\n\nThis was checked by reading the source and the regression test; the tests were not run.",
+  "reviewed_at": "2026-12-30T00:11:40Z",
+  "checked_urls": [
+    "https://github.com/zapier/AutomationBench/pull/13",
+    "https://github.com/zapier/AutomationBench/issues/12",
+    "https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/automationbench/tools/api/fetch.py#L66-L71",
+    "https://github.com/zapier/AutomationBench/blob/6d210543b7a046f0f451c828cd2dadef774276eb/automationbench/tools/api/routes/google_drive.py",
+    "https://github.com/zapier/AutomationBench/commit/fb615e8bbc888babc155908e20d8d0279b8521c8",
+    "https://github.com/zapier/AutomationBench/blob/fb615e8bbc888babc155908e20d8d0279b8521c8/automationbench/tools/api/fetch.py#L88-L103",
+    "https://github.com/zapier/AutomationBench/blob/fb615e8bbc888babc155908e20d8d0279b8521c8/tests/test_api_fetch.py#L304-L329",
+    "https://github.com/zapier/AutomationBench/blob/e1d85becb7390225abee492e154712c9a2566098/automationbench/tools/api/fetch.py#L88-L103"
+  ]
+}

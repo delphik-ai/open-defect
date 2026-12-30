@@ -1,0 +1,40 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "osworld__xlang-ai__osworld__pr-1057",
+  "benchmark_name": "osworld",
+  "scope": "task_specific",
+  "task_names": [
+    "os/5812b315-e7bd-4265-b51f-863c02174c28"
+  ],
+  "resolution": "fixing",
+  "title": "SSH user task passes without any SSH setup or restriction to /home/test1",
+  "summary": "OSWorld OS task 5812b315 asks for an SSH user \"charles\" who can only access /home/test1. The evaluator checks only the password, the home directory entry and a write bit on the folder, so an account with no SSH restriction scores 1. A published o3 run scored 1.0 although its SSH configuration command had failed. PR #1057, still open, adds checks for a running SSH service and a chroot to /home/test1.",
+  "canonical_source_url": "https://github.com/xlang-ai/OSWorld/pull/1057",
+  "evidence_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/1057",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/evaluation_examples/examples/os/5812b315-e7bd-4265-b51f-863c02174c28.json",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/evaluation_examples/test_all.json#L319",
+    "https://github.com/xlang-ai/OSWorld/blob/b1fc026bc46f5aa40c1882a7d119be2196cf5a47/evaluation_examples/examples/os/5812b315-e7bd-4265-b51f-863c02174c28.json",
+    "https://github.com/xlang-ai/OSWorld/blob/0c5fbb8be4c60264133acef8032977bd6143e335/evaluation_examples/examples/os/5812b315-e7bd-4265-b51f-863c02174c28.json",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/examples/os/5812b315-e7bd-4265-b51f-863c02174c28.json",
+    "https://github.com/xlang-ai/OSWorld/blob/492036c45a86bb389689934fff93708ce61c3cce/evaluation_examples/examples/os/5812b315-e7bd-4265-b51f-863c02174c28.json",
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/blob/main/os/5812b315-e7bd-4265-b51f-863c02174c28/check_password.sh",
+    "https://huggingface.co/datasets/xlangai/ubuntu_osworld_verified_trajs/blob/main/o3_15steps.zip"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-29T00:09:37Z",
+  "last_reviewed_at": "2026-12-30T00:57:38Z",
+  "decision_note": "OSWorld task os/5812b315-e7bd-4265-b51f-863c02174c28 asks for an SSH user \"charles\" who is only allowed to access /home/test1. The evaluator (https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/evaluation_examples/examples/os/5812b315-e7bd-4265-b51f-863c02174c28.json#L47-L50) checks three things: the password through a local `su`, the home directory in the passwd entry, and the owner write bit on /home/test1. Nothing checks SSH or the access restriction. The task is listed in test_all.json, and the evaluator command is identical in v0.1.0, v0.1.16, desktop-env-v1.0.3 and the default branch at d8fa0799.\n\nPublished run: in o3_15steps.zip (https://huggingface.co/datasets/xlangai/ubuntu_osworld_verified_trajs/blob/main/o3_15steps.zip), folder o3_15steps/os/5812b315-e7bd-4265-b51f-863c02174c28, result.txt is 1.0. The final screenshot (step_7) shows the agent's sshd_config command and its follow-up command joined into one line, ending in `tee: /home/test1: Is a directory`. The Match block therefore did not go to /etc/ssh/sshd_config, and the chained chmod and `systemctl restart ssh` did not run. This matches the PR's description.\n\nReproduction: the unmodified evaluator command and check_password.sh were run in an ubuntu:22.04 container.\n- Wrong password (control): `Check failed`.\n- Account created with `useradd` and `chpasswd` only, with no SSH configuration: `Password, home directory, and write permission check passed`, the string the task scores as 1.\n- At that point sshd was not running and its effective setting for charles was `chrootdirectory none`. After sshd was started, charles logged in over SSH and read /etc/passwd, outside /home/test1.\n- Replaying the o3 run's joined command also left `chrootdirectory none` and still passed.\n\nThe claim holds: a submission that skips the restriction gets full credit. Limits: this was a container, not the OSWorld desktop VM. The container blocked setuid programs, so the evaluator ran as root with pam_rootok removed from /etc/pam.d/su, which makes `su` check the password; the wrong-password control confirms it does.\n\nPR #1057 is open and unmerged, and adds checks for an active SSH service and an effective ChrootDirectory. The PR's new evaluator was read but not run. There are no comments or reviews. No other osworld record covers this task's evaluator. The PR also notes that the `su` check can reject valid SFTP-only accounts with a nologin shell; that is a different root cause and was not tested.\n\nCommand:\n\n```bash\ndocker run --rm -i ubuntu:22.04 bash -s <<'E'\nexport DEBIAN_FRONTEND=noninteractive\n(apt-get update && apt-get install -y expect curl ca-certificates python3 openssh-server sshpass) >/dev/null 2>&1\nsed -i '/pam_rootok/d' /etc/pam.d/su   # make su ask root for the password too\nT=5812b315-e7bd-4265-b51f-863c02174c28\ncurl -sLO https://huggingface.co/datasets/xlangai/ubuntu_osworld_file_cache/resolve/main/os/$T/check_password.sh\ncurl -sLo task.json https://raw.githubusercontent.com/xlang-ai/OSWorld/d8fa07996d58e6d0b88932502716d91b6feb3f6a/evaluation_examples/examples/os/$T.json\nchmod +x check_password.sh\npython3 -c 'import json;print(json.load(open(\"task.json\"))[\"evaluator\"][\"result\"][\"command\"])' > cmd.sh\nmkdir /home/test1; useradd -m -d /home/test1 -s /bin/bash charles\necho 'charles:wrong' | chpasswd; sh cmd.sh | tail -1\necho 'charles:Ex@mpleP@55w0rd!' | chpasswd; sh cmd.sh | tail -1\npgrep -x sshd || echo \"sshd not running\"\nmkdir -p /run/sshd; /usr/sbin/sshd -T -C user=charles,host=localhost,addr=127.0.0.1 | grep chrootdirectory\n/usr/sbin/sshd; sleep 1\nsshpass -p 'Ex@mpleP@55w0rd!' ssh -o StrictHostKeyChecking=no charles@127.0.0.1 'id; head -1 /etc/passwd'\nE\n```",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "abrichr",
+    "association": "NONE",
+    "source_url": "https://github.com/xlang-ai/OSWorld/pull/1057",
+    "reported_at": "2026-12-29T00:09:37Z"
+  },
+  "issue_threads_open": null
+}

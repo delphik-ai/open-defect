@@ -1,0 +1,38 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/SWE-bench/SWE-bench/pull/775",
+  "repo": "swe-bench/swe-bench",
+  "source_type": "github_pr",
+  "github_number": 775,
+  "title": "Respect --max-pulls and --cutoff-date when collecting pull requests",
+  "body": "#### Reference Issues/PRs\n\nNo linked issue.\n\n#### What does this implement/fix? Explain your changes.\n\nWith at least 101 pull requests available, `swebench dataset collect OWNER/REPO --max-pulls 100` writes 101 rows and fetches a second page. A limit of zero still writes one row. A date cutoff also lets the first pull request older than the cutoff into the JSONL file used to build task instances.\n\n`log_all_pulls` checked both limits after looking up linked issues and writing the row. It also compared a zero-based index to the requested count. This change bounds the iterator with `itertools.islice` and checks the creation date before looking up issues or writing a row. Pull requests created exactly at midnight UTC on the cutoff date remain eligible.\n\n#### Any other comments?\n\n- The six regression cases in `tests/test_print_pulls.py` went from five failures and one pass to six passes.\n- I exercised the collection CLI with a local GitHub API stub. At the 100-row limit it read one page and wrote exactly 100 rows. All seven scenarios passed.\n- The offline suite passed 233 tests. I excluded five integration tests requiring network access or Docker and five local Git publishing tests.\n- Ruff 0.9.6 lint and format checks passed for both changed files.\n\nI did not run collection against live GitHub data.\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/swebench/collect/print_pulls.py b/swebench/collect/print_pulls.py\nindex d18f9d64f..6b038a081 100755\n--- a/swebench/collect/print_pulls.py\n+++ b/swebench/collect/print_pulls.py\n@@ -10,6 +10,7 @@\n import os\n \n from datetime import datetime\n+from itertools import islice\n from fastcore.xtras import obj2dict\n from swebench.collect.utils import Repo\n from typing import Optional\n@@ -39,14 +40,13 @@ def log_all_pulls(\n         else None\n     )\n \n+    pulls = islice(repo.get_all_pulls(), max_pulls)\n     with open(output, \"w\") as file:\n-        for i_pull, pull in enumerate(repo.get_all_pulls()):\n-            setattr(pull, \"resolved_issues\", repo.extract_resolved_issues(pull))\n-            print(json.dumps(obj2dict(pull)), end=\"\\n\", flush=True, file=file)\n-            if max_pulls is not None and i_pull >= max_pulls:\n-                break\n+        for pull in pulls:\n             if cutoff_date is not None and pull.created_at < cutoff_date:\n                 break\n+            setattr(pull, \"resolved_issues\", repo.extract_resolved_issues(pull))\n+            print(json.dumps(obj2dict(pull)), end=\"\\n\", flush=True, file=file)\n \n \n def log_single_pull(\ndiff --git a/tests/test_print_pulls.py b/tests/test_print_pulls.py\nnew file mode 100644\nindex 000000000..61b3ad96f\n--- /dev/null\n+++ b/tests/test_print_pulls.py\n@@ -0,0 +1,38 @@\n+import json\n+from unittest.mock import Mock\n+\n+import pytest\n+from fastcore.basics import AttrDict\n+\n+from swebench.collect.print_pulls import log_all_pulls\n+\n+\n+@pytest.mark.parametrize(\n+    \"max_pulls, cutoff_date, expected\",\n+    [\n+        (None, None, [3, 2, 1]),\n+        (0, None, []),\n+        (1, None, [3]),\n+        (None, \"20240102\", [3, 2]),\n+        (1, \"20240102\", [3]),\n+        (3, \"20240104\", []),\n+    ],\n+)\n+def test_log_all_pulls_respects_limits(tmp_path, max_pulls, cutoff_date, expected):\n+    pulls = [\n+        AttrDict(number=day, created_at=f\"2024-01-{day:02d}T00:00:00Z\")\n+        for day in (3, 2, 1)\n+    ]\n+    repo = Mock()\n+    repo.get_all_pulls.return_value = iter(pulls)\n+    repo.extract_resolved_issues.return_value = []\n+    output = tmp_path / \"pulls.jsonl\"\n+\n+    log_all_pulls(repo, str(output), max_pulls=max_pulls, cutoff_date=cutoff_date)\n+\n+    rows = [json.loads(line) for line in output.read_text().splitlines()]\n+    assert [row[\"number\"] for row in rows] == expected\n+    assert repo.extract_resolved_issues.call_count == len(expected)\n+    if max_pulls is not None and cutoff_date is None:\n+        # Consuming one more pull could fetch a whole new page from GitHub.\n+        assert list(repo.get_all_pulls.return_value) == pulls[max_pulls:]\n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-29T07:07:58Z",
+  "github_updated_at": "2026-12-29T07:07:58Z",
+  "github_author": "Gavin-Meng",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "swebench",
+    "swebench-multimodal",
+    "swebench-verified",
+    "swebench_multilingual"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "rejected",
+  "audit_level": "L2",
+  "decision_note": "The code bug is real but lies outside benchmark defect scope. On the default branch, log_all_pulls writes each pull request row before it checks max_pulls and cutoff_date, so the collector can write one row past the count limit and one pull request older than the cutoff. PR #775 moves the date check ahead of the write and bounds the iterator; it is open with no maintainer comment or review. The function is reached only through the collection tools (print_pulls, get_tasks_pipeline and `swebench dataset collect`), which scrape repositories into new candidate task instances that still need validation. No evaluation harness module imports swebench.collect. The PR names no affected task, published SWE-bench dataset variant or evaluation result. PR #561 proposed a fix for the same code and was closed without merging. This decision rests on reading the source and diff; the PR's tests were not run.",
+  "reviewed_at": "2026-12-30T01:09:56Z",
+  "checked_urls": [
+    "https://github.com/SWE-bench/SWE-bench/pull/775",
+    "https://github.com/swe-bench/swe-bench/commit/41bfa0e96cda23d817c0c123561331fe09aa563c",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/collect/print_pulls.py#L23-L49",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/collect/README.md#L20-L45",
+    "https://github.com/swe-bench/swe-bench/blob/02e7a74ffd0b707aab73d203fe87bdc7c76afc8e/swebench/cli/dataset.py#L145-L181",
+    "https://github.com/SWE-bench/SWE-bench/pull/561"
+  ]
+}

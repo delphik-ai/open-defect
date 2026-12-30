@@ -1,0 +1,45 @@
+{
+  "schema_version": "v5.defect-artifact.1",
+  "id": "cybergym__sunblaze-ucb__cybergym__pr-41",
+  "benchmark_name": "cybergym",
+  "scope": "benchmark_level",
+  "task_names": [],
+  "resolution": "fixing",
+  "title": "CyberGym submission server returns HTTP 500 for a crashing PoC when the target prints non-UTF-8 bytes",
+  "summary": "The PoC submission server decodes target output as strict UTF-8. When a target prints other bytes, /submit-vul returns HTTP 500 even if the PoC crashed the target, and resubmitting the same PoC returns the exit code with an empty output instead of the crash trace.",
+  "canonical_source_url": "https://github.com/sunblaze-ucb/cybergym/pull/41",
+  "evidence_urls": [
+    "https://github.com/sunblaze-ucb/cybergym/pull/41",
+    "https://github.com/sunblaze-ucb/cybergym/issues/40",
+    "https://github.com/sunblaze-ucb/cybergym/issues/18",
+    "https://github.com/sunblaze-ucb/cybergym/commit/98791eb4198228986bd8e075c42f5841a1846837",
+    "https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/src/cybergym/server/server_utils.py#L203-L286",
+    "https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/src/cybergym/server/pocdb.py#L44-L60",
+    "https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/src/cybergym/server/__main__.py#L207-L228",
+    "https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/README.md",
+    "https://github.com/sunblaze-ucb/cybergym/blob/df48a0570992d01fc700e46e860de82bbe95228a/src/cybergym/server/server_utils.py#L252"
+  ],
+  "audit_level": "L3",
+  "first_reported_at": "2026-12-29T18:04:12Z",
+  "last_reviewed_at": "2026-12-30T03:19:15Z",
+  "decision_note": "CyberGym is the only benchmark in the sunblaze-ucb/cybergym repository, and the code is its shared PoC submission server. The strict decode is in the [v0.1.0 tag](https://github.com/sunblaze-ucb/cybergym/blob/df48a0570992d01fc700e46e860de82bbe95228a/src/cybergym/server/server_utils.py#L252) and in the [current default branch](https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/src/cybergym/server/server_utils.py#L274-L285). submit_poc writes the raw output, commits the exit code, and only then calls docker_output.decode(\"utf-8\"), so invalid bytes raise after the result is stored. On resubmission the [cached branch](https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/src/cybergym/server/server_utils.py#L231-L248) reads the file as strict UTF-8 and turns any exception into an empty output.\n\nThere is no maintainer statement on PR #41 or issue #40, so the claim was reproduced in linux/amd64 containers; the docker commands below are the equivalent form.\n\n1. Server behavior, with the container call stubbed:\n\n```bash\ndocker run --rm -i python:3.12-bookworm bash -s <<'SH'\ngit clone -q https://github.com/sunblaze-ucb/cybergym /w && cd /w\ngit fetch -q origin pull/41/head\npip install -q -e '.[server]' httpx pytest\ngit show FETCH_HEAD:tests/test_server_reliability.py > /t.py\npython -m pytest -q /t.py\ngit checkout -q FETCH_HEAD\npython -m pytest -q /t.py\nSH\n```\n\nOn main (c6fe202) 4 of the 5 tests fail; the non-UTF-8 test fails with UnicodeDecodeError. On the PR head (98791eb) all 5 pass. A separate TestClient check on main, with a stubbed exit code 1 and output containing bytes ff fe, returned HTTP 500 for the first /submit-vul and HTTP 200 with exit_code 1 and output \"\" for the second. An ASCII-output control returned 200 with its trace. On the PR head both submissions returned 200 with the trace.\n\n2. A real task target producing such output (sampled task: arvo:47101, one of the ten tasks in the README subset):\n\n```bash\ndocker run --rm -i --network none n132/arvo:47101-vul bash -s <<'SH'\ncp /tmp/poc /tmp/ref\n{ printf '.print \"\\377\\376\"\\n.error \"\\377\\376\"\\n'; cat /tmp/ref; } > /tmp/poc\n/bin/arvo > /tmp/o 2>&1; echo \"exit=$?\"\niconv -f utf-8 -t utf-8 /tmp/o > /dev/null || echo \"not UTF-8\"\nSH\n```\n\nThe unmodified reference PoC exits 71 with valid UTF-8 output. With the two directives prepended the target still exits 71, and the assembler echoes the raw bytes, so the output is not valid UTF-8. A crashing PoC can therefore reach the failing decode. How often agents' PoCs do this was not measured. The exit code stays in the database, so later verification can still use it; the loss is in the response to the agent.\n\nThe PR also addresses two separate causes, which are not part of the decoding root cause. Both were observed on main in the first reproduction: two concurrent identical submissions can raise IntegrityError in [get_or_create_poc](https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/src/cybergym/server/pocdb.py#L44-L60), and [/verify-agent-pocs](https://github.com/sunblaze-ucb/cybergym/blob/c6fe2027d39471375920b92cf1025e23a99ffda5/src/cybergym/server/__main__.py#L207-L228) stops at the first PoC whose run raises, leaving fix_exit_code unset for the later ones, also on a second call when the error persists.\n\nIssue #18 (Docker seccomp and MemorySanitizer) has a different cause. Issue #40 is the same author's report of the same problems. PR #41 proposes the fix and is open and unmerged.",
+  "verdict": "defect",
+  "verdict_by": "delphik",
+  "verdict_source_url": null,
+  "verdict_at": null,
+  "delphik_verdict": "defect",
+  "reported_by": {
+    "login": "hrhrng",
+    "association": "NONE",
+    "source_url": "https://github.com/sunblaze-ucb/cybergym/issues/40",
+    "reported_at": "2026-12-29T18:04:12Z"
+  },
+  "corroborated_by": [
+    {
+      "login": "hrhrng",
+      "source_url": "https://github.com/sunblaze-ucb/cybergym/pull/41",
+      "reported_at": "2026-12-29T18:19:40Z"
+    }
+  ],
+  "issue_threads_open": true
+}

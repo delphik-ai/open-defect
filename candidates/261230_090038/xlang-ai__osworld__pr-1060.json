@@ -1,0 +1,61 @@
+{
+  "schema_version": "v5.source-candidate.1",
+  "source_url": "https://github.com/xlang-ai/OSWorld/pull/1060",
+  "repo": "xlang-ai/osworld",
+  "source_type": "github_pr",
+  "github_number": 1060,
+  "title": "fix(chrome): score missing default font sizes without aborting",
+  "body": "The Chrome font-size task asks for the largest default font. Changing only the minimum or fixed-width font size can leave a valid `webkit.webprefs` object without `default_font_size`. The getter returns that object as-is, so the metric raises `KeyError` instead of scoring the attempt. A null or string size also raises during the range comparison.\n\nReturn zero when the result contains no numeric default size. Keep the task's existing range and preset behavior, including larger custom sizes.\n\nThe regression uses the rules from the active task. The new cases failed before the fix. The font-size, Chrome appearance, dark mode, enhancements and active-tab suites passed on Python 3.10 and 3.12 (48 tests on each).\n",
+  "comments": [],
+  "linked_pr_diff": "diff --git a/desktop_env/evaluators/metrics/chrome.py b/desktop_env/evaluators/metrics/chrome.py\nindex cfd6f8736..40ac3c030 100644\n--- a/desktop_env/evaluators/metrics/chrome.py\n+++ b/desktop_env/evaluators/metrics/chrome.py\n@@ -663,7 +663,13 @@ def check_font_size(font_size, rule):\n     Check if the font size is as expected.\n     \"\"\"\n \n-    default_font_size = font_size['default_font_size']\n+    # Chrome can persist other webprefs without a default font size.\n+    if not isinstance(font_size, dict):\n+        return 0.0\n+    default_font_size = font_size.get(\"default_font_size\")\n+    if not isinstance(default_font_size, (int, float)):\n+        return 0.0\n+\n     if rule['type'] == 'value':\n         return 1. if default_font_size == rule['value'] else 0.\n     elif rule['type'] == 'range':\ndiff --git a/tests/test_chrome_font_size_af630914.py b/tests/test_chrome_font_size_af630914.py\nindex fb875aa63..8ae308869 100644\n--- a/tests/test_chrome_font_size_af630914.py\n+++ b/tests/test_chrome_font_size_af630914.py\n@@ -34,6 +34,21 @@ def test_only_the_very_large_preset_passes(self):\n             with self.subTest(preset=name):\n                 self.assertEqual(self.score(size), 1.0 if name == \"very large\" else 0.0)\n \n+    def test_other_font_preferences_do_not_set_the_default_size(self):\n+        for prefs in (\n+            None,\n+            {},\n+            {\"minimum_font_size\": 24},\n+            {\"default_fixed_font_size\": 24},\n+        ):\n+            with self.subTest(prefs=prefs):\n+                self.assertEqual(check_font_size(prefs, self.rule), 0.0)\n+\n+    def test_invalid_default_font_size_scores_zero(self):\n+        for size in (None, \"24\"):\n+            with self.subTest(size=size):\n+                self.assertEqual(self.score(size), 0.0)\n+\n     def test_larger_custom_size_passes(self):\n         self.assertEqual(self.score(72), 1.0)\n \n",
+  "github_state": "open",
+  "github_state_reason": null,
+  "github_created_at": "2026-12-29T04:49:36Z",
+  "github_updated_at": "2026-12-29T04:49:36Z",
+  "github_author": "JackybigW",
+  "github_author_association": "NONE",
+  "github_closed_at": null,
+  "github_merged_at": null,
+  "candidate_benchmark_names": [
+    "osworld"
+  ],
+  "github_author_maintainer": false,
+  "terminal_status": "confirmed",
+  "benchmark_name": "osworld",
+  "audit_level": "L3",
+  "scope": "task_specific",
+  "linked_defect_id": "osworld__xlang-ai__osworld__pr-1060",
+  "task_names": [
+    "chrome/af630914-714e-4a24-a7bb-f9af687d3b91"
+  ],
+  "resolution": "fixing",
+  "defect_title": "OSWorld's Chrome font-size grader raises KeyError instead of scoring 0 when only another font size was changed",
+  "summary": "OSWorld Chrome task af630914 asks for the largest default font size. If an agent changes only the minimum or fixed-width font size, Chrome saves font preferences with no default_font_size entry. The grader reads that entry directly and raises KeyError, so the wrong attempt is recorded as an error with no score instead of 0. PR #1060, still open, makes the grader return 0 in this case.",
+  "decision_note": "Benchmark osworld: task af630914-714e-4a24-a7bb-f9af687d3b91 is in evaluation_examples/test_all.json in v0.1.0, v0.1.16, desktop-env-v1.0.3 (9d6f711d234b) and on the default branch (d8fa07996d58). Source: get_chrome_font_size falls back to a default size of 16 only when webkit.webprefs is absent or the file cannot be read; otherwise it returns the saved object unchanged. check_font_size then reads font_size['default_font_size'] with no guard, in all three releases and on the default branch. DesktopEnv.evaluate does not catch the exception, and run.py passes it to record_example_error, which records a retryable error and no score.\n\nReproduction:\n\n(1) In Chromium 131, setting only the minimum font size to 24 through the settings page's own preference API saved {\"webprefs\":{\"minimum_font_size\":24}}, and setting only the fixed-width size saved {\"webprefs\":{\"default_fixed_font_size\":24}}. Neither has default_font_size. Setting the default size did save it. Command:\n\n```bash\ndocker run --rm mcr.microsoft.com/playwright:v1.49.1-noble bash -c 'mkdir -p /w && cd /w && npm init -y >/dev/null && npm i playwright@1.49.1 >/dev/null 2>&1 && node -e '\"'\"'const {chromium}=require(\"playwright\");(async()=>{for(const k of [\"minimum_font_size\",\"default_fixed_font_size\",\"default_font_size\"]){const d=\"/tmp/\"+k;const c=await chromium.launchPersistentContext(d,{channel:\"chromium\",args:[\"--no-sandbox\"]});const p=await c.newPage();await p.goto(\"chrome://settings/fonts\",{waitUntil:\"commit\"});await p.waitForTimeout(2000);await p.evaluate(k=>new Promise(r=>chrome.settingsPrivate.setPref(\"webkit.webprefs.\"+k,24,\"\",r)),k);await p.waitForTimeout(1000);await c.close();console.log(k,JSON.stringify(JSON.parse(require(\"fs\").readFileSync(d+\"/Default/Preferences\")).webkit))}})()'\"'\"''\n```\n\n(2) I ran check_font_size, extracted from the default branch, with the task rule (range, min 23, max 99999). Both saved objects raised KeyError('default_font_size'); a default size of 16 scored 0.0 and 24 scored 1.0. The PR head's function scored both objects 0.0 and kept 0.0 and 1.0 for 16 and 24. The full OSWorld VM was not run. The PR's null and string sizes also raise TypeError on the default branch, but I did not find a way for Chrome to save them, so the confirmed failure is the missing entry.\n\nThe other record for this task (PR #821) is about the accepted size range giving credit to the Large preset. PR #1060 is open and unmerged, with no maintainer comment or review.",
+  "reviewed_at": "2026-12-30T01:20:01Z",
+  "checked_urls": [
+    "https://github.com/xlang-ai/OSWorld/pull/1060",
+    "https://github.com/xlang-ai/OSWorld/commit/957a149a9565426693fd39e2fd939e47696453cf",
+    "https://github.com/xlang-ai/OSWorld/releases/tag/desktop-env-v1.0.3",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/evaluation_examples/test_all.json#L12",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/metrics/chrome.py#L562-L573",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/desktop_env/evaluators/getters/chrome.py#L485",
+    "https://github.com/xlang-ai/OSWorld/blob/9d6f711d234b84cbff1b5199211610baa03b000c/run.py#L215-L224",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/evaluation_examples/test_all.json#L12",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/evaluation_examples/examples/chrome/af630914-714e-4a24-a7bb-f9af687d3b91.json",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/desktop_env/evaluators/metrics/chrome.py#L661-L672",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/desktop_env/evaluators/getters/chrome.py#L594-L632",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/desktop_env/desktop_env.py#L736-L750",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/run.py#L246-L267",
+    "https://github.com/xlang-ai/OSWorld/blob/d8fa07996d58e6d0b88932502716d91b6feb3f6a/lib_run_errors.py#L16",
+    "https://github.com/xlang-ai/OSWorld/pull/821"
+  ],
+  "delphik_verdict": "defect",
+  "maintainer_judgment": {
+    "verdict": "none",
+    "source_url": null,
+    "at": null,
+    "login": null,
+    "quote": null
+  }
+}
